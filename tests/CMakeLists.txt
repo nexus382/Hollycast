@@ -121,6 +121,7 @@ endif()
 
 if(NOT LIBRETRO)
     target_sources(${PROJECT_NAME} PRIVATE
+        src/network/GgpoInputHistoryTest.cpp
         src/RewindTest.cpp
         src/util/RewindBufferTest.cpp
         src/hw/VmuMigrationTest.cpp
