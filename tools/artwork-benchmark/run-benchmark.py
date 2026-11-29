@@ -1,3 +1,4 @@
+# Portions Copyright 2026 The Hollycast Authors
 from pathlib import Path
 import argparse
 import datetime

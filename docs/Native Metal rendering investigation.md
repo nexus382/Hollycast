@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # Native Metal rendering investigation
 
 This document records the original investigation. See [Native Metal renderer](Native%20Metal%20renderer.md) for the implementation and current limitations.

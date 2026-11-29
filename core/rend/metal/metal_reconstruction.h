@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Adapted from the project's OpenGL reconstruction kernels in rend/gles/gles.cpp.
 // MMPX is the MIT-licensed magnifier by Morgan McGuire and Mara Gagiu; the

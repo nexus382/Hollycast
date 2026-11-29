@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Portions Copyright 2026 The Hollycast Authors
 set -euo pipefail
 
 mode="${1:-run}"

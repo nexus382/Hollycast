@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Portions Copyright 2026 The Hollycast Authors
 """Capture a repeatable game frame using Hollycast's TEST_AUTOMATION build.
 
 ROM, BIOS and VMU inputs remain local. Each invocation gets isolated writable data.

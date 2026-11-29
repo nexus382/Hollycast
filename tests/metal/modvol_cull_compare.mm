@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Compare actual modifier-volume GL and Metal culling for both windings.
 // clang++ -std=c++17 -fobjc-arc -Wno-deprecated-declarations -Icore -Icore/deps -Icore/deps/nowide/include -Icore/deps/glm tests/metal/modvol_cull_compare.mm -framework Foundation -framework Metal -framework OpenGL -o /tmp/metal-modvol-cull-compare

@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # Custom UI themes
 
 Hollycast ships six immutable built-in presets. The **Create Theme** control duplicates the selected preset or custom theme into a new custom theme that you can edit. The **Edit Selected Theme** control edits custom themes; to customize a built-in preset, use **Create Theme**. The editor previews changes while the selected theme remains saved; **Save** writes a custom theme and selects it, while **Cancel** restores the selected theme. Editing a custom theme updates that file only after an explicit Save.

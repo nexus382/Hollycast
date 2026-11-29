@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # Native Metal renderer
 
 Hollycast's native Metal backend is an independently implemented, experimental option for standalone macOS. It uses Metal directly and does not route drawing through Vulkan or MoltenVK. Standalone macOS builds include it by default, and the runtime option appears automatically when usable Metal support is detected. Existing renderer preferences are preserved.

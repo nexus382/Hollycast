@@ -1,3 +1,5 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
+
 # Theme repository HTTP initialization regression
 
 Requires CMake, a C++17 compiler, the repository's dependency submodules, and

@@ -20,8 +20,11 @@
 #include "oslib/http_client.h"
 #include "stdclass.h"
 #include <windows.h>
-#include <memory>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <limits>
+#include <memory>
 
 namespace http {
 
@@ -65,9 +68,39 @@ static void getHeaders(IIterator<IKeyValuePair<String^, String^>^>^ it, Headers&
 	}
 }
 
-int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled)
+// Polling in short slices keeps cancellation responsive. The shared event may
+// outlive this function because WinRT operations can finish after Cancel().
+static int waitForCompletion(const std::shared_ptr<cResetEvent>& asyncEvent,
+		const std::chrono::steady_clock::time_point& deadline, const std::atomic_bool *cancelled)
 {
-	if (cancelled && cancelled->load()) return 499;
+	while (true)
+	{
+		if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+			return 499;
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= deadline)
+			return 408;
+		const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+		const u32 waitMs = static_cast<u32>(std::min<int64_t>(50, std::max<int64_t>(1, remainingMs)));
+		if (asyncEvent->Wait(waitMs))
+		{
+			if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+				return 499;
+			return std::chrono::steady_clock::now() < deadline ? 0 : 408;
+		}
+	}
+}
+
+int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders,
+		int timeoutMs, size_t maxBytes, const std::atomic_bool *cancelled)
+{
+	const bool bounded = maxBytes != std::numeric_limits<size_t>::max() || cancelled != nullptr;
+	if (bounded)
+	{
+		content.clear();
+		if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+			return 499;
+	}
 	nowide::wstackstring wurl;
 	if (!wurl.convert(url.c_str()))
 		return 500;
@@ -87,26 +120,101 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			}
 		}
 
+		if (bounded)
+		{
+			const int timeout = timeoutMs > 0 ? timeoutMs : 30000;
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+			auto asyncEvent = std::make_shared<cResetEvent>();
+			IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^ responseOp =
+					httpClient->SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead);
+			responseOp->Completed = ref new AsyncOperationWithProgressCompletedHandler<HttpResponseMessage^, HttpProgress>(
+				[asyncEvent](IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^, Windows::Foundation::AsyncStatus) {
+					asyncEvent->Set();
+				});
+			int waitStatus = waitForCompletion(asyncEvent, deadline, cancelled);
+			if (waitStatus != 0)
+			{
+				responseOp->Cancel();
+				return waitStatus;
+			}
+			HttpResponseMessage^ resp = responseOp->GetResults();
+			if (!resp->IsSuccessStatusCode)
+				return (int)resp->StatusCode;
+
+			IHttpContent^ httpContent = resp->Content;
+			if (respHeaders != nullptr)
+			{
+				getHeaders(resp->Headers->First(), *respHeaders);
+				getHeaders(httpContent->Headers->First(), *respHeaders);
+			}
+
+			asyncEvent->Reset();
+			IAsyncOperationWithProgress<IInputStream^, uint64_t>^ streamOp = httpContent->ReadAsInputStreamAsync();
+			streamOp->Completed = ref new AsyncOperationWithProgressCompletedHandler<IInputStream^, uint64_t>(
+				[asyncEvent](IAsyncOperationWithProgress<IInputStream^, uint64_t>^, Windows::Foundation::AsyncStatus) {
+					asyncEvent->Set();
+				});
+			waitStatus = waitForCompletion(asyncEvent, deadline, cancelled);
+			if (waitStatus != 0)
+			{
+				streamOp->Cancel();
+				return waitStatus;
+			}
+			IInputStream^ inputStream = streamOp->GetResults();
+
+			constexpr unsigned int chunkSize = 16 * 1024;
+			while (true)
+			{
+				const size_t remaining = maxBytes - content.size();
+				// Read at most one byte beyond the limit so oversize bodies are
+				// detected before any part of that chunk is appended.
+				const unsigned int requested = maxBytes == std::numeric_limits<size_t>::max()
+						? chunkSize
+						: static_cast<unsigned int>(std::min<size_t>(chunkSize, remaining + 1));
+				Buffer^ buffer = ref new Buffer(chunkSize);
+				asyncEvent->Reset();
+				IAsyncOperationWithProgress<IBuffer^, unsigned int>^ readOp =
+						inputStream->ReadAsync(buffer, requested, InputStreamOptions::Partial);
+				readOp->Completed = ref new AsyncOperationWithProgressCompletedHandler<IBuffer^, unsigned int>(
+					[asyncEvent](IAsyncOperationWithProgress<IBuffer^, unsigned int>^, Windows::Foundation::AsyncStatus) {
+						asyncEvent->Set();
+					});
+				waitStatus = waitForCompletion(asyncEvent, deadline, cancelled);
+				if (waitStatus != 0)
+				{
+					readOp->Cancel();
+					content.clear();
+					return waitStatus;
+				}
+				IBuffer^ chunk = readOp->GetResults();
+				const size_t length = chunk->Length;
+				if (length == 0)
+					break;
+				if (length > maxBytes - content.size())
+				{
+					readOp->Cancel();
+					content.clear();
+					return 413;
+				}
+				Array<u8>^ array = ref new Array<u8>(chunk->Length);
+				DataReader::FromBuffer(chunk)->ReadBytes(array);
+				content.insert(content.end(), array->begin(), array->end());
+			}
+			return (int)resp->StatusCode;
+		}
+
 		IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^ op = httpClient->SendRequestAsync(request);
 		// Cancellation can complete after this function returns. Keep the event
 		// alive until both WinRT completion callbacks have released their copies.
 		auto asyncEvent = std::make_shared<cResetEvent>();
-		const auto wait = [&](bool initial) {
-			const auto deadline = !initial && timeoutMs <= 0 ? std::chrono::steady_clock::time_point::max()
-				: std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 30000);
-			while (!asyncEvent->Wait(25)) {
-				if ((cancelled && cancelled->load()) || std::chrono::steady_clock::now() >= deadline) return false;
-			}
-			return !cancelled || !cancelled->load();
-		};
 		op->Completed = ref new AsyncOperationWithProgressCompletedHandler<HttpResponseMessage^, HttpProgress>(
 				[asyncEvent](IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^, Windows::Foundation::AsyncStatus) {
 					asyncEvent->Set();
 		        });
-		if (!wait(true))
+		if (!asyncEvent->Wait(timeoutMs > 0 ? timeoutMs : 30000))
 		{
 			op->Cancel();
-			return cancelled && cancelled->load() ? 499 : 408;
+			return 408;
 		}
 		HttpResponseMessage^ resp = op->GetResults();
 
@@ -125,11 +233,13 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 				[asyncEvent](IAsyncOperationWithProgress<IBuffer^, uint64_t>^, Windows::Foundation::AsyncStatus) {
 					asyncEvent->Set();
 				});
-			if (!wait(false))
+			if (timeoutMs > 0 && !asyncEvent->Wait(timeoutMs))
 			{
 				readOp->Cancel();
-				return cancelled && cancelled->load() ? 499 : 408;
+				return 408;
 			}
+			if (timeoutMs <= 0)
+				asyncEvent->Wait();
 			IBuffer^ buffer = readOp->GetResults();
 
 			Array<u8>^ array = ref new Array<u8>(buffer->Length);
@@ -140,6 +250,8 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	}
 	catch (Exception^ e)
 	{
+		if (bounded)
+			content.clear();
 		WARN_LOG(COMMON, "http::get error %.*S", e->Message->Length(), e->Message->Data());
 		return 500;
 	}

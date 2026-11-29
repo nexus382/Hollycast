@@ -42,7 +42,11 @@ jobs:
           moltenvk_root="$RUNNER_TEMP/MoltenVK-$moltenvk_tag"
           rm -rf "$moltenvk_root"
           mkdir -p "$moltenvk_root"
-          aria2c "https://github.com/KhronosGroup/MoltenVK/releases/download/$moltenvk_tag/MoltenVK-macos.tar" -d "$RUNNER_TEMP" -o "MoltenVK-macos-$moltenvk_tag.tar"
+          # Retry transient release-download failures without hiding persistent errors.
+          curl --fail --location --retry 5 --retry-delay 5 --retry-max-time 300 \
+            --connect-timeout 30 --max-time 180 \
+            --output "$RUNNER_TEMP/MoltenVK-macos-$moltenvk_tag.tar" \
+            "https://github.com/KhronosGroup/MoltenVK/releases/download/$moltenvk_tag/MoltenVK-macos.tar"
           tar -xf "$RUNNER_TEMP/MoltenVK-macos-$moltenvk_tag.tar" -C "$moltenvk_root"
           moltenvk_dylib="$(find "$moltenvk_root" -type f -path '*/macOS/*' -name libMoltenVK.dylib | head -n 1)"
           if [ -z "$moltenvk_dylib" ]; then
@@ -171,10 +175,11 @@ jobs:
         if: matrix.config.name == 'x86_64-pc-linux-gnu' || matrix.config.name == 'x86_64-pc-windows-msvc'
 
       - name: Native harness checks
-        env:
-          HOLLYCAST_SCREENSCRAPER_DEV_ID: ${{ secrets.HOLLYCAST_SCREENSCRAPER_DEV_ID }}
-          HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD: ${{ secrets.HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD }}
         shell: bash
+        env:
+          HOLLYCAST_SCREENSCRAPER_DEV_ID: ${{ !startsWith(matrix.config.name, 'libretro') && secrets.HOLLYCAST_SCREENSCRAPER_DEV_ID || '' }}
+          HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD: ${{ !startsWith(matrix.config.name, 'libretro') && secrets.HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD || '' }}
+          HOLLYCAST_REQUIRE_SCREENSCRAPER: ${{ !startsWith(matrix.config.name, 'libretro') && github.repository == 'nexus382/Hollycast' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         if: matrix.config.name == 'x86_64-pc-linux-gnu' || matrix.config.name == 'x86_64-pc-windows-msvc'
         run: |
           node --test tools/testing/hollytest.test.mjs tools/testing/playtest.test.mjs

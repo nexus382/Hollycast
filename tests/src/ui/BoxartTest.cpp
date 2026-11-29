@@ -1379,28 +1379,6 @@ TEST_F(BoxartTest, EsdeMediaPrefersCanonicalFoldersOverLegacyAliases)
 	EXPECT_TRUE(boxart->getCustomMediaPath(media, config::LibraryCoverMediaMode::Cover).empty());
 }
 
-}
-
-TEST_F(BoxartTest, ScreenScraperCacheOrderPrefersLaunchBoxBeforeTgdb)
-{
-	config::ArtworkProvider = 1;
-	const auto artRoot = directory / "boxart";
-	std::filesystem::create_directories(artRoot);
-	GameBoxart cached; cached.fileName = media.fileName; cached.gamePath = media.path;
-	cached.offlineArtState = OfflineArtState::NoArtwork;
-	for (int provider : {0, 2})
-	{
-		const auto image = artRoot / (std::to_string(provider) + "-cover.png");
-		std::ofstream(image) << "cached";
-		cached.mediaForProvider(provider)["cover"] = image.string();
-	}
-	writeDatabase(json::array({cached.to_json(artRoot.string() + '/')}));
-	const auto expected = std::filesystem::path(cached.launchboxMedia.at("cover")).lexically_normal();
-	EXPECT_EQ(std::filesystem::path(boxart->getBoxart(media).boxartPath).lexically_normal(), expected);
-	EXPECT_EQ(std::filesystem::path(boxart->getCustomMediaPath(media, config::LibraryCoverMediaMode::Cover)).lexically_normal(), expected);
-}
-
-
 TEST_F(BoxartTest, ForcedRefreshFindsNewMediaAndRemovesDeletedMediaInTheSameFolder)
 {
 	const auto custom = directory / "custom";
@@ -1453,4 +1431,41 @@ TEST_F(BoxartTest, CheckpointedBatchesPersistEveryCompletedGameOnShutdown)
 		EXPECT_EQ("TEST-0001", art.uniqueId);
 		EXPECT_EQ(OfflineArtState::NoArtwork, art.offlineArtState);
 	}
+}
+
+}
+
+TEST(GameScannerSystemTest, NamesTheBoardAnArcadeRomRunsOn)
+{
+	Game game{};
+	EXPECT_STREQ(arcadeSystemName(game), "Naomi");
+	game.bios = "naomi";
+	EXPECT_STREQ(arcadeSystemName(game), "Naomi");
+	game.bios = "naomi2";
+	EXPECT_STREQ(arcadeSystemName(game), "Naomi 2");
+	game.bios = "segasp";
+	EXPECT_STREQ(arcadeSystemName(game), "System SP");
+	game.bios = nullptr;
+	game.cart_type = AW;
+	EXPECT_STREQ(arcadeSystemName(game), "Atomiswave");
+	EXPECT_EQ(GameMedia{}.system, "Dreamcast");
+}
+
+TEST_F(BoxartTest, ScreenScraperCacheOrderPrefersLaunchBoxBeforeTgdb)
+{
+	config::ArtworkProvider = 1;
+	const auto artRoot = directory / "boxart";
+	std::filesystem::create_directories(artRoot);
+	GameBoxart cached; cached.fileName = media.fileName; cached.gamePath = media.path;
+	cached.offlineArtState = OfflineArtState::NoArtwork;
+	for (int provider : {0, 2})
+	{
+		const auto image = artRoot / (std::to_string(provider) + "-cover.png");
+		std::ofstream(image) << "cached";
+		cached.mediaForProvider(provider)["cover"] = image.string();
+	}
+	writeDatabase(json::array({cached.to_json(artRoot.string() + '/')}));
+	const auto expected = std::filesystem::path(cached.launchboxMedia.at("cover")).lexically_normal();
+	EXPECT_EQ(std::filesystem::path(boxart->getBoxart(media).boxartPath).lexically_normal(), expected);
+	EXPECT_EQ(std::filesystem::path(boxart->getCustomMediaPath(media, config::LibraryCoverMediaMode::Cover)).lexically_normal(), expected);
 }

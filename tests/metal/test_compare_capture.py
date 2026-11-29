@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Portions Copyright 2026 The Hollycast Authors
 """Exercise missing-surface detection through the comparator's CLI (Pillow required)."""
 from pathlib import Path
 import subprocess

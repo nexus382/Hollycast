@@ -1,3 +1,5 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
+
 # Hollycast themes
 
 Community theme catalogue for Hollycast, maintained by TnT Studio's.

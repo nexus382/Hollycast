@@ -1,3 +1,4 @@
+# Portions Copyright 2026 The Hollycast Authors
 name: Validate theme catalogue
 on: [push, pull_request]
 permissions:

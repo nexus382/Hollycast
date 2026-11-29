@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Portions Copyright 2026 The Hollycast Authors
 """Link an isolated renderer fixture against an already-built Ninja app.
 
 Configure with USE_METAL=ON, TEST_AUTOMATION=ON and

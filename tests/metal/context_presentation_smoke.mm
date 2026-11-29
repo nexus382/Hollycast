@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Exercise the actual context composition pass. The video-routing publisher is
 // a GPU readback seam, not a Syphon implementation; no app configuration is used.

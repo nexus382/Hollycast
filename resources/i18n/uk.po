@@ -1,3 +1,4 @@
+# Portions Copyright 2026 The Hollycast Authors
 msgid ""
 msgstr ""
 "Project-Id-Version: flycast\n"

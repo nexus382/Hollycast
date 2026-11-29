@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 <!-- Copyright 2026 The Hollycast Authors -->
 # TheGamesDB library media
 

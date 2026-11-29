@@ -1,4 +1,5 @@
 # Copyright 2026 The Hollycast Authors
+# Portions Copyright 2026 The Hollycast Authors
 cmake_minimum_required(VERSION 3.20)
 project(ThemeRepositoryHttpTests LANGUAGES CXX)
 enable_testing()

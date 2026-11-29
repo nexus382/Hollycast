@@ -12,6 +12,8 @@
 namespace app_updates::detail {
 namespace {
 using Json = nlohmann::json;
+constexpr size_t metadataLimit = 32 * 1024 * 1024;
+constexpr size_t playNotesLimit = 1024 * 1024;
 const std::string api = "https://api.github.com/repos/nexus382/Hollycast/";
 const std::string downloadPrefix = "https://github.com/nexus382/Hollycast/releases/download/";
 void require(bool ok, const char* message) {
@@ -67,13 +69,14 @@ Check check(const std::string& channel, const std::string& current, bool switchT
             std::vector<u8> bytes;
             const http::Headers headers{{"Accept", "application/vnd.github+json"},
                     {"User-Agent", "Hollycast-Updater"}};
-            const int status = http::get(url, bytes, &headers, nullptr, 15000, &cancelled);
+            const int status = http::get(url, bytes, &headers, nullptr, 15000, metadataLimit, &cancelled);
+            require(status != 413, "Update response exceeds the metadata limit.");
             if (!http::success(status))
                 throw std::runtime_error("Update check failed (HTTP " + std::to_string(status) + "). Please retry later.");
             text.assign(bytes.begin(), bytes.end());
         }
         require(!cancelled.load(), "Update check cancelled.");
-        require(text.size() <= 32 * 1024 * 1024, "Update response exceeds the metadata limit.");
+        require(text.size() <= metadataLimit, "Update response exceeds the metadata limit.");
         return Json::parse(text);
     };
     const Json catalog = fetch("https://nexus382.github.io/Hollycast/builds.json");
@@ -177,8 +180,8 @@ Check playNotes(int installedCode, int availableCode, const std::atomic<bool>& c
         http::init();
         std::vector<u8> bytes;
         const int status = http::get("https://raw.githubusercontent.com/nexus382/Hollycast/master/resources/update/play-releases.json",
-            bytes, nullptr, nullptr, 15000, &cancelled);
-        require(http::success(status) && bytes.size() <= 1024 * 1024, "Play release notes are unavailable.");
+            bytes, nullptr, nullptr, 15000, playNotesLimit, &cancelled);
+        require(http::success(status) && bytes.size() <= playNotesLimit, "Play release notes are unavailable.");
         require(!cancelled.load(), "Update check cancelled.");
         const auto releases = Json::parse(std::string(bytes.begin(), bytes.end())).at("releases");
         require(releases.is_array() && releases.size() <= 1000, "Invalid Play release notes.");

@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # Compare repeated artwork scans
 
 Build the same native workload against the baseline and the artwork cache fix on macOS. The workload generates no network requests. It checks metadata and persisted record counts after real disc reads.

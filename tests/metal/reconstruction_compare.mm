@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Compare Metal reconstruction against the actual project-local GLSL kernels.
 // clang++ -std=c++17 -fobjc-arc -Icore tests/metal/reconstruction_compare.mm -framework Metal -framework Foundation -framework OpenGL -Wno-deprecated-declarations -o /tmp/metal-reconstruction-compare

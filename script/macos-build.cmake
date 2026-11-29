@@ -1,3 +1,4 @@
+# Portions Copyright 2026 The Hollycast Authors
 # Native macOS development builds with Ninja.
 if(PROJECT_IS_TOP_LEVEL AND APPLE)
     enable_language(OBJC OBJCXX)

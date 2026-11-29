@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Test-only DYLD interposer. Build as a dylib and inject into an isolated app
 // process to exercise runtime fallback when no Metal device is available.

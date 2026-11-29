@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # Repeated artwork scan measurements
 
 Repeated browsing of a generated library without embedded artwork uses less CPU after the absence-cache fix. Ten full passes over 1,000 games fell from 2,355.917 ms to 3.532 ms process CPU, a 99.8501% reduction. This measures the native artwork subsystem through its production queue and workers.

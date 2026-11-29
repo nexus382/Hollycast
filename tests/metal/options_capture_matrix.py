@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Portions Copyright 2026 The Hollycast Authors
 """Run isolated Metal option smoke captures from a local game savestate.
 
 This checks startup, backend selection, state loading, GPU validation and visible

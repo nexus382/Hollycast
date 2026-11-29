@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # Demo Disc
 
 An original Hollycast theme styled after the disc taped to the front of a games

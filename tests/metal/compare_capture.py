@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Portions Copyright 2026 The Hollycast Authors
 """Detect missing rendered surfaces in synchronized backend captures (Pillow required)."""
 import argparse
 from PIL import Image, ImageChops, ImageStat

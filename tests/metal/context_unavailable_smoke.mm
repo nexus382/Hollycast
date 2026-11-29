@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Link-time replacement of the device factory exercises the real, cached
 // availability checks without changing production behavior or configuration.

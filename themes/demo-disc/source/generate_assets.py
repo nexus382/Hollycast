@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Portions Copyright 2026 The Hollycast Authors
 """Generate the Demo Disc artwork and manifest. Requires Pillow."""
 import json
 import math

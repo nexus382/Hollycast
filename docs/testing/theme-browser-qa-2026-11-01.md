@@ -1,3 +1,5 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
+
 # Theme browser verification — 1 November 2026
 
 Changes under test: `theme-download-browser`, based on `01330d784`, including

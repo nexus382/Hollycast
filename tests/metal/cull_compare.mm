@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Compare the PVR -> GL and PVR -> Metal transforms with the same CullMode.
 // clang++ -std=c++17 -fobjc-arc -Wno-deprecated-declarations -Icore -Icore/deps -Icore/deps/nowide/include -Icore/deps/glm tests/metal/cull_compare.mm core/rend/metal/metal_shaders.mm -framework Foundation -framework Metal -framework OpenGL -o /tmp/metal-cull-compare

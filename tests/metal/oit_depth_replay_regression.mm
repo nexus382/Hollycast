@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Verify ordered opaque color/depth replay and copying the modifier stencil
 // between the two depth attachments used by native Metal per-pixel rendering.

@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gtest/gtest.h"
 #include "ui/theme_repository.h"
@@ -12,6 +13,8 @@
 #include <map>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <set>
 
 namespace
 {
@@ -97,6 +100,68 @@ protected:
 };
 }
 
+#ifdef FLYCAST_TEST_FILES
+TEST_F(ThemeRepositoryTest, InstallsEveryPublishedThemeManifestFromPinnedCatalogOffline)
+{
+	const fs::path repositoryRoot = fs::path(FLYCAST_TEST_FILES).parent_path().parent_path();
+	const fs::path fixtureRoot = fs::path(FLYCAST_TEST_FILES) / "community-theme-catalog";
+	std::ifstream catalogInput(fixtureRoot / "catalog.json", std::ios::binary);
+	ASSERT_TRUE(catalogInput);
+	const std::string catalogJson((std::istreambuf_iterator<char>(catalogInput)), {});
+	const std::string catalogUrl = "https://raw.githubusercontent.com/TnT-Studio-s/Hollycast-themes/96e169558c9f9120b06f8dcd32e9534282a8f705/catalog.json";
+	const auto entries = themes::repository::parse(catalogJson, catalogUrl);
+	ASSERT_EQ(entries.size(), 5u);
+
+	std::ifstream fontInput(repositoryRoot / "themes/demo-disc/assets/Orbitron-700.ttf", std::ios::binary);
+	ASSERT_TRUE(fontInput);
+	const std::string font((std::istreambuf_iterator<char>(fontInput)), {});
+	ASSERT_FALSE(font.empty());
+
+	std::map<std::string, std::vector<unsigned char>> packages;
+	for (const auto& theme : entries)
+	{
+		SCOPED_TRACE(theme.id);
+		const fs::path manifestPath = fixtureRoot / "themes" / theme.id / "theme.json";
+		std::ifstream manifestInput(manifestPath, std::ios::binary);
+		ASSERT_TRUE(manifestInput) << manifestPath;
+		const std::string manifest((std::istreambuf_iterator<char>(manifestInput)), {});
+		const Json manifestJson = Json::parse(manifest);
+		ASSERT_EQ(manifestJson.at("id").get<std::string>(), theme.id);
+
+		std::set<std::string> assets;
+		const auto collectAssets = [&](const Json& value, const auto& visit) -> void {
+			if (value.is_string())
+			{
+				const std::string path = value.get<std::string>();
+				if (path.rfind("assets/", 0) == 0 && fs::path(path).has_extension())
+					assets.insert(path);
+			}
+			else if (value.is_array())
+				for (const auto& child : value) visit(child, visit);
+			else if (value.is_object())
+				for (auto it = value.begin(); it != value.end(); ++it) visit(it.value(), visit);
+		};
+		collectAssets(manifestJson, collectAssets);
+
+		std::vector<std::pair<std::string, std::string>> files{{"theme.json", manifest}};
+		for (const auto& asset : assets)
+			files.emplace_back(asset, fs::path(asset).extension() == ".ttf" ? font : "fixture-image");
+		packages.emplace(theme.packageUrl, zip(files));
+	}
+
+	const auto serve = servePackages(packages);
+	for (const auto& theme : entries)
+	{
+		SCOPED_TRACE(theme.id);
+		EXPECT_EQ(themes::repository::install(theme, serve), theme.id);
+		themes::reload();
+		const auto& local = themes::catalog();
+		const auto installed = std::find_if(local.begin(), local.end(), [&](const auto& item) { return item.id == theme.id; });
+		ASSERT_NE(installed, local.end());
+		EXPECT_TRUE(installed->error.empty()) << installed->error;
+	}
+}
+#endif
 TEST_F(ThemeRepositoryTest, ParsesMetadataAndResolvesRelativeRepositoryAssets)
 {
 	const auto themes = themes::repository::parse(catalog().dump(), url);
@@ -139,6 +204,29 @@ TEST_F(ThemeRepositoryTest, ReportsHttpFailuresAndInvalidCatalogues)
 	EXPECT_THROW(themes::repository::fetch(url, transport({'{'})), std::runtime_error);
 	const auto json = catalog().dump();
 	EXPECT_EQ(themes::repository::fetch(url, transport({json.begin(), json.end()})).size(), 1u);
+}
+
+TEST_F(ThemeRepositoryTest, CancelledFetchDoesNotStartTransport)
+{
+	std::atomic_bool cancelled{true};
+	bool requested = false;
+	EXPECT_THROW(themes::repository::fetch(url, [&](const auto&, auto&) {
+		requested = true;
+		return 200;
+	}, &cancelled), std::runtime_error);
+	EXPECT_FALSE(requested);
+}
+
+TEST_F(ThemeRepositoryTest, CancellationAfterDownloadDoesNotPublishTheme)
+{
+	std::atomic_bool cancelled{false};
+	const auto bytes = zip({{"theme.json", manifest}});
+	EXPECT_THROW(themes::repository::install(entry(), [&](const auto&, auto& content) {
+		content = bytes;
+		cancelled = true;
+		return 200;
+	}, &cancelled), std::runtime_error);
+	EXPECT_FALSE(fs::exists(fs::u8path(themes::directory()) / "online-test"));
 }
 
 TEST_F(ThemeRepositoryTest, InstallsDownloadedPackageAndProtectsExistingFiles)

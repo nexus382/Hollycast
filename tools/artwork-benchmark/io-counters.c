@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>

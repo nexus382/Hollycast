@@ -20,15 +20,97 @@
 #import <Foundation/Foundation.h>
 #include "oslib/http_client.h"
 #include "stdclass.h"
-#include <condition_variable>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <limits>
 #include <memory>
-#include <mutex>
+#include <utility>
+
+// Keep callback output separate from the caller's vector so cancellation cannot
+// leave an asynchronous delegate writing through a returned stack reference.
+struct BoundedGetState
+{
+	http::Headers headers;
+	std::vector<u8> content;
+	NSInteger statusCode = 500;
+	int failure = 0;
+	bool done = false;
+};
+
+@interface HollycastBoundedGetDelegate : NSObject <NSURLConnectionDataDelegate>
+{
+	std::shared_ptr<BoundedGetState> _state;
+	size_t _maxBytes;
+}
+- (instancetype)initWithState:(std::shared_ptr<BoundedGetState>)state maxBytes:(size_t)maxBytes;
+@end
+
+@implementation HollycastBoundedGetDelegate
+- (instancetype)initWithState:(std::shared_ptr<BoundedGetState>)state maxBytes:(size_t)maxBytes
+{
+	self = [super init];
+	if (self != nil)
+	{
+		_state = std::move(state);
+		_maxBytes = maxBytes;
+	}
+	return self;
+}
+
+- (void)connection:(NSURLConnection *)connection didReceiveResponse:(NSURLResponse *)response
+{
+	// Redirects can deliver another response; only retain the final response body.
+	_state->content.clear();
+	_state->headers.clear();
+	NSHTTPURLResponse *httpResponse = (NSHTTPURLResponse *)response;
+	_state->statusCode = [httpResponse statusCode];
+	for (id key in [httpResponse allHeaderFields])
+	{
+		std::string name([key UTF8String]);
+		string_tolower(name);
+		std::string value([[httpResponse.allHeaderFields objectForKey:key] UTF8String]);
+		_state->headers.emplace_back(std::move(name), std::move(value));
+	}
+}
+
+- (void)connection:(NSURLConnection *)connection didReceiveData:(NSData *)data
+{
+	if (_state->failure != 0)
+		return;
+	const size_t size = [data length];
+	if (size > _maxBytes - _state->content.size())
+	{
+		_state->content.clear();
+		_state->failure = 413;
+		_state->done = true;
+		[connection cancel];
+		return;
+	}
+	if (size == 0)
+		return;
+	const u8 *begin = (const u8 *)[data bytes];
+	_state->content.insert(_state->content.end(), begin, begin + size);
+}
+
+- (void)connectionDidFinishLoading:(NSURLConnection *)connection
+{
+	_state->done = true;
+}
+
+- (void)connection:(NSURLConnection *)connection didFailWithError:(NSError *)error
+{
+	if (_state->failure == 0)
+		_state->failure = 500;
+	_state->done = true;
+}
+@end
 
 namespace http {
 
-int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled)
+int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders,
+		int timeoutMs, size_t maxBytes, const std::atomic_bool *cancelled)
 {
-	if (cancelled && cancelled->load()) return 499;
 	NSString *nsurl = [NSString stringWithCString:url.c_str() 
                                          encoding:[NSString defaultCStringEncoding]];
     NSString *userAgent = [NSString stringWithCString:getUserAgent().c_str()
@@ -48,42 +130,66 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
     }
     if (timeoutMs > 0)
         [urlRequest setTimeoutInterval:timeoutMs / 1000.0];
-	if (cancelled != nullptr) {
-		struct Result {
-			std::mutex mutex;
-			std::condition_variable changed;
-			bool done = false;
-			int status = 500;
-			std::vector<u8> bytes;
-			Headers headers;
-		};
-		auto result = std::make_shared<Result>();
-		NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:urlRequest
-			completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-				std::lock_guard<std::mutex> lock(result->mutex);
-				if (error == nil && [response isKindOfClass:[NSHTTPURLResponse class]]) {
-					NSHTTPURLResponse *reply = (NSHTTPURLResponse *)response;
-					result->status = (int)reply.statusCode;
-					if (data.length != 0) result->bytes.assign((const u8 *)data.bytes, (const u8 *)data.bytes + data.length);
-					for (NSString *key in reply.allHeaderFields) {
-						std::string name([key UTF8String]);
-						string_tolower(name);
-						result->headers.emplace_back(name, [[reply.allHeaderFields[key] description] UTF8String]);
-					}
+	if (maxBytes != std::numeric_limits<size_t>::max() || cancelled != nullptr)
+	{
+		@autoreleasepool
+		{
+			content.clear();
+			if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+				return 499;
+
+			const int timeout = timeoutMs > 0 ? timeoutMs : 30000;
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+			auto state = std::make_shared<BoundedGetState>();
+			HollycastBoundedGetDelegate *delegate = [[HollycastBoundedGetDelegate alloc] initWithState:state maxBytes:maxBytes];
+			NSURLConnection *connection = [[NSURLConnection alloc] initWithRequest:urlRequest delegate:delegate startImmediately:NO];
+#if !__has_feature(objc_arc)
+			// macOS and libretro also build this file without ARC.
+			[delegate autorelease];
+			[connection autorelease];
+#endif
+			if (connection == nil)
+				return 500;
+			NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
+			[connection scheduleInRunLoop:runLoop forMode:NSDefaultRunLoopMode];
+			[connection start];
+			// NSURLConnection delivers chunks on this run loop; short waits enforce the
+			// overall deadline while letting the caller's cancellation flag be polled.
+			while (!state->done)
+			{
+				if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+				{
+					state->failure = 499;
+					break;
 				}
-				result->done = true;
-				result->changed.notify_one();
-			}];
-		[task resume];
-		std::unique_lock<std::mutex> lock(result->mutex);
-		while (!result->done) {
-			result->changed.wait_for(lock, std::chrono::milliseconds(25));
-			if (cancelled->load()) [task cancel];
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= deadline)
+				{
+					state->failure = 408;
+					break;
+				}
+				const auto wait = std::min(std::chrono::duration<double>(deadline - now).count(), 0.05);
+				[runLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:wait]];
+			}
+			if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+				state->failure = 499;
+			else if (state->failure == 0 && std::chrono::steady_clock::now() >= deadline)
+				state->failure = 408;
+			[connection cancel];
+			[connection unscheduleFromRunLoop:runLoop forMode:NSDefaultRunLoopMode];
+
+			if (state->failure != 0)
+			{
+				state->content.clear();
+				return state->failure;
+			}
+			if (respHeaders != nullptr)
+				respHeaders->insert(respHeaders->end(), state->headers.begin(), state->headers.end());
+			content = std::move(state->content);
+			return (int)state->statusCode;
 		}
-		content = std::move(result->bytes);
-		if (respHeaders) *respHeaders = std::move(result->headers);
-		return cancelled->load() ? 499 : result->status;
 	}
+
 	NSURLResponse *response = nil;
 	NSError *error = nil;
 	NSData *data = [NSURLConnection sendSynchronousRequest:urlRequest

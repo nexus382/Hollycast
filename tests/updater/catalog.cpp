@@ -58,7 +58,7 @@ void fails(const std::function<void()>& action, const char* message) {
 }
 namespace http {
 void init() {}
-int get(const std::string&, std::vector<u8>& bytes, const Headers*, Headers*, int, const std::atomic<bool>*) {
+int get(const std::string&, std::vector<u8>& bytes, const Headers*, Headers*, int, size_t, const std::atomic_bool*) {
     bytes.assign(httpBody.begin(), httpBody.end()); return httpStatus;
 }
 }

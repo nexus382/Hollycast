@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # Warning!
 
 A vertical arcade shooter with your library as the enemy formation. Cyan-framed

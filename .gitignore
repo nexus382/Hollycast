@@ -1,4 +1,7 @@
+# Portions Copyright 2026 The Hollycast Authors
 build*/
+!tools/builds/
+!docs/builds/
 artifact/
 
 # macOS

@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # Pocket Dimension visual target
 
 The accepted [imagegen mockup](../screenshots/ui-themes/pocket-dimension-polish-concept.png) is the visual target. It is a design reference, not a screenshot of the native build.

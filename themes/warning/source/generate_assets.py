@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Portions Copyright 2026 The Hollycast Authors
 """Rebuild Warning!'s original package art, PCM sounds and declarative layouts (Pillow)."""
 from pathlib import Path
 import json
