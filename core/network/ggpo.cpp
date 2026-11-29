@@ -1736,8 +1736,14 @@ static int selectStartupPort(bool host)
 				share.status += "\n";
 			share.status += strprintf(i18n::T("Using alternate GGPO port %d."), port);
 		}
-		for (const auto& address : localIPv4Addresses())
-			share.status += "\n" + address + ":" + std::to_string(port);
+		const auto addresses = localIPv4Addresses();
+		if (!addresses.empty())
+		{
+			share.status += "\n";
+			share.status += i18n::T("Local address to share");
+			for (const auto& address : addresses)
+				share.status += "\n" + address + ":" + std::to_string(port);
+		}
 	}
 	// Advertise the selected port, including a fallback, for this running host only.
 	if (host || port == FALLBACK_PORT)
@@ -1754,7 +1760,7 @@ static int selectStartupPort(bool host)
 		{
 			if (!share.status.empty())
 				share.status += "\n";
-			share.status += i18n::T("For internet play, check your public IPv4 in Network settings before hosting.");
+			share.status += i18n::T("No public IPv4 found. For internet play, cancel, open Network settings, select Check public IPv4, then start the game again.");
 		}
 	}
 	setStartupAddress(std::move(share));

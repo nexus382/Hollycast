@@ -294,7 +294,7 @@ void renderNetworkTab()
 						"GGPONetPeerRow",
 						ICON_FA_NETWORK_WIRED,
 						T("Other player's address"),
-						config::ActAsServer ? T("Enter Player 2's address.") : T("Enter Player 1's local address, or their internet address and port from the waiting screen."),
+						config::ActAsServer ? T("Enter Player 2's address.") : T("Enter Player 1's address. If their waiting screen shows a port, include it with the address."),
 						[]() {
 							InputText("##PeerInput", &config::NetworkServer.get(),
 								ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
