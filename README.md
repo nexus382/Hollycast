@@ -71,20 +71,24 @@ Hollycast builds on Flycast's RetroAchievements, resolution upscaling and widesc
 ### Online play, Dreamcast controllers and VMUs
 
 - **DCnet Buddy.** Open **DCnet** from the library to see online players, active games and lobby counts. Filter to games you own and launch your copy directly from the dashboard.
-- **Phone VMU.** On Windows, macOS or Linux, open **Settings → On-screen display → Phone VMU → Connect Phone** and scan the QR code with a phone on the same network. Mirror the VMU screen or play a mini-game with touch controls in the browser. While connected, saved mini-game progress syncs back to the virtual memory card. [Phone VMU guide](docs/Phone%20VMU.md)
+- **Phone VMU.** Host on Windows, macOS, Linux or Android. Open **Settings → On-screen display → Phone VMU → Connect Phone**, then pair a browser on the same network. Mirror the VMU LCD, play supported mini-games, or link two browser VMUs. [Phone VMU guide](docs/Phone%20VMU.md)
 - **Virtual memory cards and touch controls.** Create and rename VMU cards. On Windows desktop, macOS, Linux and Android, you can move the on-screen VMU displays and adjust their size and transparency. On mobile, you can also move and resize the virtual controller buttons.
 - **DreamLink hardware support.** Connect DreamConn and DreamPicoPort controllers or use a DreamPotato as a VMU emulator. [DreamLink setup](docs/DreamLink.md) · [DreamPotato integrated mode](docs/DreamPotato%20Integrated%20Mode.md)
 
 ### Graphics, performance and debugging
+
+- **Display shaders.** Stack supported effects and adjust them alongside a running game. See the [shader guide](docs/Shaders.md).
 
 - **Graphics presets and live texture filtering.** Choose a quality preset for your hardware. During a game, open **Texture Filtering Live Tune** to compare reconstruction filters on the current scene. Standalone macOS builds also include an experimental native Metal renderer. [Metal renderer support](#native-metal-renderer-on-macos)
 - **Performance overlay and fast-forward.** Monitor frame timing, RAM and texture VRAM in the on-screen overlay. Set a fast-forward speed limit and choose whether audio plays during fast-forward.
 - **Custom texture packs.** Enable **Split Texture Sheets** when dumping textures to extract individual sprites or texture regions. Edit or upscale the pieces and Hollycast rebuilds the sheet when it loads the replacement pack. [Texture sheet replacement guide](docs/texture-sheet-replacements.md)
 - **SH4 assembly debugger.** During offline play, open **Tools → Assembly Debugger** to pause the Dreamcast CPU, step through instructions and set breakpoints. [Assembly debugger guide](docs/assembly-debugger.md)
 
-An optional desktop OpenGL backend adds experimental **Sega Hikaru / Air Trix**
-support. It is disabled by default and still has graphics and audio limitations.
-See [Hikaru setup and compatibility](docs/Hikaru.md) before enabling `USE_HIKARU`.
+Experimental **Sega Hikaru** support is enabled by default in eligible
+standalone builds for Windows, Android, Linux and macOS. Building with Hikaru
+requires OpenGL 3.2 or OpenGL ES 3.0 support. At runtime, Hikaru can use OpenGL,
+OpenGL ES, Vulkan, Metal or Direct3D 11, depending on the platform. See
+[Hikaru setup and compatibility](docs/Hikaru.md) for known graphics and audio limitations.
 
 ## Why a fork?
 
