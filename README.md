@@ -82,6 +82,10 @@ Hollycast builds on Flycast's RetroAchievements, resolution upscaling and widesc
 - **Custom texture packs.** Enable **Split Texture Sheets** when dumping textures to extract individual sprites or texture regions. Edit or upscale the pieces and Hollycast rebuilds the sheet when it loads the replacement pack. [Texture sheet replacement guide](docs/texture-sheet-replacements.md)
 - **SH4 assembly debugger.** During offline play, open **Tools → Assembly Debugger** to pause the Dreamcast CPU, step through instructions and set breakpoints. [Assembly debugger guide](docs/assembly-debugger.md)
 
+An optional desktop OpenGL backend adds experimental **Sega Hikaru / Air Trix**
+support. It is disabled by default and still has graphics and audio limitations.
+See [Hikaru setup and compatibility](docs/Hikaru.md) before enabling `USE_HIKARU`.
+
 ## Why a fork?
 
 Hollycast follows the Flycast core and is a home for features and experiments that are outside Flycast's scope:
@@ -246,5 +250,9 @@ If you enjoy Hollycast, you can support its development on [Ko-fi](https://ko-fi
 ## License and credits
 
 Hollycast is licensed under the [GNU General Public License v2.0](LICENSE).
+
+The optional Hikaru backend includes GPL-3.0-or-later Valkyrie code. Builds
+including it must respect those terms; its original notices and license are
+retained in `core/hw/hikaru/valkyrie`.
 
 Hollycast exists because of [flyinghead](https://github.com/flyinghead) and the [Flycast](https://github.com/flyinghead/flycast) contributors, whose work on the core makes this project possible. Thanks as well to the authors of the libraries in [`core/deps`](core/deps) and to everyone who translates Hollycast on Crowdin.

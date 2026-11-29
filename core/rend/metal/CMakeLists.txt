@@ -4,6 +4,7 @@ set(METAL_SOURCES
     metal_imgui.mm
     metal_renderer.mm
     metal_shaders.mm
+    metal_shader_chain.mm
     metal_texture.mm
     metal_modvol.mm
     metal_oit.mm

@@ -12,10 +12,10 @@
 #include "oslib/i18n.h"
 #include "hw/aica/sgc_if.h"
 #include "cfg/option.h"
-#include "input/maplelinkregistry.h"
-#include "network/phone_vmu.h"
+#include "input/dreamlink/maplelinkregistry.h"
+#include "network/phone_vmu_backup.h"
 #include <zlib.h>
-#include <cerrno>
+#include <algorithm>
 #include <ctime>
 #include <thread>
 #include <chrono>
@@ -507,17 +507,9 @@ bool maple_sega_vmu::linkStatus()
 	if (phone_vmu::syncCard(bus_id * 2 + bus_port, flash_data, sizeof(flash_data),
 			file != nullptr && !settings.network.online,
 			[this](const std::uint8_t *data, std::size_t size, bool backupNeeded) {
-		if (backupNeeded)
-		{
-			const std::string backupPath = hostfs::getVmuPath(logical_port, true) + ".phone-backup";
-			FILE *backup = nowide::fopen(backupPath.c_str(), "wb");
-			if (backup == nullptr)
-				return false;
-			const bool written = std::fwrite(flash_data, sizeof(flash_data), 1, backup) == 1;
-			const bool closed = std::fclose(backup) == 0;
-			if (!written || !closed)
-				return false;
-		}
+		if (backupNeeded && !phone_vmu::backupCard(std::filesystem::u8path(hostfs::getVmuPath(logical_port, true)),
+				flash_data, sizeof(flash_data), std::time(nullptr)))
+			return false;
 		if (std::fseek(file, 0, SEEK_SET) != 0 || std::fwrite(data, size, 1, file) != 1 || std::fflush(file) != 0)
 		{
 			// Keep the live card unchanged and restore its disk image on a failed

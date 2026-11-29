@@ -4,6 +4,7 @@
 #include "phone_vmu.h"
 
 #ifdef HAVE_PHONE_VMU
+#include "phone_vmu_link.h"
 #include "phone_vmu_page.h"
 #include "phone_vmu_player.h"
 #include "phone_vmu_sync.h"
@@ -11,9 +12,11 @@
 #include "rend/vmu_frame_store.h"
 #include "deps/vmu-softvms/core.h"
 #include "deps/nosleep/media.h"
+#include "deps/qrcodegen/qrcodegen.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <cctype>
 #include <mutex>
 #include <random>
@@ -21,7 +24,12 @@
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #else
+#ifdef __ANDROID__
+#include "types.h"
+#include "net_platform.h" // Uses the bundled getifaddrs fallback before Android API 24.
+#else
 #include <ifaddrs.h>
+#endif
 #include <net/if.h>
 #endif
 
@@ -34,6 +42,11 @@ using Clock = std::chrono::steady_clock;
 std::int64_t nowMs()
 {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+
+bool validToken(const std::string& value)
+{
+	return value.size() == 32 && value.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
 std::string sessionToken()
@@ -110,7 +123,6 @@ std::vector<std::string> localAddresses()
 	return addresses;
 }
 
-constexpr std::size_t CardSize = 128 * 1024;
 
 class CardStore
 {
@@ -141,21 +153,60 @@ public:
 		return { cards[index].data, cards[index].revision };
 	}
 
-	Reply::status_type checkout(int index, const std::string& revision, const std::string& lease)
+	// Slot and local time of the last save-back that reached disk.
+	std::pair<int, std::string> lastSync()
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		return { lastSyncSlot, lastSyncTime };
+	}
+
+	Reply::status_type checkout(int index, const std::string& revision, const std::string& lease,
+			bool force, const std::string& previousLease)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		auto& card = cards[index];
 		if (!card.writable || card.data.empty())
 			return Reply::forbidden;
+		if (!previousLease.empty())
+		{
+			// A tab recovering ownership rotates only the lease. Keep the
+			// queued operation or a completed return available for replay.
+			if (card.lease != previousLease && card.lease != lease)
+				return Reply::conflict;
+			card.lease = lease;
+			return Reply::ok;
+		}
 		if (card.detached && card.lease == lease)
 			return Reply::ok; // Retrying a lost checkout response must not strand the VMU.
-		if (card.detached || "\"" + card.revision + "\"" != revision)
+		// Force is the user's explicit conflict resolution: it may replace the
+		// desktop revision, but never another phone's active ownership.
+		if (card.detached || (!force && "\"" + card.revision + "\"" != revision))
 			return Reply::conflict;
 		card.lease = lease;
 		card.operation.clear();
+		card.returning = false;
 		card.detached = true;
 		card.disconnectObserved = false;
 		card.backupNeeded = true;
+		card.state = Reply::ok;
+		return Reply::ok;
+	}
+
+	Reply::status_type release(int index, const std::string& lease)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		auto& card = cards[index];
+		if (!card.detached)
+			return Reply::ok;
+		if (card.lease != lease)
+			return Reply::conflict;
+		card.pending.clear();
+		card.operation.clear();
+		card.lease.clear();
+		card.detached = false;
+		card.disconnectObserved = false;
+		card.returning = false;
+		card.backupNeeded = false;
 		card.state = Reply::ok;
 		return Reply::ok;
 	}
@@ -233,6 +284,20 @@ public:
 				card.revision = std::to_string(++revision);
 				card.backupNeeded = false;
 				card.state = Reply::ok;
+				// Record only writes persist() confirmed on disk.
+				lastSyncSlot = index;
+				{
+					const std::time_t now = std::time(nullptr);
+					std::tm local {};
+#ifdef _WIN32
+					localtime_s(&local, &now);
+#else
+					localtime_r(&now, &local);
+#endif
+					char text[32] = {};
+					if (std::strftime(text, sizeof(text), "%H:%M:%S", &local) != 0)
+						lastSyncTime = text;
+				}
 				card.detached = !card.returning;
 				card.pending.clear();
 			}
@@ -288,58 +353,189 @@ private:
 	std::mutex mutex;
 	std::array<Card, vmu_window::ScreenCount> cards;
 	std::uint64_t revision = 0;
+	int lastSyncSlot = -1;
+	std::string lastSyncTime;
+};
+
+struct LinkRoom
+{
+	Reply::status_type handle(const Request& req, Reply& rep, bool offerRoute,
+			const std::string& roomCode, const std::string& client, bool advertiseA1)
+	{
+		const auto now = Clock::now();
+		if (!code.empty() && now >= expires)
+			*this = {};
+		// After the host has read the answer, only a fresh invitation can
+		// negotiate another connection. Keep the old code long enough to
+		// distinguish cancellation from an answer that has not arrived yet.
+		const bool cancelled = answerRead && answer.empty();
+		if (cancelled && code == roomCode)
+			return Reply::conflict;
+		if (offerRoute && req.method == "POST")
+		{
+			if (code.empty() || cancelled)
+			{
+				*this = { roomCode, client, {}, req.content, {}, now + std::chrono::seconds(120), advertiseA1 };
+				return Reply::ok;
+			}
+			return code == roomCode && offerClient == client && offer == req.content ? Reply::ok : Reply::conflict;
+		}
+		if (code != roomCode)
+			return Reply::not_found;
+		if (req.method == "DELETE")
+		{
+			if (offerRoute)
+			{
+				if (client != offerClient)
+					return Reply::forbidden;
+				*this = {};
+			}
+			else
+			{
+				if (client != answerClient)
+					return Reply::forbidden;
+				answerClient.clear();
+				answer.clear();
+			}
+			return Reply::ok;
+		}
+		if (req.method == "GET")
+		{
+			if (offerRoute == (client == offerClient))
+				return Reply::forbidden;
+			const std::string& description = offerRoute ? offer : answer;
+			if (description.empty())
+				return Reply::not_found;
+			rep.setContent(description, "application/octet-stream");
+			if (!offerRoute)
+				answerRead = true;
+			return Reply::ok;
+		}
+		if (client == offerClient)
+			return Reply::forbidden;
+		if (!answerClient.empty())
+			return answerClient == client && answer == req.content ? Reply::ok : Reply::conflict;
+		answerClient = client;
+		answer = req.content;
+		return Reply::ok;
+	}
+
+	std::string code;
+	std::string offerClient;
+	std::string answerClient;
+	std::string offer;
+	std::string answer;
+	Clock::time_point expires;
+	bool a1Offer = false;
+	bool answerRead = false;
 };
 
 class Session
 {
 public:
-	Session(vmu_window::FrameStore& frames, CardStore& cards)
+	Session(vmu_window::FrameStore& frames, CardStore& cards, const std::string& token, int port)
+		: cards(cards)
 	{
-		const std::string path = "/" + sessionToken() + "/";
-		server = std::make_unique<HttpServer>(io, "0.0.0.0", 0, CardSize);
+		// The caller supplies the persisted pairing token and port so the
+		// QR code and any bookmarked phone page stay valid across restarts.
+		const std::string path = "/" + token + "/";
+		server = std::make_unique<HttpServer>(io, "0.0.0.0", port, CardSize);
 		for (const std::string& address : localAddresses())
 			urls.push_back("http://" + address + ":" + std::to_string(server->port()) + path);
 		if (urls.empty())
-			throw std::runtime_error("No local network address found. Connect this computer to Wi-Fi or Ethernet and try again.");
-		server->addUriHandler("/", [this, &frames, &cards, path](const Request& req, Reply& rep) {
+			throw std::runtime_error("No local network address found. Connect this device to Wi-Fi or Ethernet and try again.");
+		server->addUriHandler("/", [this, &frames, &cards, path, qrPrefix = path + "link/qr/"](const Request& req, Reply& rep) {
 			rep.addHeader("Cache-Control", "no-store");
 			rep.addHeader("X-Content-Type-Options", "nosniff");
 			rep.addHeader("Referrer-Policy", "no-referrer");
 			rep.addHeader("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src data:; frame-ancestors 'none'; base-uri 'none'");
-			const auto header = [&](const std::string& name) {
+			const auto header = [&](const std::string& name, bool *present = nullptr) {
+				if (present != nullptr)
+					*present = false;
 				for (const auto& h : req.headers)
 				{
 					std::string lower = h.name;
 					std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
 					if (lower == name)
+					{
+						if (present != nullptr)
+							*present = true;
 						return h.value;
+					}
 				}
 				return std::string();
 			};
+			if (req.uri == path + "link/pending")
+			{
+				const std::string origin = header("origin");
+				if (req.method == "GET" && (origin.empty() || origin == "http://" + header("host"))
+						&& linkRoom.a1Offer && Clock::now() < linkRoom.expires
+						&& linkRoom.answerClient.empty() && !linkRoom.answerRead)
+				{
+					rep.setContent(linkRoom.code, "text/plain; charset=utf-8");
+					rep.status = Reply::ok;
+				}
+				else
+				{
+					rep.setContent("");
+					rep.status = Reply::not_found;
+				}
+				return;
+			}
+			const bool linkOffer = req.uri == path + "link/offer";
+			if (linkOffer || req.uri == path + "link/answer")
+			{
+				const std::string roomCode = header("x-vmu-link");
+				const std::string client = header("x-vmu-client");
+				const std::string origin = header("origin");
+				Reply::status_type result;
+				if (!validToken(roomCode) || !validToken(client) || (!origin.empty() && origin != "http://" + header("host")))
+					result = Reply::forbidden;
+				else if (req.method != "GET" && req.method != "POST" && req.method != "DELETE")
+				{
+					rep.addHeader("Allow", "GET, POST, DELETE");
+					result = Reply::method_not_allowed;
+				}
+				else if (req.method == "POST" && (header("content-type") != "application/octet-stream"
+						|| req.content.empty() || req.content.size() > 16 * 1024))
+					result = Reply::bad_request;
+				else
+					result = linkRoom.handle(req, rep, linkOffer, roomCode, client,
+							linkOffer && req.method == "POST" && header("x-vmu-slot") == "0");
+				if (result != Reply::ok || req.method != "GET")
+					rep.setContent("");
+				rep.status = result;
+				return;
+			}
 			const bool checkout = req.uri.size() == path.size() + 10 && req.uri.compare(0, path.size() + 9, path + "checkout/") == 0;
+			const bool release = req.uri.size() == path.size() + 9 && req.uri.compare(0, path.size() + 8, path + "release/") == 0;
 			const bool sync = req.uri.size() == path.size() + 6 && req.uri.compare(0, path.size() + 5, path + "sync/") == 0;
-			if ((checkout || sync) && req.uri.back() >= '0' && req.uri.back() <= '7')
+			if ((checkout || release || sync) && req.uri.back() >= '0' && req.uri.back() <= '7')
 			{
 				// A non-simple content type plus a private lease header prevents a
 				// third-party webpage from submitting writes through a paired browser.
 				const std::string lease = header("x-vmu-lease");
-				const bool validLease = lease.size() == 32 && lease.find_first_not_of("0123456789abcdef") == std::string::npos;
 				const std::string operation = header("x-vmu-operation");
-				const bool validOperation = operation.size() == 32 && operation.find_first_not_of("0123456789abcdef") == std::string::npos;
+				bool hasPreviousLease = false;
+				const std::string previousLease = checkout ? header("x-vmu-previous-lease", &hasPreviousLease) : std::string();
 				const std::string origin = header("origin");
 				const bool sameOrigin = origin.empty() || origin == "http://" + header("host");
 				Reply::status_type result;
-				if (!validLease || !sameOrigin || (sync && !validOperation))
+				if (!validToken(lease) || !sameOrigin || (sync && !validToken(operation))
+						|| (hasPreviousLease && !validToken(previousLease)))
 					result = Reply::forbidden;
 				else if (sync && req.method == "GET")
 					result = cards.syncStatus(req.uri.back() - '0', lease, operation);
 				else if (req.method != "POST")
 					result = Reply::method_not_allowed;
 				else if (header("content-type") != "application/octet-stream"
-						|| req.content.size() != (checkout ? 1 : CardSize))
+						|| req.content.size() != (sync ? CardSize : 1))
 					result = Reply::bad_request;
 				else if (checkout)
-					result = cards.checkout(req.uri.back() - '0', header("if-match"), lease);
+					result = cards.checkout(req.uri.back() - '0', header("if-match"), lease,
+							header("x-vmu-force") == "1", previousLease);
+				else if (release)
+					result = cards.release(req.uri.back() - '0', lease);
 				else
 					result = cards.queue(req.uri.back() - '0', lease, operation, req.content, header("x-vmu-return") == "1");
 				rep.setContent(result == Reply::ok ? "saved" : result == Reply::accepted ? "pending" : "VMU sync unavailable");
@@ -361,6 +557,26 @@ public:
 				rep.setContent(standalonePlayer, "text/javascript; charset=utf-8");
 			else if (req.uri == path + "vmu-sync.js")
 				rep.setContent(cardSync, "text/javascript; charset=utf-8");
+			else if (req.uri == path + "vmu-link.js")
+				rep.setContent(vmuLink, "text/javascript; charset=utf-8");
+			else if (req.uri.size() == qrPrefix.size() + 32 && req.uri.compare(0, qrPrefix.size(), qrPrefix) == 0
+					&& validToken(req.uri.substr(qrPrefix.size())))
+			{
+				// A PC can open the page on loopback. Encode a published LAN
+				// address so the same invitation also works on a second device.
+				const std::string requestedUrl = "http://" + header("host") + path;
+				const auto advertised = std::find(urls.begin(), urls.end(), requestedUrl);
+				const std::string url = (advertised == urls.end() ? urls.front() : *advertised)
+						+ "#vmu-link=" + req.uri.substr(qrPrefix.size());
+				const auto qr = qrcodegen::QrCode::encodeText(url.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+				std::string modules;
+				for (int y = 0; y < qr.getSize(); ++y)
+					for (int x = 0; x < qr.getSize(); ++x)
+						if (qr.getModule(x, y))
+							modules += "M" + std::to_string(x) + " " + std::to_string(y) + "h1v1h-1z";
+				rep.setContent("{\"url\":\"" + url + "\",\"size\":" + std::to_string(qr.getSize())
+						+ ",\"path\":\"" + modules + "\"}", "application/json");
+			}
 			else if (req.uri == path + "vmu-core.LICENSE")
 				rep.setContent(standaloneLicense, "text/plain; charset=utf-8");
 			else if (req.uri == path + "wake-media.js")
@@ -384,6 +600,27 @@ public:
 					&& req.uri.back() >= '0' && req.uri.back() <= '7')
 			{
 				const auto frame = frames.snapshot()[req.uri.back() - '0'];
+				// Phones poll this endpoint continuously. A stable content hash
+				// lets an unchanged LCD answer 304 instead of resending the frame.
+				std::uint32_t hash = 2166136261u;
+				auto mix = [&hash](std::uint8_t byte) { hash = (hash ^ byte) * 16777619u; };
+				mix(frame.active ? 1 : 0);
+				for (const std::uint32_t pixel : frame.pixels)
+				{
+					mix(static_cast<std::uint8_t>(pixel));
+					mix(static_cast<std::uint8_t>(pixel >> 8));
+					mix(static_cast<std::uint8_t>(pixel >> 16));
+					mix(static_cast<std::uint8_t>(pixel >> 24));
+				}
+				const std::string etag = "\"f" + std::to_string(hash) + "\"";
+				rep.addHeader("ETag", etag);
+				if (header("if-none-match") == etag)
+				{
+					rep.setContent("");
+					rep.status = Reply::not_modified;
+					lastFrameRequest = nowMs();
+					return;
+				}
 				// Send top-down rows for the browser; LCD producers use bottom-up rows.
 				// A status byte followed by the 48x32 monochrome LCD, LSB first.
 				std::string data(1 + vmu_window::LcdWidth * vmu_window::LcdHeight / 8, '\0');
@@ -428,10 +665,14 @@ public:
 	Status status()
 	{
 		std::lock_guard<std::mutex> lock(errorMutex);
-		return { running.load(), lastFrameRequest != 0 && nowMs() - lastFrameRequest < 3000, urls, error };
+		const auto [slot, time] = cards.lastSync();
+		return { running.load(), lastFrameRequest != 0 && nowMs() - lastFrameRequest < 3000, urls, error, slot, time };
 	}
 
 private:
+	CardStore& cards;
+	// Signaling state is only accessed by the server's io thread.
+	LinkRoom linkRoom;
 	// Destroy the server and all outstanding operations before the context.
 	asio::io_context io;
 	std::unique_ptr<HttpServer> server;
@@ -449,6 +690,8 @@ struct Service
 	CardStore cards;
 	std::unique_ptr<Session> session;
 	std::string error;
+	std::string pairingToken;
+	int pairingPort = 0;
 };
 
 Service& service()
@@ -458,10 +701,26 @@ Service& service()
 }
 }
 
+void setPairing(const std::string& token, int port)
+{
+	if (validToken(token))
+		service().pairingToken = token;
+	if (port == 0 || (port >= 1024 && port <= 65535))
+		service().pairingPort = port;
+}
+
+std::string pairingToken()
+{
+	return service().pairingToken;
+}
+
 void start()
 {
 	stop();
-	try { service().session = std::make_unique<Session>(service().frames, service().cards); }
+	if (service().pairingToken.empty())
+		service().pairingToken = sessionToken();
+	try { service().session = std::make_unique<Session>(service().frames, service().cards,
+			service().pairingToken, service().pairingPort); }
 	catch (const std::exception& e) { service().error = e.what(); }
 }
 
@@ -470,6 +729,16 @@ void stop()
 	service().session.reset();
 	service().cards.endSharing();
 	service().error.clear();
+}
+
+std::string regeneratePairing()
+{
+	const bool wasRunning = service().session != nullptr;
+	stop();
+	service().pairingToken = sessionToken();
+	if (wasRunning)
+		start();
+	return service().pairingToken;
 }
 
 Status status()
