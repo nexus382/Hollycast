@@ -64,6 +64,7 @@ struct GameMedia
 };
 
 struct Game;
+const char* arcadeSystemName(const Game& game);
 
 class GameScanner
 {

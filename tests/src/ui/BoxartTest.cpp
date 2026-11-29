@@ -8,6 +8,7 @@
 #include "ui/library.h"
 #include "reios/reios.h"
 #include "imgread/isofs.h"
+#include "hw/naomi/naomi_roms.h"
 #include <stb_image.h>
 
 #include <chrono>
