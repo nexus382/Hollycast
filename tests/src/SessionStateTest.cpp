@@ -91,14 +91,19 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 	ASSERT_EQ(getsockname(guestUdp.get(), (sockaddr*)&guest, &size), 0);
 	EXPECT_NE(host.sin_port, guest.sin_port);
 
-	using sessionstate::ServeResult;
+	using sessionstate::TransferResult;
 	using namespace std::chrono_literals;
-	constexpr u32 protocol = 9;
-	const std::vector<sessionstate::Item> bundle = { { sessionstate::KIND_VMU, 0, 5, { 1, 2, 3 } } };
+	constexpr u32 protocol = 10;
+	constexpr sessionstate::GameDigest game{ 42 };
 	std::atomic<bool> stop{ false };
+	const auto fetch = [&](sock_t client, const sessionstate::GameDigest& digest, std::vector<sessionstate::Item>& items) {
+		return sessionstate::fetchFromHost(client, guestUdp.get(), host, protocol, digest, items, stop,
+				std::chrono::steady_clock::now() + 5s);
+	};
+	const std::vector<sessionstate::Item> bundle = { { sessionstate::KIND_VMU, 0, 5, { 1, 2, 3 } } };
 	const auto serve = [&](sockaddr_in& endpoint) {
 		const sessionstate::Socket client(accept(listener.get(), nullptr, nullptr));
-		return sessionstate::serveGuest(client.get(), hostUdp.get(), endpoint, protocol, bundle, stop);
+		return sessionstate::serveGuest(client.get(), hostUdp.get(), endpoint, protocol, game, bundle, stop);
 	};
 	{
 		const sessionstate::Socket client(sessionstate::connectWithTimeout(tcp, 1000, stop));
@@ -108,6 +113,12 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 		ASSERT_EQ(send(client.get(), request.data(), (int)request.size(), 0), (int)request.size());
 		sockaddr_in rejected = loopback;
 		auto server = std::async(std::launch::async, serve, std::ref(rejected));
+		char status{};
+		EXPECT_EQ(recv(client.get(), &status, 1, 0), 1);
+		EXPECT_EQ(status, static_cast<char>(TransferResult::Complete));
+		EXPECT_EQ(send(client.get(), reinterpret_cast<const char*>(game.data()), (int)game.size(), 0), (int)game.size());
+		EXPECT_EQ(recv(client.get(), &status, 1, 0), 1);
+		EXPECT_EQ(status, static_cast<char>(TransferResult::Complete));
 		std::array<char, 21> proof{};
 		const int received = recv(client.get(), proof.data(), (int)proof.size(), MSG_WAITALL);
 		EXPECT_EQ(received, (int)proof.size());
@@ -116,7 +127,7 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 		EXPECT_FALSE(sessionstate::waitForReadable(client.get(), 150));
 		stop = true;
 		EXPECT_EQ(server.wait_for(1s), std::future_status::ready);
-		EXPECT_EQ(server.get(), ServeResult::Retry);
+		EXPECT_EQ(server.get(), TransferResult::Retry);
 		EXPECT_EQ(rejected.sin_port, 0);
 	}
 
@@ -129,8 +140,11 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 		sockaddr_in rejected = loopback;
 		auto server = std::async(std::launch::async, serve, std::ref(rejected));
 		EXPECT_EQ(server.wait_for(1s), std::future_status::ready);
-		EXPECT_EQ(server.get(), ServeResult::IncompatibleVersion);
+		EXPECT_EQ(server.get(), TransferResult::IncompatibleVersion);
 		EXPECT_EQ(rejected.sin_port, 0);
+		char status{};
+		EXPECT_EQ(recv(client.get(), &status, 1, 0), 1);
+		EXPECT_EQ(status, static_cast<char>(TransferResult::IncompatibleVersion));
 	}
 
 	{
@@ -139,11 +153,25 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 		sockaddr_in rejected = loopback;
 		auto server = std::async(std::launch::async, serve, std::ref(rejected));
 		std::vector<sessionstate::Item> items;
-		EXPECT_TRUE(sessionstate::fetchFromHost(client.get(), guestUdp.get(), host, protocol, items, stop));
+		EXPECT_EQ(fetch(client.get(), sessionstate::GameDigest{ 43 }, items), TransferResult::IncompatibleGame);
+		EXPECT_EQ(server.get(), TransferResult::IncompatibleGame);
+		EXPECT_EQ(rejected.sin_port, 0);
+		EXPECT_TRUE(items.empty());
+		char extra{};
+		EXPECT_EQ(recv(client.get(), &extra, 1, 0), 0);
+	}
+
+	{
+		const sessionstate::Socket client(sessionstate::connectWithTimeout(tcp, 1000, stop));
+		ASSERT_TRUE(VALID(client.get()));
+		sockaddr_in rejected = loopback;
+		auto server = std::async(std::launch::async, serve, std::ref(rejected));
+		std::vector<sessionstate::Item> items;
+		EXPECT_EQ(fetch(client.get(), game, items), TransferResult::Complete);
 		// Local adoption failed. End the TCP stream without acknowledging the bundle.
 		EXPECT_EQ(shutdown(client.get(), SHUT_WR), 0);
 		EXPECT_EQ(server.wait_for(1s), std::future_status::ready);
-		EXPECT_EQ(server.get(), ServeResult::Retry);
+		EXPECT_EQ(server.get(), TransferResult::Retry);
 		EXPECT_EQ(rejected.sin_port, 0);
 	}
 
@@ -153,11 +181,11 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 		sockaddr_in rejected = loopback;
 		auto server = std::async(std::launch::async, serve, std::ref(rejected));
 		std::vector<sessionstate::Item> items;
-		EXPECT_TRUE(sessionstate::fetchFromHost(client.get(), guestUdp.get(), host, protocol, items, stop));
+		EXPECT_EQ(fetch(client.get(), game, items), TransferResult::Complete);
 		EXPECT_EQ(server.wait_for(0ms), std::future_status::timeout);
 		stop = true;
 		EXPECT_EQ(server.wait_for(1s), std::future_status::ready);
-		EXPECT_EQ(server.get(), ServeResult::Retry);
+		EXPECT_EQ(server.get(), TransferResult::Retry);
 		EXPECT_EQ(rejected.sin_port, 0);
 	}
 
@@ -167,9 +195,9 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 	sockaddr_in learned = loopback;
 	auto server = std::async(std::launch::async, serve, std::ref(learned));
 	std::vector<sessionstate::Item> items;
-	EXPECT_TRUE(sessionstate::fetchFromHost(client.get(), guestUdp.get(), host, protocol, items, stop));
+	EXPECT_EQ(fetch(client.get(), game, items), TransferResult::Complete);
 	EXPECT_TRUE(sessionstate::acknowledgeHost(client.get(), stop));
-	EXPECT_EQ(server.get(), ServeResult::Complete);
+	EXPECT_EQ(server.get(), TransferResult::Complete);
 	EXPECT_EQ(learned.sin_port, guest.sin_port);
 	ASSERT_EQ(items.size(), 1u);
 	EXPECT_EQ(items.front().data, bundle.front().data);

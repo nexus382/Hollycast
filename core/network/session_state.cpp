@@ -18,6 +18,7 @@ constexpr size_t MAX_ITEMS = 16;
 constexpr size_t MAX_ITEM_SIZE = 256 * 1024;
 constexpr size_t MAX_TOTAL_SIZE = 2 * 1024 * 1024;
 constexpr u16 FORMAT_VERSION = 1;
+constexpr auto TRANSFER_IDLE_TIMEOUT = std::chrono::seconds(10);
 // The zero prefix includes an invalid GGPO message type so late echoes are ignored.
 constexpr size_t CHALLENGE_PREFIX_SIZE = 5;
 using Challenge = std::array<u8, CHALLENGE_PREFIX_SIZE + 16>;
@@ -119,20 +120,22 @@ bool validItem(u8 kind, size_t size, size_t& total)
 
 bool sendAll(sock_t sock, const u8* data, size_t len, Deadline deadline, const std::atomic<bool>& stop)
 {
+	auto idleDeadline = std::min(deadline, steady_clock::now() + TRANSFER_IDLE_TIMEOUT);
 #ifdef MSG_NOSIGNAL
 	constexpr int flags = MSG_NOSIGNAL;
 #else
 	constexpr int flags = 0;
 #endif
-	while (len > 0 && !stop && steady_clock::now() < deadline)
+	while (len > 0 && !stop && steady_clock::now() < idleDeadline)
 	{
 		int sent = (int)send(sock, (const char*)data, (int)len, flags);
 		if (sent <= 0)
 		{
-			if (sent == 0 || !retrySocketIO() || waitUntil(sock, true, deadline, stop) <= 0)
+			if (sent == 0 || !retrySocketIO() || waitUntil(sock, true, idleDeadline, stop) <= 0)
 				return false;
 			continue;
 		}
+		idleDeadline = std::min(deadline, steady_clock::now() + TRANSFER_IDLE_TIMEOUT);
 		data += sent;
 		len -= sent;
 	}
@@ -141,15 +144,17 @@ bool sendAll(sock_t sock, const u8* data, size_t len, Deadline deadline, const s
 
 bool recvAll(sock_t sock, u8* data, size_t len, Deadline deadline, const std::atomic<bool>& stop)
 {
-	while (len > 0 && !stop && steady_clock::now() < deadline)
+	auto idleDeadline = std::min(deadline, steady_clock::now() + TRANSFER_IDLE_TIMEOUT);
+	while (len > 0 && !stop && steady_clock::now() < idleDeadline)
 	{
 		int received = (int)recv(sock, (char*)data, (int)len, 0);
 		if (received <= 0)
 		{
-			if (received == 0 || !retrySocketIO() || waitUntil(sock, false, deadline, stop) <= 0)
+			if (received == 0 || !retrySocketIO() || waitUntil(sock, false, idleDeadline, stop) <= 0)
 				return false;
 			continue;
 		}
+		idleDeadline = std::min(deadline, steady_clock::now() + TRANSFER_IDLE_TIMEOUT);
 		data += received;
 		len -= received;
 	}
@@ -227,7 +232,7 @@ bool decode(const u8* data, size_t len, std::vector<Item>& items)
 
 static bool sendRequest(sock_t sock, u32 protocol, Deadline deadline, const std::atomic<bool>& stop)
 {
-	u8 request[8] = { 'H', 'C', 'R', 'Q', 0, 0, 0, 0 };
+	u8 request[8] = { 'H', 'C', 'R', 'Q' };
 	request[4] = (u8)(protocol & 0xff);
 	request[5] = (u8)((protocol >> 8) & 0xff);
 	request[6] = (u8)((protocol >> 16) & 0xff);
@@ -302,17 +307,32 @@ static bool prepareTransfer(sock_t tcp)
 	return setNonBlocking(tcp, true);
 }
 
-ServeResult serveGuest(sock_t tcp, sock_t udp, sockaddr_in& guest, u32 protocol,
-		const std::vector<Item>& items, const std::atomic<bool>& stop)
+TransferResult serveGuest(sock_t tcp, sock_t udp, sockaddr_in& guest, u32 protocol,
+		const GameDigest& game, const std::vector<Item>& items, const std::atomic<bool>& stop)
 {
 	if (!prepareTransfer(tcp))
-		return ServeResult::Retry;
+		return TransferResult::Retry;
 	const auto requestDeadline = steady_clock::now() + seconds(2);
 	u32 requestedProtocol = 0;
 	if (!receiveRequest(tcp, requestedProtocol, requestDeadline, stop) || stop)
-		return ServeResult::Retry;
-	if (requestedProtocol != protocol)
-		return ServeResult::IncompatibleVersion;
+		return TransferResult::Retry;
+	const auto versionResult = requestedProtocol == protocol
+			? TransferResult::Complete : TransferResult::IncompatibleVersion;
+	const u8 versionStatus = static_cast<u8>(versionResult);
+	if (!sendAll(tcp, &versionStatus, 1, requestDeadline, stop))
+		return TransferResult::Retry;
+	if (versionResult != TransferResult::Complete)
+		return versionResult;
+
+	GameDigest peerGame;
+	if (!recvAll(tcp, peerGame.data(), peerGame.size(), requestDeadline, stop))
+		return TransferResult::Retry;
+	const auto gameResult = peerGame == game ? TransferResult::Complete : TransferResult::IncompatibleGame;
+	const u8 gameStatus = static_cast<u8>(gameResult);
+	if (!sendAll(tcp, &gameStatus, 1, requestDeadline, stop))
+		return TransferResult::Retry;
+	if (gameResult != TransferResult::Complete)
+		return gameResult;
 
 	Challenge challenge{};
 	std::random_device random;
@@ -320,7 +340,7 @@ ServeResult serveGuest(sock_t tcp, sock_t udp, sockaddr_in& guest, u32 protocol,
 	for (size_t i = CHALLENGE_PREFIX_SIZE; i < challenge.size(); ++i)
 		challenge[i] = static_cast<u8>(byte(random));
 	if (!sendAll(tcp, challenge.data(), challenge.size(), requestDeadline, stop))
-		return ServeResult::Retry;
+		return TransferResult::Retry;
 
 	const auto proofDeadline = steady_clock::now() + seconds(5);
 	while (waitUntil(udp, false, proofDeadline, stop) > 0 && !stop)
@@ -334,40 +354,53 @@ ServeResult serveGuest(sock_t tcp, sock_t udp, sockaddr_in& guest, u32 protocol,
 				|| source.sin_addr.s_addr != guest.sin_addr.s_addr
 				|| std::memcmp(packet, challenge.data(), challenge.size()) != 0)
 			continue;
-		const auto bundleDeadline = steady_clock::now() + seconds(10);
+		const auto bundleDeadline = steady_clock::now() + seconds(60);
 		u8 ack = 0;
 		if (!sendItems(tcp, items, bundleDeadline, stop)
-				|| !recvAll(tcp, &ack, 1, steady_clock::now() + seconds(10), stop) || ack != 1 || stop)
-			return ServeResult::Retry;
+				|| !recvAll(tcp, &ack, 1, bundleDeadline, stop) || ack != 1 || stop)
+			return TransferResult::Retry;
 		guest.sin_port = source.sin_port;
-		return ServeResult::Complete;
+		return TransferResult::Complete;
 	}
-	return ServeResult::Retry;
+	return TransferResult::Retry;
 }
 
-bool fetchFromHost(sock_t tcp, sock_t udp, const sockaddr_in& host, u32 protocol,
-		std::vector<Item>& items, const std::atomic<bool>& stop)
+TransferResult fetchFromHost(sock_t tcp, sock_t udp, const sockaddr_in& host, u32 protocol,
+		const GameDigest& game, std::vector<Item>& items, const std::atomic<bool>& stop, Deadline deadline)
 {
 	if (!prepareTransfer(tcp))
-		return false;
-	const auto requestDeadline = steady_clock::now() + seconds(2);
-	Challenge challenge;
+		return TransferResult::Retry;
+	const auto requestDeadline = std::min(deadline, steady_clock::now() + seconds(2));
+	u8 status = 0;
 	if (!sendRequest(tcp, protocol, requestDeadline, stop)
+			|| !recvAll(tcp, &status, 1, requestDeadline, stop))
+		return TransferResult::Retry;
+	if (status == static_cast<u8>(TransferResult::IncompatibleVersion))
+		return TransferResult::IncompatibleVersion;
+	if (status != static_cast<u8>(TransferResult::Complete)
+			|| !sendAll(tcp, game.data(), game.size(), requestDeadline, stop)
+			|| !recvAll(tcp, &status, 1, requestDeadline, stop))
+		return TransferResult::Retry;
+	if (status == static_cast<u8>(TransferResult::IncompatibleGame))
+		return TransferResult::IncompatibleGame;
+	Challenge challenge;
+	if (status != static_cast<u8>(TransferResult::Complete)
 			|| !recvAll(tcp, challenge.data(), challenge.size(), requestDeadline, stop))
-		return false;
+		return TransferResult::Retry;
 
-	const auto proofDeadline = steady_clock::now() + seconds(5);
+	const auto proofDeadline = std::min(deadline, steady_clock::now() + seconds(5));
 	while (!stop && steady_clock::now() < proofDeadline)
 	{
 		sendto(udp, (const char*)challenge.data(), challenge.size(), 0, (const sockaddr*)&host, sizeof(host));
 		const auto retryAt = std::min(proofDeadline, steady_clock::now() + milliseconds(250));
 		const int ready = waitUntil(tcp, false, retryAt, stop);
 		if (ready < 0)
-			return false;
+			break;
 		if (ready > 0)
-			return receiveItems(tcp, items, steady_clock::now() + seconds(10), stop) && !stop;
+			return receiveItems(tcp, items, deadline, stop) && !stop
+					? TransferResult::Complete : TransferResult::Retry;
 	}
-	return false;
+	return TransferResult::Retry;
 }
 
 bool acknowledgeHost(sock_t tcp, const std::atomic<bool>& stop)

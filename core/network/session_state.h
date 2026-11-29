@@ -1,7 +1,9 @@
 // Portions Copyright 2026 The Hollycast Authors
 #pragma once
 #include "types.h"
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -15,7 +17,10 @@
 //
 // Wire format (all integers little-endian, fixed width):
 //   request:  "HCRQ" + u32 GGPO protocol version
-//   host sends five zero bytes and a 16-byte challenge over TCP. The guest echoes it over UDP
+//   host replies with one byte (1 accepted, 2 version mismatch).
+//   guest sends the 16-byte game and BIOS digest after version acceptance.
+//   host replies with one byte (1 accepted, 3 game or BIOS mismatch).
+//   if accepted, the host sends five zero bytes and a 16-byte challenge over TCP. The guest echoes it over UDP
 //   from its gameplay socket, allowing the host to identify its translated port.
 //   response: "HCS1" + u16 version (1) + u16 item count, then per item
 //             u8 kind + u8 bus + u8 port + u32 length + payload bytes.
@@ -53,12 +58,14 @@ bool encode(const std::vector<Item>& items, std::vector<u8>& out);
 bool decode(const u8* data, size_t len, std::vector<Item>& items);
 
 bool waitForReadable(sock_t sock, int timeoutMs);
-enum class ServeResult { Retry, Complete, IncompatibleVersion };
+using GameDigest = std::array<u8, 16>;
+enum class TransferResult { Retry = 0, Complete = 1, IncompatibleVersion = 2, IncompatibleGame = 3 };
 
-ServeResult serveGuest(sock_t tcp, sock_t udp, sockaddr_in& guest, u32 protocol,
-		const std::vector<Item>& items, const std::atomic<bool>& stop);
-bool fetchFromHost(sock_t tcp, sock_t udp, const sockaddr_in& host, u32 protocol,
-		std::vector<Item>& items, const std::atomic<bool>& stop);
+TransferResult serveGuest(sock_t tcp, sock_t udp, sockaddr_in& guest, u32 protocol,
+		const GameDigest& game, const std::vector<Item>& items, const std::atomic<bool>& stop);
+TransferResult fetchFromHost(sock_t tcp, sock_t udp, const sockaddr_in& host, u32 protocol,
+		const GameDigest& game, std::vector<Item>& items, const std::atomic<bool>& stop,
+		std::chrono::steady_clock::time_point deadline);
 
 // Uses the same TCP socket after fetchFromHost and successful local adoption.
 bool acknowledgeHost(sock_t tcp, const std::atomic<bool>& stop);

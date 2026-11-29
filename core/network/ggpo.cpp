@@ -210,14 +210,7 @@ static std::string publicIPv4Address(const std::string& address)
 	return address;
 }
 
-static std::mutex checkedInternetAddressMutex;
-static std::string checkedInternetAddress;
-
-void setCheckedInternetIPv4Address(const std::string& address)
-{
-	std::lock_guard<std::mutex> lock(checkedInternetAddressMutex);
-	checkedInternetAddress = publicIPv4Address(address);
-}
+static std::atomic<bool> internetLookupRequested{ false };
 
 static std::string directPublicIPv4Address()
 {
@@ -227,14 +220,8 @@ static std::string directPublicIPv4Address()
 	return {};
 }
 
-std::string internetIPv4Address()
+static std::string lookupObservedPublicIPv4()
 {
-	std::string address = directPublicIPv4Address();
-	if (address.empty())
-		address = publicIPv4Address(MiniUPnP::GetExternalIPv4Address());
-	if (!address.empty())
-		return address;
-
 	// An explicit settings check can discover the public IPv4 behind carrier NAT.
 	// This address is for peer identification. It doesn't establish inbound reachability.
 	std::vector<u8> response;
@@ -246,12 +233,21 @@ std::string internetIPv4Address()
 	return first == std::string::npos ? std::string() : publicIPv4Address(body.substr(first, last - first + 1));
 }
 
+std::string internetIPv4Address()
+{
+	internetLookupRequested = true;
+	std::string address = publicIPv4Address(MiniUPnP::GetExternalIPv4Address());
+	if (address.empty())
+		address = directPublicIPv4Address();
+	return address.empty() ? lookupObservedPublicIPv4() : address;
+}
+
 constexpr u32 BTN_TRIGGER_LEFT	= DC_BTN_BITMAPPED_LAST << 1;
 constexpr u32 BTN_TRIGGER_RIGHT	= DC_BTN_BITMAPPED_LAST << 2;
 
 // Protocol 8 coordinates return to play after a GGPO interruption.
 static constexpr u32 GGPO_PROTOCOL_VERSION = 8;
-static constexpr u32 DREAMCAST_SESSION_PROTOCOL_VERSION = 9;
+static constexpr u32 DREAMCAST_SESSION_PROTOCOL_VERSION = 10;
 static constexpr int INTERRUPT_NOTICE_MS = 1000;
 static constexpr int RECONNECT_GRACE_MS = 60000;
 
@@ -926,7 +922,8 @@ static void configureStartupSocket(sock_t sock, [[maybe_unused]] int type)
 #endif
 }
 
-static u16 serveSessionState(int statePort, sock_t udp, in_addr guestAddress)
+static u16 serveSessionState(int statePort, sock_t udp, in_addr guestAddress,
+		const sessionstate::GameDigest& game)
 {
 	// Capture the same initial state for every guest attempt while emulation is stopped.
 	const auto items = collectSessionState();
@@ -951,10 +948,8 @@ static u16 serveSessionState(int statePort, sock_t udp, in_addr guestAddress)
 		if (!VALID(conn.get()) || peer.sin_addr.s_addr != guestAddress.s_addr)
 			continue;
 		const auto result = sessionstate::serveGuest(conn.get(), udp, peer, DREAMCAST_SESSION_PROTOCOL_VERSION,
-				items, sessionStopRequested);
-		if (result == sessionstate::ServeResult::IncompatibleVersion)
-			throw FlycastException(i18n::T("Player 2 is using an incompatible GGPO version. Both players need the same Hollycast version."));
-		if (result == sessionstate::ServeResult::Complete)
+				game, items, sessionStopRequested);
+		if (result == sessionstate::TransferResult::Complete)
 		{
 			const u16 port = ntohs(peer.sin_port);
 			NOTICE_LOG(NETWORK, "Verified GGPO guest UDP port %u and served session state (%d items)", port, (int)items.size());
@@ -1028,7 +1023,8 @@ static void restoreSessionState()
 	mcfg_UpdateVmuDigest();
 }
 
-static void fetchSessionState(sock_t udp, const std::string& hostIp, const sockaddr_in& host)
+static void fetchSessionState(sock_t udp, const std::string& hostIp, const sockaddr_in& host,
+		const sessionstate::GameDigest& game)
 {
 	const int statePort = ntohs(host.sin_port) + 1;
 	NOTICE_LOG(NETWORK, "Fetching host session state from %s:%d", hostIp.c_str(), statePort);
@@ -1037,11 +1033,18 @@ static void fetchSessionState(sock_t udp, const std::string& hostIp, const socka
 	const auto deadline = steady_clock::now() + seconds(60);
 	while (!sessionStopRequested && steady_clock::now() < deadline)
 	{
-		const sessionstate::Socket sock(sessionstate::connectWithTimeout(tcp, 1000, sessionStopRequested));
+		const int remainingMs = static_cast<int>(ceil<milliseconds>(deadline - steady_clock::now()).count());
+		const sessionstate::Socket sock(sessionstate::connectWithTimeout(tcp, std::clamp(remainingMs, 0, 1000), sessionStopRequested));
 		std::vector<sessionstate::Item> items;
-		if (VALID(sock.get())
-				&& sessionstate::fetchFromHost(sock.get(), udp, host, DREAMCAST_SESSION_PROTOCOL_VERSION, items, sessionStopRequested)
-				&& !sessionStopRequested)
+		const auto result = VALID(sock.get())
+				? sessionstate::fetchFromHost(sock.get(), udp, host, DREAMCAST_SESSION_PROTOCOL_VERSION,
+						game, items, sessionStopRequested, deadline)
+				: sessionstate::TransferResult::Retry;
+		if (result == sessionstate::TransferResult::IncompatibleVersion)
+			throw FlycastException(i18n::T("GGPO versions differ. Both players need the same Hollycast build."));
+		if (result == sessionstate::TransferResult::IncompatibleGame)
+			throw FlycastException(i18n::T("The host is using a different game, BIOS, or Dreamcast cable setting."));
+		if (result == sessionstate::TransferResult::Complete && !sessionStopRequested)
 		{
 			NOTICE_LOG(NETWORK, "Received host session state (%d items)", (int)items.size());
 			// A guest with a mismatched VMU layout can retry while the host stays open.
@@ -1178,6 +1181,13 @@ void startSession(int localPort, int localPlayerNum)
 		peerIp = address;
 	}
 
+	sessionstate::GameDigest gameDigest;
+	MD5Sum().add(settings.network.md5.bios)
+			.add(settings.network.md5.game)
+			// The Dreamcast guest can read the cable type directly.
+			.add(settings.platform.isConsole() ? static_cast<u32>(config::Cable.get()) : 0u)
+			.getDigest(gameDigest.data());
+
 	// The guest adopts the host's memory card and console flash before
 	// verification, so both sides start from the same saved state.
 	const bool exchangeSessionState = settings.platform.isConsole();
@@ -1198,14 +1208,14 @@ void startSession(int localPort, int localPlayerNum)
 		set_non_blocking(startupSocket.get());
 
 		if (localPlayerNum == 0)
-			peerPort = serveSessionState(localPort + 1, startupSocket.get(), peerAddr);
+			peerPort = serveSessionState(localPort + 1, startupSocket.get(), peerAddr, gameDigest);
 		else
 		{
 			sockaddr_in host{};
 			host.sin_family = AF_INET;
 			host.sin_addr = peerAddr;
 			host.sin_port = htons(static_cast<u16>(peerPort));
-			fetchSessionState(startupSocket.get(), peerIp, host);
+			fetchSessionState(startupSocket.get(), peerIp, host, gameDigest);
 		}
 		if (sessionStopRequested)
 			return;
@@ -1218,11 +1228,7 @@ void startSession(int localPort, int localPlayerNum)
 	verif.analogAxes = static_cast<u8>(analogAxes);
 	verif.inputFlags = static_cast<u8>((absPointerPos ? 1 : 0) | (keyboardGame ? 2 : 0) | (mouseGame ? 4 : 0));
 	mcfg_GetDeviceTypes(verif.mapleDevices);
-	MD5Sum().add(settings.network.md5.bios)
-			.add(settings.network.md5.game)
-			// The Dreamcast guest can read the cable type directly.
-			.add(settings.platform.isConsole() ? static_cast<u32>(config::Cable.get()) : 0u)
-			.getDigest(verif.gameMD5);
+	std::copy(gameDigest.begin(), gameDigest.end(), verif.gameMD5);
 	auto& digest = settings.network.md5.savestate;
 	if (std::find_if(std::begin(digest), std::end(digest), [](u8 b) { return b != 0; }) != std::end(digest))
 		memcpy(verif.stateMD5, digest, sizeof(digest));
@@ -1710,7 +1716,7 @@ static int selectStartupPort(bool host)
 	StartupAddress share;
 	if (serveState)
 		share.status = strprintf(i18n::T("Hosting with UDP %d and TCP %d. Keep this screen open while Player 2 joins."), port, port + 1);
-	if (!mapped && (routerAvailable || port == FALLBACK_PORT))
+	if (!mapped && (host || routerAvailable || port == FALLBACK_PORT))
 	{
 		if (routerAvailable && port == SERVER_PORT)
 			NOTICE_LOG(NETWORK, "GGPO: keeping default UDP port %d (automatic forwarding unavailable)", port);
@@ -1736,17 +1742,20 @@ static int selectStartupPort(bool host)
 	// Advertise the selected port, including a fallback, for this running host only.
 	if (host || port == FALLBACK_PORT)
 	{
-		std::string address;
-		{
-			std::lock_guard<std::mutex> lock(checkedInternetAddressMutex);
-			address = checkedInternetAddress;
-		}
-		if (address.empty() && routerAvailable)
-			address = publicIPv4Address(miniupnp.externalIPv4Address());
+		std::string address = routerAvailable ? publicIPv4Address(miniupnp.externalIPv4Address()) : std::string{};
 		if (address.empty())
 			address = directPublicIPv4Address();
+		// Refresh a lookup the player previously requested instead of advertising a cached IP.
+		if (address.empty() && internetLookupRequested && !sessionStopRequested)
+			address = lookupObservedPublicIPv4();
 		if (!address.empty())
 			share.internetEndpoint = address + ":" + std::to_string(port);
+		else if (host)
+		{
+			if (!share.status.empty())
+				share.status += "\n";
+			share.status += i18n::T("For internet play, check your public IPv4 in Network settings before hosting.");
+		}
 	}
 	setStartupAddress(std::move(share));
 	return port;

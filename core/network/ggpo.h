@@ -31,7 +31,6 @@ inline constexpr int SERVER_PORT = 19713;
 
 std::vector<std::string> localIPv4Addresses();
 std::string internetIPv4Address();
-void setCheckedInternetIPv4Address(const std::string& address);
 
 struct StartupAddress
 {

@@ -174,13 +174,12 @@ static void renderGgpoInternetAddress()
 	static std::string address;
 	static bool checked = false;
 	ImGui::TextWrapped("%s", config::ActAsServer
-			? T("Player 1: enter Player 2's public IPv4 above, then start the game. Share the address shown on the waiting screen with Player 2.")
+			? T("Player 1: check your public IPv4, enter Player 2's public IPv4 above, and start the game. Share the address shown on the waiting screen.")
 			: T("Player 2: check and share your public IPv4 with Player 1. Enter the address from Player 1's waiting screen above, then start the same game."));
 	ImGui::TextWrapped("%s", T("This check may use ipify to find your public IPv4."));
 	if (lookup.valid() && lookup.wait_for(std::chrono::seconds::zero()) == std::future_status::ready)
 	{
 		address = lookup.get();
-		ggpo::setCheckedInternetIPv4Address(address);
 		checked = true;
 	}
 	{
@@ -188,7 +187,6 @@ static void renderGgpoInternetAddress()
 		if (ImGui::Button(T("Check public IPv4")))
 		{
 			address.clear();
-			ggpo::setCheckedInternetIPv4Address(address);
 			lookup = std::async(std::launch::async, ggpo::internetIPv4Address);
 		}
 	}
