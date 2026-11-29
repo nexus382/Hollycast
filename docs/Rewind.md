@@ -50,6 +50,9 @@ compression failures stop rewind and report an error.
   **Settings > Controls** to move backwards; release it to continue from
   there. A new keyboard mapping binds it to Backspace. A saved mapping from
   an older install has no binding until you assign one.
+- **Touch controls.** In the touch layout editor, add **Rewind (hold)** to
+  your layout. Hold the button to rewind and release it to resume. It is
+  hidden until you place it.
 - **Step Back.** The in-game Commands menu has a **Step Back** button. It
   restores the most recent snapshot earlier than the current position and
   resumes gameplay. It becomes available once there is an earlier snapshot.

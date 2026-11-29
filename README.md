@@ -43,7 +43,10 @@ Releases tagged `-dev` are built from the `dev` branch and contain the newest, l
 
 - **Modern interface.** A redesigned UI with a game library that shows box art and VMU icons.
 - **Continue Playing and favourites.** Continue Playing lists every game with a save state, newest first, and Resume loads that title's newest manual state or autosave. Start Fresh boots without loading a state. Use the star on a game to keep it in Favourites. These choices do not change your automatic save-state settings.
-- **Rewind.** Hold a button to roll gameplay back through recent in-memory snapshots and release to keep playing from there. See [the rewind guide](docs/Rewind.md).
+- **Rewind (Dev).** Hold a button to roll gameplay back through recent in-memory snapshots and release to keep playing from there. See [the rewind guide](docs/Rewind.md).
+- **Playing together (Dev).** Experimental GGPO supports two-player sessions across Android and desktop. See the [GGPO setup guide](docs/Playing%20together.md).
+- **Discord presence (Dev).** Share the current game and, when signed in to RetroAchievements, supported live activity. See the [Discord presence guide](docs/Discord%20presence.md).
+- **Display shaders.** Stack supported effects and adjust them alongside a running game. See the [shader guide](docs/Shaders.md).
 - **Library theme packages.** Install themes with custom palettes and library layouts, including Art Book Next, Iconic and Linear ports. See the [theme author guide](docs/Themes.md).
 - **Ready to play.** Sensible defaults let new players start a game straight away, and the advanced settings are still there for power users.
 - **Performance overlay.** A configurable on-screen display with frame timing plus RAM and texture VRAM usage.
@@ -54,7 +57,7 @@ Releases tagged `-dev` are built from the `dev` branch and contain the newest, l
 
 Everything Flycast offers is still included: the full Dreamcast, Naomi, Naomi 2 and Atomiswave core, RetroAchievements, upscaling and widescreen options, and the libretro core.
 
-Experimental **Sega Hikaru / Air Trix** support is enabled by default in eligible
+Experimental **Sega Hikaru** support is enabled by default in eligible
 standalone builds for Windows, Android, Linux and macOS. Building with Hikaru
 requires OpenGL 3.2 or OpenGL ES 3.0 support. At runtime, Hikaru can use OpenGL,
 OpenGL ES, Vulkan, Metal or Direct3D 11, depending on the platform. See
