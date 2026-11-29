@@ -377,6 +377,17 @@ static size_t getMediaSize(const hostfs::FileInfo& item)
 	}
 }
 
+const char* arcadeSystemName(const Game& game)
+{
+	switch (game.platform())
+	{
+	case DC_PLATFORM_ATOMISWAVE: return "Atomiswave";
+	case DC_PLATFORM_NAOMI2: return "Naomi 2";
+	case DC_PLATFORM_SYSTEMSP: return "System SP";
+	default: return "Naomi";
+	}
+}
+
 void GameScanner::add_game_directory(const std::string& path, bool hideLegacy, std::vector<GameMedia>& result)
 {
 	hostfs::DirectoryTree tree(path);
@@ -433,13 +444,7 @@ void GameScanner::add_game_directory(const std::string& path, bool hideLegacy, s
 			gameName = it->second->description;
 			fileName = fileName + " (" + gameName + ")";
 			GameMedia game = makeGameMedia(fileName, item.path, item.name, gameName, true, false, getMediaSize(item));
-			switch (it->second->platform())
-			{
-			case DC_PLATFORM_ATOMISWAVE: game.system = "Atomiswave"; break;
-			case DC_PLATFORM_NAOMI2: game.system = "Naomi 2"; break;
-			case DC_PLATFORM_SYSTEMSP: game.system = "System SP"; break;
-			default: game.system = "Naomi"; break;
-			}
+			game.system = arcadeSystemName(*it->second);
 			result.push_back(std::move(game));
 			continue;
 		}
