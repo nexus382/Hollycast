@@ -106,6 +106,7 @@ static void getLocalInput(MapleInputState inputState[4])
 #include <limits>
 #include "imgui.h"
 #include "miniupnp.h"
+#include "oslib/http_client.h"
 #include "hw/naomi/naomi_cart.h"
 
 //#define SYNC_TEST 1
@@ -134,7 +135,9 @@ std::vector<std::string> localIPv4Addresses()
 {
 	std::vector<std::string> addresses;
 	auto add = [&](const sockaddr_in& address) {
-		if (!usableInterfaceIPv4(ntohl(address.sin_addr.s_addr)))
+		const u32 interfaceIp = ntohl(address.sin_addr.s_addr);
+		// Carrier shared addresses cannot be used to join from another device.
+		if (!usableInterfaceIPv4(interfaceIp) || (interfaceIp >> 22) == (0x64400000u >> 22))
 			return;
 		char ip[INET_ADDRSTRLEN];
 		if (inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip)) != nullptr
@@ -207,9 +210,40 @@ static std::string publicIPv4Address(const std::string& address)
 	return address;
 }
 
-std::string routerPublicIPv4Address()
+static std::mutex checkedInternetAddressMutex;
+static std::string checkedInternetAddress;
+
+void setCheckedInternetIPv4Address(const std::string& address)
 {
-	return publicIPv4Address(MiniUPnP::GetExternalIPv4Address());
+	std::lock_guard<std::mutex> lock(checkedInternetAddressMutex);
+	checkedInternetAddress = publicIPv4Address(address);
+}
+
+static std::string directPublicIPv4Address()
+{
+	for (const auto& address : localIPv4Addresses())
+		if (!publicIPv4Address(address).empty())
+			return address;
+	return {};
+}
+
+std::string internetIPv4Address()
+{
+	std::string address = directPublicIPv4Address();
+	if (address.empty())
+		address = publicIPv4Address(MiniUPnP::GetExternalIPv4Address());
+	if (!address.empty())
+		return address;
+
+	// An explicit settings check can discover the public IPv4 behind carrier NAT.
+	// This address is for peer identification. It doesn't establish inbound reachability.
+	std::vector<u8> response;
+	if (http::get("https://api.ipify.org", response, nullptr, nullptr, 5000, nullptr, 64) != 200)
+		return {};
+	const std::string body(response.begin(), response.end());
+	const auto first = body.find_first_not_of(" \t\r\n");
+	const auto last = body.find_last_not_of(" \t\r\n");
+	return first == std::string::npos ? std::string() : publicIPv4Address(body.substr(first, last - first + 1));
 }
 
 constexpr u32 BTN_TRIGGER_LEFT	= DC_BTN_BITMAPPED_LAST << 1;
@@ -267,19 +301,19 @@ static time_point<steady_clock> lastFrameTime;
 static int msPerFrameAvg;
 static bool _endOfFrame;
 static MiniUPnP miniupnp;
-static std::mutex startupPortStatusMutex;
-static std::string portStatus;
+static std::mutex startupAddressMutex;
+static StartupAddress selectedStartupAddress;
 
-std::string startupPortStatus()
+StartupAddress startupAddress()
 {
-	std::lock_guard<std::mutex> lock(startupPortStatusMutex);
-	return portStatus;
+	std::lock_guard<std::mutex> lock(startupAddressMutex);
+	return selectedStartupAddress;
 }
 
-static void setStartupPortStatus(std::string status)
+static void setStartupAddress(StartupAddress address)
 {
-	std::lock_guard<std::mutex> lock(startupPortStatusMutex);
-	portStatus = std::move(status);
+	std::lock_guard<std::mutex> lock(startupAddressMutex);
+	selectedStartupAddress = std::move(address);
 }
 static int analogAxes;
 static bool absPointerPos;
@@ -1111,8 +1145,8 @@ void startSession(int localPort, int localPlayerNum)
 
 	size_t colon = config::NetworkServer.get().find(':');
 	std::string peerIp = config::NetworkServer.get().substr(0, colon);
-	if (peerIp.empty())
-		peerIp = "127.0.0.1";
+	if (peerIp.find_first_not_of(" \t\r\n") == std::string::npos)
+		throw FlycastException(i18n::T("Enter the other player's address in Network settings before starting GGPO."));
 	u32 peerPort;
 	if (colon == std::string::npos)
 	{
@@ -1253,7 +1287,7 @@ void stopSession()
 	sessionStopRequested = true;
 	canHoldSession = false;
 	std::lock_guard<std::recursive_mutex> lock(ggpoMutex);
-	setStartupPortStatus({});
+	setStartupAddress({});
 	resetReconnectState();
 	resetChecksumState();
 	lastSavedFrame = -1;
@@ -1658,39 +1692,63 @@ static int selectStartupPort(bool host)
 	const bool primaryAvailable = canBindPort(SERVER_PORT, SOCK_DGRAM)
 			&& (!serveState || canBindPort(SERVER_PORT + 1, SOCK_STREAM));
 	const bool routerAvailable = advertisePort && config::EnableUPnP && miniupnp.Init() && miniupnp.isInitialized();
-	if (primaryAvailable && (!routerAvailable || mapStartupPorts(SERVER_PORT, serveState)))
-		return SERVER_PORT;
+	int port = SERVER_PORT;
+	bool mapped = primaryAvailable && routerAvailable && mapStartupPorts(SERVER_PORT, serveState);
+	if (!primaryAvailable || (routerAvailable && !mapped))
+	{
+		const bool fallbackAvailable = canBindPort(FALLBACK_PORT, SOCK_DGRAM)
+				&& (!serveState || canBindPort(FALLBACK_PORT + 1, SOCK_STREAM));
+		if (!primaryAvailable && !fallbackAvailable)
+			throw FlycastException(i18n::T("GGPO could not bind its default or alternate ports."));
+		mapped = fallbackAvailable && routerAvailable && mapStartupPorts(FALLBACK_PORT, serveState);
+		if (mapped || !primaryAvailable)
+			port = FALLBACK_PORT;
+	}
+	if (!advertisePort)
+		return port;
 
-	const bool fallbackAvailable = canBindPort(FALLBACK_PORT, SOCK_DGRAM)
-			&& (!serveState || canBindPort(FALLBACK_PORT + 1, SOCK_STREAM));
-	if (!primaryAvailable && !fallbackAvailable)
-		throw FlycastException(i18n::T("GGPO could not bind its default or alternate ports."));
-	const bool fallbackMapped = fallbackAvailable && routerAvailable && mapStartupPorts(FALLBACK_PORT, serveState);
-	const int port = fallbackMapped || !primaryAvailable ? FALLBACK_PORT : SERVER_PORT;
-
-	std::string status;
-	if (advertisePort && !fallbackMapped && (routerAvailable || port == FALLBACK_PORT))
-		status = serveState
-				? strprintf(i18n::T("For internet play, forward UDP %d and TCP %d on the host's router."), port, port + 1)
+	StartupAddress share;
+	if (serveState)
+		share.status = strprintf(i18n::T("Hosting with UDP %d and TCP %d. Keep this screen open while Player 2 joins."), port, port + 1);
+	if (!mapped && (routerAvailable || port == FALLBACK_PORT))
+	{
+		if (routerAvailable && port == SERVER_PORT)
+			NOTICE_LOG(NETWORK, "GGPO: keeping default UDP port %d (automatic forwarding unavailable)", port);
+		if (!share.status.empty())
+			share.status += "\n";
+		share.status += serveState
+				? strprintf(i18n::T("For internet play, make sure UDP %d and TCP %d are forwarded on the host's router."), port, port + 1)
 				: strprintf(i18n::T("For internet play, forward UDP %d on your router."), port);
-	if (port == FALLBACK_PORT && advertisePort)
+	}
+	if (port == FALLBACK_PORT)
 	{
 		NOTICE_LOG(NETWORK, "GGPO: selected alternate UDP port %d (automatic forwarding %s)",
-				port, fallbackMapped ? "succeeded" : "unavailable");
-		if (!status.empty())
-			status += "\n";
-		status += strprintf(i18n::T("Using alternate GGPO port %d. Keep this screen open while the other player enters your address with this port and starts again."), port);
-		auto addresses = localIPv4Addresses();
-		if (fallbackMapped)
+				port, mapped ? "succeeded" : "unavailable");
+		if (!serveState)
 		{
-			std::string publicAddress = publicIPv4Address(miniupnp.externalIPv4Address());
-			if (!publicAddress.empty())
-				addresses.insert(addresses.begin(), std::move(publicAddress));
+			if (!share.status.empty())
+				share.status += "\n";
+			share.status += strprintf(i18n::T("Using alternate GGPO port %d."), port);
 		}
-		for (const std::string& address : addresses)
-			status += "\n" + address + ":" + std::to_string(port);
+		for (const auto& address : localIPv4Addresses())
+			share.status += "\n" + address + ":" + std::to_string(port);
 	}
-	setStartupPortStatus(std::move(status));
+	// Advertise the selected port, including a fallback, for this running host only.
+	if (host || port == FALLBACK_PORT)
+	{
+		std::string address;
+		{
+			std::lock_guard<std::mutex> lock(checkedInternetAddressMutex);
+			address = checkedInternetAddress;
+		}
+		if (address.empty() && routerAvailable)
+			address = publicIPv4Address(miniupnp.externalIPv4Address());
+		if (address.empty())
+			address = directPublicIPv4Address();
+		if (!address.empty())
+			share.internetEndpoint = address + ":" + std::to_string(port);
+	}
+	setStartupAddress(std::move(share));
 	return port;
 }
 #endif
@@ -1699,7 +1757,7 @@ std::future<bool> startNetwork()
 {
 	synchronized = false;
 	sessionStopRequested = false;
-	setStartupPortStatus({});
+	setStartupAddress({});
 	return std::async(std::launch::async, []{
 		{
 			ThreadName _("GGPO-start");
@@ -1712,7 +1770,9 @@ std::future<bool> startNetwork()
 			try {
 				const std::string& peer = config::NetworkServer.get();
 				const std::string peerAddress = peer.substr(0, peer.find(':'));
-				const bool loopback = peerAddress.empty() || peerAddress == "127.0.0.1";
+				if (peerAddress.find_first_not_of(" \t\r\n") == std::string::npos)
+					throw FlycastException(i18n::T("Enter the other player's address in Network settings before starting GGPO."));
+				const bool loopback = peerAddress == "127.0.0.1";
 				// The loopback guest must use a different local port from its host.
 				const int port = loopback ? (host ? SERVER_PORT : SERVER_PORT - 1) : selectStartupPort(host);
 				if (sessionStopRequested)
@@ -1932,7 +1992,7 @@ std::future<bool> startNetwork() {
 	return std::async(std::launch::deferred, []{ return false; });
 }
 
-std::string startupPortStatus() {
+StartupAddress startupAddress() {
 	return {};
 }
 

@@ -120,9 +120,8 @@ extern ImFont *aboutAsciiFont;
 namespace SettingsNew {
 
 #ifdef USE_GGPO
-static void renderGgpoAddress(const std::string& address)
+static void renderGgpoAddress(const std::string& endpoint)
 {
-	const std::string endpoint = address + ":" + std::to_string(ggpo::SERVER_PORT);
 	ImGui::PushID(endpoint.c_str());
 	ImGui::TextUnformatted(endpoint.c_str());
 	ImGui::SameLine();
@@ -148,48 +147,65 @@ static void renderGgpoLocalAddresses()
 		refreshAt = now + 3;
 	}
 
-	ImGui::TextUnformatted(T("Your address to share"));
-	ImGui::TextWrapped("%s", T("Same Wi-Fi or home network"));
+	ImGui::TextUnformatted(T("Your local address"));
+	ImGui::TextWrapped("%s", T("Use this address when both players are on the same network."));
+	ImGui::TextWrapped("%s", T("If Player 1 uses an alternate port, share the local address and port shown on their waiting screen."));
 	if (addresses.empty())
 		ImGui::TextDisabled("%s", T("No local IPv4 address found."));
-	for (const std::string& address : addresses)
-		renderGgpoAddress(address);
+	else
+	{
+		renderGgpoAddress(addresses.front());
+		if (addresses.size() > 1 && ImGui::TreeNode(T("Other local addresses")))
+		{
+			ImGui::TextWrapped("%s", T("These addresses belong to other network adapters. Use the address on the network shared with the other player."));
+			for (size_t i = 1; i < addresses.size(); ++i)
+				renderGgpoAddress(addresses[i]);
+			ImGui::TreePop();
+		}
+	}
 }
 
 static void renderGgpoInternetAddress()
 {
-	if (!ImGui::TreeNode("GGPOInternet", "%s", T("Playing over the internet?")))
+	if (!ImGui::CollapsingHeader(T("Playing over the internet?"), ImGuiTreeNodeFlags_DefaultOpen))
 		return;
 
-#ifndef FEAT_NO_MINIUPNPC
 	static std::future<std::string> lookup;
 	static std::string address;
 	static bool checked = false;
+	ImGui::TextWrapped("%s", config::ActAsServer
+			? T("Player 1: enter Player 2's public IPv4 above, then start the game. Share the address shown on the waiting screen with Player 2.")
+			: T("Player 2: check and share your public IPv4 with Player 1. Enter the address from Player 1's waiting screen above, then start the same game."));
+	ImGui::TextWrapped("%s", T("This check may use ipify to find your public IPv4."));
 	if (lookup.valid() && lookup.wait_for(std::chrono::seconds::zero()) == std::future_status::ready)
 	{
 		address = lookup.get();
+		ggpo::setCheckedInternetIPv4Address(address);
 		checked = true;
 	}
 	{
 		DisabledScope _(lookup.valid());
-		if (ImGui::Button(T("Check for internet address")))
-			lookup = std::async(std::launch::async, ggpo::routerPublicIPv4Address);
+		if (ImGui::Button(T("Check public IPv4")))
+		{
+			address.clear();
+			ggpo::setCheckedInternetIPv4Address(address);
+			lookup = std::async(std::launch::async, ggpo::internetIPv4Address);
+		}
 	}
 	if (lookup.valid())
-		ImGui::TextDisabled("%s", T("Checking your router..."));
+		ImGui::TextDisabled("%s", T("Checking public IPv4..."));
 	else if (checked && address.empty())
-		ImGui::TextWrapped("%s", T("Your router did not report a public IPv4 address."));
+		ImGui::TextWrapped("%s", T("Public IPv4 lookup failed. Check your connection and try again."));
 	else if (!address.empty())
 	{
-		ImGui::TextUnformatted(T("Internet address to share"));
+		ImGui::TextUnformatted(T("Your public IPv4"));
 		renderGgpoAddress(address);
+		ImGui::TextWrapped("%s", config::ActAsServer
+				? T("For Player 1, the waiting screen adds the port Player 2 needs.")
+				: T("Share this address with Player 1."));
+		ImGui::TextWrapped("%s", T("Check again when you switch networks. A public IPv4 alone does not guarantee you can host."));
 	}
-#else
-	ImGui::TextWrapped("%s", T("Internet address lookup is unavailable on this device."));
-#endif
-	ImGui::TextWrapped(T("For players on different networks, exchange reachable public IPv4 addresses. Allow UDP port %d on both devices. For Dreamcast, Player 1 also needs TCP port %d for the starting save data. Your router may need port forwarding."),
-		ggpo::SERVER_PORT, ggpo::SERVER_PORT + 1);
-	ImGui::TreePop();
+	ImGui::TextWrapped("%s", T("The host needs a reachable gameplay port. Dreamcast hosts also need the next TCP port for starting saves. Mobile carriers may block hosting, so try joining from the phone."));
 }
 #endif
 
@@ -280,7 +296,7 @@ void renderNetworkTab()
 						"GGPONetPeerRow",
 						ICON_FA_NETWORK_WIRED,
 						T("Other player's address"),
-						T("Enter the address they shared with you."),
+						config::ActAsServer ? T("Enter Player 2's address.") : T("Enter Player 1's local address, or their internet address and port from the waiting screen."),
 						[]() {
 							InputText("##PeerInput", &config::NetworkServer.get(),
 								ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
@@ -288,7 +304,6 @@ void renderNetworkTab()
 						},
 						T("Enter the other player's IP address and optional port."));
 
-					ImGui::TextWrapped("%s", T("Exchange addresses, choose Player 1 on one device, then start the same game on both."));
 #ifdef USE_GGPO
 					renderGgpoInternetAddress();
 #endif

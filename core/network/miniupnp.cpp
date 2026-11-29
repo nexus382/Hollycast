@@ -96,15 +96,21 @@ bool MiniUPnP::AddPortMapping(int port, bool tcp, bool preserveExisting)
 	std::string portStr(std::to_string(port));
 	const char *protocol = tcp ? "TCP" : "UDP";
 	std::lock_guard<std::mutex> _(mutex);
-	if (preserveExisting)
+	const auto checkMapping = [&](bool& usable)
 	{
 		char client[16]{}, internalPort[6]{}, enabled[4]{};
 		const int result = UPNP_GetSpecificPortMappingEntry(urls.controlURL, data.first.servicetype,
 				portStr.c_str(), protocol, nullptr, client, internalPort, nullptr, enabled, nullptr);
+		usable = result == UPNPCOMMAND_SUCCESS && std::strcmp(client, lanAddress) == 0
+				&& portStr == internalPort && (enabled[0] == '1' || enabled[0] == 't');
+		return result;
+	};
+	if (preserveExisting)
+	{
+		bool usable;
+		const int result = checkMapping(usable);
 		if (result == UPNPCOMMAND_SUCCESS)
 		{
-			const bool usable = std::strcmp(client, lanAddress) == 0 && portStr == internalPort
-					&& (enabled[0] == '1' || enabled[0] == 't');
 			if (!usable)
 				WARN_LOG(NETWORK, "UPnP returned an incompatible existing mapping for %s port %d", protocol, port);
 			return usable;
@@ -128,6 +134,18 @@ bool MiniUPnP::AddPortMapping(int port, bool tcp, bool preserveExisting)
 	{
 		WARN_LOG(NETWORK, "Port %d redirection failed: error %d", port, error);
 		return false;
+	}
+	if (preserveExisting)
+	{
+		// Some routers acknowledge the request without installing the rule. Only track a confirmed mapping as ours.
+		bool usable;
+		const int result = checkMapping(usable);
+		if (!usable)
+		{
+			WARN_LOG(NETWORK, "UPnP accepted %s port %d but the mapping could not be verified (result %d)",
+					protocol, port, result);
+			return false;
+		}
 	}
 	mappedPorts.emplace_back(portStr, tcp);
 	DEBUG_LOG(NETWORK, "MiniUPnP: forwarding %s port %d", tcp ? "TCP" : "UDP", port);

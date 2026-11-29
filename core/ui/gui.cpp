@@ -69,6 +69,7 @@
 #include "profiler/fc_profiler.h"
 #include "hw/naomi/card_reader.h"
 #include "oslib/resources.h"
+#include "oslib/oslib.h"
 #include "achievements/achievements.h"
 #include "gui_achievements.h"
 #include "IconsFontAwesome6.h"
@@ -4637,9 +4638,23 @@ static void gui_network_start()
 #ifdef USE_GGPO
 			if (config::GGPOEnable)
 			{
-				const std::string portStatus = ggpo::startupPortStatus();
-				if (!portStatus.empty())
-					ImGui::TextWrapped("%s", portStatus.c_str());
+				const auto share = ggpo::startupAddress();
+				if (!share.status.empty())
+					ImGui::TextWrapped("%s", share.status.c_str());
+				if (!share.internetEndpoint.empty())
+				{
+					ImGui::TextUnformatted(T("Internet address to share"));
+					ImGui::TextUnformatted(share.internetEndpoint.c_str());
+					ImGui::SameLine();
+					if (ImGui::Button(T("Copy address")))
+					{
+#ifdef __ANDROID__
+						os_CopySensitiveTextToClipboard(share.internetEndpoint.c_str());
+#else
+						ImGui::SetClipboardText(share.internetEndpoint.c_str());
+#endif
+					}
+				}
 			}
 #endif
 			if (NetworkHandshake::instance->canStartNow())
