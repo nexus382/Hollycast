@@ -1,0 +1,47 @@
+/*
+	Portions Copyright 2026 The Hollycast Authors
+
+	This file is part of Flycast.
+
+    Flycast is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 2 of the License, or
+    (at your option) any later version.
+
+    Flycast is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+*/
+#pragma once
+#include <string>
+
+namespace remoteplay {
+
+enum class TunnelState { NotStarted, Starting, Running, Failed, Stopped };
+
+struct TunnelStatus
+{
+	TunnelState state = TunnelState::NotStarted;
+	std::string publicUrl;	// https://*.trycloudflare.com once Running
+	std::string error;
+	std::string binaryPath;	// resolved cloudflared, empty if not found
+};
+
+// Locate cloudflared using the configured path, PATH, or a standard installation directory.
+std::string findCloudflared();
+bool cloudflaredAvailable();
+#ifdef __ANDROID__
+void setAndroidCloudflaredDirectory(const std::string& directory);
+#endif
+// Extract an https://*.trycloudflare.com URL from cloudflared output, or "".
+std::string parseQuickTunnelUrl(const std::string& text);
+
+bool tunnelStart(int localPort, std::string& error);
+void tunnelStop();
+TunnelStatus tunnelStatus();
+
+} // namespace remoteplay
