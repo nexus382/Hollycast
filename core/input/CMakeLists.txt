@@ -20,3 +20,6 @@ if(NOT LIBRETRO)
             mouse.cpp
             mouse.h)
 endif()
+if(HOLLYCAST_HAVE_REMOTE_PLAY)
+    target_sources(${PROJECT_NAME} PRIVATE remote_gamepad.cpp remote_gamepad.h)
+endif()

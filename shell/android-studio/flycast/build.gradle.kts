@@ -12,6 +12,13 @@ fun gitVersionName(): String {
 val githubUpdates = providers.gradleProperty("githubUpdates").orNull == "true"
 
 android {
+    providers.gradleProperty("remotePlayCloudflaredJniLibs").orNull?.let { directory ->
+        sourceSets.getByName("main").jniLibs.srcDir(directory)
+        packaging.jniLibs.keepDebugSymbols += "**/libhollycast_cloudflared.so"
+    }
+    providers.gradleProperty("remotePlayNotices").orNull?.let { directory ->
+        sourceSets.getByName("main").assets.srcDir(directory)
+    }
     namespace = "com.hollycast.emulator"
     buildFeatures { buildConfig = true }
     ndkVersion = "29.0.14206865"
@@ -35,6 +42,9 @@ android {
                 arguments += "-DANDROID_ARM_MODE=arm"
                 arguments += "-DUSE_OPENMP=OFF"
                 arguments += "-DANDROID_WEAK_API_DEFS=ON"
+                providers.gradleProperty("remotePlayAndroidOpenSslDir").orNull?.let { directory ->
+                    arguments += "-DHOLLYCAST_ANDROID_WEBRTC_OPENSSL=$directory"
+                }
             }
         }
 
@@ -62,6 +72,9 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".networktest"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -73,6 +86,7 @@ android {
 
         // Release build for local development.
         create("developerRelease") {
+            applicationIdSuffix = ".networktest"
             initWith(getByName("release"))
             signingConfig = signingConfigs.getByName("debug")
             // Causes error "Build type isn't debuggable"

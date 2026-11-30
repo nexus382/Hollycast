@@ -23,6 +23,9 @@
 #include "debug/assembly_debugger.h"
 #include "app_updater.h"
 #include "gui_dcnet.h"
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "remoteplay/remote_play.h"
+#endif
 #include "audio/ui_sound.h"
 #include "custom_theme.h"
 #include "rend/osd.h"
@@ -31,6 +34,7 @@
 #include "imgui_internal.h"
 #include "imgui_stdlib.h"
 #include "network/net_handshake.h"
+#include "network/ggpo.h"
 #include "network/ice.h"
 #include "input/gamepad_device.h"
 #include "test_harness.h"
@@ -68,6 +72,7 @@
 #include "profiler/fc_profiler.h"
 #include "hw/naomi/card_reader.h"
 #include "oslib/resources.h"
+#include "oslib/oslib.h"
 #include "achievements/achievements.h"
 #include "gui_achievements.h"
 #include "IconsFontAwesome6.h"
@@ -4633,6 +4638,28 @@ static void gui_network_start()
 		else
 		{
 			ImGui::Text("%s", T("Starting Network..."));
+#ifdef USE_GGPO
+			if (config::GGPOEnable)
+			{
+				const auto share = ggpo::startupAddress();
+				if (!share.status.empty())
+					ImGui::TextWrapped("%s", share.status.c_str());
+				if (!share.internetEndpoint.empty())
+				{
+					ImGui::TextUnformatted(T("Internet address to share"));
+					ImGui::TextUnformatted(share.internetEndpoint.c_str());
+					ImGui::SameLine();
+					if (ImGui::Button(T("Copy address")))
+					{
+#ifdef __ANDROID__
+						os_CopySensitiveTextToClipboard(share.internetEndpoint.c_str());
+#else
+						ImGui::SetClipboardText(share.internetEndpoint.c_str());
+#endif
+					}
+				}
+			}
+#endif
 			if (NetworkHandshake::instance->canStartNow())
 				ImGui::TextWrapped("%s", T("Press Start to start the game now."));
 		}
@@ -5319,6 +5346,9 @@ void gui_cancel_load() {
 
 void gui_term()
 {
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	remoteplay::serverStop();
+#endif
 	app_updates::stop();
 #ifdef HAVE_PHONE_VMU
 	phone_vmu::stop();
