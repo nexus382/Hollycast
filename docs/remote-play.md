@@ -1,6 +1,9 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Remote Play
 
+**Remote Play currently works only with the OpenGL renderer.** Select OpenGL
+in the host's Video settings before starting a session.
+
 The host runs Hollycast and shares the game with up to four browser guests,
 one per controller port. The browser acts as a controller. For GGPO rollback
 netplay, each player runs the same compatible game in Hollycast.
