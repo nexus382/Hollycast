@@ -144,6 +144,14 @@ if(NOT LIBRETRO)
         src/ui/ShaderPreviewLayoutTest.cpp)
 endif()
 
+if(HOLLYCAST_HAVE_REMOTE_PLAY)
+    target_sources(${PROJECT_NAME} PRIVATE
+        src/ui/RemotePlayTest.cpp
+        src/ui/RemotePlayWebRtcTest.cpp
+        src/ui/RemotePlayAudioTest.cpp
+        src/ui/RemotePlayCaptureTest.cpp)
+endif()
+
 if(USE_METAL)
     target_sources(${PROJECT_NAME} PRIVATE src/rend/MetalShaderChainTest.mm)
     set_source_files_properties(src/rend/MetalShaderChainTest.mm TARGET_DIRECTORY ${PROJECT_NAME}

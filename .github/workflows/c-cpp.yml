@@ -21,10 +21,10 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          - { name: i686-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x86, cmakeArgs: -G Ninja, buildType: Release }
+          - { name: i686-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x86, cmakeArgs: -G Ninja -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
           - { name: apple-darwin, os: macos-latest, shell: sh, cmakeArgs: -G Xcode -DUSE_DISCORD=ON -DMOLTENVK_DYLIB=$MOLTENVK_DYLIB, destDir: osx, buildType: RelWithDebInfo, packagePath: artifact/Hollycast-apple-darwin.zip }
           - { name: x86_64-pc-linux-gnu, os: ubuntu-22.04, shell: sh, cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DUSE_LIBCDIO=ON, destDir: linux, buildType: RelWithDebInfo }
-          - { name: x86_64-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x64, cmakeArgs: -G Ninja -DUSE_DISCORD=ON, buildType: Release }
+          - { name: x86_64-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x64, cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
           - { name: x86_64-w64-mingw32, os: windows-2022, shell: 'msys2 {0}', cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DUSE_LIBCDIO=ON, destDir: win, buildType: RelWithDebInfo, packagePath: artifact/Hollycast-x86_64-w64-mingw32.zip }
           - { name: libretro-x86_64-pc-linux-gnu, os: ubuntu-22.04, shell: sh, cmakeArgs: -DLIBRETRO=ON -DUSE_LIBCDIO=ON -DCMAKE_POSITION_INDEPENDENT_CODE=TRUE -G Ninja, buildType: Release }
           - { name: libretro-x86_64-w64-mingw32, os: windows-2022, shell: 'msys2 {0}', cmakeArgs: -DLIBRETRO=ON -DUSE_LIBCDIO=ON -G Ninja, buildType: Release }
@@ -140,6 +140,36 @@ jobs:
           key: ccache-${{ matrix.config.name }}-${{ github.sha }}
           restore-keys: ccache-${{ matrix.config.name }}-
         if: runner.os != 'macOS'
+
+      - name: Install OpenSSL for Windows WebRTC
+        if: matrix.config.shell == 'cmd'
+        shell: pwsh
+        run: |
+          $triplet = '${{ matrix.config.arch }}-windows-static-md'
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install "openssl:$triplet" --classic
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "OPENSSL_ROOT_DIR=$env:VCPKG_INSTALLATION_ROOT/installed/$triplet" >> $env:GITHUB_ENV
+
+      - name: Bundle Cloudflare Tunnel for Windows Remote Play
+        if: matrix.config.name == 'x86_64-w64-mingw32' || matrix.config.shell == 'cmd'
+        shell: pwsh
+        run: |
+          $version = '2026.2.0'
+          $bundle = Join-Path $env:RUNNER_TEMP 'hollycast-cloudflared'
+          New-Item -ItemType Directory -Path $bundle -Force | Out-Null
+          $binary = Join-Path $bundle 'cloudflared.exe'
+          $architecture = 'amd64'
+          $checksum = 'b3279f2186a1c3c438ad5865e802bbbec26090c5d3fdb4ac1113f1143a94837a'
+          if ('${{ matrix.config.arch }}' -eq 'x86') {
+            $architecture = '386'
+            $checksum = '8183c4499f05d2512cb9aaea9d4b3bd343b723858c28c9144c9d6baf57bce913'
+          }
+          Invoke-WebRequest "https://github.com/cloudflare/cloudflared/releases/download/$version/cloudflared-windows-$architecture.exe" -OutFile $binary
+          if ((Get-FileHash $binary -Algorithm SHA256).Hash -ne $checksum) {
+            throw 'Cloudflare Tunnel binary checksum mismatch'
+          }
+          Invoke-WebRequest "https://raw.githubusercontent.com/cloudflare/cloudflared/$version/LICENSE" -OutFile (Join-Path $bundle 'cloudflared-LICENSE.txt')
+          "HOLLYCAST_CLOUDFLARED=$binary" >> $env:GITHUB_ENV
 
       - name: CMake
         env:

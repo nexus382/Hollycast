@@ -41,6 +41,10 @@
 #include "video_preset.h"
 #include "network/ice.h"
 #include "network/ggpo.h"
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "remoteplay/cloudflare_tunnel.h"
+#include "remoteplay/remote_play.h"
+#endif
 #include "widgets/widgets.h"
 #include "version.h"
 #include "wsi/context.h"
@@ -193,61 +197,219 @@ static void renderGgpoInternetAddress()
 }
 #endif
 
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+static void renderRemotePlaySettings()
+{
+	static bool internet = false;
+	static std::string tunnelError;
+	const auto session = remoteplay::serverStatus();
+	ImGui::TextUnformatted(T("Remote Play connection"));
+	{
+		DisabledScope disabled(session.running);
+		if (ImGui::RadioButton(T("Local (this PC or home network)"), !internet))
+			internet = false;
+		if (ImGui::RadioButton(T("Internet via Cloudflare (experimental)"), internet))
+			internet = true;
+	}
+	if (internet)
+		ImGui::TextWrapped("%s", T("Use this for guests on cellular or another network. Cloudflare creates a temporary HTTPS join link to this PC without router port forwarding."));
+	else
+		ImGui::TextWrapped("%s", T("Join from a browser on this PC or another device on your home network. Local play uses HTTP and needs no Cloudflare installation."));
+	ImGui::TextWrapped("%s", T("The host runs the game. Up to four browser guests can use its controller ports. Streaming adds delay."));
+#ifndef HOLLYCAST_HAVE_WEBRTC
+	ImGui::TextWrapped("%s", T("This build streams video without game audio."));
+#else
+	bool sendAudio = config::RemotePlaySendAudio;
+	if (ImGui::Checkbox(T("Send game audio to guests"), &sendAudio))
+	{
+		config::RemotePlaySendAudio = sendAudio;
+		remoteplay::updateStreamSettings();
+	}
+#endif
+
+	if (!session.running)
+	{
+		const bool openGL = isOpenGL(config::RendererType);
+		if (!openGL)
+			ImGui::TextWrapped("%s", T("Select OpenGL in Video settings to stream gameplay."));
+		const bool needsCloudflared = internet && !remoteplay::cloudflaredAvailable();
+		if (needsCloudflared)
+#ifdef __ANDROID__
+			ImGui::TextWrapped("%s", T("This Android build does not include Cloudflare Tunnel. Select Local to play on your home network."));
+#else
+			ImGui::TextWrapped("%s", T("Internet play requires cloudflared. For this PC or your home network, select Local and start right away."));
+#endif
+		int port = config::RemotePlayPort;
+		ImGui::SetNextItemWidth(SettingsLayoutScaled(130.0f));
+		if (ImGui::InputInt(T("Port"), &port, 0))
+			config::RemotePlayPort = std::clamp(port, 1, 65535);
+		if (!internet)
+			ImGui::TextWrapped(T("After starting, join on this PC at http://127.0.0.1:%d. Home-network addresses will also appear here."),
+					std::clamp(port, 1, 65535));
+		{
+			DisabledScope disabled(!openGL || needsCloudflared);
+			if (ImGui::Button(internet ? T("Start Internet Remote Play") : T("Start Local Remote Play")))
+			{
+				tunnelError.clear();
+				std::string error;
+				if (remoteplay::serverStart(!internet, error) && internet
+						&& !remoteplay::tunnelStart(remoteplay::serverStatus().port, tunnelError))
+					remoteplay::serverStop();
+			}
+		}
+		if (!session.error.empty())
+			ImGui::TextWrapped("%s", session.error.c_str());
+		if (internet && !tunnelError.empty())
+			ImGui::TextWrapped("%s", tunnelError.c_str());
+	}
+	else
+	{
+		if (ImGui::Button(T("Stop Remote Play")))
+		{
+			remoteplay::serverStop();
+			return;
+		}
+		ImGui::Text("%s: %s", T("PIN"), session.pin.c_str());
+		if (internet)
+		{
+			ImGui::TextUnformatted(T("Internet join link"));
+			const auto tunnel = remoteplay::tunnelStatus();
+			if (tunnel.state == remoteplay::TunnelState::Starting)
+				ImGui::TextWrapped("%s", T("Opening Cloudflare tunnel..."));
+			else if (tunnel.state == remoteplay::TunnelState::Failed)
+				ImGui::TextWrapped("%s", tunnel.error.c_str());
+			else if (tunnel.state == remoteplay::TunnelState::Running && !tunnel.publicUrl.empty())
+			{
+				ImGui::TextWrapped("%s", tunnel.publicUrl.c_str());
+				if (ImGui::Button(T("Copy address")))
+					ImGui::SetClipboardText(tunnel.publicUrl.c_str());
+			}
+		}
+		else
+		{
+			const std::string loopbackUrl = "http://127.0.0.1:" + std::to_string(session.port);
+			ImGui::TextUnformatted(T("Browser on this PC"));
+			ImGui::TextWrapped("%s", loopbackUrl.c_str());
+			if (ImGui::Button(T("Copy this PC's link")))
+				ImGui::SetClipboardText(loopbackUrl.c_str());
+			ImGui::TextUnformatted(T("Guests on your home network"));
+#ifdef USE_GGPO
+			static std::vector<std::string> addresses;
+			static double refreshAt = 0;
+			if (ImGui::GetTime() >= refreshAt)
+			{
+				addresses = ggpo::localIPv4Addresses();
+				refreshAt = ImGui::GetTime() + 3;
+			}
+			for (const auto& address : addresses)
+			{
+				const std::string url = "http://" + address + ":" + std::to_string(session.port);
+				ImGui::PushID(url.c_str());
+				ImGui::TextWrapped("%s", url.c_str());
+				if (ImGui::Button(T("Copy address")))
+					ImGui::SetClipboardText(url.c_str());
+				ImGui::PopID();
+			}
+			if (addresses.empty())
+#endif
+				ImGui::TextWrapped(T("Enter this PC's home-network IP address and port %d in the guest browser."), session.port);
+		}
+		ImGui::Spacing();
+		for (size_t i = 0; i < session.players.size(); ++i)
+		{
+			const auto player = session.players[i];
+			const char *state = player == remoteplay::PlayerState::Connected ? T("Connected")
+					: player == remoteplay::PlayerState::Joining ? T("Joining...") : T("Available");
+			ImGui::TextWrapped(T("Player %d (Port %c): %s"), (int)i + 1, 'A' + (int)i, state);
+		}
+	}
+	if (ImGui::TreeNode("RemotePlayVideo", "%s", T("Stream settings")))
+	{
+		// Apply on release so dragging doesn't restart the encoder for each value.
+		bool apply = false;
+		const auto streamSlider = [&](const char *label, config::Option<int>& option,
+				int min, int max, const char *format = "%d") {
+			int value = option;
+			if (ImGui::SliderInt(label, &value, min, max, format))
+			{
+				option = value;
+				apply |= !ImGui::IsItemActive();
+			}
+			apply |= ImGui::IsItemDeactivatedAfterEdit();
+		};
+		streamSlider(T("Stream frame rate"), config::RemotePlayFps, 5, 60);
+		streamSlider(T("Stream width"), config::RemotePlayWidth, remoteplay::minStreamWidth, remoteplay::maxStreamWidth);
+		ImGui::TextWrapped("%s", T("Stream height follows the game's aspect ratio. Higher resolutions use more bandwidth and encoding power."));
+#ifdef HOLLYCAST_HAVE_WEBRTC
+		streamSlider(T("WebRTC video bitrate"), config::RemotePlayBitrateKbps,
+				remoteplay::minVideoBitrateKbps, remoteplay::maxVideoBitrateKbps, "%d kbps");
+		ImGui::TextWrapped("%s", T("Higher bitrates can improve video quality on connections with enough upload bandwidth."));
+#endif
+		streamSlider(T("JPEG fallback quality"), config::RemotePlayJpegQuality,
+				remoteplay::minJpegQuality, remoteplay::maxJpegQuality);
+		if (apply)
+			remoteplay::updateStreamSettings();
+		ImGui::TreePop();
+	}
+}
+#endif
+
 void renderNetworkTab()
 {
 	ScopedTwoLineRowStyle networkRowStyle(12.0f, true, 0.5f);
 
-
-	if (RenderCollapsingHeader("NetworkTypeSection", ICON_FA_GLOBE, T("Network Type"), ImGuiTreeNodeFlags_DefaultOpen))
+	enum NetworkMode { Offline, Rollback, RemotePlay, Naomi, BattleCable };
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	static bool remotePlaySelected = false;
+	const bool remoteRunning = remoteplay::serverIsRunning();
+#else
+	constexpr bool remotePlaySelected = false;
+	constexpr bool remoteRunning = false;
+#endif
+	NetworkMode mode = config::GGPOEnable ? Rollback : config::NetworkEnable ? Naomi
+			: config::BattleCableEnable ? BattleCable : remotePlaySelected ? RemotePlay : Offline;
+	ImGui::TextUnformatted(T("Multiplayer connection"));
 	{
-		// Network Type Selection - Options Popup
-		{
-			static int netType = 0;
-			if (config::GGPOEnable)
-				netType = 1;
-			else if (config::NetworkEnable)
-				netType = 2;
-			else if (config::BattleCableEnable)
-				netType = 3;
-			else
-				netType = 0;
+		DisabledScope disabled(remoteRunning || (game_started && mode != Offline && mode != RemotePlay));
+		const auto choose = [&](NetworkMode option, const char *label, const char *description) {
+			DisabledScope duringGame(game_started && option != Offline && option != RemotePlay && option != mode);
+			if (ImGui::RadioButton(label, mode == option) && mode != option)
+			{
+				mode = option;
+				config::GGPOEnable = mode == Rollback;
+				config::NetworkEnable = mode == Naomi;
+				config::BattleCableEnable = mode == BattleCable;
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+				remotePlaySelected = mode == RemotePlay;
+#endif
+			}
+			if (description != nullptr)
+			{
+				ImGui::Indent();
+				ImGui::TextWrapped("%s", description);
+				ImGui::Unindent();
+			}
+		};
+		choose(Offline, T("Off"), nullptr);
+#ifdef USE_GGPO
+		choose(Rollback, T("GGPO rollback"), T("Play a compatible game, including supported Dreamcast split-screen games. Each player runs the same game. Rollback keeps controls responsive, but peers need a reachable connection and matching game data."));
+#endif
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+		choose(RemotePlay, T("Remote Play (browser)"), T("Share one running game with browser guests. Only the host needs the game, and the stream adds delay."));
+#endif
+		choose(Naomi, T("Naomi network"), T("Use the arcade game's built-in multiplayer. Requires a compatible Naomi title."));
+		choose(BattleCable, T("Battle Cable"), T("Link two emulated consoles. Requires a game with link-cable support."));
+	}
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	if (remoteRunning || mode == RemotePlay)
+	{
+		ImGui::Separator();
+		renderRemotePlaySettings();
+	}
+#endif
 
-			const char* const networkTypeOptions[] = {
-				T("Disabled"),
-				T("GGPO"),
-				T("Naomi"),
-				T("Battle Cable")
-			};
-
-			SettingsUI::PopupConfig networkTypeCfg {};
-			networkTypeCfg.type = SettingsUI::PopupType::Options;
-			networkTypeCfg.options.label = T("Network Type");
-			networkTypeCfg.options.icon = ICON_FA_GLOBE;
-			networkTypeCfg.options.popupID = Tnop("NetworkTypePopup");
-			networkTypeCfg.options.options = networkTypeOptions;
-			networkTypeCfg.options.optionCount = IM_ARRAYSIZE(networkTypeOptions);
-			networkTypeCfg.options.currentValue = &netType;
-			networkTypeCfg.options.valueWidth = 220.0f;
-			networkTypeCfg.options.onChange = [](int selectedType) {
-				config::GGPOEnable = (selectedType == 1);
-				config::NetworkEnable = (selectedType == 2);
-				config::BattleCableEnable = (selectedType == 3);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("NetworkTypeSetting"),
-				T("Choose which network feature is active."),
-				networkTypeCfg,
-				T(
-					"Network Type\n"
-					"Selects the active network mode:\n"
-					"GGPO for rollback netplay, Naomi for Naomi network games, or Battle Cable.\n\n"
-					"Only one network type should be enabled at a time."
-				));
-		}
-
-		// Show configuration section if any network type is enabled
+	if (!remoteRunning && mode != RemotePlay)
+	{
 		if (config::GGPOEnable || config::NetworkEnable || config::BattleCableEnable)
 		{
 			ImGui::Spacing();
@@ -257,8 +419,6 @@ void renderNetworkTab()
 				// GGPO Settings
 				if (config::GGPOEnable)
 				{
-					config::NetworkEnable = false;
-
 					RenderGeneralToggleSettingRow(
 						"PlayAsPlayer1",
 						ICON_FA_USER,
