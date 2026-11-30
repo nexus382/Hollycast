@@ -102,7 +102,20 @@ bool EGLGraphicsContext::init()
 		int num_config;
 
 		EGLConfig config;
-		EGLBoolean configChosen = eglChooseConfig(display, pi32ConfigAttribs, &config, 1, &num_config);
+		EGLBoolean configChosen = EGL_FALSE;
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+		// Keep the display context compatible with a MediaCodec input surface.
+		constexpr EGLint recordableAndroid = 0x3142;
+		const EGLint recordableAttribs[] = {
+			EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+			EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+			EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+			recordableAndroid, EGL_TRUE, EGL_NONE
+		};
+		configChosen = eglChooseConfig(display, recordableAttribs, &config, 1, &num_config);
+#endif
+		if (!configChosen || num_config != 1)
+			configChosen = eglChooseConfig(display, pi32ConfigAttribs, &config, 1, &num_config);
 #ifdef USE_HIKARU
 		if ((!configChosen || num_config != 1) && forHikaru)
 		{

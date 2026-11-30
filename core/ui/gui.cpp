@@ -23,6 +23,9 @@
 #include "debug/assembly_debugger.h"
 #include "app_updater.h"
 #include "gui_dcnet.h"
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "remoteplay/remote_play.h"
+#endif
 #include "audio/ui_sound.h"
 #include "custom_theme.h"
 #include "rend/osd.h"
@@ -5319,6 +5322,9 @@ void gui_cancel_load() {
 
 void gui_term()
 {
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	remoteplay::serverStop();
+#endif
 	app_updates::stop();
 #ifdef HAVE_PHONE_VMU
 	phone_vmu::stop();

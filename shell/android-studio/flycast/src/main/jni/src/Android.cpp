@@ -118,7 +118,11 @@ static google_breakpad::ExceptionHandler *exceptionHandler;
 
 #endif
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initEnvironment(JNIEnv *env, jobject obj, jobject emulator, jstring filesDirectory, jstring homeDirectory, jstring jlocale)
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "ui/remoteplay/cloudflare_tunnel.h"
+#endif
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initEnvironment(JNIEnv *env, jobject obj, jobject emulator, jstring filesDirectory, jstring homeDirectory, jstring jlocale, jstring nativeLibraryDirectory)
 {
     bool first_init = false;
 
@@ -135,6 +139,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initE
     {
     	LogManager::Init();
     	i18n::init(env);
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+        remoteplay::setAndroidCloudflaredDirectory(jni::String(nativeLibraryDirectory, false).to_string());
+#endif
     }
 
 #if defined(USE_BREAKPAD)
