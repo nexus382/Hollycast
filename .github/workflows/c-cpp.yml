@@ -73,8 +73,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          choco install ccache --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-Command ccache -ErrorAction SilentlyContinue)) {
+            choco install ccache --yes --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning 'Could not install optional ccache. Building without a compiler cache.'
+              $LASTEXITCODE = 0
+            }
+          }
 
           # Pin Microsoft's headers instead of relying on the legacy SDK installer.
           $package = Join-Path $env:RUNNER_TEMP 'microsoft.dxsdk.d3dx.9.29.952.8.zip'
