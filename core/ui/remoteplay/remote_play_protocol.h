@@ -172,6 +172,9 @@ inline std::string wsEncodeFrame(WsOpcode opcode, const std::string& payload)
 	return out;
 }
 
+// WebRTC SDP and ICE signaling share the connection with controller input.
+constexpr size_t maxWsMessageBytes = 64 * 1024;
+
 struct WsFrame
 {
 	WsOpcode opcode = WsOpcode::Text;
@@ -188,13 +191,22 @@ inline int wsParseFrame(const u8 *data, size_t len, WsFrame& out)
 		return 0;
 	out.fin = (data[0] & 0x80) != 0;
 	out.opcode = (WsOpcode)(data[0] & 0x0F);
-	bool masked = (data[1] & 0x80) != 0;
+	const bool masked = (data[1] & 0x80) != 0;
+	const u8 opcode = (u8)out.opcode;
+	const bool control = opcode >= (u8)WsOpcode::Close;
 	u64 payloadLen = data[1] & 0x7F;
+	if (!masked || (data[0] & 0x70) != 0
+			|| (opcode > (u8)WsOpcode::Binary && !control) || opcode > (u8)WsOpcode::Pong
+			|| (control && (!out.fin || payloadLen > 125))
+			|| (out.opcode == WsOpcode::Close && payloadLen == 1))
+		return -1;
 	size_t headerLen = 2;
 	if (payloadLen == 126)
 	{
 		if (len < headerLen + 2) return 0;
 		payloadLen = (u64)data[2] << 8 | data[3];
+		if (payloadLen < 126)
+			return -1;
 		headerLen += 2;
 	}
 	else if (payloadLen == 127)
@@ -203,9 +215,11 @@ inline int wsParseFrame(const u8 *data, size_t len, WsFrame& out)
 		payloadLen = 0;
 		for (int i = 0; i < 8; i++)
 			payloadLen = payloadLen << 8 | data[2 + i];
+		if (payloadLen <= 0xFFFF)
+			return -1;
 		headerLen += 8;
 	}
-	if (!masked || payloadLen > (16ull << 20))
+	if (payloadLen > maxWsMessageBytes)
 		return -1;
 	if (len < headerLen + 4 + payloadLen)
 		return 0;

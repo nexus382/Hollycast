@@ -163,10 +163,7 @@ void saveImage(const std::string& path, const std::vector<u8>& bytes)
 namespace screenscraper {
 
 Session::Session(Credentials credentials, Transport transport, std::chrono::milliseconds retryDelay)
-	: credentials(std::move(credentials)), transport(transport ? std::move(transport)
-		: Transport([](const std::string& url, std::vector<u8>& bytes, std::string& type) {
-			return http::get(url, bytes, type);
-		})), retryDelay(retryDelay)
+	: credentials(std::move(credentials)), transport(std::move(transport)), retryDelay(retryDelay)
 {
 	account.personalAccount = !this->credentials.username.empty();
 }
@@ -229,6 +226,8 @@ void Session::fail(int code, RequestType requestType, FailureType failureType)
 	case RequestType::Artwork: requestName = "artwork"; break;
 	default: requestName = "other"; break;
 	}
+	const bool login = requestType == RequestType::Login;
+	const char *retry = login ? " Reconnect to try again." : " Retrying after one minute.";
 	std::string message;
 	switch (code)
 	{
@@ -236,7 +235,7 @@ void Session::fail(int code, RequestType requestType, FailureType failureType)
 	case 403: message = "ScreenScraper rejected the application or personal account credentials."; break;
 	case 423: message = "ScreenScraper is temporarily closed. Reconnect later."; break;
 	case 426: message = "This Hollycast application version is not allowed by ScreenScraper."; break;
-	case 429: message = "ScreenScraper is busy or rate limited. Retrying after one minute."; break;
+	case 429: message = std::string("ScreenScraper is busy or rate limited.") + retry; break;
 	case 430: message = "ScreenScraper daily request allowance reached. Reconnect after it resets."; break;
 	case 431: message = "ScreenScraper daily unmatched-game allowance reached. Reconnect after it resets."; break;
 	case 400: message = "ScreenScraper rejected the request parameters."; break;
@@ -248,21 +247,21 @@ void Session::fail(int code, RequestType requestType, FailureType failureType)
 				message += "500 or network error.";
 			else
 				message += std::to_string(code) + ".";
-			message += " Retrying after one minute.";
+			message += retry;
 		}
 		else if (failureType == FailureType::InvalidJson)
 			message = "ScreenScraper " + std::string(requestName)
-				+ " response is invalid or oversized JSON. Retrying after one minute.";
+				+ " response is invalid or oversized JSON." + retry;
 		else if (failureType == FailureType::InvalidResponse)
 			message = "ScreenScraper " + std::string(requestName)
-				+ " response is invalid. Retrying after one minute.";
+				+ " response is invalid." + retry;
 		else
 			message = "ScreenScraper " + std::string(requestName)
-				+ " request failed because of a transport failure. Retrying after one minute.";
+				+ " request failed because of a transport failure." + retry;
 		break;
 	}
 	account.message = message;
-	if (code == 400 || code == 401 || code == 403 || code == 423 || code == 426 || code == 430 || code == 431)
+	if (login || code == 400 || code == 401 || code == 403 || code == 423 || code == 426 || code == 430 || code == 431)
 	{
 		account.connected = false;
 		requestRetryPending = false;
@@ -277,7 +276,7 @@ void Session::fail(int code, RequestType requestType, FailureType failureType)
 }
 
 int Session::request(const std::string& endpoint, const std::string& parameters,
-		std::vector<u8>& bytes, std::string& contentType, Clock::time_point& started)
+		std::vector<u8>& bytes, std::string& contentType, Clock::time_point& started, size_t bodyLimit)
 {
 	{
 		std::unique_lock<std::mutex> lock(mutex);
@@ -318,7 +317,10 @@ int Session::request(const std::string& endpoint, const std::string& parameters,
 		+ "&softname=Hollycast&output=json&ssid=" + http::urlEncode(credentials.username)
 		+ "&sspassword=" + http::urlEncode(credentials.password) + parameters;
 	int code = 0;
-	try { code = transport(url, bytes, contentType); }
+	try {
+		code = transport ? transport(url, bytes, contentType, bodyLimit) : http::get(url, bytes, contentType, bodyLimit);
+		if (bytes.size() > bodyLimit) { bytes.clear(); code = http::bodyTooLarge; }
+	}
 	catch (...) { /* Transport exceptions can contain the URL; report only its safe failure category. */ }
 	{
 		std::unique_lock<std::mutex> lock(mutex);
@@ -381,7 +383,7 @@ json Session::requestJson(const std::string& endpoint, const std::string& parame
 	std::vector<u8> bytes;
 	std::string contentType;
 	Clock::time_point started;
-	if (request(endpoint, parameters, bytes, contentType, started) == 404)
+	if (request(endpoint, parameters, bytes, contentType, started, 4 * 1024 * 1024) == 404)
 	{
 		requestSucceeded(started);
 		return json::object();
@@ -451,7 +453,8 @@ std::vector<u8> Session::requestImage(u32 gameId, const std::string& type, const
 	Clock::time_point started;
 	const std::string selector = type + (region.empty() ? "" : "(" + region + ")");
 	if (request("mediaJeu.php", "&systemeid=23&jeuid=" + std::to_string(gameId)
-			+ "&media=" + http::urlEncode(selector) + "&outputformat=png&maxwidth=1920&maxheight=1920", bytes, contentType, started) == 404)
+			+ "&media=" + http::urlEncode(selector) + "&outputformat=png&maxwidth=1920&maxheight=1920", bytes, contentType, started,
+			32 * 1024 * 1024) == 404)
 	{
 		requestSucceeded(started);
 		return {};
@@ -536,16 +539,8 @@ bool needsMedia(const GameBoxart& item, u32 selection)
 	if (item.arcade) return false;
 	if ((selection & artwork::metadataMedia) && !item.screenScraperSearched) return true;
 	selection &= allMedia;
-	if (!selection) return false;
-	if (!item.screenScraperSearched || (item.screenScraperCheckedMedia & selection) != selection)
-		return true;
-	for (size_t i = 0; i < mediaTypes.size(); ++i)
-	{
-		const auto it = item.screenScraperMedia.find(mediaTypes[i].name);
-		if ((selection & (1u << i)) && it != item.screenScraperMedia.end() && !file_exists(it->second))
-			return true;
-	}
-	return false;
+	return selection && (!item.screenScraperSearched
+			|| artwork::needsImages(selection, item.screenScraperCheckedMedia, item.screenScraperMedia));
 }
 } // namespace screenscraper
 
@@ -639,10 +634,25 @@ void ScreenScraper::scrape(GameBoxart& item)
 	const u32 selection = item.requestedMedia & screenscraper::allMedia;
 	if (!screenscraper::needsMedia(item, item.requestedMedia))
 		return;
+	const auto markMissing = [&](u32 missing) {
+		for (size_t i = 0; i < screenscraper::mediaTypes.size(); ++i)
+		{
+			if (!(missing & (1u << i))) continue;
+			const auto cached = item.screenScraperMedia.find(screenscraper::mediaTypes[i].name);
+			if (cached == item.screenScraperMedia.end() || file_exists(cached->second)) continue;
+			// A deleted cache file otherwise keeps this slot eligible for another lookup,
+			// even after the service confirmed it has no replacement.
+			if (i == 0 && item.boxartPath == cached->second)
+				item.boxartPath.clear();
+			item.screenScraperMedia.erase(cached);
+		}
+		item.screenScraperCheckedMedia |= missing;
+	};
 	const auto game = item.screenScraperDetails ? *item.screenScraperDetails : findGame(item);
 	if (!game.is_object())
 	{
 		item.screenScraperSearched = true;
+		markMissing(selection);
 		// A missing game has no other image types to fetch in the second phase.
 		item.screenScraperCheckedMedia |= screenscraper::allMedia;
 		return;
@@ -700,7 +710,7 @@ void ScreenScraper::scrape(GameBoxart& item)
 	const auto media = game.find("medias");
 	if (media == game.end() || !media->is_array())
 	{
-		item.screenScraperCheckedMedia |= selection;
+		markMissing(selection);
 		return;
 	}
 	for (size_t i = 0; i < screenscraper::mediaTypes.size(); ++i)
@@ -743,19 +753,19 @@ void ScreenScraper::scrape(GameBoxart& item)
 				download = &mediaDownloads[path];
 			}
 			std::lock_guard<std::mutex> guard(download->mutex);
-			if (download->unavailable)
-			{
-				item.screenScraperCheckedMedia |= bit;
-				continue;
-			}
 			// Recheck after acquiring ownership: another disc may just have saved it.
 			if (!file_exists(path))
 			{
+				if (download->unavailable)
+				{
+					markMissing(bit);
+					continue;
+				}
 				const auto bytes = session->requestImage(item.screenScraperId, type, region);
 				if (bytes.empty())
 				{
 					download->unavailable = true;
-					item.screenScraperCheckedMedia |= bit;
+					markMissing(bit);
 					continue;
 				}
 				try { saveImage(path, bytes); }
@@ -771,8 +781,10 @@ void ScreenScraper::scrape(GameBoxart& item)
 				item.boxartPath = path;
 				item.boxartUrl.clear();
 			}
+			item.screenScraperCheckedMedia |= bit;
 		}
-		item.screenScraperCheckedMedia |= bit;
+		else
+			markMissing(bit);
 	}
 }
 

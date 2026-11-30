@@ -116,6 +116,7 @@ public:
 	void reset() override {
 		set(defaultValue);
 		overridden = false;
+		saveDeferred = false;
 	}
 
 	void load() override {
@@ -131,6 +132,8 @@ public:
 
 	void save() const override
 	{
+		if (saveDeferred)
+			return;
 		if (overridden) {
 			if (value == overriddenDefault)
 				return;
@@ -155,6 +158,7 @@ public:
 
 	T& get() { return value; }
 	void set(T v) { value = v; }
+	void deferSave(bool defer) { saveDeferred = defer; }
 
 	void override(T v)
 	{
@@ -213,7 +217,19 @@ protected:
 	{
 		std::string paths = loadStr(section, name);
 		if (paths.empty())
-			return value;
+		{
+			if constexpr (PerGameOption)
+			{
+				// An explicitly empty game list clears the inherited global list.
+				if (hasEntry(section, name))
+					return {};
+				if (name != this->name)
+					return doLoad(this->section, this->name);
+				return defaultValue;
+			}
+			else
+				return value;
+		}
 		std::string::size_type start = 0;
 		std::vector<std::string> newValue;
 		while (true)
@@ -343,6 +359,7 @@ protected:
 	T defaultValue;
 	T overriddenDefault = T();
 	bool overridden = false;
+	bool saveDeferred = false;
 	Settings& settings;
 };
 #endif
@@ -369,6 +386,10 @@ extern Option<bool> AutoLoadState;
 extern Option<bool> AutoSaveState;
 extern Option<bool> SaveProtection;
 extern Option<int, false> SavestateSlot;
+extern Option<bool> RewindEnable;
+extern Option<int> RewindInterval;
+extern Option<int> RewindCompression;
+extern Option<int> RewindDuration;
 extern Option<bool> ForceFreePlay;
 extern Option<bool, false> FetchBoxart;
 extern Option<int, false> ArtworkProvider; // 0 -> TheGamesDB, 1 -> ScreenScraper (then LaunchBox, TGDB), 2 -> LaunchBox.
@@ -585,12 +606,24 @@ extern Option<int> AutoSkipFrame;		// 0: none, 1: some, 2: more
 extern Option<int> RenderResolution;
 extern Option<bool> IntegerScale;
 extern Option<bool> LinearInterpolation;
+extern Option<bool> MetalFXUpscaling;
+extern Option<bool> MetalFXTemporal;
+extern OptionString PostProcessShader;
+extern Option<std::vector<std::string>> PostProcessShaders;
+extern Option<std::string, false> PostProcessShaderDirectory;
+extern OptionString PostProcessShaderParameters;
+extern OptionString PostProcessShaderTechnique;
 extern Option<bool> VSync;
 extern Option<int64_t> PixelBufferSize;
 extern Option<int> AnisotropicFiltering;
 extern Option<int> TextureFiltering; // 0: default, 1: force nearest, 2: force linear
 extern Option<int> SampleTextureFilter; // 0: disabled, 1-19: reconstruction mode (14 retired)
 extern Option<bool> ThreadedRendering;
+#ifdef LIBRETRO
+extern Option<bool> VblankPacing;
+#else
+constexpr bool VblankPacing = false;
+#endif
 extern Option<bool> DupeFrames;
 extern Option<bool> NativeDepthInterpolation;
 extern Option<bool> EmulateFramebuffer;
@@ -608,6 +641,7 @@ extern Option<int, false> VideoRoutingVRes;
 extern Option<bool> SerialConsole;
 extern Option<bool> SerialPTY;
 extern Option<bool> GDB;
+extern Option<bool> GDBRemote;
 extern Option<int> GDBPort;
 extern Option<bool> GDBWaitForConnection;
 extern Option<bool> UseReios;
@@ -655,6 +689,7 @@ extern Option<bool> EmulateBBA;
 extern Option<bool> EnableUPnP;
 extern Option<bool> GGPOEnable;
 extern Option<int> GGPODelay;
+extern Option<bool> GGPOAutoDelay;
 extern Option<bool> NetworkStats;
 extern Option<int> GGPOAnalogAxes;
 extern Option<bool> GGPOChat;
@@ -687,12 +722,9 @@ extern Option<int> RemotePlayPort;
 extern Option<int> RemotePlayFps;
 extern Option<int> RemotePlayWidth;
 extern Option<int> RemotePlayJpegQuality;
-extern Option<bool> RemotePlayBindLan;
-extern Option<bool> RemotePlayAutoTunnel;
-extern Option<bool, false> RemotePlayAutoStart;
-extern OptionString RemotePlayPin;
 extern OptionString RemotePlayCloudflaredPath;
 extern Option<int> RemotePlayBitrateKbps;
+extern Option<bool> RemotePlaySendAudio;
 extern OptionString RemotePlayTurnUrl;
 extern OptionString RemotePlayTurnUsername;
 extern OptionString RemotePlayTurnPassword;

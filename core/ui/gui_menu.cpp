@@ -252,6 +252,12 @@ void pauseOrResume()
 {
 	if (!::game_started)
 		return;
+	if (gui_has_held_netplay_session())
+	{
+		if (gui_state == GuiState::Main)
+			gui_start_game(settings.content.path);
+		return;
+	}
 	if (gui_state == GuiState::Closed)
 	{
 		emu.stop();
@@ -266,15 +272,8 @@ void pauseOrResume()
 
 void restartGame()
 {
-	if (::game_started)
-	{
-		emu.stop();
-#ifdef USE_HIKARU
-		if (settings.platform.isHikaru())
-			emu.requestReset();
-#endif
-		emu.start();
-	}
+	if (!gui_has_held_netplay_session())
+		gui_request_restart_game();
 }
 
 void toggleFastForward()
@@ -320,6 +319,11 @@ void openLibrarySettings()
 void openVideoSettings()
 {
 	openSettingsTab(GuiSettingsTab::Video);
+}
+
+void openShaderSettings()
+{
+	openSettingsTab(GuiSettingsTab::Shader);
 }
 
 void openOnScreenDisplaySettings()
@@ -559,7 +563,7 @@ void renderSystemMenu()
 #endif
 
 		// Restart
-		if (ImGui::MenuItem(T("Restart"), nullptr, false, ::game_started))
+		if (ImGui::MenuItem(T("Restart"), nullptr, false, ::game_started && !gui_has_held_netplay_session()))
 		{
 			restartGame();
 		}
@@ -659,6 +663,11 @@ void renderSettingsMenu()
 		if (ImGui::MenuItem(T("Video"), nullptr, false, true))
 		{
 			openVideoSettings();
+		}
+
+		if (ImGui::MenuItem(T("Shader")))
+		{
+			openShaderSettings();
 		}
 
 		if (ImGui::MenuItem(T("On Screen Display"), nullptr, false, true))

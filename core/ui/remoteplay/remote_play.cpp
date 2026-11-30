@@ -48,6 +48,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 
@@ -59,6 +60,12 @@ namespace remoteplay {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr size_t maxClients = 32;
+constexpr size_t maxHeaderBytes = 64 * 1024;
+constexpr size_t maxBodyBytes = 4 * 1024;
+constexpr auto requestTimeout = std::chrono::seconds(10);
+constexpr size_t maxLoginGuards = 256;
+constexpr auto loginGuardDuration = std::chrono::minutes(1);
 constexpr auto joinTimeout = std::chrono::seconds(10);
 constexpr auto pingInterval = std::chrono::seconds(3);
 constexpr auto pongTimeout = std::chrono::seconds(8);
@@ -71,6 +78,8 @@ std::thread captureThread;
 std::mutex stateMutex;
 std::string sessionPin;
 std::string startError;
+int sessionPort = 0;
+bool secureSessionCookie = false;
 struct PlayerSession
 {
 	int player;
@@ -80,7 +89,11 @@ std::unordered_map<std::string, PlayerSession> sessions;
 PlayerSlots slots;
 std::array<std::shared_ptr<RemoteGamepad>, 4> pads;
 
-struct LoginGuard { int failures = 0; std::chrono::steady_clock::time_point blockedUntil {}; };
+struct LoginGuard
+{
+	int failures = 0;
+	Clock::time_point expiresAt {};
+};
 std::mutex loginMutex;
 std::unordered_map<std::string, LoginGuard> loginGuards;
 
@@ -99,6 +112,9 @@ struct CaptureRequest
 	std::vector<u8> rgb;
 	int width = 0;
 	int height = 0;
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+	std::function<bool(int, int, const std::function<void()>&)> submit;
+#endif
 	std::promise<bool> result;
 };
 std::mutex captureMutex;
@@ -169,23 +185,47 @@ std::string headerValue(const HttpRequest& req, const char *name)
 	return it == req.headers.end() ? "" : it->second;
 }
 
-// Read one HTTP request (headers + Content-Length body). False on close/error.
+// Wait for input without setting a socket receive timeout. The WebSocket
+// heartbeat can then reuse the socket after a readiness timeout on Winsock.
+int waitForInput(sock_t sock, Clock::time_point deadline)
+{
+	for (;;)
+	{
+		const auto wait = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+		if (wait.count() <= 0)
+			return 0;
+#ifdef _WIN32
+		fd_set readSet;
+		FD_ZERO(&readSet);
+		FD_SET(sock, &readSet);
+		timeval timeout { (long)(wait.count() / 1000), (long)(wait.count() % 1000 * 1000) };
+		return select(0, &readSet, nullptr, nullptr, &timeout);
+#else
+		pollfd readSocket { sock, POLLIN, 0 };
+		const int ready = poll(&readSocket, 1, (int)wait.count());
+		if (ready >= 0 || errno != EINTR)
+			return ready;
+#endif
+	}
+}
+
+// Read one HTTP request within a single deadline for headers and body.
 bool readRequest(sock_t sock, HttpRequest& req)
 {
+	const auto deadline = Clock::now() + requestTimeout;
 	std::string data;
 	char buf[8192];
-	while (data.find("\r\n\r\n") == std::string::npos)
+	size_t headEnd;
+	while ((headEnd = data.find("\r\n\r\n")) == std::string::npos)
 	{
-		int n = (int)recv(sock, buf, sizeof(buf), 0);
+		if (data.size() == maxHeaderBytes || waitForInput(sock, deadline) <= 0)
+			return false;
+		int n = (int)recv(sock, buf, (int)std::min(sizeof(buf), maxHeaderBytes - data.size()), 0);
 		if (n <= 0)
 			return false;
 		data.append(buf, n);
-		if (data.size() > 65536)
-			return false;
 	}
-	size_t headEnd = data.find("\r\n\r\n");
 	std::string head = data.substr(0, headEnd);
-	req.body = data.substr(headEnd + 4);
 	size_t lineEnd = head.find("\r\n");
 	std::string line = head.substr(0, lineEnd);
 	size_t sp1 = line.find(' ');
@@ -197,33 +237,49 @@ bool readRequest(sock_t sock, HttpRequest& req)
 	size_t q = target.find('?');
 	req.path = q == std::string::npos ? target : target.substr(0, q);
 	req.query = q == std::string::npos ? "" : target.substr(q + 1);
-	size_t pos = lineEnd + 2;
+	size_t pos = lineEnd == std::string::npos ? head.size() : lineEnd + 2;
 	while (pos < head.size())
 	{
 		size_t eol = head.find("\r\n", pos);
 		std::string hline = head.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
 		size_t colon = hline.find(':');
-		if (colon != std::string::npos)
-		{
-			std::string value = hline.substr(colon + 1);
-			size_t first = value.find_first_not_of(" \t");
-			req.headers[lowerCase(hline.substr(0, colon))] = first == std::string::npos ? "" : value.substr(first);
-		}
+		if (colon == std::string::npos || colon == 0 || hline.find_first_of(" \t") < colon)
+			return false;
+		std::string name = lowerCase(hline.substr(0, colon));
+		if (name == "transfer-encoding" || (name == "content-length" && req.headers.count(name) != 0))
+			return false;
+		size_t first = hline.find_first_not_of(" \t", colon + 1);
+		size_t last = hline.find_last_not_of(" \t");
+		req.headers[name] = first == std::string::npos ? "" : hline.substr(first, last - first + 1);
 		if (eol == std::string::npos)
 			break;
 		pos = eol + 2;
 	}
-	int contentLength = 0;
-	try { contentLength = std::stoi(headerValue(req, "content-length")); } catch (...) {}
-	while ((int)req.body.size() < contentLength)
+	size_t contentLength = 0;
+	auto length = req.headers.find("content-length");
+	if (length != req.headers.end())
 	{
-		int n = (int)recv(sock, buf, (int)std::min<size_t>(sizeof(buf), contentLength - req.body.size()), 0);
+		if (length->second.empty())
+			return false;
+		for (char digit : length->second)
+		{
+			if (digit < '0' || digit > '9')
+				return false;
+			contentLength = contentLength * 10 + (digit - '0');
+			if (contentLength > maxBodyBytes)
+				return false;
+		}
+	}
+	req.body = data.substr(headEnd + 4, contentLength);
+	while (req.body.size() < contentLength)
+	{
+		if (waitForInput(sock, deadline) <= 0)
+			return false;
+		int n = (int)recv(sock, buf, (int)std::min(sizeof(buf), contentLength - req.body.size()), 0);
 		if (n <= 0)
 			return false;
 		req.body.append(buf, n);
 	}
-	if ((int)req.body.size() > contentLength)
-		req.body.resize(contentLength);
 	return true;
 }
 
@@ -273,37 +329,65 @@ int sessionPlayer(const HttpRequest& req)
 	return it == sessions.end() || it->second.joinDeadline <= Clock::now() ? -1 : it->second.player;
 }
 
+bool updateLoginGuard(const std::string& clientIp, bool validPin)
+{
+	std::lock_guard<std::mutex> lock(loginMutex);
+	const auto now = Clock::now();
+	auto it = loginGuards.find(clientIp);
+	if (it != loginGuards.end())
+	{
+		if (it->second.expiresAt <= now)
+		{
+			loginGuards.erase(it);
+			it = loginGuards.end();
+		}
+		else if (it->second.failures >= 5)
+			return false;
+	}
+	if (validPin)
+		return true;
+	if (it == loginGuards.end())
+	{
+		if (loginGuards.size() >= maxLoginGuards)
+		{
+			for (auto expired = loginGuards.begin(); expired != loginGuards.end();)
+			{
+				if (expired->second.expiresAt <= now)
+					expired = loginGuards.erase(expired);
+				else
+					++expired;
+			}
+			if (loginGuards.size() >= maxLoginGuards)
+				return false;
+		}
+		it = loginGuards.emplace(clientIp, LoginGuard {}).first;
+	}
+	++it->second.failures;
+	it->second.expiresAt = now + loginGuardDuration;
+	return true;
+}
+
 void handleLogin(sock_t sock, const HttpRequest& req)
 {
-	{
-		std::lock_guard<std::mutex> lock(loginMutex);
-		LoginGuard& guard = loginGuards[req.clientIp];
-		if (guard.blockedUntil > std::chrono::steady_clock::now())
-		{
-			sendResponse(sock, 429, "Too Many Requests", "application/json", "{\"error\":\"Too many failed attempts. Wait a minute and try again.\"}");
-			return;
-		}
-	}
 	std::string pin;
 	detail::jsonString(req.body, "pin", pin);
 	int requested = -1;
 	double playerNum = -1;
-	if (detail::jsonNumber(req.body, "player", playerNum))
-		requested = (int)playerNum;
+	if (detail::jsonNumber(req.body, "player", playerNum) && playerNum >= 0)
+		requested = playerNum < 4 ? (int)playerNum : 4;
 	std::string expected;
 	{
 		std::lock_guard<std::mutex> lock(stateMutex);
 		expected = sessionPin;
 	}
-	if (!pinMatches(pin, expected))
+	const bool validPin = pinMatches(pin, expected);
+	if (!updateLoginGuard(req.clientIp, validPin))
 	{
-		std::lock_guard<std::mutex> lock(loginMutex);
-		LoginGuard& guard = loginGuards[req.clientIp];
-		if (++guard.failures >= 5)
-		{
-			guard.blockedUntil = std::chrono::steady_clock::now() + std::chrono::minutes(1);
-			guard.failures = 0;
-		}
+		sendResponse(sock, 429, "Too Many Requests", "application/json", "{\"error\":\"Too many failed attempts. Wait a minute and try again.\"}");
+		return;
+	}
+	if (!validPin)
+	{
 		sendResponse(sock, 403, "Forbidden", "application/json", "{\"error\":\"Wrong PIN.\"}");
 		return;
 	}
@@ -328,7 +412,10 @@ void handleLogin(sock_t sock, const HttpRequest& req)
 		std::lock_guard<std::mutex> lock(loginMutex);
 		loginGuards.erase(req.clientIp);
 	}
-	std::string cookie = "Set-Cookie: rp_session=" + token + "; HttpOnly; SameSite=Strict; Path=/\r\n";
+	std::string cookie = "Set-Cookie: rp_session=" + token + "; HttpOnly; SameSite=Strict; Path=/";
+	if (secureSessionCookie)
+		cookie += "; Secure";
+	cookie += "\r\n";
 	sendResponse(sock, 200, "OK", "application/json", "{\"player\":" + std::to_string(slot) + "}", cookie);
 }
 
@@ -467,6 +554,7 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	}
 	std::string buffer;
 	std::string message;
+	WsOpcode fragmentedOpcode = WsOpcode::Continuation;
 	// A lost Wi-Fi path can leave TCP open. Browser Pong replies do not
 	// depend on JavaScript timers, even when input is sent over WebRTC.
 	auto nextPing = Clock::now() + pingInterval;
@@ -486,24 +574,8 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 				break;
 			pongDeadline = now + pongTimeout;
 		}
-		// Wake for the next heartbeat without timing out a blocking recv on
-		// a healthy socket. Winsock does not guarantee reuse after that timeout.
 		const auto wakeAt = pendingPing.empty() ? nextPing : pongDeadline;
-		const auto wait = std::chrono::ceil<std::chrono::milliseconds>(wakeAt - Clock::now());
-		if (wait.count() <= 0)
-			continue;
-#ifdef _WIN32
-		fd_set readSet;
-		FD_ZERO(&readSet);
-		FD_SET(sock, &readSet);
-		timeval timeout { (long)(wait.count() / 1000), (long)(wait.count() % 1000 * 1000) };
-		const int ready = select(0, &readSet, nullptr, nullptr, &timeout);
-#else
-		pollfd readSocket { sock, POLLIN, 0 };
-		const int ready = poll(&readSocket, 1, (int)wait.count());
-		if (ready < 0 && errno == EINTR)
-			continue;
-#endif
+		const int ready = waitForInput(sock, wakeAt);
 		if (ready == 0)
 			continue;
 		if (ready < 0)
@@ -537,11 +609,23 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 				}
 				continue;
 			}
-			if (frame.opcode != WsOpcode::Text && frame.opcode != WsOpcode::Continuation)
-				continue;
+			const bool continuation = frame.opcode == WsOpcode::Continuation;
+			const bool fragmented = fragmentedOpcode != WsOpcode::Continuation;
+			if (continuation != fragmented || frame.payload.size() > maxWsMessageBytes - message.size())
+			{
+				dead = true;
+				break;
+			}
+			const WsOpcode opcode = continuation ? fragmentedOpcode : frame.opcode;
 			message += frame.payload;
+			fragmentedOpcode = frame.fin ? WsOpcode::Continuation : opcode;
 			if (!frame.fin)
 				continue;
+			if (opcode == WsOpcode::Binary)
+			{
+				message.clear();
+				continue;
+			}
 			if (message.find("\"rtc\"") != std::string::npos && message.find("\"kind\"") != std::string::npos)
 			{
 				rtcSessionHandleMessage(player, message);
@@ -557,8 +641,6 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 					applyInput(message);
 			}
 			message.clear();
-			if (message.size() > 4096)
-				message.clear();
 		}
 		if (dead)
 			break;
@@ -587,11 +669,18 @@ void appendJpeg(void *context, void *data, int size)
 // there) as RGB24. False when the renderer has no frame yet (e.g. while a
 // game loads); callers then publish nothing rather than a black frame,
 // which would make the phone stream flash between real frames.
-bool captureRgb(std::vector<u8>& rgb, int& w, int& h)
+struct StreamSettings
 {
-	int width = std::max(160, std::min(1280, (int)config::RemotePlayWidth));
-	auto state = std::make_shared<CaptureRequest>();
-	state->width = width;
+	int width;
+	int fps;
+	int bitrateKbps;
+	int jpegQuality;
+};
+std::mutex streamSettingsMutex;
+StreamSettings streamSettings {};
+
+bool requestCapture(const std::shared_ptr<CaptureRequest>& state)
+{
 	auto future = state->result.get_future();
 	{
 		std::lock_guard<std::mutex> lock(captureMutex);
@@ -602,11 +691,27 @@ bool captureRgb(std::vector<u8>& rgb, int& w, int& h)
 		got = future.get();
 	else
 	{
-		std::lock_guard<std::mutex> lock(captureMutex);
-		if (pendingCapture == state)
-			pendingCapture.reset();
+		bool inProgress;
+		{
+			std::lock_guard<std::mutex> lock(captureMutex);
+			inProgress = pendingCapture != state;
+			if (!inProgress)
+				pendingCapture.reset();
+		}
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+		// A surface callback borrows worker state. Wait only if the renderer took it.
+		if (inProgress && state->submit)
+			got = future.get();
+#endif
 	}
-	if (!got || state->width <= 0 || state->height <= 0
+	return got;
+}
+
+bool captureRgb(int width, std::vector<u8>& rgb, int& w, int& h)
+{
+	auto state = std::make_shared<CaptureRequest>();
+	state->width = width;
+	if (!requestCapture(state) || state->width <= 0 || state->height <= 0
 			|| state->rgb.size() < (size_t)state->width * state->height * 3)
 		return false;
 	rgb = std::move(state->rgb);
@@ -615,9 +720,8 @@ bool captureRgb(std::vector<u8>& rgb, int& w, int& h)
 	return true;
 }
 
-bool encodeJpeg(const std::vector<u8>& rgb, int w, int h, std::string& out)
+bool encodeJpeg(const std::vector<u8>& rgb, int w, int h, int quality, std::string& out)
 {
-	int quality = std::max(30, std::min(95, (int)config::RemotePlayJpegQuality));
 	out.clear();
 	return stbi_write_jpg_to_func(appendJpeg, &out, w, h, 3, rgb.data(), quality) != 0;
 }
@@ -635,6 +739,18 @@ void captureLoop()
 {
 	bool haveRealFrame = false;
 	std::unique_ptr<H264Encoder> encoder;
+	// Keep RTP timestamps continuous when replacing the encoder on a live track.
+	const auto epoch = std::chrono::steady_clock::now();
+	const auto sendSample = [epoch](const std::vector<u8>& sample, bool keyframe) {
+		auto elapsed = std::chrono::steady_clock::now() - epoch;
+		uint32_t timestamp = (uint32_t)(std::chrono::duration<double>(elapsed).count() * 90000.0);
+		rtcPushSample(sample, keyframe, timestamp);
+	};
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+	std::unique_ptr<H264Encoder> surfaceEncoder;
+	int surfaceWidth = 0, surfaceHeight = 0, surfaceFps = 0, surfaceBitrate = 0;
+#endif
+	int encoderWidth = 0, encoderHeight = 0, encoderFps = 0, encoderBitrate = 0;
 	// Short per-session averages for diagnosing host delay without logging each frame.
 	const bool traceLatency = std::getenv("HOLLYCAST_REMOTE_PLAY_TIMING") != nullptr;
 	double captureTotal = 0, encodeTotal = 0, encodeMax = 0;
@@ -649,16 +765,75 @@ void captureLoop()
 			continue;
 		}
 		auto frameStart = std::chrono::steady_clock::now();
-		int fps = std::max(5, std::min(60, (int)config::RemotePlayFps));
+		StreamSettings settings;
+		{
+			std::lock_guard<std::mutex> lock(streamSettingsMutex);
+			settings = streamSettings;
+		}
 		std::vector<u8> rgb;
 		int w = 0, h = 0;
-		bool gotFrame = captureRgb(rgb, w, h);
+		bool usedSurface = false;
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+		if (wantRtc && !wantJpeg)
+		{
+			if (surfaceEncoder && !surfaceEncoder->drain())
+			{
+				WARN_LOG(NETWORK, "Android Remote Play surface encoder stopped; using RGB capture");
+				surfaceEncoder.reset();
+			}
+			auto request = std::make_shared<CaptureRequest>();
+			request->width = settings.width;
+			request->submit = [&](int width, int height, const std::function<void()>& draw) {
+				if (width != surfaceWidth || height != surfaceHeight || settings.fps != surfaceFps
+						|| settings.bitrateKbps != surfaceBitrate)
+				{
+					surfaceEncoder.reset();
+					encoder.reset();
+					encoderWidth = 0;
+					surfaceWidth = width;
+					surfaceHeight = height;
+					surfaceFps = settings.fps;
+					surfaceBitrate = settings.bitrateKbps;
+					surfaceEncoder = H264Encoder::createSurface(width, height, surfaceFps, surfaceBitrate, sendSample);
+				}
+				if (!surfaceEncoder)
+					return false;
+				if (!surfaceEncoder->submitSurfaceFrame(draw))
+				{
+					surfaceEncoder.reset();
+					return false;
+				}
+				return true;
+			};
+			usedSurface = requestCapture(request);
+			if (usedSurface)
+			{
+				if (rtcTakeKeyframeRequest())
+					surfaceEncoder->requestKeyframe();
+				if (!surfaceEncoder->drain(8000))
+				{
+					WARN_LOG(NETWORK, "Android Remote Play surface encoder stopped; using RGB capture");
+					surfaceEncoder.reset();
+					usedSurface = false;
+				}
+			}
+			// A paused or skipped render can miss a capture request. Keep the
+			// established surface encoder rather than starting a second stream.
+			usedSurface = surfaceEncoder != nullptr;
+		}
+		else if (surfaceEncoder)
+		{
+			surfaceEncoder.reset();
+			surfaceWidth = 0;
+		}
+#endif
+		bool gotFrame = !usedSurface && captureRgb(settings.width, rgb, w, h);
 		if (gotFrame)
 			haveRealFrame = true;
 		else if (!haveRealFrame && wantJpeg)
 		{
 			// Black placeholder only until the first real frame arrives.
-			std::string jpeg = blackJpeg(std::max(160, std::min(1280, (int)config::RemotePlayWidth)));
+			std::string jpeg = blackJpeg(settings.width);
 			if (!jpeg.empty())
 			{
 				std::lock_guard<std::mutex> lock(frameMutex);
@@ -670,7 +845,7 @@ void captureLoop()
 		if (gotFrame && wantJpeg)
 		{
 			std::string jpeg;
-			if (encodeJpeg(rgb, w, h, jpeg) && !jpeg.empty())
+			if (encodeJpeg(rgb, w, h, settings.jpegQuality, jpeg) && !jpeg.empty())
 			{
 				std::lock_guard<std::mutex> lock(frameMutex);
 				latestJpeg = std::move(jpeg);
@@ -680,19 +855,19 @@ void captureLoop()
 		}
 		if (gotFrame && wantRtc && h264EncoderAvailable())
 		{
-			if (encoder == nullptr)
+			if (w != encoderWidth || h != encoderHeight || settings.fps != encoderFps
+					|| settings.bitrateKbps != encoderBitrate)
 			{
-				// Timestamp the actual output cadence. Counting nominal FPS
-				// ticks makes the receiver's clock drift when the game drops
-				// frames, building delay precisely when the host is busy.
-				auto epoch = std::chrono::steady_clock::now();
-				encoder = H264Encoder::create(w, h, fps,
-					std::max(200, std::min(8000, (int)config::RemotePlayBitrateKbps)),
-					[epoch](const std::vector<u8>& sample, bool keyframe) {
-						auto elapsed = std::chrono::steady_clock::now() - epoch;
-						uint32_t timestamp = (uint32_t)(std::chrono::duration<double>(elapsed).count() * 90000.0);
-						rtcPushSample(sample, keyframe, timestamp);
-					});
+				encoder.reset();
+				encoderWidth = w;
+				encoderHeight = h;
+				encoderFps = settings.fps;
+				encoderBitrate = settings.bitrateKbps;
+				encoder = H264Encoder::create(w, h, settings.fps, settings.bitrateKbps,
+					sendSample);
+				if (!encoder)
+					WARN_LOG(NETWORK, "Remote Play could not start H.264 encoding at %dx%d, %d fps, %d kbps",
+							w, h, settings.fps, settings.bitrateKbps);
 			}
 			if (encoder != nullptr)
 			{
@@ -720,7 +895,7 @@ void captureLoop()
 			}
 		}
 		auto elapsed = std::chrono::steady_clock::now() - frameStart;
-		auto target = std::chrono::milliseconds(1000 / fps);
+		auto target = std::chrono::milliseconds(1000 / settings.fps);
 		if (elapsed < target)
 			std::this_thread::sleep_for(target - elapsed);
 	}
@@ -795,12 +970,39 @@ void acceptLoop()
 		}
 		{
 			std::lock_guard<std::mutex> lock(clientsMutex);
+			if (clientSockets.size() >= maxClients)
+			{
+				closesocket(client);
+				continue;
+			}
 			clientSockets.insert(client);
 		}
-		std::thread(handleClient, client, std::string(ip)).detach();
+		try
+		{
+			std::thread(handleClient, client, std::string(ip)).detach();
+		}
+		catch (const std::system_error& error)
+		{
+			WARN_LOG(NETWORK, "Could not start Remote Play client handler: %s", error.what());
+			std::lock_guard<std::mutex> lock(clientsMutex);
+			closesocket(client);
+			clientSockets.erase(client);
+		}
 	}
 }
 } // namespace
+
+void updateStreamSettings()
+{
+	const std::lock_guard<std::mutex> lock(streamSettingsMutex);
+	streamSettings = {
+		std::clamp((int)config::RemotePlayWidth, minStreamWidth, maxStreamWidth),
+		std::clamp((int)config::RemotePlayFps, 5, 60),
+		std::clamp((int)config::RemotePlayBitrateKbps, minVideoBitrateKbps, maxVideoBitrateKbps),
+		std::clamp((int)config::RemotePlayJpegQuality, minJpegQuality, maxJpegQuality)
+	};
+	setAudioStreamingEnabled(config::RemotePlaySendAudio);
+}
 
 void capturePresentedFrame()
 {
@@ -813,6 +1015,13 @@ void capturePresentedFrame()
 		return;
 	bool captured = false;
 	try {
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+		if (request->submit)
+		{
+			captured = running && renderer && renderer->SubmitRemotePlaySurface(request->width, request->submit);
+		}
+		else
+#endif
 		captured = running && renderer != nullptr
 			&& renderer->GetLastFrameForRemotePlay(request->rgb, request->width, request->height);
 	} catch (const std::exception& e) {
@@ -821,22 +1030,29 @@ void capturePresentedFrame()
 	request->result.set_value(captured);
 }
 
-bool serverStart(std::string& error)
+bool serverStart(bool bindLan, std::string& error)
 {
 	if (running)
 		return true;
-#ifdef _WIN32
-	WSADATA wsa;
-	WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
-	int port = std::max(1, std::min(65535, (int)config::RemotePlayPort));
-	listenSocket = socket(AF_INET, SOCK_STREAM, 0);
-	if (!VALID(listenSocket))
-	{
-		error = "Could not create a network socket.";
+	const auto fail = [&](std::string message) {
+		error = std::move(message);
 		std::lock_guard<std::mutex> lock(stateMutex);
 		startError = error;
 		return false;
+	};
+#ifdef _WIN32
+	WSADATA wsa;
+	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+		return fail("Could not initialize Windows networking.");
+#endif
+	const int port = std::clamp((int)config::RemotePlayPort, 1, 65535);
+	listenSocket = socket(AF_INET, SOCK_STREAM, 0);
+	if (!VALID(listenSocket))
+	{
+#ifdef _WIN32
+		WSACleanup();
+#endif
+		return fail("Could not create a network socket.");
 	}
 #ifndef _WIN32
 	// Children (cloudflared) must not inherit this socket across fork/exec:
@@ -844,25 +1060,31 @@ bool serverStart(std::string& error)
 	// and the next Hollycast could never start Remote Play again.
 	fcntl(listenSocket, F_SETFD, FD_CLOEXEC);
 #endif
-	int reuse = 1;
-	setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+	const int enabled = 1;
+#ifdef _WIN32
+	const int bindOption = SO_EXCLUSIVEADDRUSE;
+#else
+	const int bindOption = SO_REUSEADDR;
+#endif
 	sockaddr_in addr {};
 	addr.sin_family = AF_INET;
 	addr.sin_port = htons((u16)port);
-	addr.sin_addr.s_addr = config::RemotePlayBindLan ? INADDR_ANY : htonl(INADDR_LOOPBACK);
-	if (bind(listenSocket, (sockaddr *)&addr, sizeof(addr)) != 0 || listen(listenSocket, 16) != 0)
+	addr.sin_addr.s_addr = bindLan ? INADDR_ANY : htonl(INADDR_LOOPBACK);
+	if (setsockopt(listenSocket, SOL_SOCKET, bindOption, (const char *)&enabled, sizeof(enabled)) != 0
+			|| bind(listenSocket, (sockaddr *)&addr, sizeof(addr)) != 0 || listen(listenSocket, 16) != 0)
 	{
-		error = "Could not listen on port " + std::to_string(port) + ". Is another program using it?";
 		closesocket(listenSocket);
 		listenSocket = INVALID_SOCKET;
-		std::lock_guard<std::mutex> lock(stateMutex);
-		startError = error;
-		return false;
+#ifdef _WIN32
+		WSACleanup();
+#endif
+		return fail("Could not listen on port " + std::to_string(port) + ". Is another program using it?");
 	}
 	{
 		std::lock_guard<std::mutex> lock(stateMutex);
-		std::string configuredPin = (std::string)config::RemotePlayPin;
-		sessionPin = configuredPin.empty() ? makePin() : configuredPin;
+		sessionPin = makePin();
+		sessionPort = port;
+		secureSessionCookie = !bindLan;
 		sessions.clear();
 		startError.clear();
 	}
@@ -877,6 +1099,7 @@ bool serverStart(std::string& error)
 		pads[i] = std::make_shared<RemoteGamepad>(i);
 		GamepadDevice::Register(pads[i]);
 	}
+	updateStreamSettings();
 	running = true;
 	startAudioStreaming();
 	acceptThread = std::thread(acceptLoop);
@@ -922,7 +1145,14 @@ void serverStop()
 		std::lock_guard<std::mutex> lock(stateMutex);
 		sessions.clear();
 	}
+	{
+		std::lock_guard<std::mutex> lock(loginMutex);
+		loginGuards.clear();
+	}
 	tunnelStop();
+#ifdef _WIN32
+	WSACleanup();
+#endif
 }
 
 bool serverIsRunning() { return running; }
@@ -931,11 +1161,9 @@ ServerStatus serverStatus()
 {
 	ServerStatus out;
 	out.running = running;
-	out.port = (int)config::RemotePlayPort;
-	out.localUrl = "http://127.0.0.1:" + std::to_string(out.port);
-	out.streamViewers = streamViewers;
 	{
 		std::lock_guard<std::mutex> lock(stateMutex);
+		out.port = sessionPort;
 		expireJoiningSessions(Clock::now());
 		out.players = slots.snapshot();
 		if (running)
@@ -943,24 +1171,6 @@ ServerStatus serverStatus()
 		out.error = startError;
 	}
 	return out;
-}
-
-void autoStartIfEnabled()
-{
-	if (!config::RemotePlayAutoStart)
-		return;
-	std::string error;
-	if (!serverStart(error))
-	{
-		std::lock_guard<std::mutex> lock(stateMutex);
-		startError = error;
-		return;
-	}
-	if (config::RemotePlayAutoTunnel)
-	{
-		std::string tunnelError;
-		tunnelStart((int)config::RemotePlayPort, tunnelError);
-	}
 }
 
 } // namespace remoteplay

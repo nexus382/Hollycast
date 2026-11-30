@@ -3,4 +3,5 @@
 namespace remoteplay {
 void startAudioStreaming();
 void stopAudioStreaming();
+void setAudioStreamingEnabled(bool enabled);
 }

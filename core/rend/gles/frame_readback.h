@@ -1,7 +1,7 @@
 // Portions Copyright 2026 The Hollycast Authors
 #pragma once
 #include "wsi/gl_context.h"
-#if !defined(GLES2)
+#if defined(HOLLYCAST_HAVE_REMOTE_PLAY) && !defined(GLES2)
 #include <array>
 #include <vector>
 

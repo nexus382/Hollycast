@@ -40,6 +40,12 @@ public:
 	// Encode one RGB24 frame (width*height*3 bytes).
 	virtual void encodeRgb(const u8 *rgb, int width, int height) = 0;
 	virtual void requestKeyframe() = 0;
+#ifdef __ANDROID__
+	static std::unique_ptr<H264Encoder> createSurface(int width, int height, int fps,
+			int bitrateKbps, SampleCallback callback);
+	virtual bool submitSurfaceFrame(const std::function<void()>& draw) = 0;
+	virtual bool drain(int64_t timeoutUs = 0) = 0;
+#endif
 };
 
 bool h264EncoderAvailable();

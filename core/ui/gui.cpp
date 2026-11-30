@@ -19,15 +19,19 @@
  */
 #include "gui.h"
 #include "gui_debugger.h"
+#include "rewind.h"
 #include "debug/assembly_debugger.h"
 #include "app_updater.h"
 #include "gui_dcnet.h"
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 #include "remoteplay/remote_play.h"
+#endif
 #include "audio/ui_sound.h"
 #include "custom_theme.h"
 #include "rend/osd.h"
 #include "cfg/cfg.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_stdlib.h"
 #include "network/net_handshake.h"
 #include "network/ice.h"
@@ -44,6 +48,7 @@
 #include "gui_util.h"
 #include "gui_font.h"
 #include "imgread/common.h"
+#include "imgread/disc_image.h"
 #include "emulator.h"
 #include "wsi/context.h"
 #ifdef USE_HIKARU
@@ -81,6 +86,9 @@
 #include "vgamepad.h"
 #include "settings.h"
 #include "settings_new.h"
+#ifndef LIBRETRO
+#include "rend/postprocess/shader_chain.h"
+#endif
 #include "oslib/i18n.h"
 #include "gui_font.h"
 using namespace i18n;
@@ -132,6 +140,7 @@ static u32 mouseButtons;
 static int mouseX, mouseY;
 static float mouseWheel;
 static bool mouseTouchscreen;
+static std::atomic<bool> settingsTouchInputActive{false};
 static std::string error_msg;
 static bool error_msg_shown;
 static bool launch_error_help = false;
@@ -145,8 +154,10 @@ static float appliedUserUiScale = 1.f;
 static bool clearActiveIdNextFrame;
 bool showExitSaveDialog = false;
 static bool showAutoLoadDialog = false;
-enum class ExitSaveDialogAction { ReturnToLibrary, ExitEmulator };
+enum class ExitSaveDialogAction { ReturnToLibrary, ExitEmulator, RestartGame };
 static ExitSaveDialogAction exitSaveDialogAction = ExitSaveDialogAction::ReturnToLibrary;
+enum class PendingRestart { Idle, Suspended, Save, Discard };
+static std::atomic<PendingRestart> pendingRestart{PendingRestart::Idle};
 
 GameScanner scanner;
 static BackgroundGameLoader gameLoader;
@@ -158,6 +169,23 @@ static library::MediaBatch libraryMediaBatch;
 static bool libraryMediaRefreshPending = false;
 static bool libraryMediaRetryPending = false;
 static bool libraryStateThumbnailCacheInvalidated = false;
+
+static u32 requiredLibraryMedia(const themes::Theme* theme, const themes::Layout* layout)
+{
+	return theme && layout
+		? themes::requiredMedia(*theme, *layout, themes::iconArtworkSource(config::ThemeIconMedia.get()))
+		: artwork::basicMedia;
+}
+
+static void rebuildLibraryMedia(u32 automaticMedia, const std::string& label,
+		u32 manualMedia = 0, bool retryUnavailable = false);
+
+static void refreshLibraryMedia(bool retryUnavailable = false)
+{
+	const auto* theme = themes::current();
+	rebuildLibraryMedia(requiredLibraryMedia(theme, themes::currentLayout()),
+			theme ? theme->name : T("Basic library media"), 0, retryUnavailable);
+}
 
 static void advanceLibrarySavestates()
 {
@@ -205,7 +233,7 @@ static void updateLibraryMediaProgress()
 		// Inventory the reviewed database only after its background reset is published.
 		const bool retryUnavailable = libraryMediaRetryPending;
 		libraryMediaRetryPending = false;
-		gui_download_library_media(libraryMediaBatch.mask ? libraryMediaBatch.mask : artwork::basicMedia, retryUnavailable);
+		refreshLibraryMedia(retryUnavailable);
 	}
 	auto& batch = libraryMediaBatch;
 	const bool enabled = config::FetchBoxart
@@ -229,6 +257,8 @@ static void updateLibraryMediaProgress()
 
 static Chat chat;
 static std::recursive_mutex guiMutex;
+static std::string heldNetplayPath;
+static bool openingHeldNetplayLibrary;
 using LockGuard = std::lock_guard<std::recursive_mutex>;
 
 static Toast toast;
@@ -260,18 +290,28 @@ static void emuEventCallback(Event event, void *)
 		break;
 	case Event::Start:
 		SettingsNew::stopTextureFilterLiveTune();
+		SettingsNew::closeShaderLiveTune();
+		// Renderer contexts can outlive a title, even when the shader paths match.
+		postprocess::requestShaderChainReload();
 		performance_overlay::reset();
 		boxart.startPlaytime(settings.platform.system == DC_PLATFORM_DREAMCAST ? settings.content.gameId : "", settings.content.path);
 		markLibraryGameBooted(settings.content.gameId, settings.content.path);
 		GamepadDevice::load_system_mappings();
 		break;
 	case Event::Terminate:
+	{
+		auto restart = pendingRestart.load();
+		if (restart == PendingRestart::Save || restart == PendingRestart::Discard)
+			pendingRestart.compare_exchange_strong(restart, PendingRestart::Idle);
 		SettingsNew::stopTextureFilterLiveTune();
 		performance_overlay::reset();
 		boxart.checkpointPlaytime(true);
 		GamepadDevice::load_system_mappings();
 		game_started = false;
+		SettingsNew::closeShaderLiveTune();
+		postprocess::requestShaderChainReload();
 		break;
+	}
 	case Event::Pause:
 		performance_overlay::reset();
 		boxart.checkpointPlaytime(true);
@@ -314,7 +354,6 @@ void gui_init()
 	EventManager::listen(Event::Terminate, emuEventCallback);
 	EventManager::listen(Event::VBlank, emuEventCallback);
     ggpo::receiveChatMessages([](int playerNum, const std::string& msg) { chat.receive(playerNum, msg); });
-	remoteplay::autoStartIfEnabled();
 
 #ifdef TARGET_UWP
 	{
@@ -437,6 +476,9 @@ void gui_keyboard_key(u8 keyCode, bool pressed)
 {
 	if (test_harness::controllerInputOwned())
 		return;
+#ifndef LIBRETRO
+	postprocess::setShaderHostKey(keyCode, pressed);
+#endif
 	if (!inited)
 		return;
 	ImGuiKey key = keycodeToImGuiKey(keyCode);
@@ -472,12 +514,19 @@ void gui_set_mouse_position(int x, int y, bool touchscreen, bool harnessInput)
 	mouseX = std::round(x * scale);
 	mouseY = std::round(y * scale);
 	mouseTouchscreen = touchscreen;
+	if (touchscreen && settingsTouchInputActive.load(std::memory_order_relaxed) && (mouseButtons & 1) != 0)
+		queueSettingsTouchSample(ImVec2(mouseX, mouseY), true);
+#ifndef LIBRETRO
+	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons);
+#endif
 }
 
 bool gui_is_menu_touch_target(float x, float y)
 {
 	// Reuse Android's gesture capture so virtual controls never consume panel taps.
-	return SettingsNew::textureFilterLiveTuneActive()
+	return SettingsNew::liveTuneActive()
+			|| (!ggpo::sessionHeldForLibrary()
+					&& (ggpo::reconnectSecondsRemaining() >= 0 || ggpo::reconnectUnpauseSecondsRemaining() >= 0))
 			|| GuiMenu::isTouchTarget(std::round(x * settings.display.pointScale),
 			std::round(y * settings.display.pointScale));
 }
@@ -491,12 +540,20 @@ void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harne
 	else
 		mouseButtons &= ~(1 << button);
 	mouseTouchscreen = touchscreen;
+	if (touchscreen && button == 0 && settingsTouchInputActive.load(std::memory_order_relaxed))
+		queueSettingsTouchSample(ImVec2(mouseX, mouseY), pressed);
+#ifndef LIBRETRO
+	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons);
+#endif
 }
 
 void gui_set_mouse_wheel(float delta) {
 	if (test_harness::controllerInputOwned())
 		return;
 	mouseWheel += delta;
+#ifndef LIBRETRO
+	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons, delta);
+#endif
 	mouseTouchscreen = false;
 }
 
@@ -509,16 +566,25 @@ static void gui_newFrame()
 	ImGuiIO& io = ImGui::GetIO();
 
 	io.AddMouseSourceEvent(mouseTouchscreen ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
-	if (mouseX < 0 || mouseX >= settings.display.width || mouseY < 0 || mouseY >= settings.display.height)
-		io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
-	else
-		io.AddMousePosEvent(mouseX, mouseY);
+	const bool pointerInDisplay = mouseX >= 0 && mouseX < settings.display.width
+			&& mouseY >= 0 && mouseY < settings.display.height;
+	const ImVec2 pointerPosition = pointerInDisplay ? ImVec2(mouseX, mouseY) : ImVec2(-FLT_MAX, -FLT_MAX);
+	const bool pointerPressed = (mouseButtons & 1) != 0;
+	static bool settingsHadPointerInput = false;
+	const bool inSettings = gui_state == GuiState::Settings;
+	const bool handled = (inSettings || settingsHadPointerInput)
+			&& handleSettingsTouchInput(pointerPosition, mouseTouchscreen);
+	settingsHadPointerInput = inSettings;
+	if (!handled)
+	{
+		io.AddMousePosEvent(pointerPosition.x, pointerPosition.y);
+		io.AddMouseButtonEvent(ImGuiMouseButton_Left, pointerPressed);
+	}
 	if (io.WantCaptureMouse)
 	{
 		io.AddMouseWheelEvent(0, -mouseWheel / 16);
 		mouseWheel = 0;
 	}
-	io.AddMouseButtonEvent(ImGuiMouseButton_Left, (mouseButtons & (1 << 0)) != 0);
 	io.AddMouseButtonEvent(ImGuiMouseButton_Right, (mouseButtons & (1 << 1)) != 0);
 	io.AddMouseButtonEvent(ImGuiMouseButton_Middle, (mouseButtons & (1 << 2)) != 0);
 	io.AddMouseButtonEvent(3, (mouseButtons & (1 << 3)) != 0);
@@ -614,6 +680,8 @@ void gui_plot_render_time(int width, int height)
 
 bool gui_resume_game()
 {
+	if (gui_has_held_netplay_session())
+		return false;
 	if (custom_texture.needsRefresh())
 	{
 		gui_setState(GuiState::Loading);
@@ -669,6 +737,24 @@ void gui_open_settings()
 	}
 }
 
+void gui_open_shader_settings()
+{
+	const LockGuard lock(guiMutex);
+	if (gui_state != GuiState::Closed || !game_started || settings.network.online
+			|| ggpo::active() || !achievements::canPause())
+		return;
+
+	try {
+		SettingsNew::stopTextureFilterLiveTune();
+		vgamepad::hide();
+		emu.stop();
+		SettingsNew::openTab(SettingsNew::SettingsTab::Shader);
+		gui_setState(GuiState::Settings);
+	} catch (const FlycastException& e) {
+		gui_stop_game(e.what());
+	}
+}
+
 void gui_open_texture_filter_settings()
 {
 	const LockGuard lock(guiMutex);
@@ -691,6 +777,17 @@ void gui_start_game(const std::string& path)
 	if (gui_state != GuiState::Main && gui_state != GuiState::Closed && gui_state != GuiState::Commands
 			&& gui_state != GuiState::Pause)
 		return;
+	const bool returnToNetplay = !heldNetplayPath.empty() && path == heldNetplayPath
+			&& ggpo::sessionHeldForLibrary();
+	heldNetplayPath.clear();
+	openingHeldNetplayLibrary = false;
+	if (returnToNetplay)
+	{
+		cancelUiSound();
+		ggpo::returnToHeldSession();
+		gui_setState(GuiState::Closed);
+		return;
+	}
 	libraryLaunchMode = library::LaunchMode::Default;
 	libraryResumeStatePath.clear();
 	librarySavestateCacheInvalidated = true;
@@ -728,6 +825,8 @@ static void gui_start_library_game(const std::string& path, bool resume, const s
 void gui_stop_game(const std::string& message, bool allowAutoSave)
 {
 	const LockGuard lock(guiMutex);
+	heldNetplayPath.clear();
+	openingHeldNetplayLibrary = false;
 	libraryLaunchMode = library::LaunchMode::Default;
 	libraryResumeStatePath.clear();
 	showExitSaveDialog = false;
@@ -758,7 +857,7 @@ void gui_stop_game(const std::string& message, bool allowAutoSave)
 static void savestate();
 static void savestate(int slot);
 
-static void save_auto_state_before_exit()
+static void save_auto_state_before_action()
 {
 	if (!dc_savestateAllowed())
 		return;
@@ -766,23 +865,30 @@ static void save_auto_state_before_exit()
 	try {
 		if (gui_state == GuiState::Closed)
 			emu.stop();
-		// Save here before exit so the chosen "Save and Exit" path uses the
-		// hidden auto-save slot, then suppress unloadGame() from writing a second
-		// auto-save for the same shutdown.
+		// Exit and restart both use the hidden auto-save slot.
 		savestate(dc_getAutoSaveSlot());
-		dc_skipAutoSaveOnNextUnload();
 	} catch (const FlycastException& e) {
-		WARN_LOG(COMMON, "save_auto_state_before_exit: %s", e.what());
+		WARN_LOG(COMMON, "Could not save state before exit or restart: %s", e.what());
 	}
 }
 
-static void finish_exit_request(bool exitEmulator, bool saveFirst)
+static void finish_exit_save_action(ExitSaveDialogAction action, bool saveFirst)
 {
-	if (saveFirst)
-		save_auto_state_before_exit();
-
-	if (exitEmulator && !commandLineStart)
+	if (action == ExitSaveDialogAction::RestartGame)
 	{
+		// Menus can draw inside a guest frame or under Hikaru's frame lock.
+		auto idle = PendingRestart::Idle;
+		pendingRestart.compare_exchange_strong(idle, saveFirst ? PendingRestart::Save : PendingRestart::Discard);
+		return;
+	}
+
+	if (saveFirst)
+		save_auto_state_before_action();
+
+	if (action == ExitSaveDialogAction::ExitEmulator && !commandLineStart)
+	{
+		heldNetplayPath.clear();
+		openingHeldNetplayLibrary = false;
 		emu.unloadGame(false);
 		mainui_stop();
 		return;
@@ -791,21 +897,38 @@ static void finish_exit_request(bool exitEmulator, bool saveFirst)
 	gui_stop_game("", false);
 }
 
-void gui_request_exit_to_library()
+static void request_exit_save_action(ExitSaveDialogAction action)
 {
-	if (dc_savestateAllowed() && config::AutoSaveState)
+	const LockGuard lock(guiMutex);
+	if (!heldNetplayPath.empty())
+		return;
+	if (action == ExitSaveDialogAction::ReturnToLibrary && emu.running() && !settings.content.path.empty() && ggpo::holdSessionForLibrary())
 	{
-		finish_exit_request(false, true);
+		heldNetplayPath = settings.content.path;
+		openingHeldNetplayLibrary = true;
+		// Keep pumping gameplay frames until GGPO acknowledges the hold at a frame boundary.
+		gui_setState(GuiState::Closed);
 		return;
 	}
-
-	if (dc_savestateAllowed() && config::SaveProtection)
+	const bool maySave = dc_savestateAllowed();
+	if (maySave && !config::AutoSaveState && config::SaveProtection)
 	{
-		exitSaveDialogAction = ExitSaveDialogAction::ReturnToLibrary;
+		exitSaveDialogAction = action;
 		showExitSaveDialog = true;
 		return;
 	}
-	gui_stop_game("", false);
+	finish_exit_save_action(action, maySave && config::AutoSaveState);
+}
+
+void gui_request_exit_to_library()
+{
+	request_exit_save_action(ExitSaveDialogAction::ReturnToLibrary);
+}
+
+bool gui_has_held_netplay_session()
+{
+	const LockGuard lock(guiMutex);
+	return !heldNetplayPath.empty();
 }
 
 void gui_request_exit_emulator()
@@ -816,20 +939,47 @@ void gui_request_exit_emulator()
 		return;
 	}
 
-	if (dc_savestateAllowed() && config::AutoSaveState)
-	{
-		finish_exit_request(true, true);
-		return;
-	}
+	request_exit_save_action(ExitSaveDialogAction::ExitEmulator);
+}
 
-	if (!dc_savestateAllowed() || !config::SaveProtection)
-	{
-		finish_exit_request(true, false);
-		return;
-	}
+void gui_request_restart_game()
+{
+	if (game_started && !showExitSaveDialog && pendingRestart.load() == PendingRestart::Idle)
+		request_exit_save_action(ExitSaveDialogAction::RestartGame);
+}
 
-	exitSaveDialogAction = ExitSaveDialogAction::ExitEmulator;
-	showExitSaveDialog = true;
+void gui_set_restart_suspended(bool suspended)
+{
+	const LockGuard lock(guiMutex);
+	pendingRestart.store(suspended ? PendingRestart::Suspended : PendingRestart::Idle);
+}
+
+void gui_apply_pending_restart()
+{
+	auto restart = pendingRestart.load();
+	if (restart == PendingRestart::Idle || restart == PendingRestart::Suspended)
+		return;
+	const LockGuard lock(guiMutex);
+	if (!pendingRestart.compare_exchange_strong(restart, PendingRestart::Idle) || !game_started)
+		return;
+	try
+	{
+		if (restart == PendingRestart::Save)
+		{
+			emu.stop();
+			emu.finishPendingPause();
+			save_auto_state_before_action();
+		}
+		if (!emu.resetGame())
+			return;
+		gui_setState(GuiState::Closed);
+		if (assembly_debugger::active())
+			assembly_debugger::resume();
+		else
+			emu.start();
+	} catch (const FlycastException& e) {
+		gui_stop_game(e.what(), false);
+	}
 }
 
 void gui_request_initial_auto_load()
@@ -852,7 +1002,9 @@ void gui_request_initial_auto_load()
 	}
 	if (launchMode == library::LaunchMode::Resume)
 	{
-		if (action == library::AutoLoadAction::RejectResume || !dc_loadstateForPath(resumePath))
+		const StateLoadResult result = action == library::AutoLoadAction::RejectResume
+				? StateLoadResult::Rejected : dc_loadstateForPathResult(resumePath);
+		if (result != StateLoadResult::Loaded)
 		{
 			// Reject before a network handshake, and never autosave over a failed Resume.
 			gui_stop_game("", false);
@@ -872,7 +1024,11 @@ void gui_request_initial_auto_load()
 
 	if (action == library::AutoLoadAction::Load)
 	{
-		dc_loadstate(autoSaveSlot);
+		if (dc_loadstateResult(autoSaveSlot) == StateLoadResult::PartialApplyFailure)
+		{
+			gui_stop_game("", false);
+			return;
+		}
 		gui_setState(GuiState::Closed);
 		return;
 	}
@@ -919,47 +1075,41 @@ static void savestate()
 
 static void render_exit_save_dialog()
 {
-	static bool wasDialogShown = false;
-
 	if (!showExitSaveDialog)
-	{
-		wasDialogShown = false;
 		return;
-	}
 
 	// Center dialog
 	ImGui::SetNextWindowPos(
 		ImVec2(ImGui::GetIO().DisplaySize.x * 0.5f, ImGui::GetIO().DisplaySize.y * 0.5f),
 		ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 
-	// Only open popup if it's not already open and this is a new request
-	if (showExitSaveDialog && !wasDialogShown)
-	{
+	if (!ImGui::IsPopupOpen(Tnop("Exit Save Prompt")))
 		ImGui::OpenPopup(Tnop("Exit Save Prompt"));
-		wasDialogShown = true;
-	}
 
 	const bool exitEmulator = exitSaveDialogAction == ExitSaveDialogAction::ExitEmulator;
-	const char* message = exitEmulator ? T("Do you want to save state before exiting the emulator?")
+	const bool restart = exitSaveDialogAction == ExitSaveDialogAction::RestartGame;
+	const char* message = restart ? T("Do you want to save state before restarting the game?")
+			: exitEmulator ? T("Do you want to save state before exiting the emulator?")
 			: T("Do you want to save state before returning to the library?");
-	const char* saveAndExit = T("Save & Exit");
-	const char* exitWithoutSaving = T("Exit Without Saving");
+	const char* saveLabel = restart ? T("Save & Restart") : T("Save & Exit");
+	const char* discardLabel = restart ? T("Restart Without Saving") : T("Exit Without Saving");
 	const char* cancelButton = T("Cancel");
-	exit_prompt::sizeNextWindow(message, saveAndExit, exitWithoutSaving, cancelButton);
-	const std::string exitGamePopup = std::string(exitEmulator ? T("Exit Emulator?") : T("Exit Game?")) + "###Exit Save Prompt";
+	exit_prompt::sizeNextWindow(message, saveLabel, discardLabel, cancelButton);
+	const std::string exitGamePopup = std::string(restart ? T("Restart Game?")
+			: exitEmulator ? T("Exit Emulator?") : T("Exit Game?")) + "###Exit Save Prompt";
 	if (ImGui::BeginPopupModal(exitGamePopup.c_str(), NULL,
 		ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar))
 	{
 		// Check if save is allowed
 		bool canSave = dc_savestateAllowed();
-		const auto choice = exit_prompt::drawChoices(message, saveAndExit, exitWithoutSaving, cancelButton);
+		const auto choice = exit_prompt::drawChoices(message, saveLabel, discardLabel, cancelButton);
 		if (choice == exit_prompt::Choice::Save)
 		{
 			if (canSave)
 			{
 				ImGui::CloseCurrentPopup();
 				showExitSaveDialog = false;
-				finish_exit_request(exitEmulator, true);
+				finish_exit_save_action(exitSaveDialogAction, true);
 			}
 			else
 			{
@@ -971,7 +1121,7 @@ static void render_exit_save_dialog()
 		{
 			ImGui::CloseCurrentPopup();
 			showExitSaveDialog = false;
-			finish_exit_request(exitEmulator, false);
+			finish_exit_save_action(exitSaveDialogAction, false);
 		}
 		if (choice == exit_prompt::Choice::Cancel)
 		{
@@ -1047,10 +1197,13 @@ static void render_auto_load_dialog()
 
 		if (ImGui::Button(yesButton, ImVec2(buttonWidth, 0)))
 		{
-			dc_loadstate(autoSaveSlot);
+			const StateLoadResult result = dc_loadstateResult(autoSaveSlot);
 			ImGui::CloseCurrentPopup();
 			showAutoLoadDialog = false;
-			gui_setState(GuiState::Closed);
+			if (result == StateLoadResult::PartialApplyFailure)
+				gui_stop_game("", false);
+			else
+				gui_setState(GuiState::Closed);
 		}
 		ImGui::SameLine();
 		if (ImGui::Button(noButton, ImVec2(buttonWidth, 0)))
@@ -1201,6 +1354,28 @@ static void gui_display_commands()
 
 		ImGui::NextColumn();
 		{
+			const char* rewindUnavailableReason = rewind_state::unavailableReason();
+			const bool canStepBack = rewindUnavailableReason == nullptr && rewind_state::canStep();
+			{
+				DisabledScope _{!canStepBack};
+				const bool stepBackClicked = IconButton(ICON_FA_BACKWARD_STEP, T("Step Back"), ScaledVec2(buttonWidth, 50)).realize();
+				if (canStepBack && ImGui::IsItemHovered())
+					ImGui::SetTooltip("%s", T("Restore the previous snapshot and resume gameplay."));
+				if (stepBackClicked && canStepBack)
+				{
+					GamepadDevice::load_system_mappings();
+					// Resume first: a failed resume (for example a texture
+					// refresh) keeps the GUI open, where pending rewind
+					// requests are released instead of being honored later.
+					if (gui_resume_game())
+						rewind_state::requestStep();
+				}
+			}
+			if (rewindUnavailableReason != nullptr)
+				ImGui::TextWrapped("%s", T(rewindUnavailableReason));
+			else if (config::RewindEnable && !canStepBack)
+				ImGui::TextWrapped("%s", T("No earlier rewind snapshot available. Play a little longer to record history."));
+
 			DisabledScope _{!dc_savestateAllowed()};
 			ImguiStateTexture savestatePic;
 			time_t savestateDate = dc_getStateCreationDate(config::SavestateSlot);
@@ -1211,7 +1386,8 @@ static void gui_display_commands()
 				if (IconButton(ICON_FA_CLOCK_ROTATE_LEFT, T("Load State"), ScaledVec2(buttonWidth, 50)).realize() && dc_savestateAllowed())
 				{
 					gui_resume_game();
-					dc_loadstate(config::SavestateSlot);
+					if (dc_loadstateResult(config::SavestateSlot) == StateLoadResult::PartialApplyFailure)
+						gui_stop_game("", false);
 				}
 			}
 
@@ -1290,11 +1466,70 @@ void error_popup()
 	}
 }
 
+static void render_reconnect_dialog()
+{
+	const char *popupId = "###GgpoReconnect";
+	const bool open = ImGui::IsPopupOpen(popupId);
+	const int waiting = ggpo::reconnectSecondsRemaining();
+	const int unpausing = ggpo::reconnectUnpauseSecondsRemaining();
+	// The player who opened the library must be able to select the game again.
+	if (!heldNetplayPath.empty() || (waiting < 0 && unpausing < 0))
+	{
+		// Clear the popup entry even when recovery happens while the window is clipped.
+		if (open)
+			ImGui::ClosePopupToLevel(GImGui->BeginPopupStack.Size, true);
+		return;
+	}
+	if (!open)
+	{
+		if (!error_msg.empty() || showExitSaveDialog || showAutoLoadDialog)
+			return;
+		ImGui::OpenPopup(popupId);
+	}
+
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+	const std::string title = std::string(unpausing >= 0 ? T("Reconnected") : T("Reconnecting to peer")) + popupId;
+	if (ImGui::BeginPopupModal(title.c_str(), nullptr,
+			ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings))
+	{
+		if (unpausing >= 0)
+		{
+			ImGui::PushFont(boldFont, uiScaled(20.f));
+			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + uiScaled(320.f));
+			ImGui::TextWrapped("%s", T("RECONNECTED, UNPAUSING IN..."));
+			ImGui::PopTextWrapPos();
+			ImGui::PopFont();
+			ImGui::PushFont(boldFont, uiScaled(40.f));
+			ImGui::Text("%d", unpausing);
+			ImGui::PopFont();
+		}
+		else
+		{
+			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + uiScaled(320.f));
+			ImGui::TextWrapped("%s", T("Connection lost. Waiting for the other player to reconnect."));
+			ImGui::PopTextWrapPos();
+			ImGui::Text(T("Time remaining: %d s"), waiting);
+		}
+		ImGui::Spacing();
+		const char *cancel = T("Cancel");
+		const float buttonWidth = std::max(uiScaled(100.f),
+				ImGui::CalcTextSize(cancel).x + 2.f * ImGui::GetStyle().FramePadding.x);
+		if (ImGui::Button(cancel, ImVec2(buttonWidth, uiScaled(40.f))))
+		{
+			ggpo::cancelReconnect();
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::SetItemDefaultFocus();
+		ImGui::EndPopup();
+	}
+}
+
 static void render_modal_dialogs()
 {
 	error_popup();
 	render_exit_save_dialog();
 	render_auto_load_dialog();
+	render_reconnect_dialog();
 }
 
 static void contentpath_warning_popup()
@@ -1471,10 +1706,8 @@ struct GameInfoMediaEntry
 	bool required = false; // Only missing assets actually consumed by the hover UI are shown.
 };
 
-struct HoverGameInfoCache
+struct GameInfoMedia
 {
-	std::string gameId;
-	GameBoxart art;
 	std::string mixImagePath;
 	std::string titleImagePath;
 	std::string coverPath;
@@ -1484,7 +1717,34 @@ struct HoverGameInfoCache
 	std::string titleScreenPath;
 	std::string physicalPath;
 	std::string manualPath;
-	std::string primaryImagePath;
+};
+
+static GameInfoMedia load_game_info_media(const GameMedia& game)
+{
+	using Mode = config::LibraryCoverMediaMode;
+	GameInfoMedia media;
+	media.mixImagePath = boxart.getCustomMediaPath(game, Mode::MixImage);
+	media.titleImagePath = boxart.getCustomMediaPath(game, Mode::Title);
+	media.coverPath = boxart.getCustomMediaPath(game, Mode::Cover);
+	media.casePath = boxart.getCustomMediaPath(game, Mode::Case);
+	media.screenshotPath = boxart.getCustomMediaPath(game, Mode::Screenshot);
+	media.fanArtPath = boxart.getCustomMediaPath(game, Mode::FanArt);
+	media.titleScreenPath = boxart.getCustomMediaPath(game, Mode::TitleScreen);
+	media.physicalPath = boxart.getDiscArtPath(game);
+	media.manualPath = game.manualPath.empty() ? boxart.getCustomMediaPath(game, Mode::Manual) : game.manualPath;
+	return media;
+}
+
+static const std::string& game_info_title(const GameMedia& details)
+{
+	return details.name.empty() ? details.fileName : details.name;
+}
+
+struct HoverGameInfoCache
+{
+	std::string gameId;
+	GameBoxart art;
+	GameInfoMedia media;
 	std::string title;
 	int selectedMediaIndex = 0;
 	bool mediaPopupOpen = false;
@@ -1594,15 +1854,15 @@ static bool draw_game_info_image_cover_cropped(const std::string& path, ImDrawLi
 static std::vector<GameInfoMediaEntry> make_game_info_media_entries(const HoverGameInfoCache& cache)
 {
 	std::vector<GameInfoMediaEntry> entries {
-		{ "Mix", cache.mixImagePath, false, true },
-		{ "Cover", !cache.coverPath.empty() ? cache.coverPath : cache.art.boxartPath, false, true },
-		{ "Case", cache.casePath, false },
-		{ "Screenshot", cache.screenshotPath, false },
-		{ "Title Logo", cache.titleImagePath, false, true },
-		{ "Title Screen", cache.titleScreenPath, false },
-		{ "Fan Art", cache.fanArtPath, false },
-		{ "Physical", cache.physicalPath, false },
-		{ "Manual", cache.manualPath, false },
+		{ "Mix", cache.media.mixImagePath, false, true },
+		{ "Cover", !cache.media.coverPath.empty() ? cache.media.coverPath : cache.art.boxartPath, false, true },
+		{ "Case", cache.media.casePath, false },
+		{ "Screenshot", cache.media.screenshotPath, false },
+		{ "Title Logo", cache.media.titleImagePath, false, true },
+		{ "Title Screen", cache.media.titleScreenPath, false },
+		{ "Fan Art", cache.media.fanArtPath, false },
+		{ "Physical", cache.media.physicalPath, false },
+		{ "Manual", cache.media.manualPath, false },
 	};
 	// Optional images remain browsable when already available. Their absence does
 	// not mean the baseline view needs a scrape of every supported media category.
@@ -1612,14 +1872,6 @@ static std::vector<GameInfoMediaEntry> make_game_info_media_entries(const HoverG
 	if (!entries.empty())
 		entries[std::clamp(cache.selectedMediaIndex, 0, (int)entries.size() - 1)].selected = true;
 	return entries;
-}
-
-static std::string selected_game_info_media_path(const std::vector<GameInfoMediaEntry>& mediaEntries)
-{
-	for (const GameInfoMediaEntry& media : mediaEntries)
-		if (media.selected)
-			return media.path;
-	return {};
 }
 
 static const GameInfoMediaEntry *selected_game_info_media(const std::vector<GameInfoMediaEntry>& mediaEntries)
@@ -1639,20 +1891,20 @@ static int default_game_info_media_index(const HoverGameInfoCache& cache)
 	return 0;
 }
 
-static std::string best_game_info_hero_background_path(const HoverGameInfoCache& cache)
+static std::string best_game_info_hero_background_path(const GameInfoMedia& media)
 {
-	if (!cache.fanArtPath.empty())
-		return cache.fanArtPath;
-	if (!cache.screenshotPath.empty())
-		return cache.screenshotPath;
-	if (!cache.titleScreenPath.empty())
-		return cache.titleScreenPath;
-	if (!cache.mixImagePath.empty())
-		return cache.mixImagePath;
-	if (!cache.coverPath.empty())
-		return cache.coverPath;
-	if (!cache.casePath.empty())
-		return cache.casePath;
+	if (!media.fanArtPath.empty())
+		return media.fanArtPath;
+	if (!media.screenshotPath.empty())
+		return media.screenshotPath;
+	if (!media.titleScreenPath.empty())
+		return media.titleScreenPath;
+	if (!media.mixImagePath.empty())
+		return media.mixImagePath;
+	if (!media.coverPath.empty())
+		return media.coverPath;
+	if (!media.casePath.empty())
+		return media.casePath;
 	return {};
 }
 
@@ -1703,44 +1955,6 @@ static void draw_game_info_chip_row(const GameMedia& game, float scale)
 	}
 }
 
-static bool draw_game_info_badge(const GameInfoMediaEntry& media, int index)
-{
-	const bool found = !media.path.empty();
-	const ImVec4 bg = media.selected ? blendThemeColor(ImGuiCol_Button, ImGuiCol_ButtonActive, 0.85f)
-			: found ? blendThemeColor(ImGuiCol_FrameBg, ImGuiCol_ButtonActive, 0.28f, 0.88f)
-			: ImGui::GetStyle().Colors[ImGuiCol_FrameBg];
-	const ImVec4 text = media.selected ? ImGui::GetStyle().Colors[ImGuiCol_Text]
-			: found ? themeStatusColor("success", ImVec4(0.20f, 0.76f, 0.38f, 1.0f))
-			: CustomTheme::roleColor("warning", ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "media.status");
-
-	ImguiStyleVar rounding(ImGuiStyleVar_FrameRounding, uiScaled(11.0f));
-	ImguiStyleVar padding(ImGuiStyleVar_FramePadding, ScaledVec2(9.0f, 4.0f));
-	ImguiStyleColor button(ImGuiCol_Button, bg);
-	ImguiStyleColor buttonHovered(ImGuiCol_ButtonHovered, bg);
-	ImguiStyleColor buttonActive(ImGuiCol_ButtonActive, bg);
-	ImguiStyleColor textColor(ImGuiCol_Text, text);
-	const std::string label = std::string(found ? ICON_FA_CIRCLE " " : ICON_FA_CIRCLE_DOT " ") + media.label
-			+ "##library_media_badge_" + std::to_string(index);
-	const bool clicked = ImGui::Button(label.c_str());
-	if (!found && ImGui::IsItemHovered())
-		ImGui::SetTooltip("%s media missing", media.label);
-	return clicked;
-}
-
-static int draw_game_info_badge_wrap(const std::vector<GameInfoMediaEntry>& mediaEntries)
-{
-	int clickedIndex = -1;
-	for (size_t i = 0; i < mediaEntries.size(); i++)
-	{
-		const float nextWidth = ImGui::CalcTextSize(mediaEntries[i].label).x + ImGui::GetStyle().FramePadding.x * 2.0f + uiScaled(26.0f);
-		if (i != 0 && ImGui::GetContentRegionAvail().x > nextWidth + uiScaled(12.0f))
-			ImGui::SameLine();
-		if (draw_game_info_badge(mediaEntries[i], (int)i))
-			clickedIndex = (int)i;
-	}
-	return clickedIndex;
-}
-
 static void draw_library_hover_hero(const HoverGameInfoCache& cache, const GameMedia& game, float width, float height, float scale)
 {
 	const auto scaled = [scale](float value) { return value * scale; };
@@ -1751,7 +1965,7 @@ static void draw_library_hover_hero(const HoverGameInfoCache& cache, const GameM
 	dl->AddRectFilled(p + size(0.0f, 4.0f), p + heroSize + size(0.0f, 4.0f),
 			alphaOverride(ImGui::GetColorU32(ImGuiCol_BorderShadow), 0.45f), scaled(14.0f));
 	dl->AddRectFilled(p, p + heroSize, alphaOverride(ImGui::GetColorU32(ImGuiCol_ChildBg), 0.95f), scaled(14.0f));
-	if (draw_game_info_image_cover_cropped(best_game_info_hero_background_path(cache), dl, p, p + heroSize, IM_COL32(255, 255, 255, 62)))
+	if (draw_game_info_image_cover_cropped(best_game_info_hero_background_path(cache.media), dl, p, p + heroSize, IM_COL32(255, 255, 255, 62)))
 		dl->AddRectFilled(p, p + heroSize, alphaOverride(ImGui::GetColorU32(ImGuiCol_WindowBg), 0.58f), scaled(14.0f));
 	dl->AddRectFilled(ImVec2(p.x, p.y + heroSize.y - scaled(48.0f)), p + heroSize,
 			alphaOverride(ImGui::GetColorU32(ImGuiCol_WindowBg), 0.44f), scaled(14.0f));
@@ -1767,7 +1981,7 @@ static void draw_library_hover_hero(const HoverGameInfoCache& cache, const GameM
 		const ImVec2 titlePos = ImGui::GetCursorPos();
 		const float titleWidth = ImGui::GetContentRegionAvail().x;
 		const float titleHeight = std::max(1.f, chipY - titlePos.y - scaled(6.f));
-		const bool drewLogo = draw_game_info_image_contained(cache.titleImagePath,
+		const bool drewLogo = draw_game_info_image_contained(cache.media.titleImagePath,
 				ImVec2(titleWidth, titleHeight), ImVec2(std::min(titleWidth, scaled(680.f)), titleHeight));
 		if (!drewLogo)
 		{
@@ -1812,7 +2026,7 @@ static void draw_library_hover_media_card(const std::vector<GameInfoMediaEntry>&
 	ImGui::TextColored(blendThemeColor(ImGuiCol_TextDisabled, ImGuiCol_HeaderActive, 0.4f), "%s", T("Media Preview"));
 	ImGui::PopFont();
 	const GameInfoMediaEntry *selected = selected_game_info_media(mediaEntries);
-	const std::string selectedPath = selected != nullptr ? selected->path : selected_game_info_media_path(mediaEntries);
+	const std::string selectedPath = selected != nullptr ? selected->path : std::string();
 	const char *selectedLabel = selected != nullptr ? selected->label : T("Media");
 	const bool found = !selectedPath.empty();
 	const float previewHeight = std::max(1.f, ImGui::GetContentRegionAvail().y - scaled(96.f));
@@ -1988,24 +2202,10 @@ static void draw_library_game_info_hover(const GameMedia& game, const GameBoxart
 	{
 		hoverCache.gameId = gameId;
 		hoverCache.art = displayArt != nullptr ? *displayArt : getLibraryDisplayArtwork(game, 0.0);
-		hoverCache.mixImagePath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::MixImage);
-		hoverCache.titleImagePath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Title);
-		hoverCache.coverPath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Cover);
-		hoverCache.casePath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Case);
-		hoverCache.screenshotPath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Screenshot);
-		hoverCache.fanArtPath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::FanArt);
-		hoverCache.titleScreenPath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::TitleScreen);
-		hoverCache.physicalPath = boxart.getDiscArtPath(game);
-		hoverCache.manualPath = !game.manualPath.empty()
-				? game.manualPath : boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Manual);
-		hoverCache.primaryImagePath = !hoverCache.mixImagePath.empty() ? hoverCache.mixImagePath : hoverCache.art.boxartPath;
+		hoverCache.media = load_game_info_media(game);
 		GameMedia details = game;
 		hoverCache.art.applyMetadata(details);
-		hoverCache.title = details.name;
-		if (hoverCache.title.empty() || hoverCache.title == game.fileName)
-			hoverCache.title = hoverCache.art.name;
-		if (hoverCache.title.empty())
-			hoverCache.title = game.fileName;
+		hoverCache.title = game_info_title(details);
 		hoverCache.selectedMediaIndex = default_game_info_media_index(hoverCache);
 		hoverCache.ready = true;
 	}
@@ -2100,22 +2300,7 @@ static void gui_display_game_info()
 	GameMedia game = selectedGameForInfo;
 	const GameBoxart art = getLibraryDisplayArtwork(game, 0.0);
 	art.applyMetadata(game);
-	const std::string mixImagePath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::MixImage);
-	const std::string titleImagePath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Title);
-	const std::string coverPath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Cover);
-	const std::string casePath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Case);
-	const std::string screenshotPath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Screenshot);
-	const std::string fanArtPath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::FanArt);
-	const std::string titleScreenPath = boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::TitleScreen);
-	const std::string physicalPath = boxart.getDiscArtPath(game);
-	const std::string manualPath = !game.manualPath.empty()
-			? game.manualPath : boxart.getCustomMediaPath(game, config::LibraryCoverMediaMode::Manual);
-	const std::string primaryImagePath = !mixImagePath.empty() ? mixImagePath : art.boxartPath;
-	std::string title = game.name;
-	if (title.empty() || title == game.fileName)
-		title = art.name;
-	if (title.empty())
-		title = game.fileName;
+	const GameInfoMedia media = load_game_info_media(game);
 
 	ImVec2 windowPos(static_cast<float>(insetLeft), static_cast<float>(insetTop));
 	ImVec2 windowSize(std::max(0, settings.display.width - insetLeft - insetRight),
@@ -2136,15 +2321,15 @@ static void gui_display_game_info()
 			gui_setState(GuiState::Main);
 
 		ImGui::Dummy(ScaledVec2(0, 4));
-		if (!titleImagePath.empty())
+		if (!media.titleImagePath.empty())
 		{
 			const float headerWidth = std::min(windowSize.x - ImGui::GetStyle().WindowPadding.x * 2.0f, uiScaled(520.0f));
-			draw_game_info_image(titleImagePath, ImVec2(headerWidth, uiScaled(92.0f)));
+			draw_game_info_image(media.titleImagePath, ImVec2(headerWidth, uiScaled(92.0f)));
 		}
 		else
 		{
 			ImGui::PushFont(nullptr, uiLargeFontSize());
-			ImGui::TextWrapped("%s", title.c_str());
+			ImGui::TextWrapped("%s", game_info_title(game).c_str());
 			ImGui::PopFont();
 		}
 		ImGui::Separator();
@@ -2158,7 +2343,7 @@ static void gui_display_game_info()
 		{
 			scrollWindowFromTouch();
 			const float previewSize = std::min(leftWidth, panelHeight * 0.78f);
-			if (!draw_game_info_image(primaryImagePath, ImVec2(previewSize, previewSize)))
+			if (!draw_game_info_image(media.mixImagePath.empty() ? art.boxartPath : media.mixImagePath, ImVec2(previewSize, previewSize)))
 			{
 				ImGui::Dummy(ImVec2(previewSize, previewSize * 0.6f));
 				ImGui::TextDisabled("%s", T("No media preview"));
@@ -2196,21 +2381,21 @@ static void gui_display_game_info()
 			ImGui::Separator();
 			ImGui::TextDisabled("%s", T("MEDIA:"));
 			ImGui::SameLine(0.0f, uiScaled(10.0f));
-			draw_game_info_media_label("Mix", !mixImagePath.empty());
-			draw_game_info_media_label("Cover", !coverPath.empty());
-			draw_game_info_media_label("Case", !casePath.empty());
-			draw_game_info_media_label("Screenshot", !screenshotPath.empty());
-			draw_game_info_media_label("Marquee", !titleImagePath.empty());
-			draw_game_info_media_label("Title Screen", !titleScreenPath.empty());
-			draw_game_info_media_label("Fan Art", !fanArtPath.empty());
-			draw_game_info_media_label("Physical", !physicalPath.empty());
-			draw_game_info_media_label("Manual", !manualPath.empty());
+			draw_game_info_media_label("Mix", !media.mixImagePath.empty());
+			draw_game_info_media_label("Cover", !media.coverPath.empty());
+			draw_game_info_media_label("Case", !media.casePath.empty());
+			draw_game_info_media_label("Screenshot", !media.screenshotPath.empty());
+			draw_game_info_media_label("Marquee", !media.titleImagePath.empty());
+			draw_game_info_media_label("Title Screen", !media.titleScreenPath.empty());
+			draw_game_info_media_label("Fan Art", !media.fanArtPath.empty());
+			draw_game_info_media_label("Physical", !media.physicalPath.empty());
+			draw_game_info_media_label("Manual", !media.manualPath.empty());
 			ImGui::NewLine();
 
-			if (!manualPath.empty())
+			if (!media.manualPath.empty())
 			{
 				ImGui::TextDisabled("%s", T("Manual"));
-				ImGui::TextWrapped("%s", manualPath.c_str());
+				ImGui::TextWrapped("%s", media.manualPath.c_str());
 			}
 		}
 		ImGui::EndChild();
@@ -2659,10 +2844,12 @@ void gui_load_game()
 	auto picker = ref new Pickers::FileOpenPicker();
 	picker->ViewMode = Pickers::PickerViewMode::List;
 
-	picker->FileTypeFilter->Append(".chd");
-	picker->FileTypeFilter->Append(".gdi");
-	picker->FileTypeFilter->Append(".cue");
-	picker->FileTypeFilter->Append(".cdi");
+	for (auto extension : discimage::extensions)
+	{
+		std::wstring filter = L".";
+		filter.append(extension.begin(), extension.end());
+		picker->FileTypeFilter->Append(ref new Platform::String(filter.c_str()));
+	}
 	picker->FileTypeFilter->Append(".zip");
 	picker->FileTypeFilter->Append(".7z");
 	picker->FileTypeFilter->Append(".elf");
@@ -3179,6 +3366,18 @@ static void gui_display_content()
 		}
 	}
 
+	if (gui_state == GuiState::Main && !heldNetplayPath.empty())
+	{
+		ImGui::TextWrapped("%s", T("Netplay is paused. Select the same game to reconnect."));
+		if (ImGui::Button(T("End Session")))
+		{
+			gui_stop_game("", false);
+			ImGui::End();
+			return;
+		}
+		ImGui::Separator();
+	}
+
 	bool showDcnet = false;
 	if (!customChrome && gui_state == GuiState::Main && ImGui::BeginTabBar("mainTabs"))
 	{
@@ -3594,7 +3793,7 @@ static void gui_display_content()
 		bool gameListEmpty = false;
 		bool libraryViewEmpty = false;
 		bool noFilteredResults = false;
-		const library::View visibleView = gui_state == GuiState::SelectDisk ? library::View::All : libraryView;
+		const library::View visibleView = gui_state == GuiState::SelectDisk ? library::View::Discs : libraryView;
 		if (visibleView == library::View::ContinuePlaying)
 			advanceLibrarySavestates();
 		{
@@ -3602,14 +3801,28 @@ static void gui_display_content()
 			const auto& gameList = scanner.get_game_list();
 			gameListEmpty = gameList.empty();
 			const u64 scannerGeneration = scanner.get_generation();
-			std::vector<library::Entry> libraryEntries;
-			libraryEntries.reserve(gameList.size());
-			for (const GameMedia& game : gameList)
-				libraryEntries.push_back({ game.path, game.name,
-						visibleView == library::View::ContinuePlaying && !game.device
-								? librarySavestateCache.peek(game.path).creationDate : 0, game.device });
-			const std::vector<size_t> visibleGames = library::selectGames(libraryEntries, visibleView,
-					config::LibraryFavourites.get());
+			static bool selectionCacheValid = false;
+			static std::tuple<u64, library::View, std::vector<std::string>, u64> previousSelectionKey;
+			static std::vector<library::Entry> libraryEntries;
+			static std::vector<size_t> visibleGames;
+			const auto& favourites = config::LibraryFavourites.get();
+			// Keep this key in sync with selectGames inputs: scanner contents, view,
+			// favourites, and (for Continue Playing) the savestate ordering revision.
+			const u64 stateRevision = visibleView == library::View::ContinuePlaying
+					? librarySavestateCache.getRevision() : 0;
+			const auto selectionKey = std::tie(scannerGeneration, visibleView, favourites, stateRevision);
+			if (!selectionCacheValid || selectionKey != previousSelectionKey)
+			{
+				libraryEntries.clear();
+				libraryEntries.reserve(gameList.size());
+				for (const GameMedia& game : gameList)
+					libraryEntries.push_back({ game.path, game.name,
+							visibleView == library::View::ContinuePlaying && !game.device
+									? librarySavestateCache.peek(game.path).creationDate : 0, game.device });
+				visibleGames = library::selectGames(libraryEntries, visibleView, favourites);
+				previousSelectionKey = selectionKey;
+				selectionCacheValid = true;
+			}
 			libraryViewEmpty = visibleGames.empty();
 			int displayedGameCount = 0;
 			static bool filteredRowsValid = false;
@@ -3617,7 +3830,7 @@ static void gui_display_content()
 			static u64 filteredStateRevision = 0;
 			static library::FilteredGames filteredGames;
 			const auto filteredRowsKey = std::make_tuple(scannerGeneration, gameList.size(),
-					std::string(filter.InputBuf), visibleView, gui_state == GuiState::SelectDisk,
+					std::string(filter.InputBuf), visibleView,
 					config::LibraryFavourites.get(),
 					config::BoxartSourceMode.get(),
 					config::LibraryCoverMedia.get(), config::ArtworkProvider.get(), config::FetchBoxart.get(),
@@ -3633,13 +3846,6 @@ static void gui_display_content()
 			}
 			const auto matchesFilter = [&](size_t gameIndex) {
 				const GameMedia& game = gameList[gameIndex];
-				if (gui_state == GuiState::SelectDisk)
-				{
-					const std::string extension = get_file_extension(game.path);
-					if ((!game.device && extension != "gdi" && extension != "chd"
-							&& extension != "cdi" && extension != "cue") || game.path.empty())
-						return false;
-				}
 				if (filter.PassFilter(game.name.c_str()))
 					return true;
 				if (game.device)
@@ -3740,18 +3946,8 @@ static void gui_display_content()
 					if (sortSpecs != nullptr)
 						sortSpecs->SpecsDirty = false;
 
-					auto drawTableGame = [&](const GameMedia& game, int rowIndex, bool filterPassed = false) -> bool
+					auto drawTableGame = [&](const GameMedia& game, int rowIndex) -> bool
 					{
-						if (gui_state == GuiState::SelectDisk)
-						{
-							std::string extension = get_file_extension(game.path);
-							if (!game.device && extension != "gdi" && extension != "chd"
-									&& extension != "cdi" && extension != "cue")
-								return false;
-							if (game.path.empty())
-								return false;
-						}
-
 						std::string gameName = game.name;
 						GameBoxart art;
 						if (!game.device)
@@ -3760,12 +3956,6 @@ static void gui_display_content()
 							if (!art.name.empty())
 								gameName = art.name;
 						}
-
-						if (!filterPassed && !filter.PassFilter(game.name.c_str())
-								&& (art.name.empty() || !filter.PassFilter(art.name.c_str())))
-							return false;
-						if (!filterPassed)
-							displayedGameCount++;
 
 						ImguiID _(game.path.empty() ? "bios" : (game.path + "_row"));
 						ImGui::TableNextRow(ImGuiTableRowFlags_None, tableRowHeight);
@@ -3853,59 +4043,30 @@ static void gui_display_content()
 						return false;
 					};
 
-					if (filter.IsActive())
-					{
-						displayedGameCount = static_cast<int>(filteredRows.size());
-						if (gui_state == GuiState::SelectDisk)
+					displayedGameCount = static_cast<int>(tableRows->size());
+					ImGuiListClipper clipper;
+					clipper.Begin(displayedGameCount, tableRowHeight);
+					bool gameStartedFromRow = false;
+					while (clipper.Step() && !gameStartedFromRow)
+						for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
 						{
-							for (size_t gameIndex : *tableRows)
-								if (drawTableGame(gameList[gameIndex], static_cast<int>(gameIndex), true))
-									break;
-						}
-						else
-						{
-							ImGuiListClipper clipper;
-							clipper.Begin(static_cast<int>(filteredRows.size()), tableRowHeight);
-							bool gameStartedFromRow = false;
-							while (clipper.Step() && !gameStartedFromRow)
-								for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
-								{
-									const size_t gameIndex = (*tableRows)[i];
-									if (drawTableGame(gameList[gameIndex], static_cast<int>(gameIndex), true))
-									{
-										gameStartedFromRow = true;
-										break;
-									}
-								}
-						}
-					}
-					else if (gui_state != GuiState::SelectDisk)
-					{
-						ImGuiListClipper clipper;
-						clipper.Begin(static_cast<int>(visibleGames.size()), tableRowHeight);
-						bool gameStartedFromRow = false;
-						while (clipper.Step() && !gameStartedFromRow)
-							for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
-								if (drawTableGame(gameList[(*tableRows)[i]], static_cast<int>((*tableRows)[i])))
-								{
-									gameStartedFromRow = true;
-									break;
-								}
-					}
-					else
-					{
-						for (size_t i : *tableRows)
-							if (drawTableGame(gameList[i], static_cast<int>(i)))
+							const size_t gameIndex = (*tableRows)[i];
+							if (drawTableGame(gameList[gameIndex], static_cast<int>(gameIndex)))
+							{
+								gameStartedFromRow = true;
 								break;
-					}
+							}
+						}
 					ImGui::EndTable();
 				}
 				ImGui::PopFont();
 			}
 			else
 			{
+				const bool clipCoverGrid = visibleView != library::View::ContinuePlaying && config::BoxartDisplayMode;
 				const int itemsPerLine = std::max<int>(totalWidth / (gridBoxBaseSize + ImGui::GetStyle().ItemSpacing.x), 1);
-				const float responsiveBoxSize = totalWidth / itemsPerLine - ImGui::GetStyle().FramePadding.x * 2;
+				const float scaledBoxSize = totalWidth / itemsPerLine - ImGui::GetStyle().FramePadding.x * 2;
+				const float responsiveBoxSize = clipCoverGrid ? std::max(1.0f, std::floor(scaledBoxSize)) : scaledBoxSize;
 				const ImVec2 responsiveBoxVec2 = ImVec2(responsiveBoxSize, responsiveBoxSize);
 				// Keep the current star size at 200%, then follow the actual cover size as columns change.
 				const float maxGridBoxBaseSize = libraryIconBaseInches * settings.display.dpi * 2.0f;
@@ -3913,23 +4074,77 @@ static void gui_display_content()
 				const float maxScaleBoxSize = std::max(1.0f, totalWidth / maxScaleItemsPerLine - ImGui::GetStyle().FramePadding.x * 2);
 				const float overlayScale = std::max(1.0f, responsiveBoxSize) / maxScaleBoxSize;
 				const float gridTextSize = std::clamp(13.0f * libraryTextScaleFactor, 13.0f, 38.0f);
-
-				for (size_t visibleIndex : visibleGames)
+				const std::vector<size_t>* gridGameIndices = &visibleGames;
+				static bool gridFilterRowsValid = false;
+				static auto previousGridFilterKey = std::make_tuple(filteredRowsKey, config::BoxartDisplayMode.get());
+				static u64 gridFilterArtworkRevision = 0;
+				static std::vector<size_t> filteredGridGames;
+				if (clipCoverGrid && filter.IsActive())
 				{
-					const GameMedia& game = gameList[visibleIndex];
-					if (gui_state == GuiState::SelectDisk)
+					const auto gridFilterKey = std::make_tuple(filteredRowsKey, config::BoxartDisplayMode.get());
+					const Boxart::ArtworkChanges artworkChanges = boxart.artworkChangesSince(gridFilterArtworkRevision);
+					if (!gridFilterRowsValid || gridFilterKey != previousGridFilterKey
+							|| artworkChanges.fullRefresh || !artworkChanges.gamePaths.empty())
 					{
-						std::string extension = get_file_extension(game.path);
-						if (!game.device && extension != "gdi" && extension != "chd"
-								&& extension != "cdi" && extension != "cue")
-							// Only dreamcast disks
-							continue;
-						if (game.path.empty())
-							// Dreamcast BIOS isn't a disk
-							continue;
+						filteredGridGames.clear();
+						for (size_t visibleIndex : visibleGames)
+						{
+							const GameMedia& game = gameList[visibleIndex];
+							bool passFilter = filter.PassFilter(game.name.c_str());
+							if (!game.device)
+							{
+								const GameBoxart art = getLibraryDisplayArtwork(game, iconAnimationClock);
+								passFilter = passFilter || filter.PassFilter(art.name.c_str());
+							}
+							if (passFilter)
+								filteredGridGames.push_back(visibleIndex);
+						}
+						previousGridFilterKey = gridFilterKey;
+						gridFilterRowsValid = true;
+						// Capture the prior revision so any publication during this pass is
+						// picked up on the next frame.
+						gridFilterArtworkRevision = artworkChanges.revision;
 					}
+					gridGameIndices = &filteredGridGames;
+				}
+
+				if (clipCoverGrid)
+				{
+					// Preserve one-time local/arcade artwork discovery formerly reached by
+					// visiting every tile each frame. Dreamcast downloads are inventoried
+					// by the library batch.
+					static bool gridArtworkWarm = false;
+					static auto previousGridArtworkWarmKey = std::make_tuple(scannerGeneration, visibleView, config::LibraryFavourites.get(),
+							config::FetchBoxart.get(), config::BoxartSourceMode.get(),
+							config::LibraryCoverMedia.get(), config::ArtworkProvider.get(),
+							config::LibraryImageSource.get(), config::ContentPath.get(), get_writable_data_path(""));
+					const auto gridArtworkWarmKey = std::make_tuple(scannerGeneration, visibleView, config::LibraryFavourites.get(),
+							config::FetchBoxart.get(), config::BoxartSourceMode.get(),
+							config::LibraryCoverMedia.get(), config::ArtworkProvider.get(),
+							config::LibraryImageSource.get(), config::ContentPath.get(), get_writable_data_path(""));
+					if (!gridArtworkWarm || gridArtworkWarmKey != previousGridArtworkWarmKey)
+					{
+						for (size_t visibleIndex : visibleGames)
+						{
+							const GameMedia& game = gameList[visibleIndex];
+							if (!game.device && (game.arcade || !config::FetchBoxart))
+								getLibraryDisplayArtwork(game, iconAnimationClock);
+						}
+						previousGridArtworkWarmKey = gridArtworkWarmKey;
+						gridArtworkWarm = true;
+					}
+				}
+
+				if (clipCoverGrid)
+					// Count filter matches before clipping so off-screen matches do not
+					// produce a false "No games match this filter" state.
+					displayedGameCount = static_cast<int>(gridGameIndices->size());
+
+				auto drawGridGame = [&](size_t visibleIndex) {
+					const GameMedia& game = gameList[visibleIndex];
 					std::string gameName = game.name;
-					bool passFilter = filter.PassFilter(gameName.c_str());
+					// The clipped grid draws from this frame's matching index list.
+					bool passFilter = clipCoverGrid || filter.PassFilter(gameName.c_str());
 					GameBoxart art;
 					if ((config::BoxartDisplayMode || visibleView == library::View::ContinuePlaying) && !game.device)
 					{
@@ -3948,7 +4163,8 @@ static void gui_display_content()
 					}
 					if (passFilter)
 					{
-						displayedGameCount++;
+						if (!clipCoverGrid)
+							displayedGameCount++;
 						ImguiID _(game.path.empty() ? "bios" : game.path);
 						bool pressed = false;
 						bool favouritePressed = false;
@@ -4025,8 +4241,9 @@ static void gui_display_content()
 							ImGui::BeginGroup();
 							if (config::BoxartDisplayMode)
 							{
-								// Put the image inside a child window so we can detect when it's fully clipped and doesn't need to be loaded
-								if (ImGui::BeginChild("img", ImVec2(0, 0), ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_NavFlattened))
+								// A fixed child height gives every square cover card the same
+								// row geometry, including cards using the title fallback.
+								if (ImGui::BeginChild("img", ImVec2(0, responsiveBoxSize), ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_NavFlattened))
 								{
 									ImguiFileTexture artTexture(art.boxartPath);
 									pressed = drawLibraryCoverButton(artTexture, game.name, responsiveBoxVec2, gameName, gridTextSize,
@@ -4049,7 +4266,7 @@ static void gui_display_content()
 						if (libraryActionPressed)
 						{
 							startLibraryGame(game, art, resumeRequested);
-							break;
+							return true;
 						}
 						if (pressed && !favouritePressed)
 						{
@@ -4074,10 +4291,35 @@ static void gui_display_content()
 								scanner.get_mutex().unlock();
 								gui_start_game(gamePath);
 								scanner.get_mutex().lock();
-								break;
+								return true;
 							}
 						}
 					}
+					return false;
+				};
+
+				if (clipCoverGrid)
+				{
+					const int rowCount = static_cast<int>((gridGameIndices->size() + itemsPerLine - 1) / itemsPerLine);
+					const float rowHeight = std::floor(responsiveBoxSize + ImGui::GetStyle().ItemSpacing.y);
+					ImGuiListClipper clipper;
+					clipper.Begin(rowCount, rowHeight);
+					bool gameStartedFromGrid = false;
+					while (!gameStartedFromGrid && clipper.Step())
+						for (int row = clipper.DisplayStart; row < clipper.DisplayEnd && !gameStartedFromGrid; ++row)
+							for (size_t item = static_cast<size_t>(row) * itemsPerLine;
+									item < std::min(gridGameIndices->size(), (static_cast<size_t>(row) + 1) * itemsPerLine); ++item)
+								if (drawGridGame((*gridGameIndices)[item]))
+								{
+									gameStartedFromGrid = true;
+									break;
+								}
+				}
+				else
+				{
+					for (size_t visibleIndex : visibleGames)
+						if (drawGridGame(visibleIndex))
+							break;
 				}
 			}
 			noFilteredResults = filter.IsActive() && !visibleGames.empty() && displayedGameCount == 0;
@@ -4169,6 +4411,7 @@ static bool systemdir_selected_callback(bool cancelled, std::string selection)
 		// scan completed before the home folder was selected.
 		scanner.refresh();
 		config::Settings::instance().load(false);
+		gui_requestStyleReload();
 		// Make sure the renderer type doesn't change mid-flight
 		config::RendererType = RenderType::OpenGL;
 		gui_setState(GuiState::Main);
@@ -4764,9 +5007,7 @@ void gui_display_ui()
 	static std::string queuedMediaKey;
 	const auto* selectedTheme = themes::current();
 	const auto* selectedLayout = themes::currentLayout();
-	const auto overrideSource = themes::iconArtworkSource(config::ThemeIconMedia.get());
-	const u32 requirements = selectedTheme && selectedLayout
-		? themes::requiredMedia(*selectedTheme, *selectedLayout, overrideSource) : artwork::basicMedia;
+	const u32 requirements = requiredLibraryMedia(selectedTheme, selectedLayout);
 	const bool enabled = config::FetchBoxart && config::BoxartSourceMode.get() != static_cast<int>(BoxartSourceMode::PhysicalMediaOnly);
 	const u64 generation = scanner.get_generation();
 	const std::string key = std::to_string(generation) + "/" + std::to_string(requirements) + "/"
@@ -4775,7 +5016,7 @@ void gui_display_ui()
 		+ (enabled ? "/on" : "/off");
 	if (enabled && generation && !scanner.is_scanning() && key != queuedMediaKey)
 	{
-		gui_download_library_media(requirements, false, selectedTheme ? selectedTheme->name : T("Basic library media"));
+		rebuildLibraryMedia(requirements, selectedTheme ? selectedTheme->name : T("Basic library media"));
 		queuedMediaKey = key;
 	}
 	else if (!enabled) queuedMediaKey.clear();
@@ -4788,12 +5029,16 @@ void gui_display_ui()
 	if (styleReloadRequested)
 		gui_updateStyle();
 	gui_newFrame();
+#ifdef __ANDROID__
+	const bool settingsAlreadyOpen = gui_state == GuiState::Settings;
+#endif
 	if (gui_state == GuiState::Settings)
 		SettingsNew::prepareControllerNavigation();
 	ImGui::NewFrame();
 	error_msg_shown = false;
 	bool gui_open = gui_is_open();
 	auto finishFrame = [&]() {
+		SettingsNew::renderShaderLoadingOverlay();
 		ImGui::Render();
 		gui_endFrame(gui_open);
 		uiThreadRunner.execTasks(std::chrono::steady_clock::now());
@@ -4808,7 +5053,7 @@ void gui_display_ui()
 	// Scan library paths during the intro, but keep direct launches free of a
 	// worker that gui_start_game would have to join before loading the game.
 	if (gui_state == GuiState::SelectDisk || (gui_state == GuiState::Main
-			&& settings.content.path.empty() && !settings.naomi.slave))
+			&& (settings.content.path.empty() || !heldNetplayPath.empty()) && !settings.naomi.slave))
 		scanner.fetch_game_list();
 
 	if (gui_display_launch_screen())
@@ -4839,7 +5084,7 @@ void gui_display_ui()
 #endif
 
 	// Check for auto-start after menu bar is rendered
-	if (gui_state == GuiState::Main)
+	if (gui_state == GuiState::Main && heldNetplayPath.empty())
 	{
 		if (!settings.content.path.empty() || settings.naomi.slave)
 		{
@@ -4862,6 +5107,13 @@ void gui_display_ui()
 	switch (gui_state)
 	{
 	case GuiState::Settings:
+#ifdef __ANDROID__
+		// A menu item can open Settings on release before this frame draws the panel.
+		// Consume that release here so the next touch can still interact immediately.
+		if (!settingsAlreadyOpen && ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen
+				&& ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+			ImGui::SetKeyOwner(ImGuiKey_MouseLeft, ImGuiKeyOwner_NoOwner, ImGuiInputFlags_LockThisFrame);
+#endif
 		// Settings now always use the new UI through the compatibility facade.
 		gui_display_settings();
 		break;
@@ -4992,8 +5244,9 @@ void gui_draw_osd()
 	if (!settings.raHardcoreMode)
 		lua::overlay();
 	SettingsNew::renderTextureFilterLiveTuneOverlay();
-	if (!SettingsNew::textureFilterLiveTuneActive())
+	if (!SettingsNew::liveTuneActive())
 		vgamepad::draw();
+	SettingsNew::renderShaderLiveTuneOverlay();
 	// Render menu bar on top during gameplay
 	GuiMenu::renderMainMenuBar();
 	app_updates::draw(false);
@@ -5004,8 +5257,14 @@ void gui_draw_osd()
 	vmu_window::drawInApp();
 #endif
 
+	SettingsNew::renderShaderLoadingOverlay();
 	// Render modal dialogs (exit dialog, error popups)
 	render_modal_dialogs();
+	if (openingHeldNetplayLibrary && ggpo::sessionHeldForLibrary())
+	{
+		openingHeldNetplayLibrary = false;
+		gui_setState(GuiState::Main);
+	}
 
 	ImGui::Render();
 	uiThreadRunner.execTasks(std::chrono::steady_clock::now());
@@ -5063,7 +5322,9 @@ void gui_cancel_load() {
 
 void gui_term()
 {
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 	remoteplay::serverStop();
+#endif
 	app_updates::stop();
 #ifdef HAVE_PHONE_VMU
 	phone_vmu::stop();
@@ -5077,16 +5338,7 @@ void gui_term()
 		librarySavestateCache.stop();
 		ImguiFileTexture::stopImageLoader();
 		clearThumbnailCache();
-#ifdef USE_HIKARU
-		// Hikaru may replace a GLES context when entering or leaving a game.
-		// Its old atlas must not survive that replacement through font globals.
-		if (settings.platform.isHikaru()
-				|| (GraphicsContext::Instance() != nullptr && GraphicsContext::Instance()->isHikaruContext()))
-		{
-			boldFont = largeFont = aboutAsciiFont = nullptr;
-			settingsTitleFont = settingsValueFont = settingsRightValueFont = settingsIconFont = nullptr;
-		}
-#endif
+		gui_resetFontReferences();
 		ImGui::DestroyContext();
 	    EventManager::unlisten(Event::Resume, emuEventCallback);
 		EventManager::unlisten(Event::Pause, emuEventCallback);
@@ -5157,8 +5409,11 @@ void gui_loadState(int slot)
 			}
 
 			emu.stop();
-			dc_loadstate(slot);
-			emu.start();
+			const StateLoadResult result = dc_loadstateResult(slot);
+			if (result == StateLoadResult::PartialApplyFailure)
+				gui_stop_game("", false);
+			else
+				emu.start();
 		} catch (const FlycastException& e) {
 			gui_stop_game(e.what());
 		}
@@ -5167,7 +5422,7 @@ void gui_loadState(int slot)
 	{
 		// User feedback when load not allowed
 		WARN_LOG(COMMON, "Load state not allowed: network=%d, multiboard=%d",
-				 settings.network.online, settings.naomi.multiboard);
+				 settings.network.online.load(), settings.naomi.multiboard);
 		os_notify(T("Cannot load state during online play"), 3000);
 	}
 }
@@ -5259,6 +5514,8 @@ void gui_togglePause()
 
 void gui_setState(GuiState newState)
 {
+	if (newState != GuiState::Closed)
+		rewind_state::setButtonInputAllowed(false);
 	if (newState != GuiState::Main)
 		pendingRackLaunch.reset();
 	if (gui_state != newState)
@@ -5272,8 +5529,12 @@ void gui_setState(GuiState newState)
 		resetLibraryGameInfoHover();
 	}
 	gui_state = newState;
+	settingsTouchInputActive.store(newState == GuiState::Settings, std::memory_order_relaxed);
+	if (newState != GuiState::Closed && newState != GuiState::Loading)
+		SettingsNew::closeShaderLiveTune();
 	if (newState == GuiState::Closed)
 	{
+		rewind_state::setButtonInputAllowed(true);
 		clearThumbnailCache();
 		// If the game isn't rendering any frame, these flags won't be updated and keyboard/mouse input will be ignored.
 		// So we force them false here. They will be set in the next ImGUI::NewFrame() anyway
@@ -5301,7 +5562,7 @@ void gui_refresh_custom_boxart(bool force)
 	boxart.refreshCustomBoxartIndex(force);
 	// Invalidation cancels pending source revisions; rebuild their requests through
 	// the same bounded inventory path rather than depending on visible tiles.
-	gui_download_library_media(libraryMediaBatch.mask ? libraryMediaBatch.mask : artwork::basicMedia);
+	refreshLibraryMedia();
 }
 
 void gui_refresh_boxart_cache()
@@ -5321,6 +5582,8 @@ void gui_display_library_download_progress()
 		return;
 	}
 	const auto& batch = libraryMediaBatch;
+	if (boxart.theGamesDbAuthorizationRejected())
+		ImGui::TextWrapped("%s", T("TheGamesDB rejected this build's API credentials. Use Retry Unmatched / Unavailable Media to try again."));
 	if (!batch.progress.total) return;
 	ImGui::TextWrapped("%s", batch.label.c_str());
 	const auto& p = batch.progress;
@@ -5349,22 +5612,13 @@ void gui_display_library_download_progress()
 	}
 }
 
-void gui_download_library_media(u32 requestedMedia, bool retryUnavailable, const std::string& label)
+static void rebuildLibraryMedia(u32 automaticMedia, const std::string& label,
+		u32 manualMedia, bool retryUnavailable)
 {
 	if (retryUnavailable && boxart.refreshPending())
 		libraryMediaRetryPending = true;
 	else if (retryUnavailable)
 		boxart.retryArtworkMedia();
-	library::MediaBatch batch;
-	batch.mask = requestedMedia | artwork::metadataMedia;
-	// Switching themes must not discard a manually requested batch that is still
-	// being inventoried. Merging masks is safe: each source has one active job.
-	batch.label = label;
-	if (libraryMediaBatch.progress.pending)
-	{
-		if (libraryMediaBatch.mask & ~batch.mask) batch.label = T("Queued library media");
-		batch.mask |= libraryMediaBatch.mask;
-	}
 	std::vector<GameMedia> games;
 	{
 		std::lock_guard<std::mutex> guard(scanner.get_mutex());
@@ -5373,9 +5627,14 @@ void gui_download_library_media(u32 requestedMedia, bool retryUnavailable, const
 			if (!game.device && !game.path.empty() && !game.arcade && paths.insert(game.path).second)
 				games.push_back(game);
 	}
-	batch.reset(std::move(games), batch.mask, std::move(batch.label));
-	libraryMediaBatch = std::move(batch);
+	libraryMediaBatch.rebuild(std::move(games), automaticMedia, label, manualMedia, T("Queued library media"));
 	boxart.startFetch();
+}
+
+void gui_download_library_media(u32 requestedMedia, bool retryUnavailable, const std::string& label)
+{
+	rebuildLibraryMedia(requiredLibraryMedia(themes::current(), themes::currentLayout()),
+			label, requestedMedia, retryUnavailable);
 }
 
 void gui_download_all_theme_media()

@@ -22,6 +22,13 @@
 
 namespace remoteplay {
 
+inline constexpr int minStreamWidth = 160;
+inline constexpr int maxStreamWidth = 1920;
+inline constexpr int minVideoBitrateKbps = 200;
+inline constexpr int maxVideoBitrateKbps = 16000;
+inline constexpr int minJpegQuality = 30;
+inline constexpr int maxJpegQuality = 95;
+
 enum class PlayerState { Available, Joining, Connected };
 
 struct ServerStatus
@@ -29,21 +36,17 @@ struct ServerStatus
 	bool running = false;
 	int port = 0;
 	std::string pin;		// current session PIN (host display only)
-	std::string localUrl;	// http://127.0.0.1:<port>
 	std::string error;
 	std::array<PlayerState, 4> players = {};
-	int streamViewers = 0;
 };
 
-// Start the HTTP/WebSocket server on config::RemotePlayPort.
-// Generates a fresh 6-digit PIN unless config::RemotePlayPin is set.
-bool serverStart(std::string& error);
+// Generate a fresh PIN and listen on LAN interfaces or only on loopback.
+bool serverStart(bool bindLan, std::string& error);
 void serverStop();
 bool serverIsRunning();
 ServerStatus serverStatus();
-
-// Starts the server (and tunnel, if enabled) when RemotePlayAutoStart is set.
-void autoStartIfEnabled();
+// Publish the saved settings from the host UI to the streaming workers.
+void updateStreamSettings();
 
 // Called on the render thread after presentation, outside renderer/OSD
 // callbacks. Services at most one pending video capture.

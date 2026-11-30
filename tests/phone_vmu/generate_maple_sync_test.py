@@ -6,9 +6,70 @@ import sys
 root = Path(__file__).resolve().parents[2]
 source = (root / "core/hw/maple/maple_devs.cpp").read_text(encoding="utf-8")
 header = (root / "core/hw/maple/maple_devs.h").read_text(encoding="utf-8")
-link = source[source.index("bool maple_sega_vmu::linkStatus()"):source.index("u32 maple_sega_vmu::dma(u32 cmd)")].replace("std::time(", "testTime(")
-save = source[source.index("bool maple_sega_vmu::fullSave()"):source.index("void maple_sega_vmu::initializeVmu()")]
-base_link = header[header.index("\tvirtual bool linkStatus()"):header.index("\tvirtual void requestReconnect()")]
+
+
+def extract_definition(text, marker, description):
+    start = text.find(marker)
+    if start == -1:
+        raise SystemExit(f"Could not generate Maple sync test: missing {description} marker {marker!r}")
+
+    opening = text.find("{", start + len(marker))
+    if opening == -1:
+        raise SystemExit(f"Could not generate Maple sync test: missing body for {description} marker {marker!r}")
+
+    depth = 0
+    state = "code"
+    escaped = False
+    index = opening
+    while index < len(text):
+        char = text[index]
+        next_char = text[index + 1] if index + 1 < len(text) else ""
+
+        if state == "line_comment":
+            if char == "\n":
+                state = "code"
+        elif state == "block_comment":
+            if char == "*" and next_char == "/":
+                state = "code"
+                index += 1
+        elif state in ("string", "character"):
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif (state == "string" and char == '"') or (state == "character" and char == "'"):
+                state = "code"
+        elif char == "/" and next_char == "/":
+            state = "line_comment"
+            index += 1
+        elif char == "/" and next_char == "*":
+            state = "block_comment"
+            index += 1
+        elif char == '"':
+            state = "string"
+        elif char == "'":
+            state = "character"
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index + 1] + "\n"
+
+        index += 1
+
+    raise SystemExit(f"Could not generate Maple sync test: unterminated {description} definition")
+
+
+link = extract_definition(source, "bool maple_sega_vmu::linkStatus()", "maple_sega_vmu::linkStatus()")
+save = extract_definition(source, "bool maple_sega_vmu::fullSave()", "maple_sega_vmu::fullSave()")
+base_link_start = header.find("\tvirtual bool linkStatus()")
+if base_link_start == -1:
+    raise SystemExit("Could not generate Maple sync test: missing maple_base::linkStatus() declaration")
+base_link_end = header.find("\tvirtual void requestReconnect()", base_link_start)
+if base_link_end == -1:
+    raise SystemExit("Could not generate Maple sync test: missing maple_base::requestReconnect() declaration")
+base_link = header[base_link_start:base_link_end]
 
 prefix = r'''
 // Portions Copyright 2026 The Hollycast Authors
@@ -19,11 +80,11 @@ using u64 = std::uint64_t;
 constexpr u64 SH4_MAIN_CLOCK = 200000000;
 u64 testTicks = 1;
 u64 sh4_sched_now64() { return testTicks; }
-std::time_t testTime(std::time_t *out) { const std::time_t now = 1700000000; if(out)*out=now; return now; }
+unsigned rewindInvalidationCount = 0;
+namespace rewind_state { void invalidate() { ++rewindInvalidationCount; } }
 struct { struct { bool online = false; } network; } settings;
 std::string testCardPath;
 namespace hostfs { std::string getVmuPath(const char *, bool) { return testCardPath; } }
-namespace nowide { FILE *fopen(const char *path, const char *mode) { return std::fopen(path, mode); } }
 struct maple_base {
  bool reconnect_requested = false;
  u64 reconnect_time = 0;
@@ -37,6 +98,7 @@ struct maple_sega_vmu : maple_base {
  int bus_id = 1, bus_port = 0;
  char logical_port[3] = "B1";
  bool fullSaveNeeded = false, accessed_blocks_valid = false;
+ bool memoryOnly = false;
  u64 last_write_tick = 0;
  bool fullSave();
  bool linkStatus() override;
@@ -81,8 +143,11 @@ void testMapleSync(Address address)
  check(queue('1', "short").find("HTTP/1.1 400") == 0, "Truncated card was accepted");
  check(queue('1', progress).find("HTTP/1.1 202") == 0, "Progress was not queued");
  check(state('1').find("HTTP/1.1 202") == 0 && vmu.flash_data[123] == 0x55, "HTTP thread changed live flash or falsely acknowledged persistence");
+ const unsigned invalidationsBeforeProgressSave = rewindInvalidationCount;
  check(!vmu.linkStatus(), "Checkpoint reinserted VMU before return");
- check(state('1').find("HTTP/1.1 200") == 0 && vmu.flash_data[123] == 42, "Emulation thread failed to commit progress");
+ const auto progressSave = state('1');
+ check(progressSave.find("HTTP/1.1 200") == 0 && vmu.flash_data[123] == 42, "Emulation thread failed to commit progress");
+ check(rewindInvalidationCount == invalidationsBeforeProgressSave + 1, "Successful phone VMU persistence did not invalidate rewind history");
  check(queue('1', progress).find("HTTP/1.1 200") == 0, "Saved operation was reapplied");
  auto readDisk = [](const std::string& path) { std::ifstream input(path, std::ios::binary); return std::string(std::istreambuf_iterator<char>(input), {}); };
  check(readDisk(diskPath) == progress, "Progress was acknowledged before the VMU file was flushed");
@@ -115,15 +180,19 @@ void testMapleSync(Address address)
  testCardPath = diskPath + "/missing/card";
  progress[123] = 44;
  check(queue('3', progress).find("HTTP/1.1 202") == 0, "Failed-write fixture not queued");
- check(!vmu.linkStatus() && state('3').find("HTTP/1.1 500") == 0, "Disk error was reported as saved");
+ const unsigned invalidationsBeforeFailedSave = rewindInvalidationCount;
+ check(!vmu.linkStatus(), "VMU reconnected before failed phone persistence");
+ const auto failedSave = state('3');
+ check(failedSave.find("HTTP/1.1 500") == 0, "Disk error was reported as saved");
+ check(rewindInvalidationCount == invalidationsBeforeFailedSave, "Failed phone VMU persistence invalidated rewind history");
  check(vmu.flash_data[123] == 43 && readDisk(diskPath)[123] == 43, "Disk failure changed live data");
  testCardPath = diskPath;
  check(queue('4', progress).find("HTTP/1.1 202") == 0, "Disk retry failed to queue");
  check(!vmu.linkStatus() && state('4').find("HTTP/1.1 200") == 0, "Disk retry failed");
  check(vmu.flash_data[123] == 44 && readDisk(diskPath)[123] == 44, "Disk retry lost progress");
  check(backupPaths().size()==5,"Backup rotation must retain at most five snapshots");
- check(readDisk(firstBackupPath)==std::string(131072,'\x55'),"A same-second backup overwrote the first snapshot");
- check(readDisk(firstBackupPath+"-000001")==beforeSecondPhoneWrite,"A same-second checkout did not get a unique snapshot");
+ check(readDisk(firstBackupPath)==std::string(131072,'\x55'),"A later backup overwrote the first snapshot");
+ check(readDisk(backupPaths().back().string())==beforeSecondPhoneWrite,"A second checkout did not preserve its own snapshot");
 
  check(queue('3', progress).find("HTTP/1.1 409") == 0, "Delayed checkpoint was accepted while detached");
  progress[123] = 45; check(queue('5', progress).find("HTTP/1.1 202") == 0, "State-load fixture not queued");
@@ -156,7 +225,7 @@ void testMapleSync(Address address)
   check(state('f').find("HTTP/1.1 200")==0&&readDisk(diskPath)==data,"Repeated return lost card contents");
  }
  const auto retained=backupPaths();
- check(retained.size()==5,"More than five same-second checkouts must retain only the newest five snapshots");
+ check(retained.size()==5,"More than five checkouts must retain only the newest five snapshots");
  for(std::size_t i=0;i<retained.size();++i)
   check(readDisk(retained[i].string())==expectedSnapshots[expectedSnapshots.size()-retained.size()+i],"Backup rotation must retain the newest snapshots in timestamp order");
  phone_vmu::unpublishCard(2,vmu.flash_data);

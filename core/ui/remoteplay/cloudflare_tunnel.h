@@ -31,26 +31,12 @@ struct TunnelStatus
 	std::string binaryPath;	// resolved cloudflared, empty if not found
 };
 
-// Locate cloudflared: config path, our installed copy, PATH, install dirs.
+// Locate cloudflared using the configured path, PATH, or a standard installation directory.
 std::string findCloudflared();
-// Where the one-click install puts cloudflared (Hollycast's data folder).
-std::string installedCloudflaredPath();
-// Official release download URL for this platform/architecture.
-std::string cloudflaredDownloadUrl();
-
-enum class InstallState { NotStarted, Downloading, Extracting, Done, Failed };
-
-struct InstallStatus
-{
-	InstallState state = InstallState::NotStarted;
-	std::string message;
-	std::string path;	// installed binary once Done
-};
-
-// Download cloudflared into Hollycast's data folder on a worker thread.
-// No admin rights needed. Poll installStatus() for progress.
-void installCloudflared();
-InstallStatus installStatus();
+bool cloudflaredAvailable();
+#ifdef __ANDROID__
+void setAndroidCloudflaredDirectory(const std::string& directory);
+#endif
 // Extract an https://*.trycloudflare.com URL from cloudflared output, or "".
 std::string parseQuickTunnelUrl(const std::string& text);
 

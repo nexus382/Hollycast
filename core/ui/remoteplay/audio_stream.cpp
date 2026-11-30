@@ -24,6 +24,7 @@ struct Chunk {
 std::array<Chunk, 8> chunks;
 std::atomic<size_t> readIndex { 0 }, writeIndex { 0 };
 std::atomic<bool> running { false }, accepting { false };
+std::atomic<bool> sendAudio { true };
 std::thread worker;
 std::mutex waitMutex;
 std::condition_variable wake;
@@ -31,7 +32,7 @@ u64 sequence = 0; // producer only, never reset while a tap may be in flight
 
 void capture(const void *frames, u32 count)
 {
-	if (!accepting || count != SAMPLE_COUNT) return;
+	if (!accepting || !sendAudio || count != SAMPLE_COUNT) return;
 	const u64 currentSequence = sequence++;
 	size_t write = writeIndex.load(std::memory_order_relaxed);
 	size_t next = (write + 1) % chunks.size();
@@ -60,15 +61,17 @@ void encodeLoop()
 	u32 timestamp = 0;
 	while (running)
 	{
-		bool connected = rtcAnyConnected();
+		bool connected = sendAudio && rtcAnyConnected();
 		accepting = connected;
+		if (!connected)
+			encoder.reset();
 		Chunk chunk;
 		if (!pop(chunk)) {
 			std::unique_lock<std::mutex> lock(waitMutex);
 			wake.wait_for(lock, std::chrono::milliseconds(5));
 			continue;
 		}
-		if (!connected) { encoder.reset(); continue; }
+		if (!connected) continue;
 		// Skip stale queued sound. A lost block or pause also resets the
 		// resampler and RTP clock, rather than playing old sound on resume.
 		if (Clock::now() - chunk.captured > std::chrono::milliseconds(100)) {
@@ -81,7 +84,8 @@ void encodeLoop()
 		if (!encoder) {
 			timestamp = (u32)(std::chrono::duration<double>(chunk.captured - epoch).count() * 48000);
 			encoder = OpusAudioEncoder::create([&timestamp](const std::vector<u8>& packet) {
-				rtcPushAudioSample(packet, timestamp);
+				if (sendAudio)
+					rtcPushAudioSample(packet, timestamp);
 				timestamp += 960;
 			});
 			if (!encoder) { WARN_LOG(AUDIO, "Remote Play could not initialize Opus audio"); break; }
@@ -90,6 +94,11 @@ void encodeLoop()
 	}
 	accepting = false;
 }
+}
+void setAudioStreamingEnabled(bool enabled)
+{
+	sendAudio = enabled;
+	wake.notify_one();
 }
 void startAudioStreaming()
 {
@@ -111,5 +120,6 @@ void stopAudioStreaming()
 namespace remoteplay {
 void startAudioStreaming() {}
 void stopAudioStreaming() {}
+void setAudioStreamingEnabled(bool) {}
 }
 #endif

@@ -3,11 +3,7 @@
 name: Android
 
 on:
-  push:
-    branches:
-      - dev
-      - master
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
@@ -47,11 +43,28 @@ jobs:
       - name: Bump version code
         run: sed -i 's/versionCode = 8/versionCode = ${{ github.run_number }}/' shell/android-studio/flycast/build.gradle.kts
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24.13'
+          cache: false
+
+      - name: Prepare Android Remote Play dependencies
+        run: |
+          ndk_version='29.0.14206865'
+          sdkmanager "ndk;$ndk_version"
+          bash shell/android-studio/prepare-remote-play.sh "$RUNNER_TEMP/hollycast-remote-play" "$ANDROID_HOME/ndk/$ndk_version"
+          cp core/deps/opus/COPYING "$RUNNER_TEMP/hollycast-remote-play/notices/licenses/opus.txt"
+          cp core/deps/libdatachannel/LICENSE "$RUNNER_TEMP/hollycast-remote-play/notices/licenses/libdatachannel.txt"
+
       - name: Gradle
         working-directory: shell/android-studio
         run: |
-          ./gradlew assembleRelease --parallel -PgithubUpdates=true
-          ./gradlew bundleRelease --parallel
+          remote_play="$RUNNER_TEMP/hollycast-remote-play"
+          options=(-PremotePlayCloudflaredJniLibs="$remote_play/jni"
+                   -PremotePlayAndroidOpenSslDir="$remote_play/openssl"
+                   -PremotePlayNotices="$remote_play/notices")
+          ./gradlew assembleRelease --parallel -PgithubUpdates=true "${options[@]}"
+          ./gradlew bundleRelease --parallel "${options[@]}"
           ./gradlew testDebugUnitTest
           ./gradlew testDebugUnitTest -PgithubUpdates=true
         env:

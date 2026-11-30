@@ -31,6 +31,7 @@
 #include "dx11_naomi2.h"
 #ifndef LIBRETRO
 #include "dx11_driver.h"
+#include "dx11_shader_chain.h"
 #endif
 
 struct DX11Renderer : public Renderer
@@ -119,6 +120,11 @@ protected:
 	ComPtr<ID3D11DeviceContext> deviceContext;
 	ComPtr<ID3D11Texture2D> depthTex;
 	ComPtr<ID3D11DepthStencilView> depthTexView;
+#ifndef LIBRETRO
+	ComPtr<ID3D11Texture2D> shaderDepthTexture;
+	ComPtr<ID3D11ShaderResourceView> shaderDepthView;
+	bool sceneDepthValid = false;
+#endif
 	ComPtr<ID3D11InputLayout> mainInputLayout;
 	ComPtr<ID3D11InputLayout> modVolInputLayout;
 	ComPtr<ID3D11Buffer> pxlPolyConstants;
@@ -127,6 +133,7 @@ protected:
 	ComPtr<ID3D11Buffer> modvolBuffer;
 	ComPtr<ID3D11RenderTargetView> fbRenderTarget;
 	ComPtr<ID3D11RenderTargetView> rttRenderTarget;
+	ComPtr<ID3D11Texture2D> fbTex;
 	ComPtr<ID3D11ShaderResourceView> fbTextureView;
 
 	ComPtr<ID3D11Texture2D> fbSecondAccumTex;
@@ -163,7 +170,6 @@ private:
 	u32 modvolBufferSize = 0;
 	u32 indexBufferSize = 0;
 
-	ComPtr<ID3D11Texture2D> fbTex;
 	ComPtr<ID3D11Texture2D> dcfbTexture;
 	ComPtr<ID3D11ShaderResourceView> dcfbTextureView;
 	ComPtr<ID3D11Texture2D> paletteTexture;
@@ -188,6 +194,9 @@ private:
 	DX11TextureCache texCache;
 	DX11Shaders *shaders;
 	std::unique_ptr<Quad> quad;
+#ifndef LIBRETRO
+	std::unique_ptr<Dx11ShaderChain> shaderChain;
+#endif
 	ComPtr<ID3D11Buffer> vtxConstants;
 	ComPtr<ID3D11Buffer> pxlConstants;
 	bool scissorEnable = false;

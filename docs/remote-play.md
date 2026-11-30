@@ -1,21 +1,25 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Remote Play (phone)
 
-Play on your phone while Hollycast runs on your computer. Video and game
-audio stream to the phone browser, which acts as a Dreamcast controller.
-Up to four phones can connect at once, one per controller port.
+The host runs Hollycast and shares the game with up to four browser guests,
+one per controller port. The browser acts as a controller. For GGPO rollback
+netplay, each player runs the same compatible game in Hollycast.
 
 ## Quick start
 
-1. If `cloudflared` is missing, Hollycast offers **Install cloudflared** in
-   the Remote Play settings: it downloads Cloudflare's official release into
-   Hollycast's data folder (no administrator password, no account needed).
-   A system install (cloudflare.com or `brew install cloudflared`) also works
-   and is detected automatically.
-2. In Hollycast, open **Settings → Network → Remote Play (Phone)** and choose
-   **Start Remote Play**.
-3. Open the `https://….trycloudflare.com` address shown there on your phone.
-4. Enter the PIN shown in Hollycast and pick a controller (or "First
+1. Use OpenGL in Hollycast's Video settings.
+2. Open **Settings → Network → Remote Play (browser)**. Choose **Local (this PC or home network)**
+   and start the session on a trusted local network. This mode uses HTTP.
+3. To invite someone on another network, choose **Internet via Cloudflare (experimental)**.
+   Windows and Android release builds include the tunnel helper. Windows places
+   it in Hollycast's existing data folder the first time you start Internet
+   Remote Play. Android uses the copy installed with the app. Local Remote Play
+   leaves the helper unused. On macOS and Linux, install `cloudflared` separately
+   and make it available on your PATH. Internet mode creates a temporary HTTPS
+   link using a [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/),
+   which Cloudflare provides for testing without an uptime guarantee.
+4. Open the address shown in Hollycast on the guest's browser. Enter the
+   session PIN and pick a controller (or "First
    available").
 
 Start a game on the computer first (or after connecting — the stream follows
@@ -27,10 +31,9 @@ so games can detect every phone.
 
 ## Notes and limits
 
-- The tunnel address changes every time you start Remote Play. Anyone with
-  the address still needs the PIN; five wrong PIN attempts lock logins from
-  that network for a minute.
-- macOS and supported Windows builds with WebRTC stream H.264 video, stereo Opus game audio
+- Hosting starts only when you press Start. Each session generates a fresh
+  PIN. Share the address and PIN with the people you want to invite.
+- Android, macOS and supported Windows builds with WebRTC stream H.264 video, stereo Opus game audio
   at 48 kHz and controller input over a direct connection. The latency badge
   shows the controller round-trip
   time and whether input uses WebRTC or the tunnel. This is network latency;
@@ -51,10 +54,10 @@ so games can detect every phone.
   quitting Hollycast) closes the tunnel. The tunnel process is supervised:
   if Hollycast crashes or is force-quit, `cloudflared` is killed with it
   instead of being left running.
-- Without `cloudflared`, Remote Play still runs on
-  `http://127.0.0.1:8765` on the host itself. Tick "Also allow connections on
-  the local network" to reach it from phones on the same Wi-Fi without a
-  tunnel (PIN still required).
+- Remote Play hosting is available in standalone Windows desktop, Android, macOS and
+  Linux builds with OpenGL. The standard Windows MinGW build and Linux builds
+  use the video-only fallback. The guest's browser may restrict gamepad
+  access over local HTTP. Touch controls remain available.
 
 ## Settings (`[remoteplay]` in the config file)
 
@@ -62,12 +65,8 @@ so games can detect every phone.
 |---|---|---|
 | `RemotePlayPort` | 8765 | Local server port |
 | `RemotePlayFps` | 30 | Stream frame rate (5–60) |
-| `RemotePlayWidth` | 640 | Stream width in pixels (160–1280) |
+| `RemotePlayWidth` | 640 | Stream width in pixels (160–1920) |
 | `RemotePlayJpegQuality` | 70 | JPEG quality (30–95) |
-| `RemotePlayBindLan` | false | Bind all interfaces instead of localhost |
-| `RemotePlayAutoTunnel` | true | Open the Cloudflare tunnel on start |
-| `RemotePlayAutoStart` | false | Start Remote Play when Hollycast launches |
-| `RemotePlayPin` | (random) | Fixed PIN; empty means a new PIN each start |
 | `RemotePlayCloudflaredPath` | (auto) | Explicit path to the `cloudflared` binary |
 | `RemotePlayBitrateKbps` | 1500 | H.264 target bitrate in kilobits per second |
 | `RemotePlayTurnUrl` | (empty) | Optional TURN relay URL |

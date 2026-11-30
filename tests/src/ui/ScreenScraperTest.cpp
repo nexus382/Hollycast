@@ -1,21 +1,23 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
+#include "ui/boxart/artwork_adapter.h"
 #include "ui/boxart/screenscraper.h"
 #include "ui/boxart/boxart.h"
 #include "ui/boxart/gamesdb.h"
 #include "ui/boxart/launchbox.h"
 #include "ui/game_scanner.h"
-#include "oslib/http_client.h"
 #include <stb_image_write.h>
 #include <atomic>
 #include <algorithm>
 #include <condition_variable>
+#include <ctime>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <future>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 namespace {
@@ -34,6 +36,19 @@ int reply(std::vector<u8>& bytes, const json& response)
 	const std::string body = json{{"response", response}}.dump();
 	bytes.assign(body.begin(), body.end());
 	return 200;
+}
+
+std::string encodedSearchTerm(const std::string& url)
+{
+	const auto query = url.find('?');
+	if (query == std::string::npos) return {};
+	std::istringstream fields(url.substr(query + 1));
+	std::string field;
+	const std::string prefix = "recherche=";
+	while (std::getline(fields, field, '&'))
+		if (field.compare(0, prefix.size(), prefix) == 0)
+			return field.substr(prefix.size());
+	return {};
 }
 
 Credentials credentials()
@@ -179,6 +194,24 @@ TEST_F(ScreenScraperTest, DownloadsOnlySelectedMediaAndPersistsCredentialFreePat
 	EXPECT_TRUE(needsMedia(art, 3));
 }
 
+TEST_F(ScreenScraperTest, PassesJsonAndImageBudgetsToLimitAwareTransport)
+{
+	std::vector<size_t> limits;
+	Session session(credentials(), [&](const std::string& url, std::vector<u8>& bytes, std::string&, size_t limit) {
+		limits.push_back(limit);
+		if (url.find("ssuserInfos.php") != std::string::npos)
+			return reply(bytes, {{"ssuser", user()}});
+		bytes = png();
+		return 200;
+	});
+	session.login();
+	ASSERT_EQ(limits.size(), 1u);
+	EXPECT_EQ(limits.back(), 4u * 1024 * 1024);
+	EXPECT_EQ(session.requestImage(1234, "box-2D", "us").size(), png().size());
+	ASSERT_EQ(limits.size(), 2u);
+	EXPECT_EQ(limits.back(), 32u * 1024 * 1024);
+}
+
 TEST_F(ScreenScraperTest, AmbiguousMatchesPreserveExistingArtworkAndDoNotRepeat)
 {
 	int searches = 0;
@@ -206,11 +239,11 @@ TEST_F(ScreenScraperTest, AmbiguousMatchesPreserveExistingArtworkAndDoNotRepeat)
 
 TEST_F(ScreenScraperTest, FilenamePunctuationAndWholeWordSearchRecoverPreviouslyMissedTitles)
 {
-	struct Title { const char *file; const char *header; const char *query; const char *matched; u32 id; };
+	struct Title { const char *file; const char *header; const char *encodedQuery; const char *matched; u32 id; };
 	const Title titles[] = {
-		{"90 Minutes - Sega Championship Football (Europe).chd", "90MINUTES -SEGA CHAMPIONSHIP FOOTBALL-", "90 Minutes - Sega Championship Football", "90 Minutes : Sega Championship Football", 13696},
-		{"AeroWings 2 - Airstrike (USA).chd", "AEROWINGS 2 AIR STRIKE", "AeroWings 2 - Airstrike", "AeroWings 2 : Airstrike", 13738},
-		{"Capcom vs. SNK (USA).chd", "CAPCOM VS SNK", "Capcom vs. SNK", "Capcom vs. SNK", 13565},
+		{"90 Minutes - Sega Championship Football (Europe).chd", "90MINUTES -SEGA CHAMPIONSHIP FOOTBALL-", "90%20Minutes%20-%20Sega%20Championship%20Football", "90 Minutes : Sega Championship Football", 13696},
+		{"AeroWings 2 - Airstrike (USA).chd", "AEROWINGS 2 AIR STRIKE", "AeroWings%202%20-%20Airstrike", "AeroWings 2 : Airstrike", 13738},
+		{"Capcom vs. SNK (USA).chd", "CAPCOM VS SNK", "Capcom%20vs.%20SNK", "Capcom vs. SNK", 13565},
 		{"Dragons Blood (Europe).chd", "DRAGONS_BLOOD", "blood", "Dragon's Blood", 13573},
 	};
 	for (const auto& title : titles)
@@ -221,7 +254,7 @@ TEST_F(ScreenScraperTest, FilenamePunctuationAndWholeWordSearchRecoverPreviously
 			if (url.find("ssuserInfos.php") != std::string::npos) return reply(bytes, {{"ssuser", user()}});
 			if (url.find("jeuRecherche.php") != std::string::npos)
 			{
-				if (url.find("&recherche=" + http::urlEncode(title.query)) == std::string::npos)
+				if (encodedSearchTerm(url) != title.encodedQuery)
 					return reply(bytes, {{"jeux", json::array()}});
 				auto found = game();
 				found["id"] = std::to_string(title.id);
@@ -250,23 +283,20 @@ TEST_F(ScreenScraperTest, FilenamePunctuationAndWholeWordSearchRecoverPreviously
 
 TEST_F(ScreenScraperTest, ShortSearchFallsBackToFullFilenameAndKeepsSessionHealthy)
 {
-	std::vector<std::string> queries;
+	bool searchedShortTitle = false;
 	auto session = std::make_shared<Session>(credentials(), [&](const std::string& url, std::vector<u8>& bytes, std::string&) {
 		if (url.find("ssuserInfos.php") != std::string::npos)
 			return reply(bytes, {{"ssuser", user()}});
-		const auto search = url.find("&recherche=");
-		EXPECT_NE(search, std::string::npos);
-		if (search == std::string::npos)
-			return 500;
-		const std::string query = url.substr(search + 11);
-		queries.push_back(query);
+		const auto query = encodedSearchTerm(url);
+		EXPECT_FALSE(query.empty());
 		if (query == "F1")
 		{
+			searchedShortTitle = true;
 			const std::string body = "Erreur : informations obligatoires manquantes !  \r\n";
 			bytes.assign(body.begin(), body.end());
 			return 200;
 		}
-		if (query == http::urlEncode("F1 World Grand Prix"))
+		if (query == "F1%20World%20Grand%20Prix")
 		{
 			auto found = game();
 			found["id"] = "1234";
@@ -285,8 +315,7 @@ TEST_F(ScreenScraperTest, ShortSearchFallsBackToFullFilenameAndKeepsSessionHealt
 	art.requestedMedia = artwork::metadataMedia;
 	scraper.scrape(art);
 
-	EXPECT_EQ(std::find(queries.begin(), queries.end(), "F1"), queries.end());
-	EXPECT_NE(std::find(queries.begin(), queries.end(), http::urlEncode("F1 World Grand Prix")), queries.end());
+	EXPECT_FALSE(searchedShortTitle);
 	EXPECT_EQ(art.screenScraperId, 1234u);
 	EXPECT_TRUE(session->ready());
 	EXPECT_EQ(session->status().message, "Signed in to ScreenScraper.");
@@ -320,11 +349,9 @@ TEST_F(ScreenScraperTest, SkipsAllShortSearchesAndStillSearchesThreeCharacterNam
 	auto fullSession = std::make_shared<Session>(credentials(), [&](const std::string& url, std::vector<u8>& bytes, std::string&) {
 		if (url.find("ssuserInfos.php") != std::string::npos)
 			return reply(bytes, {{"ssuser", user()}});
-		const auto search = url.find("&recherche=");
-		EXPECT_NE(search, std::string::npos);
-		if (search == std::string::npos)
-			return 500;
-		queries.push_back(url.substr(search + 11));
+		const auto query = encodedSearchTerm(url);
+		EXPECT_FALSE(query.empty());
+		queries.push_back(query);
 		auto found = game();
 		found["id"] = "1234";
 		found["noms"] = json::array({{{"region", "us"}, {"text", "F16 Fighter Pilot"}}});
@@ -409,6 +436,71 @@ TEST_F(ScreenScraperTest, MissingMediaAndAlternateMixAreHandledWithoutDownloadin
 	EXPECT_EQ(images, 1);
 	EXPECT_FALSE(needsMedia(art, (1u << 1) | (1u << 5)));
 	EXPECT_EQ(art.screenScraperMedia.count("fanart"), 0u);
+}
+
+TEST_F(ScreenScraperTest, DefinitivelyMissingCoverAdvancesToFallback)
+{
+	enum class Result { NoGame, NoMedias, NoCover, NotFound, NoMedia, TemporaryFailure };
+	for (const auto result : {Result::NoGame, Result::NoMedias, Result::NoCover,
+			Result::NotFound, Result::NoMedia, Result::TemporaryFailure})
+	{
+		SCOPED_TRACE(static_cast<int>(result));
+		int images = 0;
+		auto session = std::make_shared<Session>(credentials(),
+			[&](const std::string& url, std::vector<u8>& bytes, std::string&) {
+				if (url.find("ssuserInfos.php") != std::string::npos) return reply(bytes, {{"ssuser", user()}});
+				if (url.find("jeuInfos.php") != std::string::npos)
+				{
+					if (result == Result::NoGame) return 404;
+					auto details = game();
+					if (result == Result::NoMedias) details.erase("medias");
+					if (result == Result::NoCover) details["medias"].erase(0);
+					return reply(bytes, {{"jeu", details}});
+				}
+				++images;
+				if (result == Result::TemporaryFailure) return 500;
+				if (result == Result::NotFound) return 404;
+				const std::string missing = "NOMEDIA";
+				bytes.assign(missing.begin(), missing.end());
+				return 200;
+			});
+		session->login();
+		ScreenScraper scraper(session);
+		ASSERT_TRUE(scraper.initialize(root.u8string() + '/'));
+		const std::string staleCover = (root / "deleted-cover.png").u8string();
+		const std::string staleTitle = (root / "deleted-title.png").u8string();
+		const auto liveMix = root / "local-mix.png";
+		std::ofstream(liveMix).put('x');
+		const u32 mix = artwork::mediaBit("miximage");
+		auto art = item();
+		art.requestedMedia |= mix;
+		art.screenScraperId = 1234;
+		art.screenScraperCheckedMedia = result == Result::TemporaryFailure ? mix : art.requestedMedia;
+		art.screenScraperMedia = {{"cover", staleCover}, {"miximage", liveMix.u8string()}, {"title", staleTitle}};
+		art.boxartPath = staleCover;
+		art.offlineArtState = OfflineArtState::NoArtwork;
+		if (result == Result::TemporaryFailure)
+		{
+			EXPECT_THROW(scraper.scrape(art), std::runtime_error);
+			EXPECT_EQ(art.screenScraperCheckedMedia, mix);
+			EXPECT_EQ(art.screenScraperMedia.at("cover"), staleCover);
+			EXPECT_EQ(art.boxartPath, staleCover);
+			EXPECT_EQ(ArtworkAdapter::nextProvider(art, coverMedia), 1);
+		}
+		else
+		{
+			scraper.scrape(art);
+			EXPECT_FALSE(needsMedia(art, coverMedia));
+			EXPECT_EQ(ArtworkAdapter::nextProvider(art, coverMedia), 2);
+			EXPECT_EQ(art.screenScraperMedia.count("cover"), 0u);
+			EXPECT_TRUE(art.boxartPath.empty());
+			scraper.scrape(art);
+		}
+		EXPECT_EQ(art.screenScraperMedia.at("miximage"), liveMix.u8string());
+		EXPECT_EQ(art.screenScraperMedia.at("title"), staleTitle);
+		const bool requestsImage = result == Result::NotFound || result == Result::NoMedia || result == Result::TemporaryFailure;
+		EXPECT_EQ(images, requestsImage ? 1 : 0);
+	}
 }
 
 TEST_F(ScreenScraperTest, AutomaticCoverRequestIgnoresFullManualSelection)
@@ -658,6 +750,22 @@ TEST(ScreenScraperAccountTest, ReportsSafeHttpAndInvalidJsonDiagnostics)
 	expectSafe(jsonMessage, "invalid or oversized JSON", knownEndpoint, privateParameter, privateBody);
 	EXPECT_NE(jsonMessage.find("game search"), std::string::npos);
 	EXPECT_EQ(jsonMessage, invalidJson.status().message);
+}
+
+TEST(ScreenScraperAccountTest, FailedLoginAsksToReconnect)
+{
+	for (const int replyCode : {0, 200, 429, 500})
+	{
+		SCOPED_TRACE(replyCode);
+		Session session(credentials(), [&](const std::string&, std::vector<u8>&, std::string&) {
+			return replyCode;
+		});
+		EXPECT_THROW(session.login(), std::runtime_error);
+		const auto account = session.status();
+		EXPECT_FALSE(account.connecting);
+		EXPECT_FALSE(account.connected);
+		EXPECT_NE(account.message.find("Reconnect to try again."), std::string::npos);
+	}
 }
 
 TEST(ScreenScraperAccountTest, RecoversTransientFailuresAfterValidatedReplies)
@@ -959,9 +1067,16 @@ protected:
 	{
 		boxart.runScreenScraperQueue(session, boxart.screenGeneration, root.u8string() + '/', std::move(launchbox), std::move(tgdb));
 	}
-	void startQueueAsync(const std::shared_ptr<Session>& session)
+	void startQueueAsync(const std::shared_ptr<Session>& session, std::unique_ptr<Scraper> launchbox = {},
+			TheGamesDb::Transport tgdbTransport = {})
 	{
-		boxart.screenFetching = std::async(std::launch::async, [this, session] { run(session); });
+		std::unique_ptr<Scraper> tgdb;
+		if (tgdbTransport)
+			tgdb = std::make_unique<TheGamesDb>(std::move(tgdbTransport), boxart.tgdbAuthorization);
+		boxart.screenFetching = std::async(std::launch::async,
+				[this, session, launchbox = std::move(launchbox), tgdb = std::move(tgdb)]() mutable {
+					run(session, std::move(launchbox), std::move(tgdb));
+				});
 	}
 	bool setOfflineArtState(const GameBoxart& item, OfflineArtState state)
 	{
@@ -991,6 +1106,39 @@ protected:
 		std::lock_guard<std::mutex> lock(boxart.mutex);
 		++boxart.screenGeneration;
 		boxart.artworkWake.notify_all();
+	}
+	void addPreparedJob(int index)
+	{
+		std::lock_guard<std::mutex> lock(boxart.mutex);
+		seedPrepared(1, index);
+		boxart.artworkWake.notify_all();
+	}
+	void addLaunchBoxJob(int index)
+	{
+		std::lock_guard<std::mutex> lock(boxart.mutex);
+		seedLaunchBoxJob(index);
+		boxart.artworkWake.notify_all();
+	}
+	void seedLaunchBoxJob(int index)
+	{
+		seedPrepared(1, index);
+		GameBoxart& queued = boxart.toFetch.back();
+		queued.searchName = "Queue Refill Game";
+		queued.uniqueId = "QUEUE-" + std::to_string(1000 + index);
+		boxart.games.at(queued.sourceKey()).searchName = queued.searchName;
+		boxart.games.at(queued.sourceKey()).uniqueId = queued.uniqueId;
+	}
+	bool stopAndJoinQueue()
+	{
+		stopQueue();
+		const bool stopped = boxart.screenFetching.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+		// Wake a parked queue through its work predicate as well if cancellation failed.
+		if (!stopped)
+			boxart.setMediaBatchPending(true);
+		boxart.screenFetching.get();
+		if (!stopped)
+			boxart.setMediaBatchPending(false);
+		return stopped;
 	}
 	bool hasTransientLookups() const
 	{
@@ -1256,6 +1404,88 @@ TEST_F(ScreenScraperQueueTest, AllPrimaryJobsFinishBeforeLaunchBoxAndAllLaunchBo
 	EXPECT_EQ(launchboxCalls, 4); EXPECT_EQ(tgdbCalls, 4);
 	EXPECT_EQ(queued(), 0u);
 	EXPECT_EQ(boxart.downloadProgress().games, 0u);
+}
+
+TEST_F(ScreenScraperQueueTest, LaunchBoxFallbackKeepsBulkWritesAcrossQueueRefills)
+{
+	seedLaunchBoxJob(0);
+	const json catalog = {{"version", 2}, {"downloaded_at", std::time(nullptr)},
+		{"games", json::array({{{"id", 9002}, {"name", "Queue Refill Game"},
+			{"platform", "Sega Dreamcast"}, {"aliases", json::array()},
+			{"images", json::array({{{"file", "queue.png"}, {"region", "World"}, {"type", "Box - Front"}}})},
+			{"metadata", json::object()}}})}};
+	std::ofstream(root / "launchbox-catalog.json") << catalog.dump();
+	std::atomic<int> imageDownloads{0}, lookups{0};
+	std::atomic<bool> noSnapshotDuringFirstWrite{false};
+	auto session = mockSession(1, [](const std::string&, std::vector<u8>&, std::string&) { return 404; }, lookups);
+	auto launchbox = std::make_unique<LaunchBox>([&](const std::string&, std::vector<u8>& bytes, std::string& type) {
+		if (++imageDownloads == 1)
+		{
+			noSnapshotDuringFirstWrite = !std::filesystem::exists(root / "launchbox-matches.json");
+			addLaunchBoxJob(1);
+		}
+		type = "image/png";
+		bytes = png();
+		return 200;
+	});
+	run(session, std::move(launchbox));
+	EXPECT_TRUE(noSnapshotDuringFirstWrite);
+	EXPECT_EQ(1, imageDownloads) << "The second item should reuse the cached provider image";
+	EXPECT_EQ(2, lookups);
+	std::ifstream snapshot(root / "launchbox-matches.json");
+	ASSERT_TRUE(snapshot);
+	const json saved = json::parse(snapshot);
+	EXPECT_EQ(2u, saved.at("matches").size());
+	EXPECT_TRUE(saved.at("matches").contains("disc:serial:QUEUE-1000:2"));
+	EXPECT_TRUE(saved.at("matches").contains("disc:serial:QUEUE-1001:2"));
+}
+
+TEST_F(ScreenScraperQueueTest, RejectedTgdbLeavesWorkPendingWhilePrimaryContinues)
+{
+	seedPrepared(1);
+	std::atomic<int> lookups{0}, newCovers{0}, tgdbRequests{0};
+	auto session = mockSession(1, [&](const std::string& url, std::vector<u8>& bytes, std::string&) {
+		if (url.find("box-2D") != std::string::npos)
+		{
+			if (url.find("jeuid=101&") == std::string::npos)
+				return 404;
+			++newCovers;
+		}
+		bytes = png();
+		return 200;
+	}, lookups);
+	auto launchbox = std::make_unique<PipelineScraper>([](GameBoxart& item) {
+		item.launchboxSearched = true;
+		item.launchboxCheckedMedia |= artwork::coverMedia;
+	});
+	startQueueAsync(session, std::move(launchbox), [&](const std::string&, std::vector<u8>&, std::string&) {
+		++tgdbRequests;
+		return 401;
+	});
+	const auto waitUntilParked = [&](int expectedCovers) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			if (boxart.theGamesDbAuthorizationRejected() && boxart.activeMediaProvider() == -1
+					&& newCovers == expectedCovers)
+				return true;
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return false;
+	};
+	const bool parked = waitUntilParked(0);
+	addPreparedJob(1);
+	const bool newWorkFinished = waitUntilParked(1);
+	const bool stopped = stopAndJoinQueue();
+
+	EXPECT_TRUE(parked);
+	EXPECT_TRUE(newWorkFinished);
+	EXPECT_TRUE(stopped);
+	EXPECT_EQ(tgdbRequests, 1);
+	ASSERT_EQ(queued(), 1u);
+	const auto pending = takeWork();
+	EXPECT_EQ(pending.screenScraperId, 100u);
+	EXPECT_EQ(pending.tgdbCheckedMedia & artwork::coverMedia, 0u);
 }
 
 TEST_F(ScreenScraperQueueTest, SlowCoverDoesNotIdleOtherWorkersAndAllCoversPrecedeExtras)

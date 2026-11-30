@@ -43,6 +43,7 @@ Releases tagged `-dev` are built from the `dev` branch and contain the newest, l
 
 - **Modern interface.** A redesigned UI with a game library that shows box art and VMU icons.
 - **Continue Playing and favourites.** Continue Playing lists every game with a save state, newest first, and Resume loads that title's newest manual state or autosave. Start Fresh boots without loading a state. Use the star on a game to keep it in Favourites. These choices do not change your automatic save-state settings.
+- **Rewind.** Hold a button to roll gameplay back through recent in-memory snapshots and release to keep playing from there. See [the rewind guide](docs/Rewind.md).
 - **Library theme packages.** Install themes with custom palettes and library layouts, including Art Book Next, Iconic and Linear ports. See the [theme author guide](docs/Themes.md).
 - **Ready to play.** Sensible defaults let new players start a game straight away, and the advanced settings are still there for power users.
 - **Performance overlay.** A configurable on-screen display with frame timing plus RAM and texture VRAM usage.
@@ -53,9 +54,11 @@ Releases tagged `-dev` are built from the `dev` branch and contain the newest, l
 
 Everything Flycast offers is still included: the full Dreamcast, Naomi, Naomi 2 and Atomiswave core, RetroAchievements, upscaling and widescreen options, and the libretro core.
 
-An optional desktop OpenGL backend adds experimental **Sega Hikaru / Air Trix**
-support. It is disabled by default and still has graphics and audio limitations.
-See [Hikaru setup and compatibility](docs/Hikaru.md) before enabling `USE_HIKARU`.
+Experimental **Sega Hikaru / Air Trix** support is enabled by default in eligible
+standalone builds for Windows, Android, Linux and macOS. Building with Hikaru
+requires OpenGL 3.2 or OpenGL ES 3.0 support. At runtime, Hikaru can use OpenGL,
+OpenGL ES, Vulkan, Metal or Direct3D 11, depending on the platform. See
+[Hikaru setup and compatibility](docs/Hikaru.md) for known graphics and audio limitations.
 
 ## Why a fork?
 
@@ -156,6 +159,7 @@ cmake --build --preset <PRESET>
 | `windows`, `linux`, `darwin` | Optimized build |
 | `windows-debug`, `linux-debug`, `darwin-debug` | Debug build |
 | `windows-unit-tests-debug`, `linux-unit-tests-debug` | Debug build with the unit tests. Running the resulting `Hollycast` executable runs the tests. |
+| `darwin-unit-tests-debug` | macOS Debug unit-test build. Configure with `-DCMAKE_OSX_ARCHITECTURES="$(uname -m)"` to use Homebrew's host-architecture libraries. Run `build-unit-tests-debug/Debug/Hollycast.app/Contents/MacOS/Hollycast`; native Metal GPU checks require `HOLLYCAST_SHADER_METAL_TESTS=1` on a Metal-capable Mac. |
 
 > **Apple Silicon:** the `darwin` preset looks for MoltenVK in `/usr/local/lib`, but Homebrew on Apple Silicon installs it under `/opt/homebrew`. Pass the path when you configure:
 > ```bash

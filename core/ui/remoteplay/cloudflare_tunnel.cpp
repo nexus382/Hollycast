@@ -18,15 +18,15 @@
 */
 #include "cloudflare_tunnel.h"
 #include "cfg/option.h"
-#include "oslib/http_client.h"
 #include "stdclass.h"
 
-#include <cstdio>
-#include <fstream>
-
+#include <algorithm>
+#include <array>
 #include <atomic>
-#include <cstdio>
+#include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <thread>
 
@@ -49,6 +49,9 @@ std::mutex tunnelMutex;
 TunnelStatus status_;
 std::thread readerThread;
 std::atomic<bool> readerStop { false };
+#ifdef __ANDROID__
+std::string androidCloudflared;
+#endif
 #ifdef _WIN32
 HANDLE processHandle = nullptr;
 HANDLE jobHandle = nullptr;
@@ -63,16 +66,69 @@ bool fileExists(const std::string& path)
 	if (path.empty())
 		return false;
 #ifdef _WIN32
-	return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+	DWORD attributes = GetFileAttributesW(std::filesystem::u8path(path).c_str());
+	return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 #else
-	return access(path.c_str(), X_OK) == 0;
+	struct stat info {};
+	return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && access(path.c_str(), X_OK) == 0;
 #endif
 }
+
+#ifdef _WIN32
+HRSRC embeddedCloudflared()
+{
+	return FindResourceA(nullptr, "HOLLYCAST_CLOUDFLARED", MAKEINTRESOURCEA(10));
+}
+
+std::string extractCloudflared(HRSRC resource)
+{
+	const DWORD size = SizeofResource(nullptr, resource);
+	const HGLOBAL loaded = LoadResource(nullptr, resource);
+	const auto* bytes = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
+	if (!bytes || size == 0)
+		return {};
+
+	const std::string path = get_writable_data_path("cloudflared.exe");
+	const auto destination = std::filesystem::u8path(path);
+	// Reuse the bundled version if it was already extracted, including
+	// when another Hollycast instance has the helper open.
+	{
+		std::ifstream existing(destination, std::ios::binary | std::ios::ate);
+		if (existing && existing.tellg() == size)
+		{
+			existing.seekg(0);
+			std::array<char, 16384> buffer;
+			size_t offset = 0;
+			while (offset < size)
+			{
+				const size_t count = (std::min)(buffer.size(), size - offset);
+				if (!existing.read(buffer.data(), count) || std::memcmp(buffer.data(), bytes + offset, count) != 0)
+					break;
+				offset += count;
+			}
+			if (offset == size)
+				return path;
+		}
+	}
+	const auto temporary = std::filesystem::u8path(path + "." + std::to_string(GetCurrentProcessId()) + ".tmp");
+	std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+	output.write(bytes, size);
+	output.close();
+	if (!output || !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING))
+	{
+		DeleteFileW(temporary.c_str());
+		return {};
+	}
+	return path;
+}
+#endif
 
 void setState(TunnelState state, const std::string& error = "")
 {
 	std::lock_guard<std::mutex> lock(tunnelMutex);
 	status_.state = state;
+	if (state == TunnelState::Failed)
+		status_.publicUrl.clear();
 	if (!error.empty() || state == TunnelState::Failed)
 		status_.error = error;
 }
@@ -113,12 +169,12 @@ std::string parseQuickTunnelUrl(const std::string& text)
 
 std::string findCloudflared()
 {
+#ifdef __ANDROID__
+	return fileExists(androidCloudflared) ? androidCloudflared : std::string{};
+#else
 	std::string configured = (std::string)config::RemotePlayCloudflaredPath;
 	if (fileExists(configured))
 		return configured;
-	std::string installed = installedCloudflaredPath();
-	if (fileExists(installed))
-		return installed;
 	const char *pathEnv = std::getenv("PATH");
 	if (pathEnv != nullptr)
 	{
@@ -135,11 +191,14 @@ std::string findCloudflared()
 		{
 			size_t next = path.find(sep, pos);
 			std::string dir = path.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
-			for (const char *name : names)
+			if (std::filesystem::path(dir).is_absolute())
 			{
-				std::string candidate = dir + "/" + name;
-				if (fileExists(candidate))
-					return candidate;
+				for (const char *name : names)
+				{
+					std::string candidate = dir + "/" + name;
+					if (fileExists(candidate))
+						return candidate;
+				}
 			}
 			if (next == std::string::npos)
 				break;
@@ -152,12 +211,43 @@ std::string findCloudflared()
 			return candidate;
 #endif
 	return "";
+#endif
+}
+
+#ifdef __ANDROID__
+void setAndroidCloudflaredDirectory(const std::string& directory)
+{
+	androidCloudflared = directory + "/libhollycast_cloudflared.so";
+}
+#endif
+
+bool cloudflaredAvailable()
+{
+#ifdef _WIN32
+	if (embeddedCloudflared())
+		return true;
+#endif
+	return !findCloudflared().empty();
 }
 
 bool tunnelStart(int localPort, std::string& error)
 {
 	tunnelStop();
-	std::string binary = findCloudflared();
+	std::string binary;
+#ifdef _WIN32
+	if (const HRSRC resource = embeddedCloudflared())
+	{
+		binary = extractCloudflared(resource);
+		if (binary.empty())
+		{
+			error = "Could not extract Cloudflare Tunnel to the Hollycast data folder.";
+			setState(TunnelState::Failed, error);
+			return false;
+		}
+	}
+	else
+#endif
+		binary = findCloudflared();
 	if (binary.empty())
 	{
 		error = "cloudflared not found. Install it (e.g. 'brew install cloudflared' or from cloudflare.com) or set its path in Remote Play settings.";
@@ -173,48 +263,70 @@ bool tunnelStart(int localPort, std::string& error)
 	readerStop = false;
 	std::string url = "http://127.0.0.1:" + std::to_string(localPort);
 #ifdef _WIN32
+	HANDLE job = CreateJobObjectA(nullptr, nullptr);
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION info {};
+	info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+	if (job == nullptr || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info)))
+	{
+		if (job != nullptr)
+			CloseHandle(job);
+		error = "Could not configure the cloudflared process job.";
+		setState(TunnelState::Failed, error);
+		return false;
+	}
 	SECURITY_ATTRIBUTES sa { sizeof(sa), nullptr, TRUE };
 	HANDLE writePipe = nullptr;
 	if (!CreatePipe(&readPipe, &writePipe, &sa, 0))
 	{
+		CloseHandle(job);
 		error = "Could not create a pipe for cloudflared.";
 		setState(TunnelState::Failed, error);
 		return false;
 	}
-	SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
-	STARTUPINFOA si {};
+	STARTUPINFOW si {};
 	si.cb = sizeof(si);
 	si.hStdOutput = writePipe;
 	si.hStdError = writePipe;
 	si.dwFlags = STARTF_USESTDHANDLES;
 	PROCESS_INFORMATION pi {};
-	std::string cmd = "\"" + binary + "\" tunnel --url " + url + " --no-autoupdate";
-	if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+	const auto executable = std::filesystem::u8path(binary).wstring();
+	std::wstring cmd = L"\"" + executable + L"\" tunnel --url "
+			+ std::wstring(url.begin(), url.end()) + L" --no-autoupdate";
+	if (!SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0)
+			|| !CreateProcessW(executable.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+					nullptr, nullptr, &si, &pi))
 	{
-		CloseHandle(readPipe); readPipe = nullptr;
+		CloseHandle(readPipe);
+		readPipe = nullptr;
 		CloseHandle(writePipe);
+		CloseHandle(job);
 		error = "Could not start cloudflared.";
 		setState(TunnelState::Failed, error);
 		return false;
 	}
 	CloseHandle(writePipe);
+	if (!AssignProcessToJobObject(job, pi.hProcess) || ResumeThread(pi.hThread) == static_cast<DWORD>(-1))
+	{
+		TerminateProcess(pi.hProcess, 1);
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+		CloseHandle(readPipe);
+		readPipe = nullptr;
+		CloseHandle(job);
+		error = "Could not start cloudflared under process supervision.";
+		setState(TunnelState::Failed, error);
+		return false;
+	}
 	CloseHandle(pi.hThread);
 	processHandle = pi.hProcess;
-	// Tie cloudflared to Hollycast: a kill-on-close job kills it when
-	// this process exits for any reason, crash included.
-	jobHandle = CreateJobObjectA(nullptr, nullptr);
-	if (jobHandle != nullptr)
-	{
-		JOBOBJECT_EXTENDED_LIMIT_INFORMATION info {};
-		info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-		SetInformationJobObject(jobHandle, JobObjectExtendedLimitInformation, &info, sizeof(info));
-		AssignProcessToJobObject(jobHandle, processHandle);
-	}
+	jobHandle = job;
 	readerThread = std::thread([] {
 		char buf[1024];
 		DWORD read = 0;
 		while (!readerStop && ReadFile(readPipe, buf, sizeof(buf), &read, nullptr) && read > 0)
 			consumeOutput(std::string(buf, read));
+		if (!readerStop)
+			setState(TunnelState::Failed, "cloudflared exited. Check that it is installed and up to date.");
 	});
 #else
 	int pipeFds[2];
@@ -300,6 +412,7 @@ bool tunnelStart(int localPort, std::string& error)
 
 void tunnelStop()
 {
+	readerStop = true;
 #ifdef _WIN32
 	if (processHandle != nullptr)
 	{
@@ -312,12 +425,12 @@ void tunnelStop()
 		CloseHandle(jobHandle);
 		jobHandle = nullptr;
 	}
+	joinReader();
 	if (readPipe != nullptr)
 	{
 		CloseHandle(readPipe);
 		readPipe = nullptr;
 	}
-	joinReader();
 #else
 	if (childPid > 0)
 	{
@@ -345,132 +458,6 @@ TunnelStatus tunnelStatus()
 	if (copy.binaryPath.empty())
 		copy.binaryPath = findCloudflared();
 	return copy;
-}
-
-std::string installedCloudflaredPath()
-{
-#ifdef _WIN32
-	return get_writable_data_path("cloudflared.exe");
-#else
-	return get_writable_data_path("cloudflared");
-#endif
-}
-
-std::string cloudflaredDownloadUrl()
-{
-	static const char base[] = "https://github.com/cloudflare/cloudflared/releases/latest/download/";
-#if defined(_WIN32)
-#	if defined(_M_ARM64) || defined(__aarch64__)
-	return std::string(base) + "cloudflared-windows-arm64.exe";
-#	else
-	return std::string(base) + "cloudflared-windows-amd64.exe";
-#	endif
-#elif defined(__APPLE__)
-#	if defined(__aarch64__)
-	return std::string(base) + "cloudflared-darwin-arm64.tgz";
-#	else
-	return std::string(base) + "cloudflared-darwin-amd64.tgz";
-#	endif
-#else
-#	if defined(__aarch64__)
-	return std::string(base) + "cloudflared-linux-arm64";
-#	else
-	return std::string(base) + "cloudflared-linux-amd64";
-#	endif
-#endif
-}
-
-namespace {
-std::mutex installMutex;
-InstallStatus installStatus_;
-std::thread installThread;
-
-void setInstall(InstallState state, const std::string& message, const std::string& path = "")
-{
-	std::lock_guard<std::mutex> lock(installMutex);
-	installStatus_.state = state;
-	installStatus_.message = message;
-	if (!path.empty())
-		installStatus_.path = path;
-}
-
-bool writeFile(const std::string& path, const std::vector<u8>& data)
-{
-	std::ofstream out(path, std::ios::binary | std::ios::trunc);
-	if (!out)
-		return false;
-	out.write((const char *)data.data(), (std::streamsize)data.size());
-	return out.good();
-}
-} // namespace
-
-void installCloudflared()
-{
-	{
-		std::lock_guard<std::mutex> lock(installMutex);
-		if (installStatus_.state == InstallState::Downloading || installStatus_.state == InstallState::Extracting)
-			return;
-	}
-	if (installThread.joinable())
-		installThread.join();
-	installThread = std::thread([] {
-		setInstall(InstallState::Downloading, "Downloading cloudflared from Cloudflare...");
-		std::vector<u8> data;
-		int status = http::get(cloudflaredDownloadUrl(), data);
-		if (!http::success(status) || data.size() < (1u << 20))
-		{
-			setInstall(InstallState::Failed,
-				"Download failed (HTTP " + std::to_string(status) + "). Check your connection and try again, "
-				"or install cloudflared manually from cloudflare.com.");
-			return;
-		}
-		std::string dest = installedCloudflaredPath();
-#ifdef _WIN32
-		if (!writeFile(dest, data))
-		{
-			setInstall(InstallState::Failed, "Could not write to " + dest);
-			return;
-		}
-#elif defined(__APPLE__)
-		setInstall(InstallState::Extracting, "Unpacking cloudflared...");
-		std::string archive = dest + ".tgz";
-		if (!writeFile(archive, data))
-		{
-			setInstall(InstallState::Failed, "Could not write to " + archive);
-			return;
-		}
-		std::string dir = get_writable_data_path("");
-		std::string cmd = "tar -xzf \"" + archive + "\" -C \"" + dir + "\"";
-		int rc = std::system(cmd.c_str());
-		std::remove(archive.c_str());
-		if (rc != 0 || !fileExists(dest))
-		{
-			setInstall(InstallState::Failed, "Could not unpack cloudflared. Install it manually from cloudflare.com.");
-			return;
-		}
-#else
-		if (!writeFile(dest, data))
-		{
-			setInstall(InstallState::Failed, "Could not write to " + dest);
-			return;
-		}
-#endif
-#ifndef _WIN32
-		chmod(dest.c_str(), 0755);
-		if (!fileExists(dest))
-		{
-			setInstall(InstallState::Failed, "Installed file is not executable: " + dest);
-			return;
-		}
-#endif
-		setInstall(InstallState::Done, "cloudflared installed.", dest);
-	});
-}
-
-InstallStatus installStatus()
-{
-	std::lock_guard<std::mutex> lock(installMutex);
-	return installStatus_;
 }
 
 } // namespace remoteplay

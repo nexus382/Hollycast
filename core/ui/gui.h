@@ -28,6 +28,7 @@ void gui_init();
 void gui_updateStyle();
 void gui_requestStyleReload();
 void gui_open_settings();
+void gui_open_shader_settings();
 void gui_open_texture_filter_settings();
 // Selects Loading when custom textures need refreshing; otherwise closes the UI.
 bool gui_resume_game();
@@ -56,6 +57,9 @@ void gui_set_insets(int left, int right, int top, int bottom);
 void gui_stop_game(const std::string& message = "", bool allowAutoSave = true);
 void gui_request_exit_to_library();
 void gui_request_exit_emulator();
+void gui_request_restart_game();
+void gui_set_restart_suspended(bool suspended);
+void gui_apply_pending_restart();
 void gui_request_initial_auto_load();
 void gui_start_game(const std::string& path);
 void gui_error(const std::string& what);
@@ -103,6 +107,8 @@ extern GuiState gui_state;
 extern bool showExitSaveDialog;
 
 void gui_setState(GuiState newState);
+
+bool gui_has_held_netplay_session();
 
 static inline bool gui_is_open()
 {

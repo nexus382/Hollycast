@@ -18,6 +18,9 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "settings_new.h"
+#include "settings_new_internal.h"
+#include "shader_preview_layout.h"
+#include "gui_menu.h"
 #include "app_update_package.h"
 #ifdef USE_METAL
 #include "rend/metal/metal_api.h"
@@ -41,8 +44,6 @@
 #include "widgets/widgets.h"
 #include "version.h"
 #include "wsi/context.h"
-#include "remoteplay/cloudflare_tunnel.h"
-#include "remoteplay/remote_play.h"
 #include "input/dreamlink/dreampotato.h"
 #include "input/gamepad_device.h"
 #include "input/keyboard_device.h"
@@ -63,6 +64,7 @@
 #include "hw/mem/addrspace.h"
 #include "settings.h"
 #include "emulator.h"
+#include "rewind.h"
 #include "gui.h"
 #include "boxart/boxart.h"
 #include "boxart/screenscraper.h"
@@ -73,11 +75,13 @@
 #include "oslib/oslib.h"
 #include "oslib/resources.h"
 #include "oslib/storage.h"
+#include "rend/postprocess/shader_chain.h"
+#include "json.hpp"
 #include "stdclass.h"
 #include "achievements/achievements.h"
 #include "vgamepad.h"
 #include "rend/vmu_window.h"
-#include "network/phone_vmu.h"
+#include "network/phone_vmu_backup.h"
 #ifdef HAVE_PHONE_VMU
 #include "deps/qrcodegen/qrcodegen.hpp"
 #endif
@@ -88,11 +92,23 @@
 #include <cctype>
 #include <cstring>
 #include <cfloat>
+#ifdef TARGET_MAC
+#include <cerrno>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <thread>
+extern char **environ;
+#endif
+#include <future>
+#include <functional>
 #include <cstdio>
 #include <ctime>
 #include <memory>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -114,7 +130,7 @@ static bool g_applyThemeAfterSettings = false;
 static bool g_reloadThemeFontsAfterSettings = false;
 
 #ifdef HOLLYCAST_TEST_HARNESS
-static void annotateTestToggle(const char* prefix, const char* id, const char* label, bool value)
+void annotateTestToggle(const char* prefix, const char* id, const char* label, bool value)
 {
 	if (!test_harness::ui::collectingInspection())
 		return;
@@ -124,7 +140,7 @@ static void annotateTestToggle(const char* prefix, const char* id, const char* l
 			{"semantic_label", label ? label : ""}, {"kind", "toggle"}, {"value", value}});
 }
 
-static void annotateTestFloat(const char* prefix, const char* id, const char* label,
+void annotateTestFloat(const char* prefix, const char* id, const char* label,
 		float value, float minimum, float maximum)
 {
 	if (!test_harness::ui::collectingInspection())
@@ -136,7 +152,7 @@ static void annotateTestFloat(const char* prefix, const char* id, const char* la
 			{"range", {{"min", minimum}, {"max", maximum}}}});
 }
 
-static void annotateTestInteger(const char* prefix, const char* id, const char* label,
+void annotateTestInteger(const char* prefix, const char* id, const char* label,
 		int value, int minimum, int maximum)
 {
 	if (!test_harness::ui::collectingInspection())
@@ -148,7 +164,7 @@ static void annotateTestInteger(const char* prefix, const char* id, const char* 
 			{"range", {{"min", minimum}, {"max", maximum}}}});
 }
 
-static void annotateTestVector2(const char* prefix, const char* id, const char* label,
+void annotateTestVector2(const char* prefix, const char* id, const char* label,
 		const char* widgetLabel, const ImVec2& value, float minimum, float maximum)
 {
 	if (!test_harness::ui::collectingInspection())
@@ -167,7 +183,7 @@ static void annotateTestVector2(const char* prefix, const char* id, const char* 
 	}
 }
 
-static void annotateTestColor(const char* prefix, const char* id, const char* label,
+void annotateTestColor(const char* prefix, const char* id, const char* label,
 		const char* widgetLabel, const float value[4])
 {
 	if (!test_harness::ui::collectingInspection())
@@ -179,7 +195,7 @@ static void annotateTestColor(const char* prefix, const char* id, const char* la
 		{"value", {value[0], value[1], value[2], value[3]}}});
 }
 
-static void annotateTestText(const char* prefix, const char* id, const char* label)
+void annotateTestText(const char* prefix, const char* id, const char* label)
 {
 	if (!test_harness::ui::collectingInspection())
 		return;
@@ -234,7 +250,7 @@ static bool completePendingThemeMigration(std::string& error)
 	return false;
 }
 
-static ImVec4 SettingsErrorColor()
+ImVec4 SettingsErrorColor()
 {
 	const ImVec4 accent = ImGui::GetStyle().Colors[ImGuiCol_ButtonActive];
 	const ImVec4 error(0.88f, 0.26f, 0.24f, 1.0f);
@@ -260,45 +276,36 @@ static ImVec4 SettingsWarningColor()
 	return CustomTheme::roleColor("warning", ImVec4(0.93f, 0.64f, 0.36f, 1.0f), "settings.feedback");
 }
 
-static std::string cfgLoadStr(const std::string& section, const std::string& key, const std::string& def)
+std::string cfgLoadStr(const std::string& section, const std::string& key, const std::string& def)
 {
 	return config::loadStr(section, key, def);
 }
 
-static void cfgSaveStr(const std::string& section, const std::string& key, const std::string& value)
+void cfgSaveStr(const std::string& section, const std::string& key, const std::string& value)
 {
 	config::saveStr(section, key, value);
 }
 
-static bool cfgLoadBool(const std::string& section, const std::string& key, bool def)
+bool cfgLoadBool(const std::string& section, const std::string& key, bool def)
 {
 	return config::loadBool(section, key, def);
 }
 
-static void cfgSaveBool(const std::string& section, const std::string& key, bool value)
+void cfgSaveBool(const std::string& section, const std::string& key, bool value)
 {
 	config::saveBool(section, key, value);
 }
 
-static void cfgSaveInt(const std::string& section, const std::string& key, int value)
+void cfgSaveInt(const std::string& section, const std::string& key, int value)
 {
 	config::saveInt(section, key, value);
 }
 
-static int cfgLoadInt(const std::string& section, const std::string& key, int def)
+int cfgLoadInt(const std::string& section, const std::string& key, int def)
 {
 	return config::loadInt(section, key, def);
 }
 
-static int getResourceMonitorMode()
-{
-	return config::loadInt("rend", "ResourceMonitorMode", 0);
-}
-
-static void setResourceMonitorMode(int mode)
-{
-	config::saveInt("rend", "ResourceMonitorMode", mode);
-}
 
 #if defined(USE_DREAMLINK_DEVICES)
 static void reconnectDreamLinks()
@@ -309,20 +316,20 @@ static void reconnectDreamLinks()
 #endif
 
 // Static state for gamepad settings popup
-static std::shared_ptr<GamepadDevice> g_currentGamepadForSettings;
-static float g_twoLineRowExtraHeightPx = 0.0f;
-static bool g_twoLineRowSeparatorsEnabled = false;
-static float g_twoLineRowSeparatorAlpha = 0.5f;
+float g_twoLineRowExtraHeightPx = 0.0f;
+bool g_twoLineRowSeparatorsEnabled = false;
+float g_twoLineRowSeparatorAlpha = 0.5f;
 static float g_twoLineRowStartScreenX = 0.0f;
 static float g_twoLineRowEndScreenX = 0.0f;
 static float g_twoLineRowEndScreenY = 0.0f;
-static bool g_mapleDevicesChangedInSettings = false;
+bool g_mapleDevicesChangedInSettings = false;
 static bool g_scrollToBoxArtSection = false;
+static bool g_resetSettingsContentScroll = false;
 static bool g_focusSettingsNavigation = false;
 static bool g_focusSettingsContent = false;
 static bool g_focusSettingsBack = false;
 static bool g_controllerPopupWasOpen = false;
-static int g_controllerPopupDepth = 0;
+int g_controllerPopupDepth = 0;
 static bool g_controllerEditing = false;
 static ImGuiWindow* g_navigationWindow = nullptr;
 static ImGuiWindow* g_contentWindow = nullptr;
@@ -379,13 +386,13 @@ static float SettingsTextPreviewScale()
 #endif
 }
 
-static float SettingsPreviewFontSize(ImFont* font)
+float SettingsPreviewFontSize(ImFont* font)
 {
 	font = font != nullptr ? font : ImGui::GetFont();
 	return font->LegacySize * SettingsTextPreviewScale();
 }
 
-static float SettingsLayoutScaled(float px)
+float SettingsLayoutScaled(float px)
 {
 #if defined(__ANDROID__)
 	return px * SettingsAndroidBaseScale() * uiUserScale();
@@ -421,7 +428,7 @@ static float SettingsFixedNavigationScaled(float px)
 #endif
 }
 
-static ImVec2 SettingsLayoutSize(float width, float height)
+ImVec2 SettingsLayoutSize(float width, float height)
 {
 	return ImVec2(SettingsLayoutScaled(width), SettingsLayoutScaled(height));
 }
@@ -455,7 +462,7 @@ static float SettingsFooterGap()
 // Visual-only toggle switch rendering (no interaction)
 // Renders the toggle switch appearance based on the boolean value
 // The parent Selectable handles all user input
-static void RenderToggleSwitchVisual(bool value)
+void RenderToggleSwitchVisual(bool value)
 {
 	ImGuiWindow* window = ImGui::GetCurrentWindow();
 	if (window->SkipItems)
@@ -493,7 +500,7 @@ static void RenderToggleSwitchVisual(bool value)
 	draw_list->AddCircleFilled(knob_pos, radius - 1.0f, knobColor);
 }
 
-static float TwoLineSettingContentHeight()
+float TwoLineSettingContentHeight()
 {
 	ImFont* primaryFont = largeFont != nullptr ? largeFont : ImGui::GetFont();
 	ImFont* secondaryFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
@@ -523,7 +530,7 @@ static float TwoLineSettingRowGap()
 	return SettingsLayoutScaled(2.0f);
 }
 
-static float RightColumnX(float itemWidth, float rightPadding = 28.0f)
+float RightColumnX(float itemWidth, float rightPadding)
 {
 	const float rowRightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
 	return rowRightX - itemWidth - SettingsLayoutScaled(rightPadding);
@@ -554,7 +561,7 @@ static void RenderScaledIconInRect(const char* icon, const ImVec2& min, const Im
 	);
 }
 
-static bool SettingsIconButton(const char* id, const char* icon, const ImVec2& size)
+bool SettingsIconButton(const char* id, const char* icon, const ImVec2& size)
 {
 	const bool pressed = ImGui::Button(id, size);
 	RenderScaledIconInRect(icon, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
@@ -571,6 +578,8 @@ static const char* GetTabHelpText(SettingsTab tab)
 		return T("Library layout, artwork, scraped media, game metadata, and VMU save icons. Highlight or select a setting to see a fuller explanation here.");
 	case SettingsTab::Video:
 		return T("Graphics quality, renderer behavior, scaling, and performance tuning. Highlight or select a setting to see what it changes and why it matters.");
+	case SettingsTab::Shader:
+		return T("Choose, order, and adjust display shader layers. Every selected layer must compile before the active stack is replaced.");
 	case SettingsTab::OnScreenDisplay:
 		return T("In-game information, VMU displays, performance metrics, and overlay appearance. Highlight or select a setting to see what it changes and why it matters.");
 	case SettingsTab::Audio:
@@ -594,7 +603,17 @@ static void ResetSettingsFooter()
 	g_settingsFooterText = GetTabHelpText(g_state.currentTab);
 }
 
-static void SetSettingsFooterText(const char* text)
+static void SelectSettingsTab(SettingsTab tab)
+{
+	if (g_state.currentTab != tab)
+	{
+		g_state.currentTab = tab;
+		g_resetSettingsContentScroll = true;
+	}
+	ResetSettingsFooter();
+}
+
+void SetSettingsFooterText(const char* text)
 {
 	if (text != nullptr && text[0] != '\0')
 		g_settingsFooterText = text;
@@ -607,6 +626,7 @@ static bool IsAnySettingsPopupOpen()
 
 void prepareControllerNavigation()
 {
+	SettingsUI::PrepareSliderPopupNavigation();
 	ImGuiContext& g = *GImGui;
 	// Capture before NewFrame closes popups: one B press must perform one step.
 	g_controllerPopupWasOpen = !g.OpenPopupStack.empty();
@@ -637,7 +657,34 @@ void prepareControllerNavigation()
 	}
 }
 
-static bool ControllerPopupCancelPressed()
+static void ScrollSettingsFromController()
+{
+	ImGuiContext& g = *GImGui;
+	ImGuiWindow* focused = g.NavWindow;
+	if (focused == nullptr || focused->ScrollMax.y > 0.f || g.NavWindowingTarget != nullptr
+			|| !(g.IO.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) || !(g.IO.BackendFlags & ImGuiBackendFlags_HasGamepad))
+		return;
+	const float vertical = ImGui::GetKeyData(ImGuiKey_GamepadLStickDown)->AnalogValue
+			- ImGui::GetKeyData(ImGuiKey_GamepadLStickUp)->AnalogValue;
+	if (vertical == 0.f)
+		return;
+
+	// ImGui scrolls the focused window itself. A non-scrolling card inside
+	// a pane should use the same left-stick motion on its nearest scrollable parent.
+	for (ImGuiWindow* window = focused; (window->Flags & ImGuiWindowFlags_ChildWindow)
+			&& !(window->Flags & ImGuiWindowFlags_Popup);)
+	{
+		window = window->ParentWindow;
+		if (window->ScrollMax.y > 0.f && !(window->Flags & ImGuiWindowFlags_NoNavInputs))
+		{
+			const float speed = std::round(focused->FontRefSize * 100.f * g.IO.DeltaTime);
+			ImGui::SetScrollY(window, std::trunc(window->Scroll.y + vertical * speed));
+			break;
+		}
+	}
+}
+
+bool ControllerPopupCancelPressed()
 {
 	// A child popup may already have consumed B in NewFrame. Never cascade
 	// that press into the parent dialog as it renders later in the same frame.
@@ -658,7 +705,7 @@ static void FocusCurrentSettingsItem()
 	);
 }
 
-static void ShowFooterHelpMarker(const char* desc)
+void ShowFooterHelpMarker(const char* desc)
 {
 	ImGui::TextDisabled("%s", Tnop("(?)"));
 	if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
@@ -798,33 +845,7 @@ static void RenderSettingsFooterBar()
 	ImGui::EndChild();
 }
 
-class ScopedTwoLineRowStyle
-{
-public:
-	ScopedTwoLineRowStyle(float rowHeightExtraPx, bool drawSeparators, float separatorAlpha = 0.5f)
-		: m_prevRowHeightExtraPx(g_twoLineRowExtraHeightPx)
-		, m_prevDrawSeparators(g_twoLineRowSeparatorsEnabled)
-		, m_prevSeparatorAlpha(g_twoLineRowSeparatorAlpha)
-	{
-		g_twoLineRowExtraHeightPx = rowHeightExtraPx;
-		g_twoLineRowSeparatorsEnabled = drawSeparators;
-		g_twoLineRowSeparatorAlpha = separatorAlpha;
-	}
-
-	~ScopedTwoLineRowStyle()
-	{
-		g_twoLineRowExtraHeightPx = m_prevRowHeightExtraPx;
-		g_twoLineRowSeparatorsEnabled = m_prevDrawSeparators;
-		g_twoLineRowSeparatorAlpha = m_prevSeparatorAlpha;
-	}
-
-private:
-	float m_prevRowHeightExtraPx;
-	bool m_prevDrawSeparators;
-	float m_prevSeparatorAlpha;
-};
-
-static ImVec2 BeginTwoLineSettingRowContent()
+ImVec2 BeginTwoLineSettingRowContent()
 {
 	ImGui::SameLine(0, 0);
 	ImVec2 line1Start = ImGui::GetCursorPos();
@@ -833,7 +854,7 @@ static ImVec2 BeginTwoLineSettingRowContent()
 	return line1Start;
 }
 
-static bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip = nullptr, bool disabled = false)
+bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip, bool disabled)
 {
 	ImGuiSelectableFlags rowFlags = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap;
 	if (disabled)
@@ -867,14 +888,14 @@ static bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip = null
 	return clicked && !disabled;
 }
 
-static void EndTwoLineSettingRow()
+void EndTwoLineSettingRow()
 {
 	ImGui::SetCursorScreenPos(ImVec2(g_twoLineRowStartScreenX, g_twoLineRowEndScreenY));
 	ImguiStyleVar rowGapSpacing(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0.0f));
 	ImGui::Dummy(ImVec2(0.0f, TwoLineSettingRowGap()));
 }
 
-static void RenderTwoLineSettingDescription(const ImVec2& line1Start, const char* description)
+void RenderTwoLineSettingDescription(const ImVec2& line1Start, const char* description)
 {
 	if (description == nullptr || description[0] == '\0')
 		return;
@@ -943,9 +964,9 @@ static const char* GetPopupId(const SettingsUI::PopupConfig& popupCfg)
 	}
 }
 
-static bool RenderGeneralPopupSettingRow(const char* id, const char* description,
-	SettingsUI::PopupConfig& popupCfg, const char* tooltip = nullptr, bool disabled = false,
-	bool infoMarker = false)
+bool RenderGeneralPopupSettingRow(const char* id, const char* description,
+	SettingsUI::PopupConfig& popupCfg, const char* tooltip, bool disabled,
+	bool infoMarker)
 {
 	ImGui::PushID(id);
 
@@ -1107,950 +1128,12 @@ static bool RenderGeneralPopupSettingRow(const char* id, const char* description
 	return rowActivated;
 }
 
-template <typename OnToggle>
-static bool RenderGeneralToggleSettingRow(const char* id, const char* icon, const char* label,
-	const char* description, bool value, OnToggle&& onToggle, const char* tooltip = nullptr,
-	bool disabled = false)
-{
-	ImGui::PushID(id);
 
-	const char* rowTooltip = tooltip != nullptr ? tooltip : description;
-	const bool rowActivated = BeginTwoLineSettingRow("##row", rowTooltip, disabled);
-#ifdef HOLLYCAST_TEST_HARNESS
-	const std::uint32_t rowItemId = test_harness::ui::collectingInspection() ? test_harness::ui::lastItemId() : 0;
-#endif
-	if (rowActivated)
-	{
-		value = !value;
-		onToggle(value);
-	}
-#ifdef HOLLYCAST_TEST_HARNESS
-	if (rowItemId != 0)
-		test_harness::ui::annotateItem(rowItemId, {{"semantic_id", id ? id : ""}, {"semantic_label", label ? label : ""},
-			{"kind", "toggle"}, {"value", value}});
-#endif
 
-	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
 
-	{
-		DisabledScope _(disabled);
-		SettingIcon(icon, SettingsLayoutSize(20.0f, 20.0f));
-		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-		ImGui::PushFont(largeFont);
-		ImGui::TextUnformatted(label);
-		ImGui::PopFont();
-
-		const float toggleWidth = SettingsLayoutScaled(50.0f);
-		ImGui::SameLine(RightColumnX(toggleWidth));
-
-		const float toggleHeight = SettingsLayoutScaled(24.0f);
-		const float verticalOffset = (TwoLineSettingContentHeight() - toggleHeight) * 0.5f;
-		const ImVec2 togglePos = ImGui::GetCursorPos();
-		ImGui::SetCursorPos(ImVec2(togglePos.x, togglePos.y + verticalOffset));
-		RenderToggleSwitchVisual(value);
-	}
-
-	RenderTwoLineSettingDescription(line1Start, description);
-	EndTwoLineSettingRow();
-	ImGui::PopID();
-	return rowActivated;
-}
-
-template <typename DrawInput>
-static void RenderGeneralTextInputSettingRow(const char* id, const char* icon, const char* label,
-	const char* description, DrawInput&& drawInput, const char* tooltip = nullptr, bool disabled = false,
-	float inputWidthPx = 220.0f, const char* controlKind = "text")
-{
-	ImGui::PushID(id);
-
-	const char* rowTooltip = tooltip != nullptr ? tooltip : description;
-	const bool rowActivated = BeginTwoLineSettingRow("##row", rowTooltip, disabled);
-	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-	{
-		DisabledScope _(disabled);
-		SettingIcon(icon, SettingsLayoutSize(20.0f, 20.0f));
-		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-		ImGui::PushFont(largeFont);
-		ImGui::TextUnformatted(label);
-		ImGui::PopFont();
-
-		const float inputWidth = SettingsLayoutScaled(inputWidthPx);
-		ImGui::SameLine(RightColumnX(inputWidth));
-		if (rowActivated)
-			ImGui::SetKeyboardFocusHere();
-		ImGui::SetNextItemWidth(inputWidth);
-		drawInput();
-#ifdef HOLLYCAST_TEST_HARNESS
-		if (test_harness::ui::collectingInspection())
-			test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", id ? id : ""},
-				{"semantic_label", label ? label : ""}, {"kind", controlKind ? controlKind : "text"}});
-#endif
-	}
-
-	RenderTwoLineSettingDescription(line1Start, description);
-	EndTwoLineSettingRow();
-	ImGui::PopID();
-}
 
 // Physical gamepad settings popup (ported from settings_controls.cpp)
 // Handles rumble, deadzone, and saturation.
-static void gamepadSettingsPopup(const std::shared_ptr<GamepadDevice>& gamepad)
-{
-	centerNextWindow();
-	ImGui::SetNextWindowSize(min(ImGui::GetIO().DisplaySize, ScaledVec2(450.f, 300.f)));
-
-	ImguiStyleVar _(ImGuiStyleVar_WindowRounding, 0);
-	const std::string gamepadSettingsTitle = std::string(T("Gamepad Settings")) + "###Gamepad Settings";
-	if (ImGui::BeginPopupModal(gamepadSettingsTitle.c_str(), nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_DragScrolling))
-	{
-		static int openingRumble = 0;
-		static float openingDeadzone = 0.0f;
-		static float openingSaturation = 1.0f;
-		if (ImGui::IsWindowAppearing())
-		{
-			openingRumble = gamepad->get_rumble_power();
-			if (gamepad->has_analog_stick())
-			{
-				openingDeadzone = gamepad->get_dead_zone();
-				openingSaturation = gamepad->get_saturation();
-			}
-		}
-		if (ControllerPopupCancelPressed())
-		{
-			gamepad->set_rumble_power(openingRumble);
-			if (gamepad->has_analog_stick())
-			{
-				gamepad->set_dead_zone(openingDeadzone);
-				gamepad->set_saturation(openingSaturation);
-			}
-			ImGui::CloseCurrentPopup();
-			ImGui::EndPopup();
-			return;
-		}
-		if (ImGui::Button(T("Done"), ScaledVec2(100, 30)))
-		{
-			gamepad->save_mapping();
-			// Update both console and arcade profile/mapping
-			int rumblePower = gamepad->get_rumble_power();
-			float deadzone = gamepad->get_dead_zone();
-			float saturation = gamepad->get_saturation();
-			int otherPlatform = settings.platform.isConsole() ? DC_PLATFORM_NAOMI : DC_PLATFORM_DREAMCAST;
-			if (!gamepad->find_mapping(otherPlatform))
-				if (otherPlatform == DC_PLATFORM_DREAMCAST || !gamepad->find_mapping(DC_PLATFORM_DREAMCAST))
-					gamepad->resetMappingToDefault(otherPlatform != DC_PLATFORM_DREAMCAST, true);
-			std::shared_ptr<InputMapping> mapping = gamepad->get_input_mapping();
-			if (mapping != nullptr)
-			{
-				if (gamepad->is_rumble_enabled() && rumblePower != mapping->rumblePower) {
-					mapping->rumblePower = rumblePower;
-					mapping->set_dirty();
-				}
-				if (gamepad->has_analog_stick())
-				{
-					if (deadzone != mapping->dead_zone) {
-						mapping->dead_zone = deadzone;
-						mapping->set_dirty();
-					}
-					if (saturation != mapping->saturation) {
-						mapping->saturation = saturation;
-						mapping->set_dirty();
-					}
-				}
-				if (mapping->is_dirty())
-					gamepad->save_mapping(otherPlatform);
-			}
-			gamepad->find_mapping();
-
-			ImGui::CloseCurrentPopup();
-			ImGui::EndPopup();
-			return;
-		}
-		ImGui::NewLine();
-		if (gamepad->has_force_feedback() || gamepad->is_rumble_enabled())
-		{
-			header(gamepad->has_force_feedback() ? T("Force Feedback") : T("Rumble"));
-			int power = gamepad->get_rumble_power();
-			ImGui::SetNextItemWidth(SettingsLayoutScaled(300));
-			const bool powerChanged = ImGui::SliderInt(T("Power"), &power, 0, 100, "%d%%");
-#ifdef HOLLYCAST_TEST_HARNESS
-			if (test_harness::ui::collectingInspection())
-				annotateTestInteger("controls.gamepad", (gamepad->unique_id() + ".rumble_power").c_str(), T("Power"), power, 0, 100);
-#endif
-			if (powerChanged)
-				gamepad->set_rumble_power(power);
-			ImGui::SameLine();
-			ShowFooterHelpMarker(gamepad->has_force_feedback() ? T("Force-feedback strength") : T("Rumble power"));
-		}
-		if (gamepad->has_analog_stick())
-		{
-			header(T("Thumbsticks"));
-			int deadzone = std::round(gamepad->get_dead_zone() * 100.f);
-			ImGui::SetNextItemWidth(SettingsLayoutScaled(300));
-			const bool deadzoneChanged = ImGui::SliderInt(T("Dead zone"), &deadzone, 0, 100, "%d%%");
-#ifdef HOLLYCAST_TEST_HARNESS
-			if (test_harness::ui::collectingInspection())
-				annotateTestInteger("controls.gamepad", (gamepad->unique_id() + ".dead_zone").c_str(), T("Dead zone"), deadzone, 0, 100);
-#endif
-			if (deadzoneChanged)
-				gamepad->set_dead_zone(deadzone / 100.f);
-			ImGui::SameLine();
-			ShowFooterHelpMarker(T("Minimum deflection to register as input"));
-			int saturation = std::round(gamepad->get_saturation() * 100.f);
-			ImGui::SetNextItemWidth(SettingsLayoutScaled(300));
-			const bool saturationChanged = ImGui::SliderInt(T("Saturation"), &saturation, 50, 200, "%d%%");
-#ifdef HOLLYCAST_TEST_HARNESS
-			if (test_harness::ui::collectingInspection())
-				annotateTestInteger("controls.gamepad", (gamepad->unique_id() + ".saturation").c_str(), T("Saturation"), saturation, 50, 200);
-#endif
-			if (saturationChanged)
-				gamepad->set_saturation(saturation / 100.f);
-			ImGui::SameLine();
-			ShowFooterHelpMarker(T("Value sent to the game at 100% thumbstick deflection. "
-					"Values greater than 100% will saturate before full deflection of the thumbstick."));
-		}
-		scrollWhenDraggingOnVoid();
-		windowDragScroll();
-		ImGui::EndPopup();
-	}
-}
-
-// ============================================================
-// CONTROLLER MAPPING - Static state
-// ============================================================
-static std::shared_ptr<GamepadDevice> g_currentGamepadForMapping;
-static InputMapping::InputSet g_mapped_codes;  // Stores multiple buttons in the order they were entered
-static u64 g_map_start_time;
-static bool g_arcade_button_mode;
-static u32 g_gamepad_port_for_mapping;
-static std::unordered_set<DreamcastKey> g_buttonState;
-
-static const char* const kMaplePorts[] = { Tnop("None"), "A", "B", "C", "D", Tnop("All") };
-
-struct MappingEntry
-{
-	DreamcastKey key;
-	const char* name;
-};
-
-static constexpr MappingEntry dcButtons_src[] = {
-	{ EMU_BTN_NONE, Tnop("Directions") },
-	{ DC_DPAD_UP, Tnop("Up") },
-	{ DC_DPAD_DOWN, Tnop("Down") },
-	{ DC_DPAD_LEFT, Tnop("Left") },
-	{ DC_DPAD_RIGHT, Tnop("Right") },
-
-	{ DC_AXIS_UP, Tnop("Thumbstick Up") },
-	{ DC_AXIS_DOWN, Tnop("Thumbstick Down") },
-	{ DC_AXIS_LEFT, Tnop("Thumbstick Left") },
-	{ DC_AXIS_RIGHT, Tnop("Thumbstick Right") },
-
-	{ DC_AXIS2_UP, Tnop("R.Thumbstick Up") },
-	{ DC_AXIS2_DOWN, Tnop("R.Thumbstick Down") },
-	{ DC_AXIS2_LEFT, Tnop("R.Thumbstick Left") },
-	{ DC_AXIS2_RIGHT, Tnop("R.Thumbstick Right") },
-
-	{ DC_AXIS3_UP, Tnop("Axis 3 Up") },
-	{ DC_AXIS3_DOWN, Tnop("Axis 3 Down") },
-	{ DC_AXIS3_LEFT, Tnop("Axis 3 Left") },
-	{ DC_AXIS3_RIGHT, Tnop("Axis 3 Right") },
-
-	{ DC_DPAD2_UP, Tnop("DPad2 Up") },
-	{ DC_DPAD2_DOWN, Tnop("DPad2 Down") },
-	{ DC_DPAD2_LEFT, Tnop("DPad2 Left") },
-	{ DC_DPAD2_RIGHT, Tnop("DPad2 Right") },
-
-	{ EMU_BTN_NONE, Tnop("Buttons") },
-	{ DC_BTN_A, "A" },
-	{ DC_BTN_B, "B" },
-	{ DC_BTN_X, "X" },
-	{ DC_BTN_Y, "Y" },
-	{ DC_BTN_C, "C" },
-	{ DC_BTN_D, "D" },
-	{ DC_BTN_Z, "Z" },
-
-	{ EMU_BTN_NONE, Tnop("Triggers") },
-	{ DC_AXIS_LT, Tnop("Left Trigger") },
-	{ DC_AXIS_RT, Tnop("Right Trigger") },
-	{ DC_AXIS_LT2, Tnop("Left Trigger 2") },
-	{ DC_AXIS_RT2, Tnop("Right Trigger 2") },
-
-	{ EMU_BTN_NONE, Tnop("System Buttons") },
-	{ DC_BTN_START, Tnop("Start") },
-	{ DC_BTN_RELOAD, Tnop("Reload") },
-
-	{ EMU_BTN_NONE, Tnop("Emulator") },
-	{ EMU_BTN_MENU, Tnop("Menu") },
-	{ EMU_BTN_ESCAPE, Tnop("Exit") },
-	{ EMU_BTN_PAUSE, Tnop("Pause") },
-	{ EMU_BTN_FFORWARD, Tnop("Fast-forward") },
-	{ EMU_BTN_LOADSTATE, Tnop("Load State") },
-	{ EMU_BTN_SAVESTATE, Tnop("Save State") },
-	{ EMU_BTN_LOADSTATE_RAM, Tnop("Load State in RAM") },
-	{ EMU_BTN_SAVESTATE_RAM, Tnop("Save State in RAM") },
-	{ EMU_BTN_BYPASS_KB, Tnop("Bypass Emulated Keyboard") },
-	{ EMU_BTN_SCREENSHOT, Tnop("Save Screenshot") },
-
-	{ EMU_BTN_NONE, nullptr }
-};
-static MappingEntry dcButtons[std::size(dcButtons_src)];
-
-static constexpr MappingEntry arcadeButtons_src[] = {
-	{ EMU_BTN_NONE, Tnop("Directions") },
-	{ DC_DPAD_UP, Tnop("Up") },
-	{ DC_DPAD_DOWN, Tnop("Down") },
-	{ DC_DPAD_LEFT, Tnop("Left") },
-	{ DC_DPAD_RIGHT, Tnop("Right") },
-
-	{ DC_AXIS_UP, Tnop("Thumbstick Up") },
-	{ DC_AXIS_DOWN, Tnop("Thumbstick Down") },
-	{ DC_AXIS_LEFT, Tnop("Thumbstick Left") },
-	{ DC_AXIS_RIGHT, Tnop("Thumbstick Right") },
-
-	{ DC_AXIS2_UP, Tnop("R.Thumbstick Up") },
-	{ DC_AXIS2_DOWN, Tnop("R.Thumbstick Down") },
-	{ DC_AXIS2_LEFT, Tnop("R.Thumbstick Left") },
-	{ DC_AXIS2_RIGHT, Tnop("R.Thumbstick Right") },
-
-	{ EMU_BTN_NONE, Tnop("Buttons") },
-	{ DC_BTN_A, Tnop("Button 1") },
-	{ DC_BTN_B, Tnop("Button 2") },
-	{ DC_BTN_C, Tnop("Button 3") },
-	{ DC_BTN_X, Tnop("Button 4") },
-	{ DC_BTN_Y, Tnop("Button 5") },
-	{ DC_BTN_Z, Tnop("Button 6") },
-	{ DC_DPAD2_LEFT, Tnop("Button 7") },
-	{ DC_DPAD2_RIGHT, Tnop("Button 8") },
-
-	{ EMU_BTN_NONE, Tnop("Triggers") },
-	{ DC_AXIS_LT, Tnop("Left Trigger") },
-	{ DC_AXIS_RT, Tnop("Right Trigger") },
-	{ DC_AXIS_LT2, Tnop("Left Trigger 2") },
-	{ DC_AXIS_RT2, Tnop("Right Trigger 2") },
-
-	{ EMU_BTN_NONE, Tnop("System Buttons") },
-	{ DC_BTN_START, Tnop("Start") },
-	{ DC_BTN_RELOAD, Tnop("Reload") },
-	{ DC_BTN_D, Tnop("Coin") },
-	{ DC_DPAD2_UP, Tnop("Service") },
-	{ DC_DPAD2_DOWN, Tnop("Test") },
-	{ DC_BTN_INSERT_CARD, Tnop("Insert Card") },
-
-	{ EMU_BTN_NONE, Tnop("Emulator") },
-	{ EMU_BTN_MENU, Tnop("Menu") },
-	{ EMU_BTN_ESCAPE, Tnop("Exit") },
-	{ EMU_BTN_PAUSE, Tnop("Pause") },
-	{ EMU_BTN_FFORWARD, Tnop("Fast-forward") },
-	{ EMU_BTN_LOADSTATE, Tnop("Load State") },
-	{ EMU_BTN_SAVESTATE, Tnop("Save State") },
-	{ EMU_BTN_LOADSTATE_RAM, Tnop("Load State in RAM") },
-	{ EMU_BTN_SAVESTATE_RAM, Tnop("Save State in RAM") },
-	{ EMU_BTN_BYPASS_KB, Tnop("Bypass Emulated Keyboard") },
-	{ EMU_BTN_SCREENSHOT, Tnop("Save Screenshot") },
-
-	{ EMU_BTN_NONE, nullptr }
-};
-static MappingEntry arcadeButtons[std::size(arcadeButtons_src)];
-
-// Device type arrays for dropdowns
-static constexpr const char *maple_device_types_src[] =
-{
-	Tnop("None"),
-	Tnop("Sega Controller"),
-	Tnop("Light Gun"),
-	Tnop("Keyboard"),
-	Tnop("Mouse"),
-	Tnop("Twin Stick"),
-	Tnop("Arcade/Ascii Stick"),
-	Tnop("Maracas Controller"),
-	Tnop("Fishing Controller"),
-	Tnop("Pop'n Music controller"),
-	Tnop("Racing Controller"),
-	Tnop("Densha de Go! Controller"),
-	Tnop("Panther DC/Full Controller"),
-};
-static const char *maple_device_types[std::size(maple_device_types_src)];
-
-static constexpr const char *maple_ports_src[] = { Tnop("None"), "A", "B", "C", "D", Tnop("All") };
-static const char *maple_ports[std::size(maple_ports_src)];
-
-namespace {
-
-class UILanguageChangeHandler
-{
-public:
-	UILanguageChangeHandler() {
-		EventManager::listen(Event::LocaleChange, emuEvent);
-	}
-	~UILanguageChangeHandler() {
-		EventManager::unlisten(Event::LocaleChange, emuEvent);
-	}
-
-	static void init()
-	{
-		if (inited)
-			return;
-		inited = true;
-		memcpy(maple_device_types, maple_device_types_src, sizeof(maple_device_types));
-		for (auto& label : maple_device_types)
-			label = (char *)T(label);
-		memcpy(maple_ports, maple_ports_src, sizeof(maple_ports));
-		maple_ports[0] = (char *)T(maple_ports[0]);
-		maple_ports[5] = (char *)T(maple_ports[5]);
-		memcpy(dcButtons, dcButtons_src, sizeof(dcButtons));
-		for (auto&  button : dcButtons)
-			button.name = (char *)T(button.name);
-		memcpy(arcadeButtons, arcadeButtons_src, sizeof(arcadeButtons));
-		for (auto&  button : arcadeButtons)
-			button.name = (char *)T(button.name);
-	}
-
-private:
-	static void emuEvent(Event event, void *arg)
-	{
-		if (inited) {
-			inited = false;
-			init();
-		}
-	}
-	static bool inited;
-};
-bool UILanguageChangeHandler::inited;
-static UILanguageChangeHandler uiLanguageHandler;
-
-}
-
-static void buttonListener(int port, DreamcastKey key, bool pressed);
-
-static void ResetControllerMappingRuntime()
-{
-	if (g_currentGamepadForMapping != nullptr)
-	{
-		g_currentGamepadForMapping->cancel_detect_input();
-		g_currentGamepadForMapping->unlistenButtons(buttonListener);
-		g_currentGamepadForMapping.reset();
-	}
-	g_mapped_codes.clear();
-	g_buttonState.clear();
-}
-
-static void unmapControl(const std::shared_ptr<InputMapping>& mapping, u32 gamepad_port, DreamcastKey key)
-{
-	mapping->clear_button(gamepad_port, key);
-	mapping->clear_axis(gamepad_port, key);
-	g_buttonState.erase(key);
-}
-
-static DreamcastKey getOppositeDirectionKey(DreamcastKey key)
-{
-	switch (key)
-	{
-	case DC_DPAD_UP: return DC_DPAD_DOWN;
-	case DC_DPAD_DOWN: return DC_DPAD_UP;
-	case DC_DPAD_LEFT: return DC_DPAD_RIGHT;
-	case DC_DPAD_RIGHT: return DC_DPAD_LEFT;
-	case DC_DPAD2_UP: return DC_DPAD2_DOWN;
-	case DC_DPAD2_DOWN: return DC_DPAD2_UP;
-	case DC_DPAD2_LEFT: return DC_DPAD2_RIGHT;
-	case DC_DPAD2_RIGHT: return DC_DPAD2_LEFT;
-	case DC_AXIS_UP: return DC_AXIS_DOWN;
-	case DC_AXIS_DOWN: return DC_AXIS_UP;
-	case DC_AXIS_LEFT: return DC_AXIS_RIGHT;
-	case DC_AXIS_RIGHT: return DC_AXIS_LEFT;
-	case DC_AXIS2_UP: return DC_AXIS2_DOWN;
-	case DC_AXIS2_DOWN: return DC_AXIS2_UP;
-	case DC_AXIS2_LEFT: return DC_AXIS2_RIGHT;
-	case DC_AXIS2_RIGHT: return DC_AXIS2_LEFT;
-	case DC_AXIS3_UP: return DC_AXIS3_DOWN;
-	case DC_AXIS3_DOWN: return DC_AXIS3_UP;
-	case DC_AXIS3_LEFT: return DC_AXIS3_RIGHT;
-	case DC_AXIS3_RIGHT: return DC_AXIS3_LEFT;
-	default: return EMU_BTN_NONE;
-	}
-}
-
-static void displayLabelOrCode(const char* label, u32 code, const char* suffix = "")
-{
-	if (label != nullptr)
-		ImGui::Text("%s%s", label, suffix);
-	else
-		ImGui::Text("[%d]%s", code, suffix);
-}
-
-static void detect_input_popup(const MappingEntry* mapping)
-{
-	ImVec2 padding = ScaledVec2(20, 20);
-	ImguiStyleVar _(ImGuiStyleVar_WindowPadding, padding);
-	ImguiStyleVar _1(ImGuiStyleVar_ItemSpacing, padding);
-	const std::string mapControlTitle = std::string(T("Map Control")) + "###Map Control";
-	if (ImGui::BeginPopupModal(mapControlTitle.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove))
-	{
-		ImGui::Text(T("Waiting for control '%s'..."), mapping->name);
-		u64 now = getTimeMs();
-
-		if (now >= g_map_start_time)
-		{
-			bool still_detecting = g_currentGamepadForMapping != nullptr && g_currentGamepadForMapping->is_input_detecting();
-			int remaining = still_detecting ? static_cast<int>(5 - (now - g_map_start_time) / 1000) : 0;
-			if (remaining < 0)
-				remaining = 5;
-
-			if (still_detecting)
-				ImGui::Text(T("Time out in %d s"), remaining);
-
-			if (!g_mapped_codes.empty())
-			{
-				ImGui::Text("%s", T("Current inputs: "));
-				ImGui::SameLine();
-				bool first = true;
-				for (const InputMapping::InputDef& inputDef : g_mapped_codes)
-				{
-					if (!first)
-					{
-						ImGui::SameLine();
-						ImGui::Text("&");
-						ImGui::SameLine();
-					}
-
-					const char* name = nullptr;
-					if (inputDef.is_button())
-						name = g_currentGamepadForMapping->get_button_name(inputDef.code);
-					else
-						name = g_currentGamepadForMapping->get_axis_name(inputDef.code);
-
-					displayLabelOrCode(name, inputDef.code);
-					first = false;
-				}
-
-				if (ImGui::Button(T("Confirm")))
-					remaining = 0;
-			}
-
-			if (remaining <= 0)
-			{
-				std::shared_ptr<InputMapping> input_mapping = g_currentGamepadForMapping->get_input_mapping();
-				if (input_mapping != nullptr && !g_mapped_codes.empty())
-				{
-					unmapControl(input_mapping, g_gamepad_port_for_mapping, mapping->key);
-					if (g_mapped_codes.size() == 1 && g_mapped_codes.front().is_axis())
-					{
-						const InputMapping::InputDef& axisInputDef = g_mapped_codes.front();
-						const bool positive = (axisInputDef.type == InputMapping::InputDef::InputType::AXIS_POS);
-						input_mapping->set_axis(g_gamepad_port_for_mapping, mapping->key, axisInputDef.code, positive);
-						const DreamcastKey opposite = getOppositeDirectionKey(mapping->key);
-						if (opposite != EMU_BTN_NONE
-							&& input_mapping->get_axis_id(g_gamepad_port_for_mapping, axisInputDef.code, !positive) == EMU_BTN_NONE
-							&& input_mapping->get_axis_code(g_gamepad_port_for_mapping, opposite).first == static_cast<u32>(-1)
-							&& input_mapping->get_button_code(g_gamepad_port_for_mapping, opposite) == static_cast<u32>(-1))
-						{
-							input_mapping->set_axis(g_gamepad_port_for_mapping, opposite, axisInputDef.code, !positive);
-						}
-					}
-					else
-					{
-						input_mapping->set_button(g_gamepad_port_for_mapping, mapping->key, InputMapping::ButtonCombo{g_mapped_codes, true});
-					}
-				}
-
-				if (g_currentGamepadForMapping != nullptr)
-					g_currentGamepadForMapping->cancel_detect_input();
-				g_mapped_codes.clear();
-				ImGui::CloseCurrentPopup();
-			}
-		}
-		ImGui::EndPopup();
-	}
-}
-
-static void displayMappedControl(const std::shared_ptr<GamepadDevice>& gamepad, DreamcastKey key)
-{
-	std::shared_ptr<InputMapping> input_mapping = gamepad->get_input_mapping();
-	if (input_mapping == nullptr)
-		return;
-
-	InputMapping::ButtonCombo combo = input_mapping->get_button_combo(g_gamepad_port_for_mapping, key);
-	if (combo.inputs.empty())
-	{
-		const std::pair<u32, bool> pair = input_mapping->get_axis_code(g_gamepad_port_for_mapping, key);
-		const InputMapping::InputDef inputDef = InputMapping::InputDef::from_axis(pair.first, pair.second);
-		if (inputDef.is_valid())
-			displayLabelOrCode(gamepad->get_axis_name(inputDef.code), inputDef.code, inputDef.get_suffix());
-		return;
-	}
-
-	bool first = true;
-	for (const InputMapping::InputDef& inputDef : combo.inputs)
-	{
-		if (!first)
-		{
-			ImGui::SameLine();
-			ImGui::Text("&");
-			ImGui::SameLine();
-		}
-
-		const char* name = nullptr;
-		if (inputDef.is_button())
-			name = gamepad->get_button_name(inputDef.code);
-		else if (inputDef.is_axis())
-			name = gamepad->get_axis_name(inputDef.code);
-
-		displayLabelOrCode(name, inputDef.code, inputDef.get_suffix());
-		first = false;
-	}
-
-	if (combo.inputs.size() > 1)
-	{
-		{
-			ImguiStyleVar checkboxBorder(ImGuiStyleVar_FrameBorderSize, 1.0f);
-			ImguiStyleColor checkboxBorderColor(ImGuiCol_Border, ImGui::GetStyleColorVec4(ImGuiCol_Text));
-			ImguiStyleColor checkboxCheckColor(ImGuiCol_CheckMark, ImGui::GetStyleColorVec4(ImGuiCol_Text));
-			const bool sequentialChanged = ImGui::Checkbox(T("Sequential"), &(combo.sequential));
-#ifdef HOLLYCAST_TEST_HARNESS
-			if (test_harness::ui::collectingInspection())
-				annotateTestToggle("controls.mapping.sequential", (gamepad->unique_id() + "." + std::to_string(static_cast<int>(key))).c_str(),
-					T("Sequential"), combo.sequential);
-#endif
-			if (sequentialChanged)
-				input_mapping->set_button(g_gamepad_port_for_mapping, key, combo);
-		}
-		ImGui::SameLine();
-		ShowFooterHelpMarker(T(
-			"When checked, this combo will only activate when all keys are pressed in the given sequence.\n"
-			"When not checked, the combo will activate when all keys are pressed in any order."));
-	}
-}
-
-static float getAxisValue(const std::shared_ptr<GamepadDevice>& gamepad, DreamcastKey axis)
-{
-	int port = gamepad->maple_port();
-	if (port == -1)
-		return 0.f;
-	if (port == MAPLE_PORTS)
-		port = static_cast<int>(g_gamepad_port_for_mapping);
-
-	float v;
-	switch (axis)
-	{
-	case DC_AXIS_UP: v = -joyy[port] / 32768.f; break;
-	case DC_AXIS_DOWN: v = joyy[port] / 32767.f; break;
-	case DC_AXIS_LEFT: v = -joyx[port] / 32768.f; break;
-	case DC_AXIS_RIGHT: v = joyx[port] / 32767.f; break;
-	case DC_AXIS2_UP: v = -joyry[port] / 32768.f; break;
-	case DC_AXIS2_DOWN: v = joyry[port] / 32767.f; break;
-	case DC_AXIS2_LEFT: v = -joyrx[port] / 32768.f; break;
-	case DC_AXIS2_RIGHT: v = joyrx[port] / 32767.f; break;
-	case DC_AXIS3_UP: v = -joy3y[port] / 32768.f; break;
-	case DC_AXIS3_DOWN: v = joy3y[port] / 32767.f; break;
-	case DC_AXIS3_LEFT: v = -joy3x[port] / 32768.f; break;
-	case DC_AXIS3_RIGHT: v = joy3x[port] / 32767.f; break;
-	case DC_AXIS_LT: v = lt[port] / 65535.f; break;
-	case DC_AXIS_RT: v = rt[port] / 65535.f; break;
-	case DC_AXIS_LT2: v = lt2[port] / 65535.f; break;
-	case DC_AXIS_RT2: v = rt2[port] / 65535.f; break;
-	default: v = 0.f; break;
-	}
-	return std::clamp(v, 0.f, 1.f);
-}
-
-static void buttonListener(int port, DreamcastKey key, bool pressed)
-{
-	if (g_currentGamepadForMapping == nullptr || port == -1)
-		return;
-	if (g_currentGamepadForMapping->maple_port() == MAPLE_PORTS && port != static_cast<int>(g_gamepad_port_for_mapping))
-		return;
-
-	if (pressed)
-		g_buttonState.insert(key);
-	else
-		g_buttonState.erase(key);
-}
-
-static bool getButtonState(const std::shared_ptr<GamepadDevice>& gamepad, DreamcastKey btn)
-{
-	(void)gamepad;
-	return g_buttonState.count(btn) != 0;
-}
-
-static void controller_mapping_popup(const std::shared_ptr<GamepadDevice>& gamepad)
-{
-	fullScreenWindow(true);
-	ImguiStyleVar _(ImGuiStyleVar_WindowRounding, 0);
-	const std::string controllerMappingTitle = std::string(T("Controller Mapping")) + "###Controller Mapping";
-	if (!ImGui::BeginPopupModal(controllerMappingTitle.c_str(), nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove))
-		return;
-
-	const ImGuiStyle& style = ImGui::GetStyle();
-	const float winWidth = ImGui::GetIO().DisplaySize.x - insetLeft - insetRight
-		- (style.WindowBorderSize + style.WindowPadding.x) * 2;
-	const float col_width = (winWidth - style.GrabMinSize - style.ItemSpacing.x
-		- (ImGui::CalcTextSize(T("Map")).x + style.FramePadding.x * 2.0f + style.ItemSpacing.x)
-		- (ImGui::CalcTextSize(T("Unmap")).x + style.FramePadding.x * 2.0f + style.ItemSpacing.x)) / 3;
-
-	static int map_system = DC_PLATFORM_DREAMCAST;
-	static int item_current_map_idx = 0;
-	static int last_item_current_map_idx = 2;
-	if (g_currentGamepadForMapping == nullptr)
-	{
-		g_currentGamepadForMapping = gamepad;
-		g_currentGamepadForMapping->listenButtons(buttonListener);
-	}
-
-	std::shared_ptr<InputMapping> input_mapping = gamepad->get_input_mapping();
-	if (input_mapping == nullptr || ImGui::Button(T("Done"), ScaledVec2(100, 30)))
-	{
-		ImGui::CloseCurrentPopup();
-		gamepad->save_mapping(map_system);
-		last_item_current_map_idx = 2;
-		ImGui::EndPopup();
-		ResetControllerMappingRuntime();
-		return;
-	}
-	ImGui::SetItemDefaultFocus();
-
-	float portWidth = 0.0f;
-	if (gamepad->maple_port() == MAPLE_PORTS)
-	{
-		ImGui::SameLine();
-		ImguiStyleVar framePadding(ImGuiStyleVar_FramePadding,
-			ImVec2(ImGui::GetStyle().FramePadding.x, (SettingsLayoutScaled(30) - ImGui::GetFontSize()) / 2));
-		portWidth = ImGui::CalcTextSize("AA").x + ImGui::GetStyle().ItemSpacing.x * 2.0f + ImGui::GetFontSize();
-		ImGui::SetNextItemWidth(portWidth);
-		if (ImGui::BeginCombo(T("Port"), kMaplePorts[g_gamepad_port_for_mapping + 1]))
-		{
-			for (u32 j = 0; j < MAPLE_PORTS; j++)
-			{
-				bool is_selected = g_gamepad_port_for_mapping == j;
-				if (ImGui::Selectable(kMaplePorts[j + 1], &is_selected))
-					g_gamepad_port_for_mapping = j;
-				if (is_selected)
-					ImGui::SetItemDefaultFocus();
-			}
-			ImGui::EndCombo();
-		}
-		portWidth += ImGui::CalcTextSize(T("Port")).x + ImGui::GetStyle().ItemSpacing.x + ImGui::GetStyle().FramePadding.x;
-	}
-
-	const float comboWidth = ImGui::CalcTextSize(T("Dreamcast Controls")).x + ImGui::GetStyle().ItemSpacing.x
-		+ ImGui::GetFontSize() + ImGui::GetStyle().FramePadding.x * 4;
-	float gameConfigWidth = 0.0f;
-	if (!settings.content.gameId.empty())
-	{
-		gameConfigWidth = ImGui::CalcTextSize(gamepad->isPerGameMapping() ? T("Delete Game Config") : T("Make Game Config")).x
-			+ ImGui::GetStyle().ItemSpacing.x + ImGui::GetStyle().FramePadding.x * 2;
-	}
-
-	ImGui::SameLine(0, ImGui::GetContentRegionAvail().x - comboWidth - gameConfigWidth
-		- ImGui::GetStyle().ItemSpacing.x - SettingsLayoutScaled(100) * 2 - portWidth);
-	ImGui::AlignTextToFramePadding();
-
-	if (!settings.content.gameId.empty())
-	{
-		if (gamepad->isPerGameMapping())
-		{
-			if (ImGui::Button(T("Delete Game Config"), ScaledVec2(0, 30)))
-			{
-				gamepad->setPerGameMapping(false);
-				if (!gamepad->find_mapping(map_system))
-				{
-					if (map_system == DC_PLATFORM_DREAMCAST || !gamepad->find_mapping(DC_PLATFORM_DREAMCAST))
-						gamepad->resetMappingToDefault(g_arcade_button_mode, true);
-				}
-			}
-		}
-		else
-		{
-			if (ImGui::Button(T("Make Game Config"), ScaledVec2(0, 30)))
-				gamepad->setPerGameMapping(true);
-		}
-		ImGui::SameLine();
-	}
-
-	if (ImGui::Button(T("Reset..."), ScaledVec2(100, 30)))
-		ImGui::OpenPopup(Tnop("Confirm Reset"));
-
-	{
-		ImguiStyleVar windowPadding(ImGuiStyleVar_WindowPadding, ScaledVec2(20, 20));
-		const std::string confirmResetTitle = std::string(T("Confirm Reset")) + "###Confirm Reset";
-		if (ImGui::BeginPopupModal(confirmResetTitle.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove))
-		{
-			ImGui::Text("%s", T("Are you sure you want to reset the mappings to default?"));
-			static bool hitbox = false;
-			if (g_arcade_button_mode)
-			{
-				ImGui::Text("%s", T("Controller Type:"));
-				const bool gamepadSelected = ImGui::RadioButton(T("Gamepad"), !hitbox);
-				if (gamepadSelected)
-					hitbox = false;
-#ifdef HOLLYCAST_TEST_HARNESS
-				if (test_harness::ui::collectingInspection())
-					test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "controls.mapping.reset.type.gamepad"},
-						{"semantic_label", T("Gamepad")}, {"kind", "radio"}, {"value", !hitbox}});
-#endif
-				ImGui::SameLine();
-				const bool arcadeSelected = ImGui::RadioButton(T("Arcade / Hit Box"), hitbox);
-				if (arcadeSelected)
-					hitbox = true;
-#ifdef HOLLYCAST_TEST_HARNESS
-				if (test_harness::ui::collectingInspection())
-					test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "controls.mapping.reset.type.arcade"},
-						{"semantic_label", T("Arcade / Hit Box")}, {"kind", "radio"}, {"value", hitbox}});
-#endif
-			}
-			ImGui::NewLine();
-			{
-				ImguiStyleVar itemSpacing(ImGuiStyleVar_ItemSpacing, ImVec2(SettingsLayoutScaled(20), ImGui::GetStyle().ItemSpacing.y));
-				ImguiStyleVar framePadding(ImGuiStyleVar_FramePadding, ScaledVec2(10, 10));
-				if (ImGui::Button(T("Yes")))
-				{
-					gamepad->resetMappingToDefault(g_arcade_button_mode, !hitbox);
-					gamepad->save_mapping(map_system);
-					ImGui::CloseCurrentPopup();
-				}
-				ImGui::SameLine();
-				if (ImGui::Button(T("No")) || ControllerPopupCancelPressed())
-					ImGui::CloseCurrentPopup();
-			}
-			ImGui::EndPopup();
-		}
-	}
-
-	ImGui::SameLine();
-	const char* items[] = { T("Dreamcast Controls"), T("Arcade Controls") };
-	if (last_item_current_map_idx == 2 && game_started)
-		item_current_map_idx = settings.platform.isArcade() ? 1 : 0;
-
-	ImGui::SetNextItemWidth(comboWidth);
-	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-		ImVec2(ImGui::GetStyle().FramePadding.x, (SettingsLayoutScaled(30) - ImGui::GetFontSize()) / 2));
-	ImGui::Combo("##arcadeMode", &item_current_map_idx, items, IM_ARRAYSIZE(items));
-#ifdef HOLLYCAST_TEST_HARNESS
-	if (test_harness::ui::collectingInspection())
-	{
-		test_harness::Json options = test_harness::Json::array();
-		for (int i = 0; i < IM_ARRAYSIZE(items); ++i)
-			options.push_back({{"value", i}, {"label", items[i]}, {"selected", item_current_map_idx == i}});
-		test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "controls.mapping.mode." + gamepad->unique_id()},
-			{"semantic_label", "Controller mappings"}, {"kind", "options"}, {"value", item_current_map_idx},
-			{"value_label", items[item_current_map_idx]}, {"options", std::move(options)}});
-	}
-#endif
-	ImGui::PopStyleVar();
-	if (last_item_current_map_idx != 2 && item_current_map_idx != last_item_current_map_idx)
-		gamepad->save_mapping(map_system);
-
-	const MappingEntry* systemMapping = dcButtons;
-	if (item_current_map_idx == 0)
-	{
-		g_arcade_button_mode = false;
-		map_system = DC_PLATFORM_DREAMCAST;
-		systemMapping = dcButtons;
-	}
-	else
-	{
-		g_arcade_button_mode = true;
-		map_system = DC_PLATFORM_NAOMI;
-		systemMapping = arcadeButtons;
-	}
-
-	if (item_current_map_idx != last_item_current_map_idx)
-	{
-		if (!gamepad->find_mapping(map_system))
-		{
-			if (map_system == DC_PLATFORM_DREAMCAST || !gamepad->find_mapping(DC_PLATFORM_DREAMCAST))
-				gamepad->resetMappingToDefault(g_arcade_button_mode, true);
-		}
-		input_mapping = gamepad->get_input_mapping();
-		last_item_current_map_idx = item_current_map_idx;
-	}
-
-	char key_id[32];
-	ImGui::BeginChild(ImGui::GetID("buttons"), ImVec2(0, 0),
-		ImGuiChildFlags_FrameStyle, ImGuiWindowFlags_DragScrolling);
-	for (; systemMapping->name != nullptr; systemMapping++)
-	{
-		if (systemMapping->key == EMU_BTN_NONE)
-		{
-			ImGui::Columns(1, nullptr, false);
-			header(systemMapping->name);
-			ImGui::Columns(4, T("bindings"), false);
-			ImGui::SetColumnWidth(0, col_width);
-			ImGui::SetColumnWidth(1, col_width);
-			ImGui::SetColumnWidth(2, col_width);
-			continue;
-		}
-
-		snprintf(key_id, sizeof(key_id), "key_id%d", systemMapping->key);
-		ImguiID mappingId(key_id);
-		(void)mappingId;
-
-		const char* game_btn_name = nullptr;
-		if (g_arcade_button_mode)
-		{
-			game_btn_name = GetCurrentGameButtonName(systemMapping->key);
-			if (game_btn_name == nullptr)
-				game_btn_name = GetCurrentGameAxisName(systemMapping->key);
-		}
-		if (game_btn_name != nullptr && game_btn_name[0] != '\0')
-			ImGui::Text("%s - %s", systemMapping->name, game_btn_name);
-		else
-			ImGui::Text("%s", systemMapping->name);
-
-		ImGui::NextColumn();
-		displayMappedControl(gamepad, systemMapping->key);
-
-		ImGui::NextColumn();
-		if (dynamic_cast<KeyboardDevice*>(gamepad.get()) == nullptr && dynamic_cast<Mouse*>(gamepad.get()) == nullptr)
-		{
-			if ((systemMapping->key & DC_BTN_GROUP_MASK) == DC_AXIS_STICKS
-				|| (systemMapping->key & DC_BTN_GROUP_MASK) == DC_AXIS_TRIGGERS)
-			{
-				ImguiStyleColor plotColor(ImGuiCol_PlotHistogram, ImGui::GetStyle().Colors[ImGuiCol_HeaderActive]);
-				const float v = getAxisValue(gamepad, systemMapping->key);
-				char s[32];
-				snprintf(s, sizeof(s), "%.0f%%", v * 100.f);
-				ImGui::ProgressBar(v, ImVec2(-1, 0), s);
-			}
-			else if (getButtonState(gamepad, systemMapping->key))
-			{
-				ImGui::PushFont(settingsIconFont);
-				ImGui::Text(ICON_FA_CIRCLE_DOT);
-				ImGui::PopFont();
-			}
-		}
-
-		ImGui::NextColumn();
-		if (ImGui::Button(T("Map")))
-		{
-			g_map_start_time = getTimeMs() + 300;
-			ImGui::OpenPopup(Tnop("Map Control"));
-			g_mapped_codes.clear();
-			g_buttonState.erase(systemMapping->key);
-
-			const bool detectCombo = (systemMapping->key & DC_BTN_GROUP_MASK) == EMU_BUTTONS;
-			gamepad->detectInput(detectCombo, [](u32 code, bool analog, bool positive) {
-				if (analog)
-					g_mapped_codes.insert_back(InputMapping::InputDef::from_axis(code, positive));
-				else
-					g_mapped_codes.insert_back(InputMapping::InputDef::from_button(code));
-			});
-		}
-		detect_input_popup(systemMapping);
-		ImGui::SameLine();
-		if (ImGui::Button(T("Unmap")))
-		{
-			input_mapping = gamepad->get_input_mapping();
-			unmapControl(input_mapping, g_gamepad_port_for_mapping, systemMapping->key);
-		}
-		ImGui::NextColumn();
-	}
-	ImGui::Columns(1, nullptr, false);
-	scrollWhenDraggingOnVoid();
-	windowDragScroll();
-	ImGui::EndChild();
-	error_popup();
-	ImGui::EndPopup();
-}
-
 static void RenderGeneralRightValue(const std::string& value, float valueWidthPx, float extraRightOffsetPx = 0.0f, bool disabled = false)
 {
 	const float valueWidth = SettingsLayoutScaled(valueWidthPx);
@@ -2299,9 +1382,9 @@ static void managePathList(const char* label, const std::string& singularLabel, 
 SettingsUIState g_state;
 
 // Input polling and Android touch dispatch read this flag from other threads.
-static std::atomic<bool> g_textureFilterLiveTune{false};
+std::atomic<bool> g_textureFilterLiveTune{false};
 
-static void applyPendingSettings()
+void applyPendingSettings()
 {
 	dreampotato::update();
 	if (g_mapleDevicesChangedInSettings)
@@ -2321,9 +1404,15 @@ static void applyPendingSettings()
 
 // Preserve the stored renderer IDs so old settings files cannot silently select a different filter.
 // ID 14 was Spline36 and is intentionally no longer exposed.
-static constexpr std::array<int, 19> sampleTextureFilterValues { 0, 19, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18 };
 
-static std::array<const char*, 19> getSampleTextureFilterLabels()
+
+
+
+
+
+
+
+std::array<const char*, 19> getSampleTextureFilterLabels()
 {
 	return {
 		T("Disabled"), T("Nearest-Neighbor"), T("Bilinear"), T("Bilinear / No Edge Blending"), T("Jinc2"),
@@ -2335,7 +1424,7 @@ static std::array<const char*, 19> getSampleTextureFilterLabels()
 	};
 }
 
-static int getSampleTextureFilterOptionIndex(int value)
+int getSampleTextureFilterOptionIndex(int value)
 {
 	for (size_t index = 0; index < sampleTextureFilterValues.size(); ++index)
 		if (sampleTextureFilterValues[index] == value)
@@ -2343,9 +1432,7 @@ static int getSampleTextureFilterOptionIndex(int value)
 	return 0;
 }
 
-static constexpr std::array<int, 8> maxFilteredTextureSizeValues { 8, 16, 32, 64, 128, 256, 512, 1024 };
-
-static std::array<const char*, 8> getMaxFilteredTextureSizeLabels()
+std::array<const char*, 8> getMaxFilteredTextureSizeLabels()
 {
 	return { T("8x8"), T("16x16"), T("32x32"), T("64x64"), T("128x128"), T("256x256"), T("512x512"), T("1024x1024+") };
 }
@@ -2479,19 +1566,17 @@ void renderTextureFilterLiveTuneOverlay()
 // Reset state when entering settings screen
 void resetState()
 {
-	g_state.currentTab = SettingsTab::General;
+	SelectSettingsTab(SettingsTab::General);
 	g_focusSettingsNavigation = true;
 	g_focusSettingsContent = g_focusSettingsBack = false;
 	g_tabSlideStart = -1.0;
-	ResetSettingsFooter();
 }
 
 void openTab(SettingsTab tab)
 {
-	g_state.currentTab = tab;
+	SelectSettingsTab(tab);
 	g_tabSlideStart = -1.0;
 	g_scrollToBoxArtSection = false;
-	ResetSettingsFooter();
 }
 
 void focusBoxArtSection()
@@ -2512,6 +1597,7 @@ static const SettingsTabInfo kSettingsTabs[] = {
 	{ "General", ICON_FA_GEAR, "Make Hollycast feel right for you." },
 	{ "Game library", ICON_FA_FOLDER, "Your games, artwork and library layout." },
 	{ "Video", ICON_FA_DISPLAY, "Graphics quality, scaling and performance." },
+	{ "Shader", ICON_FA_WAND_MAGIC, "Shader Configuration" },
 	{ "On-screen display", ICON_FA_RECTANGLE_LIST, "Overlays, VMU screens and in-game information." },
 	{ "Audio", ICON_FA_VOLUME_HIGH, "Sound output, mixing and latency." },
 	{ "Controls", ICON_FA_GAMEPAD, "Controllers, mappings and input behavior." },
@@ -2635,7 +1721,7 @@ static bool BeginSettingsCardSurface(const char* id)
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
 		ImVec2(SettingsLayoutScaled(18.0f), SettingsLayoutScaled(14.0f)));
 	return ImGui::BeginChild(id, ImVec2(0.0f, 0.0f),
-		ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize);
+		ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize | ImGuiChildFlags_NavFlattened);
 }
 
 static void EndSettingsCardSurface()
@@ -2757,11 +1843,12 @@ static const char* kSettingsTabKeywords[] = {
 	"language region broadcast cable interface theme content folder data home ui system tv",
 	"library games boxart artwork cover metadata scan vmu folders scrape",
 	"video graphics resolution render texture quality preset scaling fps display",
+	"shader post processing effects filter layers preview parameters",
 	"osd overlay vmu screen notification display performance connect phone wifi remote",
 	"audio sound volume latency mixing output speakers",
 	"controls controller gamepad mapping keyboard buttons sensitivity input",
 	"network online server netplay match link dcnet",
-	"advanced debug underclock developer experimental power",
+	"advanced debug underclock developer experimental power rewind",
 	"about version credits license links",
 };
 
@@ -2995,11 +2082,7 @@ static void renderNavigationRail(const std::function<void()>& exitSettings, cons
 			}
 		}
 		if (tabClicked)
-		{
-			g_state.currentTab = tab;
-			g_tabSlideStart = -1.0;
-			ResetSettingsFooter();
-		}
+			openTab(tab);
 #ifdef HOLLYCAST_TEST_HARNESS
 		if (tabItemId != 0)
 			test_harness::ui::annotateItem(tabItemId, {{"semantic_id", "settings.tab." + std::to_string(i)},
@@ -3016,9 +2099,8 @@ static void renderNavigationRail(const std::function<void()>& exitSettings, cons
 				|| ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)
 				|| ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)))
 		{
-			g_state.currentTab = tab;
+			openTab(tab);
 			g_focusSettingsContent = true;
-			ResetSettingsFooter();
 		}
 	}
 
@@ -3034,9 +2116,6 @@ static void renderNavigationRail(const std::function<void()>& exitSettings, cons
 		}
 	}
 
-	// Keep touch swipes that begin over a tab row as scrolling. This is the
-	// same path used by the content pane, so taps and controller activation
-	// retain their existing Selectable behavior.
 	scrollWhenDraggingOnVoid();
 	windowDragScroll();
 	ImGui::PopFont();
@@ -3059,6 +2138,11 @@ static void renderContentArea()
 	// No width specified means it takes all remaining space
 	if (focusContent)
 		ImGui::SetNextWindowFocus();
+	if (g_resetSettingsContentScroll)
+	{
+		ImGui::SetNextWindowScroll(ImVec2(-1.f, 0.f));
+		g_resetSettingsContentScroll = false;
+	}
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, ImGui::GetStyle().ItemSpacing.y * density));
 	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y * density));
 	ImGui::BeginChild("ContentArea", ImVec2(0, -(footerHeight + footerGap)),
@@ -3088,6 +2172,9 @@ static void renderContentArea()
 		break;
 	case SettingsTab::Video:
 		renderVideoTab();
+		break;
+	case SettingsTab::Shader:
+		renderShaderTab();
 		break;
 	case SettingsTab::OnScreenDisplay:
 		renderOnScreenDisplayTab();
@@ -3143,9 +2230,6 @@ static void renderContentArea()
 		}
 	}
 
-	// The content pane uses drag scrolling, but Android swipes often begin on
-	// selectable rows. Keep this after rendering rows so the helper can turn
-	// those finger drags into scrolling instead of row activation.
 	scrollWhenDraggingOnVoid();
 #if defined(__ANDROID__)
 	windowDragScroll(false);
@@ -3168,11 +2252,11 @@ static void renderContentArea()
 }
 
 // This is similar to ImGui::CollapsingHeader, but it has a separate id field plus label parts
-static bool RenderCollapsingHeader(
+bool RenderCollapsingHeader(
 	const char* id,
 	const char* labelIcon,
 	const char* labelText,
-	ImGuiTreeNodeFlags flags = 0
+	ImGuiTreeNodeFlags flags
 )
 {
 	// Use a static thread-local buffer to avoid heap allocations every frame
@@ -3752,9 +2836,29 @@ static void renderSettingsContentTab(SettingsTab tab)
 	#ifdef TARGET_MAC
 			if (ImGui::Button(T("Reveal in Finder")))
 			{
-				char temp[512];
-				snprintf(temp, sizeof(temp), "open \"%s\"", get_writable_config_path("").c_str());
-				system(temp);
+				const std::string path = get_writable_config_path("");
+				std::error_code pathError;
+				const auto directory = path.empty()
+						? std::filesystem::path{} : std::filesystem::absolute(path, pathError);
+				if (pathError || directory.empty() || !std::filesystem::is_directory(directory, pathError))
+				{
+					WARN_LOG(COMMON, "Cannot reveal config folder '%s' (%s)", path.c_str(),
+							pathError ? pathError.message().c_str() : "not a directory");
+				}
+				else
+				{
+					char command[] = "open";
+					std::string operand = directory.string();
+					char *argv[] = { command, operand.data(), nullptr };
+					pid_t pid;
+					const int spawnError = posix_spawn(&pid, "/usr/bin/open", nullptr, nullptr, argv, environ);
+					if (spawnError != 0)
+						WARN_LOG(COMMON, "Cannot launch Finder for config folder '%s' (error %d)", path.c_str(), spawnError);
+					else
+						std::thread([pid] {
+							while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR) {}
+						}).detach();
+				}
 			}
 	#endif
 		}
@@ -4033,6 +3137,17 @@ static void renderSettingsContentTab(SettingsTab tab)
 				if (ImGui::BeginTabItem(T("Colors"))) {
 					const float editorHeight = std::max(1.0f, ImGui::GetContentRegionAvail().y - editorFooterReserve);
 					if (ImGui::BeginChild("ThemeColorsList", ImVec2(0, editorHeight), ImGuiChildFlags_Borders)) {
+						const auto editColor = [](const char* label, ImVec4& value) {
+							const ImGuiStyle& style = ImGui::GetStyle();
+							const float height = ImGui::GetFrameHeight();
+							const float swatchWidth = height + style.ItemInnerSpacing.x;
+							const float inputWidth = std::max(1.f, ImGui::CalcItemWidth() - swatchWidth);
+							ImVec2 inputPos = ImGui::GetCursorScreenPos();
+							if (style.ColorButtonPosition == ImGuiDir_Left)
+								inputPos.x += swatchWidth;
+							const ImRect inputs(inputPos, inputPos + ImVec2(inputWidth, height));
+							return allowSettingsTouchDrag(ImGui::ColorEdit4(label, &value.x, ImGuiColorEditFlags_AlphaBar), &inputs);
+						};
 						if (ImGui::CollapsingHeader(T("Key colors"), ImGuiTreeNodeFlags_DefaultOpen)) {
 							ImGui::TextWrapped("%s", T("Choose which colors to override. Unchecked colors use the theme defaults."));
 							const char* roles[] = {"accent", "success", "warning", "error"};
@@ -4058,7 +3173,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 								found = g_themeEditor.draft.roles.find(role);
 								if (found != g_themeEditor.draft.roles.end()) {
 									ImVec4 value = found->second;
-									const bool colorChanged = ImGui::ColorEdit4("##color", &value.x, ImGuiColorEditFlags_AlphaBar);
+									const bool colorChanged = editColor("##color", value);
 #ifdef HOLLYCAST_TEST_HARNESS
 									annotateTestColor("theme.role.color", role, labels[i], "##color", &value.x);
 #endif
@@ -4087,7 +3202,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 								std::transform(searchable.begin(), searchable.end(), searchable.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 								if (!query.empty() && searchable.find(query) == std::string::npos) continue;
 								ImVec4 value = previewStyle.Colors[i];
-								const bool colorChanged = ImGui::ColorEdit4(name, &value.x, ImGuiColorEditFlags_AlphaBar);
+								const bool colorChanged = editColor(name, value);
 #ifdef HOLLYCAST_TEST_HARNESS
 								annotateTestColor("theme.interface_color", name, name, name, &value.x);
 #endif
@@ -4130,7 +3245,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 									found = roles.find(role);
 									if (found != roles.end()) {
 										ImVec4 value = found->second;
-										const bool colorChanged = ImGui::ColorEdit4("##color", &value.x, ImGuiColorEditFlags_AlphaBar);
+										const bool colorChanged = editColor("##color", value);
 #ifdef HOLLYCAST_TEST_HARNESS
 									if (collectThemeMetadata)
 										annotateTestColor("theme.widget_role.color", widgetRoleId.c_str(), role, "##color", &value.x);
@@ -4152,7 +3267,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 					auto scalar = [&](const char* name, float ImGuiStyle::*member, float max) {
 						float value = previewStyle.*member;
 						const float upper = std::strstr(name, "BorderSize") != nullptr ? 20.f : max;
-						const bool changed = ImGui::SliderFloat(name, &value, 0.f, upper, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+						const bool changed = allowSettingsTouchDrag(ImGui::SliderFloat(name, &value, 0.f, upper, "%.3f", ImGuiSliderFlags_AlwaysClamp));
 #ifdef HOLLYCAST_TEST_HARNESS
 						annotateTestFloat("theme.style", name, name, value, 0.f, upper);
 #endif
@@ -4164,7 +3279,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 					};
 					auto vector = [&](const char* name, ImVec2 ImGuiStyle::*member, float max) {
 						ImVec2 value = previewStyle.*member;
-						const bool changed = ImGui::DragFloat2(name, &value.x, 0.25f, 0.f, max, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+						const bool changed = allowSettingsTouchDrag(ImGui::DragFloat2(name, &value.x, 0.25f, 0.f, max, "%.3f", ImGuiSliderFlags_AlwaysClamp));
 #ifdef HOLLYCAST_TEST_HARNESS
 							annotateTestVector2("theme.style", name, name, name, value, 0.f, max);
 #endif
@@ -4186,7 +3301,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 					for (const auto& item : scalars) {
 						if (item.second == &ImGuiStyle::Alpha) {
 							float value = previewStyle.*item.second;
-							const bool changed = ImGui::SliderFloat(item.first, &value, 0.2f, 1.f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+							const bool changed = allowSettingsTouchDrag(ImGui::SliderFloat(item.first, &value, 0.2f, 1.f, "%.3f", ImGuiSliderFlags_AlwaysClamp));
 #ifdef HOLLYCAST_TEST_HARNESS
 							annotateTestFloat("theme.style", item.first, item.first, value, 0.2f, 1.f);
 #endif
@@ -4209,7 +3324,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 						ImGui::TextDisabled("%s", T("Hollycast layout"));
 					auto layoutSlider = [&](const char* name, float& value, float minimum, float maximum, float fallback, bool& present) {
 						float shown = present ? value : fallback;
-						const bool changed = ImGui::SliderFloat(name, &shown, minimum, maximum, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+							const bool changed = allowSettingsTouchDrag(ImGui::SliderFloat(name, &shown, minimum, maximum, "%.3f", ImGuiSliderFlags_AlwaysClamp));
 #ifdef HOLLYCAST_TEST_HARNESS
 						annotateTestFloat("theme.layout", name, name, shown, minimum, maximum);
 #endif
@@ -4254,7 +3369,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 					}
 					float opacity = g_themeEditor.draft.assets.backgroundOpacity;
 					const char* opacityLabel = T("Background opacity");
-					const bool opacityChanged = ImGui::SliderFloat(opacityLabel, &opacity, 0.f, 1.f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+						const bool opacityChanged = allowSettingsTouchDrag(ImGui::SliderFloat(opacityLabel, &opacity, 0.f, 1.f, "%.3f", ImGuiSliderFlags_AlwaysClamp));
 #ifdef HOLLYCAST_TEST_HARNESS
 					annotateTestFloat("theme.asset", "background_opacity", opacityLabel, opacity, 0.f, 1.f);
 #endif
@@ -4606,7 +3721,8 @@ static void renderSettingsContentTab(SettingsTab tab)
 				T("Banner"), T("Back Cover"), T("Spine"), T("Box Texture")
 			};
 			const int iconMedia = config::ThemeIconMedia.get();
-			int selectedIconMedia = iconMedia >= 10 ? iconMedia : iconMedia + 1; // Manual (9) is not image artwork.
+			const int manual = static_cast<int>(config::LibraryCoverMediaMode::Manual);
+			int selectedIconMedia = iconMedia == manual ? 0 : iconMedia > manual ? iconMedia : iconMedia + 1;
 			if (selectedIconMedia < 0 || selectedIconMedia >= IM_ARRAYSIZE(iconMediaLabels))
 				selectedIconMedia = 0;
 			SettingsUI::PopupConfig iconMediaCfg {};
@@ -4619,7 +3735,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 			iconMediaCfg.options.currentValue = &selectedIconMedia;
 			iconMediaCfg.options.valueWidth = 220.0f;
 			iconMediaCfg.options.onChange = [](int index) {
-				config::ThemeIconMedia = index >= 10 ? index : index - 1;
+				config::ThemeIconMedia = index > static_cast<int>(config::LibraryCoverMediaMode::Manual) ? index : index - 1;
 				gui_refresh_custom_boxart(true);
 				SaveSettings();
 				return true;
@@ -4773,10 +3889,10 @@ static void renderSettingsContentTab(SettingsTab tab)
 		ImGui::BeginDisabled(!(config::ScreenScraperMedia.get() & supported));
 		if (ImGui::Button(T("Download Selected Media")))
 			gui_download_library_media(static_cast<u32>(config::ScreenScraperMedia.get()) & supported);
+		ImGui::EndDisabled();
 		ImGui::SameLine();
 		if (ImGui::Button(T("Retry Unmatched / Unavailable Media")))
 			gui_download_library_media(static_cast<u32>(config::ScreenScraperMedia.get()) & supported, true);
-		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		if (!config::FetchBoxart)
 			ImGui::TextWrapped("%s", T("Enable Fetch Box Art below to allow downloads."));
@@ -4968,9 +4084,9 @@ static void renderSettingsContentTab(SettingsTab tab)
 				T("Spine"),
 				T("Box Texture"),
 			};
-			const int coverMedia = config::LibraryCoverMedia.get();
-			int selectedCoverMedia = coverMedia == 9 ? 0 : coverMedia >= 10 ? coverMedia - 1 : coverMedia;
-			if (selectedCoverMedia < 0 || selectedCoverMedia >= IM_ARRAYSIZE(libraryCoverMediaSources))
+			constexpr int manual = static_cast<int>(config::LibraryCoverMediaMode::Manual);
+			int selectedCoverMedia = config::LibraryCoverMedia.get();
+			if (selectedCoverMedia < 0 || selectedCoverMedia >= static_cast<int>(config::LibraryCoverMediaMode::Count))
 				selectedCoverMedia = 0;
 			SettingsUI::PopupConfig libraryCoverMediaCfg {};
 			libraryCoverMediaCfg.type = SettingsUI::PopupType::Options;
@@ -4981,8 +4097,12 @@ static void renderSettingsContentTab(SettingsTab tab)
 			libraryCoverMediaCfg.options.optionCount = IM_ARRAYSIZE(libraryCoverMediaSources);
 			libraryCoverMediaCfg.options.currentValue = &selectedCoverMedia;
 			libraryCoverMediaCfg.options.valueWidth = 240.0f;
-			libraryCoverMediaCfg.options.onChange = [](int index) {
-				config::LibraryCoverMedia = index >= 9 ? index + 1 : index; // Skip the manual/PDF slot.
+			libraryCoverMediaCfg.options.storageIndexMap = [manual](int index) { return index >= manual ? index + 1 : index; };
+			libraryCoverMediaCfg.options.valueToString = [&](int value) {
+				return value == manual ? T("Manual") : libraryCoverMediaSources[value > manual ? value - 1 : value];
+			};
+			libraryCoverMediaCfg.options.onChange = [](int value) {
+				config::LibraryCoverMedia = value;
 				return true;
 			};
 			RenderGeneralPopupSettingRow(
@@ -5196,12 +4316,13 @@ static void renderSettingsContentTab(SettingsTab tab)
 			"discord_presence",
 			ICON_FA_COMMENT,
 			T("Discord Presence"),
-			T("Show which game you are playing on Discord"),
+			T("Basic info for everyone; richer status with RetroAchievements"),
 			static_cast<bool>(config::DiscordPresence),
 			[](bool enabled) { config::DiscordPresence = enabled; },
 			T(
 				"Discord Presence\n"
-				"Shows which game you are playing on Discord.\n"
+				"Everyone gets basic game info on Discord.\n"
+				"Sign in to RetroAchievements for richer status details in most games.\n"
 				"Disable if you prefer not to share activity status."
 			)
 		);
@@ -5458,4597 +4579,8 @@ void renderLibraryTab()
 	renderSettingsContentTab(SettingsTab::Library);
 }
 
-void renderVideoTab()
-{
-	ScopedTwoLineRowStyle videoRowStyle(12.0f, true, 0.5f);
 
 
-	// ============================================================
-	// PRESET SELECTOR
-	// ============================================================
-	if (RenderCollapsingHeader("QualityPresetsSection", ICON_FA_BOOKMARK, T("Quality Presets"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		static int currentPresetIndex = 0;
-		static bool presetJustApplied = false;
-
-		// Include Custom so manual changes cannot leave a stale preset label.
-		if (!presetJustApplied)
-			currentPresetIndex = static_cast<int>(detectCurrentPreset());
-
-		// Build preset labels
-		const char* presetLabels[] = {
-			T("Potato (Max Performance)"),
-			T("Low"),
-			T("Medium (Balanced)"),
-			T("High"),
-			T("God Mode (Max Quality)"),
-			T("Custom")
-		};
-
-		// Preset dropdown (custom so we can drive footer text per option)
-		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-		const char* currentLabel = (currentPresetIndex >= 0 && currentPresetIndex < 6)
-			? presetLabels[currentPresetIndex]
-			: T("Custom");
-		if (ImGui::BeginCombo("##VideoPreset", currentLabel))
-		{
-			for (int i = 0; i < 6; ++i)
-			{
-				const bool isSelected = (currentPresetIndex == i);
-				if (ImGui::Selectable(presetLabels[i], isSelected))
-				{
-					currentPresetIndex = i;
-					if (currentPresetIndex < 5)
-					{
-						const VideoPreset* preset = getPresetByLevel(
-							static_cast<VideoPresetLevel>(currentPresetIndex)
-						);
-						if (preset)
-						{
-							applyVideoPreset(*preset);
-							presetJustApplied = true;
-						}
-					}
-				}
-				if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
-				{
-					if (i < 5)
-					{
-						const VideoPreset* preset = getPresetByLevel(
-							static_cast<VideoPresetLevel>(i)
-						);
-						if (preset && preset->description)
-							SetSettingsFooterText(preset->description);
-					}
-					else
-					{
-						SetSettingsFooterText(T("Custom\nSettings have been manually modified from the last preset."));
-					}
-				}
-				if (isSelected)
-					ImGui::SetItemDefaultFocus();
-			}
-			ImGui::EndCombo();
-		}
-
-		// Show preset guidance and the selected preset description in the footer bar
-		if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
-		{
-			std::string help =
-				T(
-					"Quality Presets\n"
-					"If you are having issues, try our presets. Unless you are on a very low-end device, starting at the Medium preset should be safe. "
-					"Adjust the resolution for the fastest performance adjustment from within a preset, then tweak the preset as you like for your perfect experience. "
-					"Turn on the FPS Counter setting to ensure you get a stable 30/60 FPS during gameplay while finding the best settings for your device. "
-					"Note: Fog and Shadows are enabled on all preset tiers."
-				);
-			SetSettingsFooterText(help.c_str());
-		}
-
-		ImGui::Separator();
-		presetJustApplied = false;
-	}
-
-	// Graphics API Selection section
-	int renderApi;
-	bool perPixel;
-	switch (config::RendererType)
-	{
-	default:
-	case RenderType::OpenGL:
-		renderApi = 0;
-		perPixel = false;
-		break;
-	case RenderType::OpenGL_OIT:
-		renderApi = 0;
-		perPixel = true;
-		break;
-	case RenderType::Vulkan:
-		renderApi = 1;
-		perPixel = false;
-		break;
-	case RenderType::Vulkan_OIT:
-		renderApi = 1;
-		perPixel = true;
-		break;
-	case RenderType::DirectX9:
-		renderApi = 2;
-		perPixel = false;
-		break;
-	case RenderType::DirectX11:
-		renderApi = 3;
-		perPixel = false;
-		break;
-	case RenderType::DirectX11_OIT:
-		renderApi = 3;
-		perPixel = true;
-		break;
-	case RenderType::Metal:
-		renderApi = 4;
-		perPixel = false;
-		break;
-	case RenderType::Metal_OIT:
-		renderApi = 4;
-		perPixel = true;
-		break;
-	}
-
-#ifdef USE_METAL
-	const bool metalAvailable = metalIsAvailable();
-#endif
-	const bool hikaruPlatform = settings.platform.isHikaru();
-#ifdef USE_HIKARU
-	if (hikaruPlatform)
-		perPixel = config::HikaruSorting.get() == config::HikaruSortingMode::PerPixel;
-#endif
-	const int apiCount = 0
-#ifdef USE_METAL
-		+ (metalAvailable ? 1 : 0)
-#endif
-#ifdef USE_VULKAN
-		+ 1
-#endif
-#ifdef USE_DX9
-		+ (hikaruPlatform ? 0 : 1)
-#endif
-#ifdef USE_OPENGL
-		+ 1
-#endif
-#ifdef USE_DX11
-		+ 1
-#endif
-		;
-
-	if (RenderCollapsingHeader("GraphicsAPISection", ICON_FA_GEAR, T("Graphics API"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		if (apiCount > 1)
-		{
-			std::array<const char*, 5> apiLabels {};
-			std::array<int, 5> apiValues {};
-			int apiOptionCount = 0;
-#ifdef USE_OPENGL
-			apiLabels[apiOptionCount] = "OpenGL";
-			apiValues[apiOptionCount++] = 0;
-#endif
-#ifdef USE_VULKAN
-#ifdef __APPLE
-			apiLabels[apiOptionCount] = "Vulkan (Metal)";
-#else
-			apiLabels[apiOptionCount] = "Vulkan";
-#endif
-			apiValues[apiOptionCount++] = 1;
-#endif
-#ifdef USE_DX9
-			if (!hikaruPlatform) {
-				apiLabels[apiOptionCount] = "DirectX 9";
-				apiValues[apiOptionCount++] = 2;
-			}
-#endif
-#ifdef USE_DX11
-			apiLabels[apiOptionCount] = "DirectX 11";
-			apiValues[apiOptionCount++] = 3;
-#endif
-
-#ifdef USE_METAL
-			if (metalAvailable) {
-				apiLabels[apiOptionCount] = T("Metal (Experimental)");
-				apiValues[apiOptionCount++] = 4;
-			}
-#endif
-
-			int currentApiIndex = 0;
-			for (int i = 0; i < apiOptionCount; i++)
-			{
-				if (apiValues[i] == renderApi)
-				{
-					currentApiIndex = i;
-					break;
-				}
-			}
-
-			SettingsUI::PopupConfig apiCfg {};
-			apiCfg.type = SettingsUI::PopupType::Options;
-			apiCfg.options.label = T("Graphics API");
-			apiCfg.options.icon = ICON_FA_GEAR;
-			apiCfg.options.popupID = Tnop("GraphicsApiPopup");
-			apiCfg.options.options = apiLabels.data();
-			apiCfg.options.optionCount = apiOptionCount;
-			apiCfg.options.currentValue = &currentApiIndex;
-			apiCfg.options.valueWidth = 220.0f;
-			apiCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-				if (selectedIndex < 0 || selectedIndex >= apiOptionCount)
-					return;
-				switch (apiValues[selectedIndex])
-				{
-				case 0:
-					SetSettingsFooterText(
-						T(
-							"OpenGL\n"
-							"This is the API that will randomly work best depending on the game and hardware, sometimes for no obvious reason.\n"
-							"Always worth a try on any hardware if a game likes it."
-						)
-					);
-					break;
-				case 1:
-					SetSettingsFooterText(
-						T(
-							"Vulkan\n"
-							"Tends to work best with NVIDIA GPUs, but remember this is just a recommendation, not a fact.\n"
-							"Per-game and per-hardware mileage may vary."
-						)
-					);
-					break;
-				case 3:
-					SetSettingsFooterText(
-						T(
-							"DirectX 11\n"
-							"Tends to give higher frame rates on AMD devices.\n"
-							"Older and integrated graphics can benefit from this option as well."
-						)
-					);
-					break;
-				case 4:
-					SetSettingsFooterText(T("Native Metal rendering for macOS. Experimental; per-pixel sorting is available on supported devices."));
-					break;
-				case 2:
-					SetSettingsFooterText(
-						T(
-							"DirectX 9\n"
-							"Like DirectX 11, this tends to be best on AMD hardware.\n"
-							"Lower-end and older devices often work even better with DX9, but again, this is just a thought, not a hard rule."
-						)
-					);
-					break;
-				default:
-					break;
-				}
-			};
-			apiCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= apiOptionCount)
-					return false;
-				renderApi = apiValues[selectedIndex];
-				if (renderApi == 2)
-					perPixel = false;
-#ifdef USE_METAL
-				if (renderApi == 4 && !settings.platform.isHikaru() && !metalSupportsPerPixel())
-					perPixel = false;
-#endif
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("GraphicsApiSetting"),
-				T(
-					"Graphics API\n"
-					"One of the most important settings when you're not getting a good experience.\n"
-					"You will find that, per game and hardware, you can get different performance depending on the API selected.\n"
-					"The best way to figure it out: if you are having FPS issues or glitchy gameplay, change this per your hardware recommendations and see what gives you the smoothest frame rate.\n"
-					"(Enable the FPS Counter and test in actual gameplay.)"
-				),
-				apiCfg
-			);
-		}
-	}
-
-	// Transparent Sorting section
-	if (RenderCollapsingHeader("TransparentSortingSection", ICON_FA_WAND_SPARKLES, T("Transparent Sorting"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		{
-			bool has_per_pixel = hikaruPlatform || GraphicsContext::Instance()->hasPerPixel();
-#ifdef USE_METAL
-			if (renderApi == 4 && !hikaruPlatform)
-				has_per_pixel = metalSupportsPerPixel();
-#endif
-			int renderer = perPixel ? 2 : config::PerStripSorting ? 1 : 0;
-#ifdef USE_HIKARU
-			if (hikaruPlatform) renderer = static_cast<int>(config::HikaruSorting.get());
-#endif
-
-			std::array<const char*, 3> sortingLabels {};
-			std::array<int, 3> sortingValues {};
-			int sortingOptionCount = 0;
-			if (has_per_pixel)
-			{
-				sortingLabels[sortingOptionCount] = T("Per Pixel");
-				sortingValues[sortingOptionCount++] = 2;
-			}
-			sortingLabels[sortingOptionCount] = T("Per Triangle");
-			sortingValues[sortingOptionCount++] = 0;
-			sortingLabels[sortingOptionCount] = T("Per Strip");
-			sortingValues[sortingOptionCount++] = 1;
-
-			int sortingSelection = 0;
-			for (int i = 0; i < sortingOptionCount; i++)
-			{
-				if (sortingValues[i] == renderer)
-				{
-					sortingSelection = i;
-					break;
-				}
-			}
-
-			SettingsUI::PopupConfig sortingCfg {};
-			sortingCfg.type = SettingsUI::PopupType::Options;
-			sortingCfg.options.label = T("Sorting Method");
-			sortingCfg.options.icon = ICON_FA_WAND_SPARKLES;
-			sortingCfg.options.popupID = Tnop("TransparentSortingPopup");
-			sortingCfg.options.options = sortingLabels.data();
-			sortingCfg.options.optionCount = sortingOptionCount;
-			sortingCfg.options.currentValue = &sortingSelection;
-			sortingCfg.options.valueWidth = 220.0f;
-			sortingCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-				if (selectedIndex < 0 || selectedIndex >= sortingOptionCount)
-					return;
-				switch (sortingValues[selectedIndex])
-				{
-				case 2:
-					SetSettingsFooterText(
-						/* xgettext:no-c-format */ T(
-							"Per Pixel\n"
-							"Highest performance requirements. This matches the Dreamcast's sorting quality, but only about 15% of games need it and show a meaningful difference versus the middle sorting option.\n"
-							"Use only when needed (or if you have the resource overhead). It can almost double resource requirements.\n"
-							"If you need full speed at a target resolution, you may have to lower resolution when using Per Pixel sorting."
-						)
-					);
-					break;
-				case 0:
-					SetSettingsFooterText(
-						/* xgettext:no-c-format */ T(
-							"Per Triangle\n"
-							"Good enough for about 85% of games to play with no or only very brief flashes of incorrect sorting.\n"
-							"For most mid-range devices trying to reach 4K resolutions, you will likely spend your time here unless you must use Per Pixel.\n"
-							"This is the recommended option for most people, most of the time."
-						)
-					);
-					break;
-				case 1:
-					SetSettingsFooterText(
-						T(
-							"Per Strip\n"
-							"Introduces more graphics glitching than Per Triangle, but can sometimes reduce resource requirements further.\n"
-							"Not recommended unless you have to use it. Performance gains range from none to minimal, and may not be worth the quality tradeoff."
-						)
-					);
-					break;
-				default:
-					break;
-				}
-			};
-			sortingCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= sortingOptionCount)
-					return false;
-				const int selectedRenderer = sortingValues[selectedIndex];
-#ifdef USE_HIKARU
-				if (hikaruPlatform) {
-					config::HikaruSorting.set(static_cast<config::HikaruSortingMode>(selectedRenderer));
-					perPixel = selectedRenderer == 2;
-					return true;
-				}
-#endif
-				switch (selectedRenderer)
-				{
-				case 0:
-					perPixel = false;
-					config::PerStripSorting.set(false);
-					break;
-				case 1:
-					perPixel = false;
-					config::PerStripSorting.set(true);
-					break;
-				case 2:
-					perPixel = true;
-					config::PerStripSorting.set(false);
-					break;
-				default:
-					return false;
-				}
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("TransparentSortingSetting"),
-				/* xgettext:no-c-format */ T(
-					"Sorting Option\n"
-					"This controls how we sort transparent layers in games.\n"
-					"A handful of games will not render certain images correctly at all (example: Shenmue journal), or might have layering issues (example: the white of Sonic's eyes in Sonic Adventure), and a handful of others can show clipping or incorrect texture layering in some spots.\n\n"
-					"There are three options with very different resource usage. While the highest setting matches Dreamcast sorting quality, it is only needed in about 15% of games and carries a large speed penalty.\n"
-					"The middle tier allows just about all games to be played with a small amount of slight issues, but uses about half the resources of the top tier.\n"
-					"It is \"good enough\" almost all the time."
-				),
-				sortingCfg);
-		}
-	}
-
-	// Rendering Options section
-	if (RenderCollapsingHeader("RenderingOptionsSection", ICON_FA_SLIDERS, T("Rendering Options"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		// Internal Resolution
-		{
-			constexpr std::array<float, 20> scalings {
-				0.5f, 0.75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f, 2.75f,
-				3.f, 3.5f, 4.f, 4.5f, 5.f, 5.5f, 6.f, 7.f, 8.f, 9.f
-			};
-			const std::array<const char*, 20> scalingNames {
-				T("Half"), "x0.75", T("Native"), "x1.25", "x1.5", "x1.75", "x2", "x2.25", "x2.5", "x2.75",
-				"x3", "x3.5", "x4", "x4.5", "x5", "x5.5", "x6", "x7", "x8", "x9"
-			};
-
-			std::array<int, scalings.size()> verticalRes {};
-			std::array<std::string, scalings.size()> resolutionLabels {};
-			std::array<const char*, scalings.size()> resolutionLabelPtrs {};
-			int internalResSelection = -1;
-			const int configuredRenderResolution = config::RenderResolution.get();
-			// Read both toggles every frame so labels also preview widescreen cheats before a game is loaded.
-			float widthScale = 1.f;
-			if (!settings.platform.isHikaru() && (config::Widescreen || config::WidescreenGameHacks)
-					&& !config::Rotate90 && !config::EmulateFramebuffer)
-			{
-				widthScale = config::Widescreen && config::SuperWidescreen
-						&& settings.display.width > 0 && settings.display.height > 0
-					? static_cast<float>(settings.display.width) / settings.display.height / 4.f * 3.f
-					: 4.f / 3.f;
-			}
-
-			for (size_t i = 0; i < scalings.size(); i++)
-			{
-				verticalRes[i] = static_cast<int>(scalings[i] * 480.0f);
-				// Keep the renderer's even-pixel width rounding for the selected aspect ratio.
-				const int horizontalRes = static_cast<int>(std::round(scalings[i] * 640.f * widthScale / 2.f) * 2.f);
-
-				if (verticalRes[i] == configuredRenderResolution)
-					internalResSelection = static_cast<int>(i);
-
-				resolutionLabels[i] = std::to_string(horizontalRes) + "x" + std::to_string(verticalRes[i]) + " (" + scalingNames[i] + ")";
-				resolutionLabelPtrs[i] = resolutionLabels[i].c_str();
-			}
-
-			SettingsUI::PopupConfig internalResCfg {};
-			internalResCfg.type = SettingsUI::PopupType::Options;
-			internalResCfg.options.label = T("Internal Resolution");
-			internalResCfg.options.icon = ICON_FA_DISPLAY;
-			internalResCfg.options.popupID = Tnop("InternalResPopup");
-			internalResCfg.options.options = resolutionLabelPtrs.data();
-			internalResCfg.options.optionCount = static_cast<int>(resolutionLabelPtrs.size());
-			internalResCfg.options.currentValue = &internalResSelection;
-			// Older and hand-edited configurations can contain resolutions outside
-			// the preset list. Show the stored vertical target instead of falsely
-			// presenting the first (Half) preset, and preserve it until a preset is
-			// explicitly selected.
-			const std::string customResolutionLabel = std::to_string(configuredRenderResolution)
-				+ "p (" + T("Custom") + ")";
-			internalResCfg.options.valueToString = [&, customResolutionLabel](int selectedIndex) {
-				if (selectedIndex >= 0 && selectedIndex < static_cast<int>(resolutionLabelPtrs.size()))
-					return resolutionLabelPtrs[selectedIndex];
-				return customResolutionLabel.c_str();
-			};
-			internalResCfg.options.valueWidth = 220.0f;
-			internalResCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= static_cast<int>(verticalRes.size()))
-					return false;
-				// RenderResolution is the vertical target size; the renderer derives
-				// its scale from this value relative to the native 480-line output.
-				config::RenderResolution.set(verticalRes[selectedIndex]);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("InternalResolutionSetting"),
-				T("Internal render resolution (the biggest performance lever)."),
-				internalResCfg,
-				T(
-					"Internal Resolution\n"
-					"This is the single biggest graphics performance setting.\n"
-					"Resolution labels update with the widescreen settings. With Widescreen Game Cheats alone, labels preview the stretched 16:9 output for supported games.\n\n"
-					"Lower values reduce GPU load (faster). Higher values improve clarity, reduce shimmer/aliasing, and act as a form of supersampling.\n\n"
-					"If you are not holding a stable 30/60 FPS, reduce Internal Resolution first before turning off visual features."
-				)
-			);
-		}
-
-		RenderGeneralToggleSettingRow(
-			"IntegerScaling",
-			ICON_FA_COMPRESS,
-			T("Integer Scaling"),
-			T("Pixel-perfect scaling using whole-number multiples."),
-			static_cast<bool>(config::IntegerScale),
-			[](bool enabled) { config::IntegerScale.set(enabled); },
-			T(
-				"Integer Scaling\n"
-				"Scales the output by the maximum whole-number multiple allowed by your display (1x, 2x, 3x, ...).\n"
-				"Best for pixel-art/2D content because it avoids uneven scaling artifacts.\n\n"
-				"Tip: for the crispest result, pair Integer Scaling with nearest-neighbor (disable Linear Interpolation)."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"LinearInterpolation",
-			ICON_FA_WAND_MAGIC,
-			T("Linear Interpolation"),
-			T("Smoother scaling (linear) vs. sharper pixels (nearest-neighbor)."),
-			static_cast<bool>(config::LinearInterpolation),
-			[](bool enabled) { config::LinearInterpolation.set(enabled); },
-			T(
-				"Linear Interpolation\n"
-				"Enabled: smoother scaling (can look blurrier).\n"
-				"Disabled: nearest-neighbor scaling (sharper, more pixelated).\n\n"
-				"If you enable Integer Scaling, many users prefer disabling Linear Interpolation for a pixel-perfect look."
-			));
-
-#ifndef TARGET_IPHONE
-		RenderGeneralToggleSettingRow(
-			"VSync",
-			ICON_FA_ARROWS_ROTATE,
-			T("VSync"),
-			T("Sync presentation to your display to reduce tearing."),
-			static_cast<bool>(config::VSync),
-			[](bool enabled) { config::VSync.set(enabled); },
-			T(
-				"VSync\n"
-				"Synchronizes frame presentation to your display refresh to reduce tearing and improve pacing.\n"
-				"On some setups it can add input latency, and if you cannot maintain full speed it can contribute to stutter.\n\n"
-				"Recommended for most users. If you notice unusual stutter or latency, try toggling it."
-			));
-
-		ImGui::Indent();
-
-#ifdef __ANDROID__
-		RenderGeneralToggleSettingRow(
-			"FramePacing",
-			ICON_FA_TIMELINE,
-			T("Frame Pacing (Experimental)"),
-			T("Provide the GPU with presentation timing for each frame to replicate original frame pacing."),
-			static_cast<bool>(config::FramePacing),
-			[](bool enabled) { config::FramePacing.set(enabled); },
-			T("Provide the GPU with presentation timing for each frame to replicate original frame pacing.")
-		);
-#else
-		if (isVulkan(config::RendererType))
-		{
-			RenderGeneralToggleSettingRow(
-				"DuplicateFrames",
-				ICON_FA_CLONE,
-				T("Duplicate Frames"),
-				T("Improve pacing on high refresh-rate displays."),
-				static_cast<bool>(config::DupeFrames),
-				[](bool enabled) { config::DupeFrames.set(enabled); },
-				T(
-					"Duplicate Frames\n"
-					"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-					"Only available for Vulkan, and only when VSync is disabled."
-				),
-				!config::VSync
-			);
-		}
-#endif
-
-		ImGui::Unindent();
-#endif
-
-		RenderGeneralToggleSettingRow(
-			"Framebuffer",
-			ICON_FA_FILE,
-			T("Full Framebuffer Emulation"),
-			T("Accurate effects, but extremely expensive."),
-			static_cast<bool>(config::EmulateFramebuffer),
-			[](bool enabled) { config::EmulateFramebuffer.set(enabled); },
-			T(
-				"Full Framebuffer Emulation\n"
-				"Enables accurate VRAM framebuffer emulation. Required for some games' effects.\n"
-				"Very slow, and generally incompatible with upscaling and widescreen.\n\n"
-				"Only enable if a game needs it, and be prepared to lower Internal Resolution."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"CustomTextures",
-			ICON_FA_IMAGE,
-			T("Load Custom Textures"),
-			T("Enable texture replacement packs."),
-			static_cast<bool>(config::CustomTextures),
-			[](bool enabled) { config::CustomTextures.set(enabled); },
-			T(
-				"Load Custom Textures\n"
-				"Loads custom/high-res textures from `data/textures/<game id>`.\n"
-				"Great for community texture packs, but can increase load time and memory usage.\n"
-				"Supports KTX2/XUBC7, KTX2/XUASTC, KTX2/ETC1S, DDS/BC7, PNG, and JPEG.\n\n"
-				"If you see stutter from texture streaming, consider enabling Preload Custom Textures."
-			),
-			game_started);
-
-		const bool gpuPreloadSupported = rend_supports_gpu_texture_preload();
-		int configuredMode = static_cast<int>(config::customTexturePreloadMode());
-
-		std::vector<const char*> texturePreloadingOptions{T("Off"), T("System Memory")};
-
-		if (gpuPreloadSupported) {
-			// Assumption: (config::CustomTexturePreloadMode::VideoMemory) is 2 - not available when !gpuPreloadSupported
-			assert(texturePreloadingOptions.size() == static_cast<size_t>(config::CustomTexturePreloadMode::VideoMemory));
-			texturePreloadingOptions.push_back(T("Video Memory"));
-		}
-
-		SettingsUI::PopupConfig texturePreloadCfg {};
-		texturePreloadCfg.type = SettingsUI::PopupType::Options;
-		texturePreloadCfg.options.label = T("Preload Custom Textures");
-		texturePreloadCfg.options.icon = ICON_FA_DOWNLOAD;
-		texturePreloadCfg.options.popupID = Tnop("PreloadTexturesPopup");
-		texturePreloadCfg.options.options = texturePreloadingOptions.data();
-		texturePreloadCfg.options.optionCount = static_cast<int>(texturePreloadingOptions.size());
-		texturePreloadCfg.options.currentValue = &configuredMode;
-		texturePreloadCfg.options.valueWidth = 220.0f;
-		texturePreloadCfg.options.onChange = [&](int selectedType) {
-			if (selectedType < 0 || selectedType >= texturePreloadingOptions.size())
-				return false;
-			config::PreloadCustomTextures = selectedType;
-			return true;
-		};
-
-		ImGui::Indent();
-		RenderGeneralPopupSettingRow(
-			Tnop("PreloadTextures"),
-			T("Trade memory for fewer texture hitches."),
-			texturePreloadCfg,
-			T(
-				"Preload Custom Textures\n"
-				"Preloads custom textures at game start.\n"
-				"Can reduce runtime stutter at the cost of increased memory usage and longer initial load times."
-			),
-			!config::CustomTextures
-		);
-		ImGui::Unindent();
-	}
-
-	// Aspect Ratio section
-	if (RenderCollapsingHeader("AspectRatioSection", ICON_FA_TV, T("Aspect Ratio"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		RenderGeneralToggleSettingRow(
-			"Widescreen",
-			ICON_FA_TV,
-			T("Widescreen"),
-			T("Renders a wider view (may reveal glitches)."),
-			static_cast<bool>(config::Widescreen),
-			[](bool enabled) { config::Widescreen.set(enabled); },
-			T(
-				"Widescreen\n"
-				"Draws geometry outside the normal 4:3 view to render a wider scene.\n"
-				"Some games were not authored for widescreen, so newly revealed areas can show visual glitches, missing geometry, or incorrect culling.\n\n"
-				"If a game looks broken in widescreen, disable this (or try Widescreen Game Cheats if supported)."
-			));
-
-		ImGui::Indent();
-		RenderGeneralToggleSettingRow(
-			"SuperWidescreen",
-			ICON_FA_EXPAND,
-			T("Super Widescreen"),
-			T("Fills ultra-wide displays (more likely to reveal issues)."),
-			static_cast<bool>(config::SuperWidescreen),
-			[](bool enabled) { config::SuperWidescreen.set(enabled); },
-			T(
-				"Super Widescreen\n"
-				"Uses the full width of the screen/window when the aspect ratio is wider than 16:9.\n"
-				"More likely to reveal out-of-bounds glitches than standard widescreen.\n\n"
-				"Not compatible with Integer Scaling or Stretch to Fill."
-			),
-			(!config::Widescreen || config::IntegerScale || config::StretchToFill) && !config::SuperWidescreen);
-		ImGui::Unindent();
-
-		RenderGeneralToggleSettingRow(
-			"WidescreenGameCheats",
-			ICON_FA_CODE,
-			T("Widescreen Game Cheats"),
-			T("Game-specific widescreen patches (when available)."),
-			static_cast<bool>(config::WidescreenGameHacks),
-			[](bool enabled) { config::WidescreenGameHacks.set(enabled); },
-			T(
-				"Widescreen Game Cheats\n"
-				"Modifies supported games to display in a 16:9 anamorphic format (game-specific patches).\n"
-				"Only some games are supported, but when it works it can be cleaner than geometry widescreen."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"StretchToFill",
-			ICON_FA_EXPAND,
-			T("Stretch to Fill"),
-			T("Stretch the screen to fill the entire screen or window."),
-			static_cast<bool>(config::StretchToFill),
-			[](bool enabled) { config::StretchToFill.set(enabled); },
-			T("Stretch the screen to fill the entire screen or window."),
-			config::SuperWidescreen);
-
-		{
-			SettingsUI::PopupSliderConfig stretchCfg {};
-			stretchCfg.label = T("Horizontal Stretching");
-			stretchCfg.icon = ICON_FA_EXPAND;
-			stretchCfg.popupID = Tnop("HorizontalStretchPopup");
-			stretchCfg.description = /* xgettext:no-c-format */ T("Stretches the image sideways to fill your display. Use 132% for 16:9 correction.");
-			stretchCfg.currentValue = &config::ScreenStretching.get();
-			stretchCfg.minValue = 100;
-			stretchCfg.maxValue = 250;
-			stretchCfg.format = "%d%%";
-			stretchCfg.valueWidth = 220.0f;
-			stretchCfg.sliderWidth = 320.0f;
-
-			SettingsUI::PopupConfig stretchPopupCfg {};
-			stretchPopupCfg.type = SettingsUI::PopupType::Slider;
-			stretchPopupCfg.slider = stretchCfg;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("HorizontalStretchingSetting"),
-				/* xgettext:no-c-format */ T("Fine-tune horizontal scaling (often 132% for 16:9 correction)."),
-				stretchPopupCfg,
-				/* xgettext:no-c-format */ T(
-					"Horizontal Stretching\n"
-					"Stretches the image sideways.\n"
-					"132% is a common value for 16:9 correction, but the best value depends on your display and personal preference."
-				),
-				config::StretchToFill
-			);
-		}
-
-		RenderGeneralToggleSettingRow(
-			"RotateScreen",
-			ICON_FA_ROTATE_RIGHT,
-			T("Rotate Screen 90°"),
-			T("Rotate the entire output for rotated games."),
-			static_cast<bool>(config::Rotate90),
-			[](bool enabled) { config::Rotate90.set(enabled); },
-			T(
-				"Rotate Screen 90°\n"
-				"Rotates the screen 90 degrees counterclockwise.\n"
-				"Useful for games designed for rotated/vertical displays."
-			));
-	}
-
-	// Per Pixel Settings (only shown when Per Pixel sorting is enabled)
-	if (perPixel && RenderCollapsingHeader("PerPixelSettingsSection", ICON_FA_IMAGE, T("Per Pixel Settings"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		const std::array<int64_t, 4> bufSizes{ 512_MB, 1_GB, 2_GB, 4_GB };
-		const std::array<const char*, 4> bufSizesText{ "512 MB", "1 GB", "2 GB", "4 GB" };
-		int pixelBufferSelection = 0;
-		for (int i = 0; i < static_cast<int>(bufSizes.size()); ++i)
-		{
-			if (bufSizes[i] == config::PixelBufferSize)
-			{
-				pixelBufferSelection = i;
-				break;
-			}
-		}
-
-		SettingsUI::PopupConfig pixelBufferCfg {};
-		pixelBufferCfg.type = SettingsUI::PopupType::Options;
-		pixelBufferCfg.options.label = T("Pixel Buffer Size");
-		pixelBufferCfg.options.icon = ICON_FA_MEMORY;
-		pixelBufferCfg.options.popupID = Tnop("PixelBufferSizePopup");
-		pixelBufferCfg.options.options = bufSizesText.data();
-		pixelBufferCfg.options.optionCount = static_cast<int>(bufSizesText.size());
-		pixelBufferCfg.options.currentValue = &pixelBufferSelection;
-		pixelBufferCfg.options.valueWidth = 220.0f;
-		pixelBufferCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(bufSizes.size()))
-				return;
-			SetSettingsFooterText(
-				(selectedIndex == 0)
-					? T("Pixel Buffer Size\n512 MB is the smallest budget and is the fastest place to start. Use this if you want to minimize VRAM/RAM usage, but increase it if you see missing or incorrect transparency in heavier scenes.")
-					: (selectedIndex == 1)
-						? T("Pixel Buffer Size\n1 GB is a good middle ground if 512 MB is not enough. It gives Per-Pixel sorting more room for complex scenes without jumping straight to the larger memory costs.")
-						: (selectedIndex == 2)
-							? T("Pixel Buffer Size\n2 GB is useful for heavier scenes, higher internal resolutions, or games with lots of overlapping transparent effects. Use this if you still see transparency issues at 1 GB.")
-							: T("Pixel Buffer Size\n4 GB is the largest buffer and is mainly for very demanding setups. It gives the most headroom for Per-Pixel sorting, but uses the most memory and is usually unnecessary unless you are pushing quality hard."));
-		};
-		pixelBufferCfg.options.onChange = [&](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(bufSizes.size()))
-				return false;
-			config::PixelBufferSize.set(bufSizes[selectedIndex]);
-			return true;
-		};
-
-		RenderGeneralPopupSettingRow(
-			Tnop("PixelBufferSizeSetting"),
-			T("Memory budget for Per-Pixel transparency rendering."),
-			pixelBufferCfg,
-			hikaruPlatform
-				? T("Pixel Buffer Size\n"
-					"Controls the memory budget for Hikaru per-pixel transparency. Targets are allocated as needed.\n"
-					"Higher resolutions and overlapping effects require more memory. Increase this budget if transparency is missing or the renderer falls back to depth peeling.")
-				: T("Pixel Buffer Size\n"
-					"Controls the memory budget for Per-Pixel (OIT) transparency rendering.\n"
-					"If you increase Internal Resolution a lot or see missing or incorrect transparency in complex scenes, you may need a larger buffer.\n"
-					"Lower values reduce memory usage, but can limit transparency accuracy in heavier scenes.")
-		);
-
-#ifdef USE_HIKARU
-		auto& maximumLayers = hikaruPlatform ? config::HikaruMaxLayers : config::PerPixelLayers;
-#else
-		auto& maximumLayers = config::PerPixelLayers;
-#endif
-		static int perPixelLayersTemp = maximumLayers.get();
-		if (!ImGui::IsPopupOpen("PerPixelMaximumLayersPopup"))
-			perPixelLayersTemp = maximumLayers.get();
-
-		SettingsUI::PopupSliderConfig perPixelLayersCfg {};
-		perPixelLayersCfg.label = T("Maximum Layers");
-		perPixelLayersCfg.icon = ICON_FA_LAYER_GROUP;
-		perPixelLayersCfg.popupID = Tnop("PerPixelMaximumLayersPopup");
-		perPixelLayersCfg.description = hikaruPlatform
-			? T("Limits Hikaru depth-peeling layers. Supported OpenGL and Vulkan fragment lists use Pixel Buffer Size instead; this limit still applies to their peeling fallback.")
-			: renderApi == 4
-			? T("Controls how many transparent layers are resolved per pixel. Metal retains the nearest layers when the limit is exceeded. Lower values can improve performance.")
-			: T("Controls how many transparent layers can be resolved per pixel in complex scenes.\n"
-				"Increase this if you see missing transparency or incorrect layering.\n"
-				"Lower values reduce memory pressure and can improve performance.");
-		perPixelLayersCfg.currentValue = &perPixelLayersTemp;
-		perPixelLayersCfg.minValue = hikaruPlatform ? 1 : 8;
-		perPixelLayersCfg.maxValue = 128;
-		perPixelLayersCfg.format = "%d";
-		perPixelLayersCfg.valueWidth = 220.0f;
-		perPixelLayersCfg.sliderWidth = 320.0f;
-		perPixelLayersCfg.onValueChange = [&]() {
-			maximumLayers.set(perPixelLayersTemp);
-		};
-
-		SettingsUI::PopupConfig perPixelLayersPopupCfg {};
-		perPixelLayersPopupCfg.type = SettingsUI::PopupType::Slider;
-		perPixelLayersPopupCfg.slider = perPixelLayersCfg;
-
-		RenderGeneralPopupSettingRow(
-			Tnop("PerPixelMaximumLayersSetting"),
-			T("Maximum transparent layers resolved per pixel."),
-			perPixelLayersPopupCfg,
-			hikaruPlatform
-				? T("Per-Pixel Maximum Layers\nLimits depth peeling and its fallback paths. Successful OpenGL and Vulkan fragment lists retain fragments within Pixel Buffer Size, without a fixed layer count.")
-				: renderApi == 4
-				? T("Per-Pixel Maximum Layers\nMetal retains the nearest layers when the limit is exceeded. Increase the limit if transparency is missing; lower it to reduce resolve work.")
-				: T("Per-Pixel Maximum Layers\n"
-					"Limits how many transparent layers can be resolved per pixel in complex scenes.\n"
-					"Increase this if you see missing transparency or incorrect layering.\n"
-					"Decrease it to improve performance and reduce memory pressure.")
-		);
-	}
-
-	// Performance section
-	if (RenderCollapsingHeader("PerformanceSection", ICON_FA_GAUGE_HIGH, T("Performance"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::Spacing();
-
-		{
-			const std::array<const char*, 3> autoSkipLabels { T("Disabled"), T("Normal"), T("Maximum") };
-			int autoSkipSelection = config::AutoSkipFrame.get();
-			if (autoSkipSelection < 0 || autoSkipSelection >= static_cast<int>(autoSkipLabels.size()))
-				autoSkipSelection = 0;
-
-			SettingsUI::PopupConfig autoSkipCfg {};
-			autoSkipCfg.type = SettingsUI::PopupType::Options;
-			autoSkipCfg.options.label = T("Automatic Frame Skipping");
-			autoSkipCfg.options.icon = ICON_FA_FORWARD;
-			autoSkipCfg.options.popupID = Tnop("AutoFrameSkipPopup");
-			autoSkipCfg.options.options = autoSkipLabels.data();
-			autoSkipCfg.options.optionCount = static_cast<int>(autoSkipLabels.size());
-			autoSkipCfg.options.currentValue = &autoSkipSelection;
-			autoSkipCfg.options.valueWidth = 220.0f;
-			autoSkipCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= static_cast<int>(autoSkipLabels.size()))
-					return false;
-				config::AutoSkipFrame.set(selectedIndex);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("AutoFrameSkippingSetting"),
-				T("Auto-skip frames to maintain full-speed gameplay."),
-				autoSkipCfg,
-				T(
-					"Automatic Frame Skipping\n"
-					"Skips rendering frames when the emulator cannot keep up, to help maintain full-speed gameplay.\n\n"
-					"Disabled: never auto-skip.\n"
-					"Normal: skip when CPU and GPU are both slow.\n"
-					"Maximum: skip when the GPU is slow.\n\n"
-					"For best image quality, prefer lowering Internal Resolution before relying on heavy frame skipping."
-				)
-			);
-		}
-
-		{
-			SettingsUI::PopupSliderConfig frameSkipCfg {};
-			frameSkipCfg.label = T("Frame Skipping");
-			frameSkipCfg.icon = ICON_FA_FORWARD;
-			frameSkipCfg.popupID = Tnop("FrameSkipPopup");
-			frameSkipCfg.description = T("Set how many frames to skip between rendered frames.");
-			frameSkipCfg.currentValue = &config::SkipFrame.get();
-			frameSkipCfg.minValue = 0;
-			frameSkipCfg.maxValue = 6;
-			frameSkipCfg.format = "%d";
-			frameSkipCfg.valueWidth = 220.0f;
-			frameSkipCfg.sliderWidth = 320.0f;
-
-			SettingsUI::PopupConfig frameSkipPopupCfg {};
-			frameSkipPopupCfg.type = SettingsUI::PopupType::Slider;
-			frameSkipPopupCfg.slider = frameSkipCfg;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("FrameSkippingSetting"),
-				T("Force a fixed number of skipped frames."),
-				frameSkipPopupCfg,
-				T(
-					"Frame Skipping\n"
-					"Forces a fixed number of frames to be skipped between rendered frames.\n"
-					"This is more aggressive and less adaptive than Automatic Frame Skipping.\n\n"
-					"Use only if you know a title benefits from it, or as a last resort when tuning for speed."
-				)
-			);
-		}
-
-		// 2x height toggle rows for Performance settings
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(SettingsLayoutScaled(8.0f), SettingsLayoutScaled(12.0f)));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, SettingsLayoutScaled(8.0f)));
-
-		// Shadows toggle
-		RenderGeneralToggleSettingRow(
-			"Shadows",
-			ICON_FA_MOON,
-			T("Shadows"),
-			T("Modifier volumes (often used for shadows)."),
-			static_cast<bool>(config::ModifierVolumes),
-			[](bool enabled) { config::ModifierVolumes.set(enabled); },
-			T(
-				"Shadows (Modifier Volumes)\n"
-				"Enables modifier volumes, which are usually used for shadowing and related effects.\n"
-				"Disable if a game shows shadow-related artifacts, or if you need a little extra performance."
-			));
-
-		// Fog toggle
-		RenderGeneralToggleSettingRow(
-			"Fog",
-			ICON_FA_CLOUD,
-			T("Fog"),
-			T("Atmospheric fog effects."),
-			static_cast<bool>(config::Fog),
-			[](bool enabled) { config::Fog.set(enabled); },
-			T(
-				"Fog\n"
-				"Enables atmospheric fog effects.\n"
-				"Disable if you see fog artifacts, or if you need extra performance in heavy scenes."
-			));
-
-		ImGui::PopStyleVar(2);
-	}
-
-	// Advanced section
-	if (RenderCollapsingHeader("AdvancedSection", ICON_FA_WAND_MAGIC, T("Advanced"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::Spacing();
-
-		// 2x height toggle rows for Advanced settings
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(SettingsLayoutScaled(8.0f), SettingsLayoutScaled(12.0f)));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, SettingsLayoutScaled(8.0f)));
-
-		// Delay Frame Swapping
-		RenderGeneralToggleSettingRow(
-			"DelayFrameSwapping",
-			ICON_FA_CLOCK,
-			T("Delay Frame Swapping"),
-			T("Delay the frame swap to reduce flashing or unstable video playback."),
-			static_cast<bool>(config::DelayFrameSwapping),
-			[](bool enabled) { config::DelayFrameSwapping = enabled; },
-			T(
-				"Delay Frame Swapping\n"
-				"Waits for the Dreamcast read/write frame buffers to line up before presenting the next frame.\n\n"
-				"This can reduce flashing screens, unstable video playback, or pacing issues in titles that swap buffers in unusual ways.\n"
-				"Leave it off if it causes slowdown or extra latency on slower devices."
-			));
-
-		// Fix Upscale Bleeding Edge
-		RenderGeneralToggleSettingRow(
-			"FixUpscaleBleedingEdge",
-			ICON_FA_PLUG,
-			T("Fix Upscale Bleeding Edge"),
-			T("Reduce texture bleeding when upscaling."),
-			static_cast<bool>(config::FixUpscaleBleedingEdge),
-			[](bool enabled) { config::FixUpscaleBleedingEdge = enabled; },
-			T(
-				"Fix Upscale Bleeding Edge\n"
-				"Helps with texture bleeding when upscaling.\n"
-				"Disable if pixels warp in 2D games (MVC2, CVS, KOF, etc.)."
-			));
-
-		// Native Depth Interpolation
-		RenderGeneralToggleSettingRow(
-			"NativeDepthInterpolation",
-			ICON_FA_MICROCHIP,
-			T("Native Depth Interpolation"),
-			T("Fix depth/texture issues on some GPUs."),
-			static_cast<bool>(config::NativeDepthInterpolation),
-			[](bool enabled) { config::NativeDepthInterpolation = enabled; },
-			T(
-				"Native Depth Interpolation\n"
-				"Helps with texture corruption and depth issues on some GPUs (often AMD, sometimes Intel).\n"
-				"If you see depth-related flicker or corruption, try enabling this."
-			));
-
-		// Copy Rendered Textures to VRAM
-		RenderGeneralToggleSettingRow(
-			"RenderToTextureBuffer",
-			ICON_FA_COPY,
-			T("Copy Rendered Textures"),
-			T("Accuracy option for render-to-texture effects."),
-			static_cast<bool>(config::RenderToTextureBuffer),
-			[](bool enabled) { config::RenderToTextureBuffer = enabled; },
-			T(
-				"Copy Rendered Textures\n"
-				"Copies render-to-texture results back into VRAM.\n"
-				"Slower, but more accurate. Enable if a game has missing or incorrect render-to-texture effects."
-			));
-
-		ImGui::PopStyleVar(2);
-
-		// Anisotropic Filtering
-		{
-			const std::array<int, 5> anisoValues { 1, 2, 4, 8, 16 };
-			const std::array<const char*, 5> anisoLabels { T("Disabled"), "2x", "4x", "8x", "16x" };
-			int anisoSelection = 0;
-			for (size_t i = 0; i < anisoValues.size(); i++)
-			{
-				if (anisoValues[i] == config::AnisotropicFiltering.get())
-				{
-					anisoSelection = static_cast<int>(i);
-					break;
-				}
-			}
-
-			SettingsUI::PopupConfig anisoCfg {};
-			anisoCfg.type = SettingsUI::PopupType::Options;
-			anisoCfg.options.label = T("Anisotropic Filtering");
-			anisoCfg.options.icon = ICON_FA_GEM;
-			anisoCfg.options.popupID = Tnop("AnisotropicPopup");
-			anisoCfg.options.options = anisoLabels.data();
-			anisoCfg.options.optionCount = static_cast<int>(anisoLabels.size());
-			anisoCfg.options.currentValue = &anisoSelection;
-			anisoCfg.options.valueWidth = 220.0f;
-			anisoCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= static_cast<int>(anisoValues.size()))
-					return false;
-				config::AnisotropicFiltering.set(anisoValues[selectedIndex]);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("AnisotropicFilteringSetting"),
-				T("Sharper textures at steep angles (mipmapped textures only)."),
-				anisoCfg,
-				T(
-					"Anisotropic Filtering\n"
-					"Makes mipmapped textures viewed at sharp angles look cleaner (less shimmer).\n"
-					"Increases GPU cost.\n\n"
-					"Only affects mipmapped textures. If you want this to do anything, keep mipmaps enabled."
-				));
-		}
-
-		// Texture Sampling (legacy sampler override)
-		const std::array<const char*, 3> textureFilterLabels {
-			T("Default"),
-			T("Force Nearest-Neighbor"),
-			T("Force Linear")
-		};
-		int textureFilteringSelection = config::TextureFiltering.get();
-		if (textureFilteringSelection < 0 || textureFilteringSelection >= static_cast<int>(textureFilterLabels.size()))
-			textureFilteringSelection = 0;
-
-		SettingsUI::PopupConfig textureFilterCfg {};
-		textureFilterCfg.type = SettingsUI::PopupType::Options;
-		textureFilterCfg.options.label = T("Sampler Override");
-		textureFilterCfg.options.icon = ICON_FA_FILTER;
-		textureFilterCfg.options.popupID = Tnop("TextureFilteringPopup");
-		textureFilterCfg.options.options = textureFilterLabels.data();
-		textureFilterCfg.options.optionCount = static_cast<int>(textureFilterLabels.size());
-		textureFilterCfg.options.currentValue = &textureFilteringSelection;
-		textureFilterCfg.options.valueWidth = 220.0f;
-		textureFilterCfg.options.onChange = [&](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(textureFilterLabels.size()))
-				return false;
-			config::TextureFiltering.set(selectedIndex);
-			return true;
-		};
-
-		RenderGeneralPopupSettingRow(
-			Tnop("TextureFilteringSetting"),
-			T("Override the sampler mode used when textures are sampled."),
-			textureFilterCfg,
-			T(
-				"Texture Sampling Override\n"
-				"Default: uses game behavior.\n"
-				"Force Nearest-Neighbor: crisp/pixelated look.\n"
-				"Force Linear: smoother/blurrier look.\n\n"
-				"For 2D/pixel-art, many users prefer Nearest-Neighbor. For 3D, Linear can look nicer."
-			));
-
-		const auto sampleTextureFilterLabels = getSampleTextureFilterLabels();
-		const std::array<const char*, 20> sampleTextureFilterDescriptions {
-			T(
-				"Sample Texture Filter: Disabled\n"
-				"Uses HollyCast's legacy texture sampling behavior."
-			),
-			T(
-				"Sample Texture Filter: Bilinear\n"
-				"Smooths texture samples with alpha-weighted bilinear interpolation. Good simple baseline."
-			),
-			T(
-				"Sample Texture Filter: Bilinear / No Edge Blending\n"
-				"Smooth bilinear filtering with harder alpha edges to reduce transparent-edge bleeding."
-			),
-			T(
-				"Sample Texture Filter: Jinc2\n"
-				"Windowed Jinc-style reconstruction. Premium smooth option, but sharp edges can show mild ringing."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 / No Edge Blending\n"
-				"Jinc2 reconstruction with harder alpha edges for sprites, UI, and texture-sheet borders."
-			),
-			T(
-				"Sample Texture Filter: MMPX\n"
-				"Pixel-art style reconstruction that preserves hard shapes. Best for 2D artwork, not natural textures."
-			),
-			T(
-				"Sample Texture Filter: MMPX Enhanced\n"
-				"Softer MMPX variant that blends reconstructed pixels back toward the source."
-			),
-			T(
-				"Sample Texture Filter: MMPX Advanced\n"
-				"More aggressive MMPX edge rules. Useful for pixel-art tests, but can be stylized."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 Anti-Ring\n"
-				"Jinc2-style reconstruction with halo clamping. Better for signs, logos, HUD art, decals, and alpha edges."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 Sharp Anti-Ring\n"
-				"Sharper Jinc2-style reconstruction with anti-ringing. Advanced option for crisp Dreamcast-era texture sheets."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 Mild Anti-Ring\n"
-				"Jinc2 reconstruction with mild sharpening and an anti-ringing clamp."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 Extra Sharp Anti-Ring\n"
-				"Jinc2 reconstruction with stronger sharpening and an anti-ringing clamp."
-			),
-			T(
-				"Sample Texture Filter: Lanczos2 Anti-Ring\n"
-				"Sharp sinc/Lanczos reconstruction with a smaller radius and halo clamp. Strong everyday texture option."
-			),
-			T(
-				"Sample Texture Filter: Lanczos3 Anti-Ring\n"
-				"Sharper larger-radius Lanczos reconstruction with halo clamp. High quality, but more likely to emphasize edges."
-			),
-			"", // Retired ID 14; keep persisted filter IDs stable.
-			T(
-				"Sample Texture Filter: Robidoux\n"
-				"Balanced cubic reconstruction. Good compromise for painted or photographic Dreamcast-era textures."
-			),
-			T(
-				"Sample Texture Filter: Robidoux Sharp\n"
-				"Sharper Robidoux-style cubic filter. A good candidate for texture packs and detailed environment art."
-			),
-			T(
-				"Sample Texture Filter: Bicubic Catmull-Rom\n"
-				"Classic sharper bicubic reconstruction. Crisp, familiar, and cheaper than the heavier premium filters."
-			),
-			T(
-				"Sample Texture Filter: Bicubic Mitchell\n"
-				"Softer Mitchell-Netravali bicubic reconstruction. Smooth low-ringing option for UI and texture sheets."
-			),
-			T(
-				"Sample Texture Filter: Nearest-Neighbor\n"
-				"Uses the sample-filter path with nearest-neighbor sampling only. This affects eligible textures up to the "
-				"selected size limit and leaves the global Sampler Override set to Default."
-			)
-		};
-		if (config::SampleTextureFilter.get() == 14)
-			config::SampleTextureFilter.set(0);
-		int sampleTextureFilterSelection = getSampleTextureFilterOptionIndex(config::SampleTextureFilter.get());
-
-		SettingsUI::PopupConfig sampleTextureFilterCfg {};
-		sampleTextureFilterCfg.type = SettingsUI::PopupType::Options;
-		sampleTextureFilterCfg.options.label = T("Sample Texture Filter");
-		sampleTextureFilterCfg.options.icon = ICON_FA_FILTER;
-		sampleTextureFilterCfg.options.popupID = Tnop("SampleTextureFilterPopup");
-		sampleTextureFilterCfg.options.options = sampleTextureFilterLabels.data();
-		sampleTextureFilterCfg.options.optionCount = static_cast<int>(sampleTextureFilterLabels.size());
-		sampleTextureFilterCfg.options.currentValue = &sampleTextureFilterSelection;
-		sampleTextureFilterCfg.options.valueWidth = 270.0f;
-		sampleTextureFilterCfg.options.description = sampleTextureFilterDescriptions[sampleTextureFilterValues[sampleTextureFilterSelection]];
-		sampleTextureFilterCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-			if (selectedIndex >= 0 && selectedIndex < static_cast<int>(sampleTextureFilterValues.size()))
-				SetSettingsFooterText(sampleTextureFilterDescriptions[sampleTextureFilterValues[selectedIndex]]);
-		};
-		sampleTextureFilterCfg.options.onChange = [&](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(sampleTextureFilterLabels.size()))
-				return false;
-			config::SampleTextureFilter.set(sampleTextureFilterValues[selectedIndex]);
-			return true;
-		};
-
-		const bool sampleTextureFilterSupported = config::RendererType != RenderType::DirectX9;
-		RenderGeneralPopupSettingRow(
-			Tnop("SampleTextureFilterSetting"),
-			T("Choose the sample-time texture filtering algorithm."),
-			sampleTextureFilterCfg,
-			sampleTextureFilterSupported
-				? sampleTextureFilterDescriptions[sampleTextureFilterValues[sampleTextureFilterSelection]]
-				: T("Sample-time filtering is not available on DirectX 9."),
-			!sampleTextureFilterSupported);
-		const auto maxFilteredTextureSizeLabels = getMaxFilteredTextureSizeLabels();
-		int maxFilteredTextureSizeSelection = 5;
-		for (size_t i = 0; i < maxFilteredTextureSizeValues.size(); i++)
-		{
-			if (maxFilteredTextureSizeValues[i] == config::MaxFilteredTextureSize.get())
-			{
-				maxFilteredTextureSizeSelection = static_cast<int>(i);
-				break;
-			}
-		}
-
-		SettingsUI::PopupConfig maxFilteredTextureSizeCfg {};
-		maxFilteredTextureSizeCfg.type = SettingsUI::PopupType::Options;
-		maxFilteredTextureSizeCfg.options.label = T("Max Filtered Texture Size");
-		maxFilteredTextureSizeCfg.options.icon = ICON_FA_EXPAND;
-		maxFilteredTextureSizeCfg.options.popupID = Tnop("MaxFilteredTextureSizePopup");
-		maxFilteredTextureSizeCfg.options.options = maxFilteredTextureSizeLabels.data();
-		maxFilteredTextureSizeCfg.options.optionCount = static_cast<int>(maxFilteredTextureSizeLabels.size());
-		maxFilteredTextureSizeCfg.options.currentValue = &maxFilteredTextureSizeSelection;
-		maxFilteredTextureSizeCfg.options.valueWidth = 170.0f;
-		maxFilteredTextureSizeCfg.options.onChange = [&](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(maxFilteredTextureSizeValues.size()))
-				return false;
-			config::MaxFilteredTextureSize.set(maxFilteredTextureSizeValues[selectedIndex]);
-			return true;
-		};
-
-		RenderGeneralPopupSettingRow(
-			Tnop("MaxFilteredTextureSizeSetting"),
-			T("Limit filtering to smaller texture groups."),
-			maxFilteredTextureSizeCfg,
-			T(
-				"Max Filtered Texture Size\n"
-				"Controls the largest texture group affected by texture upscaling and sample texture filters.\n"
-				"Upscaling checks the original width. Sample filters check the uploaded width, including upscaling and replacement textures.\n"
-				"Buckets use texture width, so 8x8 includes 8x16 and 8x32, while 16x16 includes 16x8.\n"
-				"1024x1024+ includes larger texture-pack assets.\n\n"
-				"Live preview updates sample-time filtering immediately. Already-uploaded texture-upscale results may require a cache refresh or game restart."
-			));
-		ImGui::Spacing();
-		const bool canLiveTune = game_started && !ggpo::active() && (!emu.running() || achievements::canPause());
-		if (!canLiveTune)
-			ImGui::BeginDisabled();
-		const char* liveTuneLabel = T("Texture Filtering Live Tune");
-		const float liveTuneWidth = std::max(uiScaled(260.f),
-			ImGui::CalcTextSize(liveTuneLabel).x + ImGui::GetStyle().FramePadding.x * 2.0f);
-		if (ImGui::Button(liveTuneLabel, ImVec2(liveTuneWidth, uiScaled(34.f))))
-		{
-			applyPendingSettings();
-			GamepadDevice::load_system_mappings();
-			g_textureFilterLiveTune.store(true, std::memory_order_relaxed);
-			// Resume through Loading when replacement textures need a refresh or preload.
-			gui_resume_game();
-		}
-		if (!canLiveTune)
-			ImGui::EndDisabled();
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-			ImGui::SetTooltip("%s", !game_started ? T("Start a game to tune texture filtering over its current frame.")
-					: T("The current game must be pausable for live texture filtering."));
-
-	}
-
-#ifdef VIDEO_ROUTING
-	// Video Routing section (platform-specific)
-#ifdef __APPLE__
-	if (RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing (Syphon)"), ImGuiTreeNodeFlags_DefaultOpen))
-#elif defined(_WIN32)
-	if (((renderApi == 0) || (renderApi == 3))
-		? RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing (Spout)"), ImGuiTreeNodeFlags_DefaultOpen)
-		: RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing (Only available with OpenGL or DirectX 11)"), ImGuiTreeNodeFlags_DefaultOpen))
-#else
-	if (RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing"), ImGuiTreeNodeFlags_DefaultOpen))
-#endif
-	{
-#ifdef _WIN32
-		DisabledScope routingScope(!((renderApi == 0) || (renderApi == 3)));
-#endif
-
-		// Send Video to Another Program
-		RenderGeneralToggleSettingRow(
-			"VideoRouting",
-			ICON_FA_SHARE_NODES,
-			T("Send Video to Another Program"),
-			T("Stream GPU texture directly to OBS Studio"),
-			static_cast<bool>(config::VideoRouting),
-			[](bool enabled) { config::VideoRouting.set(enabled); },
-			T(
-				"Video Routing\n"
-				"Routes a GPU texture directly to OBS Studio (or a compatible capture tool), avoiding CPU-intensive Display/Window Capture.\n"
-				"This can improve capture quality and reduce overhead compared to capturing the emulator window."
-			));
-
-		{
-			DisabledScope scope(!config::VideoRouting);
-
-			// Scale Down Before Sending (Indented)
-			ImGui::Indent();
-			{
-				RenderGeneralToggleSettingRow(
-					"VideoRoutingScale",
-					ICON_FA_COMPRESS,
-					T("Scale Down Before Sending"),
-					T("Share smaller texture for better performance"),
-					static_cast<bool>(config::VideoRoutingScale),
-					[](bool enabled) { config::VideoRoutingScale.set(enabled); },
-					T(
-						"Scale Down Before Sending\n"
-						"Shares a smaller texture to reduce capture bandwidth and GPU/CPU overhead.\n"
-						"Can improve performance on some systems, but results vary."
-					));
-			}
-
-			ImGui::Unindent();
-
-
-			{
-				static int vres = config::VideoRoutingVRes;
-				if (vres != config::VideoRoutingVRes)
-					vres = config::VideoRoutingVRes;
-
-				SettingsUI::PopupSliderConfig vresCfg {};
-				vresCfg.label = T("Output Vertical Resolution");
-				vresCfg.icon = ICON_FA_SLIDERS;
-				vresCfg.popupID = Tnop("VideoRoutingVResPopup");
-				vresCfg.description = T("Set the vertical resolution used for the shared OBS texture output.");
-				vresCfg.currentValue = &vres;
-				vresCfg.minValue = 120;
-				vresCfg.maxValue = 2160;
-				vresCfg.defaultValue = 720;
-				vresCfg.format = "%d px";
-				vresCfg.valueWidth = 220.0f;
-				vresCfg.sliderWidth = 320.0f;
-				vresCfg.onValueChange = [&]() {
-					config::VideoRoutingVRes = vres;
-				};
-
-				SettingsUI::PopupConfig vresPopupCfg {};
-				vresPopupCfg.type = SettingsUI::PopupType::Slider;
-				vresPopupCfg.slider = vresCfg;
-
-				RenderGeneralPopupSettingRow(
-					Tnop("VideoRoutingVResSetting"),
-					T("Set vertical resolution for the shared output texture."),
-					vresPopupCfg,
-					T(
-						"Output Vertical Resolution\n"
-						"Sets the vertical resolution used for the shared texture routing output.\n"
-						"Lower values reduce bandwidth and overhead. Higher values improve capture clarity."
-					),
-					!config::VideoRoutingScale);
-
-				config::VideoRoutingVRes = vres;
-			}
-
-			const int outputWidth = config::VideoRoutingScale
-				? config::VideoRoutingVRes * settings.display.width / settings.display.height
-				: settings.display.width;
-			const int outputHeight = config::VideoRoutingScale
-				? config::VideoRoutingVRes
-				: settings.display.height;
-			const std::string outputSizeText = std::to_string(outputWidth) + " x " + std::to_string(outputHeight);
-
-			ImGui::PushID("VideoRoutingOutputTextureSize");
-				BeginTwoLineSettingRow(
-					"##row",
-					T(
-						"Output Texture Size\n"
-						"Shows the calculated size of the shared output texture based on your routing settings."
-					),
-					true);
-			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-			SettingIcon(ICON_FA_EXPAND, SettingsLayoutSize(20.0f, 20.0f));
-			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-			ImGui::PushFont(largeFont);
-			ImGui::TextUnformatted(T("Output Texture Size"));
-			ImGui::PopFont();
-
-			const float valueWidth = SettingsLayoutScaled(220.0f);
-			ImGui::SameLine(RightColumnX(valueWidth));
-			const float valueStartX = ImGui::GetCursorPosX();
-			const float valueTextWidth = ImGui::CalcTextSize(outputSizeText.c_str()).x;
-			ImGui::SetCursorPosX(valueStartX + std::max(0.0f, (valueWidth - valueTextWidth) * 0.5f));
-			ImGui::PushFont(largeFont);
-			ImGui::TextUnformatted(outputSizeText.c_str());
-			ImGui::PopFont();
-
-			RenderTwoLineSettingDescription(line1Start, T("Calculated size of the shared output texture."));
-			EndTwoLineSettingRow();
-			ImGui::PopID();
-		}
-	}
-#endif
-
-	// Changing Hikaru sorting must not overwrite Dreamcast/Naomi's OIT choice.
-	// The API remains a shared preference; the sorting modes are independent.
-	const bool hostPerPixel = hikaruPlatform ? isPerPixel(config::RendererType) : perPixel;
-	switch (renderApi)
-	{
-	case 0:
-		config::RendererType = hostPerPixel ? RenderType::OpenGL_OIT : RenderType::OpenGL;
-		break;
-	case 1:
-		config::RendererType = hostPerPixel ? RenderType::Vulkan_OIT : RenderType::Vulkan;
-		break;
-	case 4:
-		config::RendererType = hostPerPixel ? RenderType::Metal_OIT : RenderType::Metal;
-		break;
-	case 2:
-		config::RendererType = RenderType::DirectX9;
-		break;
-		case 3:
-			config::RendererType = hostPerPixel ? RenderType::DirectX11_OIT : RenderType::DirectX11;
-			break;
-	}
-}
-
-#ifdef HAVE_PHONE_VMU
-static void renderPhoneVmuSettings()
-{
-	if (!RenderCollapsingHeader("PhoneVmuSection", ICON_FA_MOBILE_SCREEN, T("Phone VMU"), ImGuiTreeNodeFlags_DefaultOpen))
-		return;
-
-	RenderGeneralToggleSettingRow("ConnectPhone", ICON_FA_MOBILE_SCREEN,
-		T("Connect Phone"), T("Use your phone as a VMU display and play VMU mini-games."),
-		phone_vmu::status().running, [](bool enabled) {
-			if (enabled)
-			{
-				phone_vmu::setPairing(config::PhoneVmuToken.get(), config::PhoneVmuPort.get());
-				phone_vmu::start();
-				// Persist a first-time generated token so the address survives restarts.
-				if (config::PhoneVmuToken.get() != phone_vmu::pairingToken())
-					config::PhoneVmuToken.set(phone_vmu::pairingToken());
-			}
-			else
-				phone_vmu::stop();
-		}, T("Connect Phone\nScan the QR code with your phone's camera on the same network. Mirror the LCD or play a VMU mini-game with automatic progress sync. The card is unplugged while the phone uses it; choose Return to Dreamcast to reconnect it. Turn this off to stop sharing."));
-
-	const auto connection = phone_vmu::status();
-	if (!connection.error.empty())
-		ImGui::TextWrapped("%s: %s", T("Unable to share the VMU display"), connection.error.c_str());
-	if (!connection.running || connection.urls.empty())
-		return;
-
-	ImGui::TextUnformatted(connection.connected ? T("Phone connected") : T("Waiting for phone"));
-	if (connection.lastSyncSlot >= 0 && connection.lastSyncSlot < 8 && !connection.lastSyncTime.empty())
-	{
-		const char slotLabel[] = { static_cast<char>('A' + connection.lastSyncSlot / 2),
-				static_cast<char>('1' + connection.lastSyncSlot % 2), '\0' };
-		ImGui::TextWrapped("%s: VMU %s at %s", T("Last phone save synced"), slotLabel, connection.lastSyncTime.c_str());
-	}
-	ImGui::TextWrapped("%s", T("This address stays the same when Hollycast restarts, so a paired phone can reconnect without a new scan."));
-	if (ImGui::Button(T("New pairing address")))
-		config::PhoneVmuToken.set(phone_vmu::regeneratePairing());
-	ImGui::SameLine();
-	ImGui::TextWrapped("%s", T("Disconnects all paired phones. Scan the new code to pair again."));
-	// Phone save-back keeps timestamped snapshots next to each VMU file.
-	// Restoring replaces that VMU, so only offer it while no game is loaded.
-	{
-		static std::string phoneRestoreMessage;
-		namespace fs = std::filesystem;
-		const char *ports[] = { "A1", "A2", "B1", "B2", "C1", "C2", "D1", "D2" };
-		struct PhoneVmuBackup { fs::path card; fs::path snapshot; };
-		static std::vector<PhoneVmuBackup> newestBackups;
-		static double lastBackupScan = -1.0;
-		constexpr char backupMarker[] = ".phone-backup-";
-		constexpr std::size_t backupMarkerLength = sizeof(backupMarker) - 1;
-		const double now = ImGui::GetTime();
-		if (!game_started && (lastBackupScan < 0.0 || now - lastBackupScan >= 1.0))
-		{
-			newestBackups.clear();
-			std::vector<fs::path> directories;
-			for (const char *port : ports)
-			{
-				const fs::path vmuPath = fs::u8path(hostfs::getVmuPath(port, true));
-				const fs::path dir = vmuPath.parent_path().empty() ? fs::path(".") : vmuPath.parent_path();
-				if (std::find(directories.begin(), directories.end(), dir) == directories.end())
-					directories.push_back(dir);
-			}
-			for (const fs::path& dir : directories)
-			{
-				std::error_code fsError;
-				fs::directory_iterator entry(dir, fsError), end;
-				for (; !fsError && entry != end; entry.increment(fsError))
-				{
-					const std::string filename = entry->path().filename().u8string();
-					const std::size_t marker = filename.rfind(backupMarker);
-					if (marker == std::string::npos || marker == 0)
-						continue;
-					const std::string stamp = filename.substr(marker + backupMarkerLength);
-					auto isDigits = [](auto first, auto last) {
-						return std::all_of(first, last, [](char c) { return c >= '0' && c <= '9'; });
-					};
-					const bool validStamp = stamp.size() == 15 && stamp[8] == '-'
-							&& isDigits(stamp.begin(), stamp.begin() + 8) && isDigits(stamp.begin() + 9, stamp.end());
-					const bool validCollisionStamp = stamp.size() == 22 && stamp[8] == '-' && stamp[15] == '-'
-							&& isDigits(stamp.begin(), stamp.begin() + 8) && isDigits(stamp.begin() + 9, stamp.begin() + 15)
-							&& isDigits(stamp.begin() + 16, stamp.end());
-					if (!validStamp && !validCollisionStamp)
-						continue;
-					std::error_code fileError;
-					if (!entry->is_regular_file(fileError) || fileError)
-						continue;
-					const fs::path card = dir / fs::u8path(filename.substr(0, marker));
-					auto backup = std::find_if(newestBackups.begin(), newestBackups.end(), [&](const PhoneVmuBackup& item) {
-						return item.card == card;
-					});
-					if (backup == newestBackups.end())
-						newestBackups.push_back({ card, entry->path() });
-					else if (entry->path() > backup->snapshot)
-						backup->snapshot = entry->path();
-				}
-			}
-			std::sort(newestBackups.begin(), newestBackups.end(), [](const PhoneVmuBackup& a, const PhoneVmuBackup& b) {
-				return a.card < b.card;
-			});
-			lastBackupScan = now;
-		}
-		for (const PhoneVmuBackup& backup : newestBackups)
-		{
-			const fs::path& vmuPath = backup.card;
-			const fs::path& newest = backup.snapshot;
-			if (game_started)
-				continue;
-			const std::string label = std::string(T("Restore VMU backup for ")) + vmuPath.filename().u8string();
-			if (ImGui::Button(label.c_str()))
-			{
-				constexpr std::size_t VmuSize = 128 * 1024;
-				std::error_code fsError;
-				fsError.clear();
-				if (fs::file_size(newest, fsError) != VmuSize || fsError)
-				{
-					phoneRestoreMessage = std::string(T("Could not restore VMU ")) + vmuPath.filename().u8string() + ".";
-					continue;
-				}
-
-				std::string data(VmuSize, '\0');
-				std::ifstream in(newest, std::ios::binary);
-				if (!in || !in.read(data.data(), data.size())
-						|| in.peek() != std::ifstream::traits_type::eof())
-				{
-					phoneRestoreMessage = std::string(T("Could not restore VMU ")) + vmuPath.filename().u8string() + ".";
-					continue;
-				}
-
-				fs::path tempPath = vmuPath;
-				tempPath += ".phone-restore.tmp";
-				const std::string tempPathUtf8 = tempPath.u8string();
-				const std::string vmuPathUtf8 = vmuPath.u8string();
-				FILE *out = nowide::fopen(tempPathUtf8.c_str(), "wb");
-				bool tempWritten = out != nullptr;
-				if (out != nullptr)
-				{
-					tempWritten = std::fwrite(data.data(), 1, data.size(), out) == data.size()
-							&& std::fflush(out) == 0;
-					if (std::fclose(out) != 0)
-						tempWritten = false;
-				}
-				if (!tempWritten)
-				{
-					nowide::remove(tempPathUtf8.c_str());
-					phoneRestoreMessage = std::string(T("Could not restore VMU ")) + vmuPath.filename().u8string() + ".";
-					continue;
-				}
-
-				bool snapshotOk = true;
-				fsError.clear();
-				if (fs::exists(vmuPath, fsError))
-				{
-					std::time_t now = std::time(nullptr);
-					std::tm local {};
-					bool timeReady = false;
-#ifdef _WIN32
-					timeReady = localtime_s(&local, &now) == 0;
-#else
-					timeReady = localtime_r(&now, &local) != nullptr;
-#endif
-					char timestamp[16] = {};
-					timeReady = timeReady && std::strftime(timestamp, sizeof(timestamp), "%Y%m%d-%H%M%S", &local) != 0;
-					snapshotOk = timeReady && !fsError;
-					bool snapshotCreated = false;
-					for (unsigned suffix = 0; snapshotOk && suffix < 100; ++suffix)
-					{
-						fs::path snapshotPath = vmuPath;
-						const std::string suffixText = std::to_string(suffix);
-						snapshotPath += backupMarker + std::string(timestamp)
-								+ (suffix == 0 ? "" : "-" + std::string(6 - suffixText.size(), '0') + suffixText);
-						fsError.clear();
-						snapshotCreated = fs::copy_file(vmuPath, snapshotPath, fs::copy_options::none, fsError);
-						if (snapshotCreated)
-							break;
-						if (fsError != std::errc::file_exists)
-							snapshotOk = false;
-					}
-					snapshotOk = snapshotOk && snapshotCreated;
-				}
-				else if (fsError)
-					snapshotOk = false;
-				if (!snapshotOk || nowide::rename(tempPathUtf8.c_str(), vmuPathUtf8.c_str()) != 0)
-				{
-					nowide::remove(tempPathUtf8.c_str());
-					phoneRestoreMessage = std::string(T("Could not restore VMU ")) + vmuPath.filename().u8string() + ".";
-					continue;
-				}
-				lastBackupScan = -1.0;
-				phoneRestoreMessage = std::string(T("Restored VMU ")) + vmuPath.filename().u8string() + ".";
-			}
-		}
-		if (!newestBackups.empty() && game_started)
-			ImGui::TextWrapped("%s", T("Phone VMU backups found. Stop emulation to restore one."));
-		if (!phoneRestoreMessage.empty())
-			ImGui::TextWrapped("%s", phoneRestoreMessage.c_str());
-	}
-	ImGui::TextWrapped("%s", T("Connect your phone to the same Wi-Fi, then scan this code or open the address below in its browser. Choose a VMU slot on your phone, then return to your game."));
-	static int selectedAddress = 0;
-	selectedAddress = std::clamp(selectedAddress, 0, static_cast<int>(connection.urls.size()) - 1);
-	if (connection.urls.size() > 1)
-	{
-		ImGui::SetNextItemWidth(-1);
-		if (ImGui::BeginCombo(T("##PhoneVmuAddress"), connection.urls[selectedAddress].c_str()))
-		{
-			for (int i = 0; i < static_cast<int>(connection.urls.size()); ++i)
-				if (ImGui::Selectable(connection.urls[i].c_str(), i == selectedAddress))
-					selectedAddress = i;
-			ImGui::EndCombo();
-		}
-		ImGui::TextWrapped("%s", T("If the phone cannot connect, choose the address for your Wi-Fi or Ethernet network."));
-	}
-	const std::string& url = connection.urls[selectedAddress];
-	static std::string cachedUrl;
-	static std::unique_ptr<qrcodegen::QrCode> qr;
-	if (cachedUrl != url)
-	{
-		qr = std::make_unique<qrcodegen::QrCode>(qrcodegen::QrCode::encodeText(url.c_str(), qrcodegen::QrCode::Ecc::MEDIUM));
-		cachedUrl = url;
-	}
-	// Integral module sizes and a four-module quiet zone keep the code scannable
-	// at every UI scale, without creating a renderer-specific texture.
-	const int modules = qr->getSize() + 8;
-	const float cell = std::max(1.f, std::floor(std::min(ImGui::GetContentRegionAvail().x, SettingsLayoutScaled(260.f)) / modules));
-	const ImVec2 origin = ImGui::GetCursorScreenPos();
-	const ImVec2 size(modules * cell, modules * cell);
-	auto *draw = ImGui::GetWindowDrawList();
-	draw->AddRectFilled(origin, origin + size, IM_COL32(255, 255, 255, 255));
-	for (int y = 0; y < qr->getSize(); ++y)
-		for (int x = 0; x < qr->getSize(); ++x)
-			if (qr->getModule(x, y))
-			{
-				const ImVec2 pos = origin + ImVec2((x + 4) * cell, (y + 4) * cell);
-				draw->AddRectFilled(pos, pos + ImVec2(cell, cell), IM_COL32(0, 0, 0, 255));
-			}
-	ImGui::Dummy(size);
-	ImGui::TextWrapped("%s", url.c_str());
-	if (ImGui::Button(T("Copy address")))
-		ImGui::SetClipboardText(url.c_str());
-	ImGui::TextWrapped("%s", T("Sharing stays on when you close settings. Turn off Connect Phone to disconnect all phones. Allow Hollycast through your firewall on private networks if needed."));
-}
-#endif
-
-void renderOnScreenDisplayTab()
-{
-	ScopedTwoLineRowStyle osdRowStyle(12.0f, true, 0.5f);
-
-	ImGui::TextDisabled("%s", T("On Screen Display"));
-	ImGui::Separator();
-
-	if (RenderCollapsingHeader("OsdInGameSection", ICON_FA_DISPLAY, T("In-Game Display"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		RenderGeneralToggleSettingRow(
-			"ShowVMU",
-			ICON_FA_GAMEPAD,
-			T("Show VMU In-Game"),
-			T("Show VMU LCD screens during gameplay."),
-			static_cast<bool>(config::FloatVMUs),
-			[](bool enabled) { config::FloatVMUs.set(enabled); },
-			T("Show VMU In-Game\nDisplays the VMU LCD screens while in-game."));
-#ifdef HAVE_MOVABLE_VMUS
-		ImGui::PushID("MovableVMUs");
-		const bool moveRowActivated = BeginTwoLineSettingRow("##row",
-			T("Enable to move VMU screens. Turn off to lock them in place. Use reset to restore their default positions."));
-		const ImVec2 moveLineStart = BeginTwoLineSettingRowContent();
-		SettingIcon(ICON_FA_GAMEPAD, SettingsLayoutSize(20.0f, 20.0f));
-		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-		ImGui::PushFont(largeFont);
-		ImGui::TextUnformatted(T("Move VMU"));
-		ImGui::PopFont();
-		const float resetWidth = SettingsLayoutScaled(26.0f);
-		const float resetHeight = SettingsLayoutScaled(22.0f);
-		const float toggleWidth = SettingsLayoutScaled(50.0f);
-		ImGui::SameLine(RightColumnX(toggleWidth + resetWidth + SettingsLayoutScaled(8.0f)));
-		const ImVec2 togglePos = ImGui::GetCursorPos();
-		ImGui::SetCursorPos(ImVec2(togglePos.x,
-			togglePos.y + (TwoLineSettingContentHeight() - SettingsLayoutScaled(24.0f)) * 0.5f));
-		RenderToggleSwitchVisual(config::MovableVMUs);
-		ImGui::SameLine(RightColumnX(resetWidth));
-		ImGui::SetCursorPosY(moveLineStart.y + (TwoLineSettingContentHeight() - resetHeight) * 0.5f);
-		const bool resetPressed = SettingsIconButton("##ResetVmuPositions", ICON_FA_ARROWS_ROTATE, ImVec2(resetWidth, resetHeight));
-		const bool resetHovered = ImGui::IsItemHovered();
-		if (resetHovered || ImGui::IsItemFocused())
-			SetSettingsFooterText(T("Reset VMU screens to their default positions."));
-		// The reset is a separate action inside the selectable row.
-		if (moveRowActivated && !resetHovered && !resetPressed)
-		{
-			config::VmuLayoutEnabled.set(true);
-			config::MovableVMUs.set(!config::MovableVMUs.get());
-			if (config::MovableVMUs)
-				config::FloatVMUs.set(true);
-		}
-		if (resetPressed)
-			vmu_window::resetPositions();
-		RenderTwoLineSettingDescription(moveLineStart, T("Turn off to lock VMU screens in place."));
-		EndTwoLineSettingRow();
-		ImGui::PopID();
-		if ((config::MovableVMUs || config::VmuLayoutEnabled) && config::FloatVMUs)
-		{
-			SettingsUI::PopupConfig vmuSizeCfg {};
-			vmuSizeCfg.type = SettingsUI::PopupType::Slider;
-			vmuSizeCfg.slider.label = T("VMU Size");
-			vmuSizeCfg.slider.icon = ICON_FA_RULER_HORIZONTAL;
-			vmuSizeCfg.slider.popupID = Tnop("VmuWindowSizePopup");
-			vmuSizeCfg.slider.description = T("Resize all movable VMU screens live.");
-			vmuSizeCfg.slider.currentValue = &config::VmuWindowSize.get();
-			vmuSizeCfg.slider.minValue = vmu_window::MinSizePercent;
-			vmuSizeCfg.slider.maxValue = vmu_window::MaxSizePercent;
-			vmuSizeCfg.slider.defaultValue = vmu_window::DefaultSizePercent;
-			vmuSizeCfg.slider.format = "%d%%";
-			vmuSizeCfg.slider.valueWidth = 220.0f;
-			vmuSizeCfg.slider.sliderWidth = 320.0f;
-			RenderGeneralPopupSettingRow(Tnop("VmuWindowSizeSetting"),
-				T("Scale VMU screens independently of UI scaling."), vmuSizeCfg,
-				T("100% keeps the default VMU size. Changes apply immediately and are saved with your settings."));
-			SettingsUI::PopupConfig vmuTransparencyCfg {};
-			vmuTransparencyCfg.type = SettingsUI::PopupType::Slider;
-			vmuTransparencyCfg.slider.label = T("VMU Transparency");
-			vmuTransparencyCfg.slider.icon = ICON_FA_EYE;
-			vmuTransparencyCfg.slider.popupID = Tnop("VmuWindowTransparencyPopup");
-			vmuTransparencyCfg.slider.description = T("Adjust how transparent VMU screens are.");
-			vmuTransparencyCfg.slider.currentValue = &config::VmuWindowTransparency.get();
-			vmuTransparencyCfg.slider.minValue = vmu_window::MinTransparencyPercent;
-			vmuTransparencyCfg.slider.maxValue = vmu_window::MaxTransparencyPercent;
-			vmuTransparencyCfg.slider.defaultValue = vmu_window::DefaultTransparencyPercent;
-			vmuTransparencyCfg.slider.format = "%d%%";
-			vmuTransparencyCfg.slider.valueWidth = 220.0f;
-			vmuTransparencyCfg.slider.sliderWidth = 320.0f;
-			RenderGeneralPopupSettingRow(Tnop("VmuWindowTransparencySetting"),
-				/* xgettext:no-c-format */ T("0% is solid. 100% is invisible."), vmuTransparencyCfg,
-				T("25% keeps the default transparency. Desktop VMUs dim further in menus. Changes apply immediately and are saved with your settings."));
-		}
-#endif
-	}
-
-#ifdef HAVE_PHONE_VMU
-	renderPhoneVmuSettings();
-#endif
-
-	if (RenderCollapsingHeader("OsdPerformanceSection", ICON_FA_CHART_LINE, T("Performance Overlay"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		const std::array<const char*, 3> overlayModeLabels { T("Off"), T("Minimal"), T("Full") };
-		int overlayModeSelection = std::clamp(getResourceMonitorMode(), 0, 2);
-		SettingsUI::PopupConfig overlayModeCfg {};
-		overlayModeCfg.type = SettingsUI::PopupType::Options;
-		overlayModeCfg.options.label = T("Overlay Mode");
-		overlayModeCfg.options.icon = ICON_FA_CHART_LINE;
-		overlayModeCfg.options.popupID = Tnop("ResourceMonitorModePopup");
-		overlayModeCfg.options.options = overlayModeLabels.data();
-		overlayModeCfg.options.optionCount = static_cast<int>(overlayModeLabels.size());
-		overlayModeCfg.options.currentValue = &overlayModeSelection;
-		overlayModeCfg.options.valueWidth = 220.0f;
-		overlayModeCfg.options.onChange = [&](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(overlayModeLabels.size()))
-				return false;
-			setResourceMonitorMode(selectedIndex);
-			return true;
-		};
-		RenderGeneralPopupSettingRow(
-			Tnop("ResourceMonitorMode"),
-			T("Choose the overlay density. Off can use the lightweight FPS counter; Full uses the metric selections below."),
-			overlayModeCfg,
-			T("Overlay Mode\nOff can show the lightweight FPS counter below. Minimal always shows a compact rate and CPU view. Full uses the diagnostic selections below, including separate host and Dreamcast timing domains."));
-
-		// The lightweight counter and performance overlay own different OSD
-		// layouts. Expose only the FPS control used by the active layout so a
-		// setting is never silently ignored or duplicated on screen.
-		if (overlayModeSelection == 0)
-		{
-			RenderGeneralToggleSettingRow(
-				"ShowFPS",
-				ICON_FA_GAUGE_HIGH,
-				T("Show Lightweight FPS Counter"),
-				T("Show a compact frame-rate counter without enabling performance monitoring."),
-				static_cast<bool>(config::ShowFPS),
-				[](bool enabled) { config::ShowFPS.set(enabled); },
-				T("Show Lightweight FPS Counter\nAvailable while the Performance Overlay is Off. Minimal includes frame rates automatically, while Full uses the Game FPS and VPS metric below."));
-		}
-		if (overlayModeSelection == 2)
-		{
-			struct OverlayMetric
-			{
-				const char* id;
-				const char* label;
-				const char* description;
-				bool defaultValue;
-			};
-			const std::array<OverlayMetric, 15> overlayMetrics {{
-				{ "OverlayShowFPS", T("Show Game FPS and VPS"), T("FPS counts completed non-render-to-texture PVR scenes: the game's internal rendered-frame rate, matching DuckStation's FPS meaning. VPS counts Dreamcast video blanks. A 30 FPS game normally shows 30 FPS and about 60 VPS on NTSC."), true },
-				{ "OverlayShowOutputFPS", T("Show Output FPS"), T("Counts successful frames presented to the screen. Compare it with Game FPS to identify repeated or omitted host output frames; it is display cadence, not the game's internal rendered-frame rate."), false },
-				{ "OverlayShowEmulationSpeed", T("Show Emulation Speed"), T("Shows current VPS relative to the active PAL or NTSC target and the configured speed limit. This is overall pace, not a CPU or GPU utilization meter."), true },
-				{ "OverlayShowThreadingState", T("Show Threading State"), T("Shows whether SH4 emulation and PVR rendering run on separate host threads. Threaded mode changes which thread can become the limiting host CPU core."), true },
-				{ "OverlayShowHostCpuUsage", T("Show Host CPU"), T("Shows Hollycast's CPU use as a share of total capacity across all logical cores. Device shows total CPU use "
-				"from all apps. A single SH4 or renderer thread can still fully occupy one core while Hollycast's overall "
-				"share remains low on an 8-core device."), true },
-				{ "OverlayShowGpuUsage", T("Show Host GPU"), T("Shows timestamped GPU work as a one-second share and milliseconds per timed render. Includes PVR screen renders and direct framebuffer uploads; full framebuffer emulation can perform both per video frame. It is backend GPU execution time, not a whole-device GPU sensor. Vulkan, OpenGL/GLES, DirectX 9, and DirectX 11 support it."), true },
-				{ "OverlayShowSh4ExecutionRate", T("Show Dreamcast SH4 Rate"), /* xgettext:no-c-format */ T("Shows emulated SH4 cycles advancing versus the real-time Dreamcast target. Below 100% means Hollycast is not advancing SH4 time at the expected rate. It is not host CPU use or a game's exact SH4 occupancy."), true },
-				{ "OverlayShowPvrTimingPressure", T("Show Dreamcast PVR Schedule"), /* xgettext:no-c-format */ T("Shows all emulated PVR renderer-complete delays scheduled during the sample as a share of the active Dreamcast video-frame budgets. Values above 100% mean scheduled render work exceeded one frame of budget on average. It is scheduler pressure, not host GPU use and not a full PVR busy-cycle meter."), true },
-				{ "OverlayShowCpuUsage", T("Show Host SH4 Thread"), /* xgettext:no-c-format */ T("Shows host CPU time used by the thread running SH4 emulation. A value near 100% means that one host core is saturated; it does not directly mean the original Dreamcast SH4 is full."), false },
-				{ "OverlayShowPvrUsage", T("Show Host PVR Renderer Thread"), T("Shows host CPU time used by the PVR renderer thread or its shared-thread portion. It exposes emulator and graphics-driver preparation cost, not Dreamcast PVR pressure or hardware GPU use."), false },
-				{ "OverlayShowResolution", T("Show Resolution"), T("Shows native Dreamcast output, internal rendered size, host viewport, and final screen output. Higher rendered resolution can raise host GPU time without changing Dreamcast SH4 or PVR scheduling."), true },
-				{ "OverlayShowFrameTimes", T("Show Frame Times"), T("Shows minimum, average, and maximum intervals between successful host presents. Frame-time spikes expose stutter even when the one-second FPS average looks normal."), true },
-				{ "OverlayShowGpuStatistics", T("Show Renderer Statistics"), T("Shows API, PVR primitive batches, vertices, PVR render passes, and texture uploads per second. These are renderer work counters, not VRAM bytes, cache-resident texture count, or host draw/copy/readback counters."), true },
-				{ "OverlayShowVram", T("Show Host GPU Memory"), T("Shows the Windows DXGI memory attributed to Hollycast and its current adapter budget when the OS exposes it. It changes with allocations, but is not total GPU VRAM and is unavailable on platforms without an authoritative query."), true },
-				{ "OverlayShowRam", T("Show Hollycast RAM"), T("Shows the resident memory currently held by Hollycast according to the operating system. It changes with content, caches, and allocations. Fixed Dreamcast RAM and VRAM capacities are intentionally omitted."), true }
-			}};
-			for (const OverlayMetric& metric : overlayMetrics)
-			{
-				RenderGeneralToggleSettingRow(
-					metric.id,
-					ICON_FA_CHART_LINE,
-					metric.label,
-					metric.description,
-					cfgLoadBool("rend", metric.id, metric.defaultValue),
-					[metric](bool enabled) { cfgSaveBool("rend", metric.id, enabled); });
-			}
-
-			ImGui::Spacing();
-			ImGui::TextDisabled("%s", T("History Graphs"));
-			const std::array<OverlayMetric, 3> overlayGraphs {{
-				{ "OverlayShowFrameTimeGraph", T("Show Frame-Time Graph"), T("Draw a rolling 152-sample graph of successful-present intervals. Spikes are long output frames."), true },
-				{ "OverlayShowHostCpuGraph", T("Show Host CPU Graph"), T("Draw rolling one-second samples. The main line is Hollycast's share of total CPU capacity; the blue line is overall device CPU use from all apps."), false },
-				{ "OverlayShowGpuGraph", T("Show Host GPU Graph"), T("Draw rolling one-second GPU timestamp samples. It is available only while the active backend supplies valid GPU timestamp queries."), false }
-			}};
-			for (const OverlayMetric& graph : overlayGraphs)
-			{
-				RenderGeneralToggleSettingRow(
-					graph.id,
-					ICON_FA_CHART_LINE,
-					graph.label,
-					graph.description,
-					cfgLoadBool("rend", graph.id, graph.defaultValue),
-					[graph](bool enabled) { cfgSaveBool("rend", graph.id, enabled); });
-			}
-		}
-	}
-
-	if (RenderCollapsingHeader("OsdAppearanceSection", ICON_FA_EYE, T("Appearance"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		static int overlayTextSize = cfgLoadInt("rend", "OverlayTextSize", 16);
-		SettingsUI::PopupSliderConfig textSizeCfg {};
-		textSizeCfg.label = T("Text Size");
-		textSizeCfg.icon = ICON_FA_TEXT_HEIGHT;
-		textSizeCfg.popupID = Tnop("OverlayTextSizePopup");
-		textSizeCfg.description = T("Set the maximum text size. The overlay shrinks when needed to keep every row and graph on screen.");
-		textSizeCfg.currentValue = &overlayTextSize;
-		textSizeCfg.minValue = 10;
-		textSizeCfg.maxValue = 48;
-		textSizeCfg.defaultValue = 16;
-		textSizeCfg.format = "%d px";
-		textSizeCfg.valueWidth = 220.0f;
-		textSizeCfg.sliderWidth = 320.0f;
-		textSizeCfg.onValueChange = [&]() { cfgSaveInt("rend", "OverlayTextSize", overlayTextSize); };
-		SettingsUI::PopupConfig textSizePopup {};
-		textSizePopup.type = SettingsUI::PopupType::Slider;
-		textSizePopup.slider = textSizeCfg;
-		RenderGeneralPopupSettingRow(Tnop("OverlayTextSizeSetting"), T("Choose the overlay font size."), textSizePopup,
-			T("Text Size\nControls the maximum text size. All selected rows and graphs automatically fit inside the screen."));
-
-		// Keep the existing configuration key for compatibility. Its value has
-		// always represented opacity: larger percentages make the OSD less transparent.
-		static int overlayOpacity = cfgLoadInt("rend", "OverlayTransparency", 85);
-		SettingsUI::PopupSliderConfig opacityCfg {};
-		opacityCfg.label = T("Opacity");
-		opacityCfg.icon = ICON_FA_EYE;
-		opacityCfg.popupID = Tnop("OverlayTransparencyPopup");
-		opacityCfg.description = T("Set the overlay opacity.");
-		opacityCfg.currentValue = &overlayOpacity;
-		opacityCfg.minValue = 10;
-		opacityCfg.maxValue = 100;
-		opacityCfg.defaultValue = 85;
-		opacityCfg.format = "%d%%";
-		opacityCfg.valueWidth = 220.0f;
-		opacityCfg.sliderWidth = 320.0f;
-		opacityCfg.onValueChange = [&]() { cfgSaveInt("rend", "OverlayTransparency", overlayOpacity); };
-		SettingsUI::PopupConfig opacityPopup {};
-		opacityPopup.type = SettingsUI::PopupType::Slider;
-		opacityPopup.slider = opacityCfg;
-		RenderGeneralPopupSettingRow(Tnop("OverlayTransparencySetting"), T("Set the overlay opacity."), opacityPopup,
-			T("Opacity\nControls the overlay text and background opacity."));
-
-		const std::array<const char*, 4> overlayCornerLabels { T("Top Left"), T("Top Right"), T("Bottom Left"), T("Bottom Right") };
-		int overlayCorner = std::clamp(config::loadInt("rend", "OverlayCorner", 1), 0, 3);
-		SettingsUI::PopupConfig cornerCfg {};
-		cornerCfg.type = SettingsUI::PopupType::Options;
-		cornerCfg.options.label = T("Screen Corner");
-		cornerCfg.options.icon = ICON_FA_LOCATION_DOT;
-		cornerCfg.options.popupID = Tnop("OverlayCornerPopup");
-		cornerCfg.options.options = overlayCornerLabels.data();
-		cornerCfg.options.optionCount = static_cast<int>(overlayCornerLabels.size());
-		cornerCfg.options.currentValue = &overlayCorner;
-		cornerCfg.options.valueWidth = 220.0f;
-		cornerCfg.options.onChange = [&](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(overlayCornerLabels.size()))
-				return false;
-			cfgSaveInt("rend", "OverlayCorner", selectedIndex);
-			return true;
-		};
-		RenderGeneralPopupSettingRow(Tnop("OverlayCornerSetting"), T("Choose where the overlay appears."), cornerCfg,
-			T("Screen Corner\n15 pixels from the selected edges, and below the menu bar for the top corners."));
-
-		static int overlayOffsetX = cfgLoadInt("rend", "OverlayOffsetX", 0);
-		SettingsUI::PopupSliderConfig offsetXCfg {};
-		offsetXCfg.label = T("Horizontal Position");
-		offsetXCfg.icon = ICON_FA_ARROWS_LEFT_RIGHT;
-		offsetXCfg.popupID = Tnop("OverlayOffsetXPopup");
-		offsetXCfg.description = T("Move the complete overlay left or right.");
-		offsetXCfg.currentValue = &overlayOffsetX;
-		offsetXCfg.minValue = -1000;
-		offsetXCfg.maxValue = 1000;
-		offsetXCfg.defaultValue = 0;
-		offsetXCfg.format = "%+d px";
-		offsetXCfg.valueWidth = 220.0f;
-		offsetXCfg.sliderWidth = 320.0f;
-		offsetXCfg.onValueChange = [&]() { cfgSaveInt("rend", "OverlayOffsetX", overlayOffsetX); };
-		SettingsUI::PopupConfig offsetXPopup {};
-		offsetXPopup.type = SettingsUI::PopupType::Slider;
-		offsetXPopup.slider = offsetXCfg;
-		RenderGeneralPopupSettingRow(Tnop("OverlayOffsetXSetting"), T("Adjust the overlay's horizontal position."), offsetXPopup,
-			T("Horizontal Position\nZero starts 15 pixels from the selected edge. Negative values move left. Positive values move right. The overlay stays on screen."));
-
-		static int overlayOffsetY = cfgLoadInt("rend", "OverlayOffsetY", 0);
-		SettingsUI::PopupSliderConfig offsetYCfg {};
-		offsetYCfg.label = T("Vertical Position");
-		offsetYCfg.icon = ICON_FA_ARROWS_UP_DOWN;
-		offsetYCfg.popupID = Tnop("OverlayOffsetYPopup");
-		offsetYCfg.description = T("Move the complete overlay up or down.");
-		offsetYCfg.currentValue = &overlayOffsetY;
-		offsetYCfg.minValue = -1000;
-		offsetYCfg.maxValue = 1000;
-		offsetYCfg.defaultValue = 0;
-		offsetYCfg.format = "%+d px";
-		offsetYCfg.valueWidth = 220.0f;
-		offsetYCfg.sliderWidth = 320.0f;
-		offsetYCfg.onValueChange = [&]() { cfgSaveInt("rend", "OverlayOffsetY", overlayOffsetY); };
-		SettingsUI::PopupConfig offsetYPopup {};
-		offsetYPopup.type = SettingsUI::PopupType::Slider;
-		offsetYPopup.slider = offsetYCfg;
-		RenderGeneralPopupSettingRow(Tnop("OverlayOffsetYSetting"), T("Adjust the overlay's vertical position."), offsetYPopup,
-			T("Vertical Position\nZero starts 15 pixels from the selected edge, below the menu bar for top corners. Negative values move up. Positive values move down. The overlay stays on screen and below the menu bar."));
-
-		int packedColor = config::loadInt("rend", "OverlayColor", 0xFFFFFFFF);
-		float overlayColor[4] {
-			((packedColor >> 0) & 0xFF) / 255.0f,
-			((packedColor >> 8) & 0xFF) / 255.0f,
-			((packedColor >> 16) & 0xFF) / 255.0f,
-			((packedColor >> 24) & 0xFF) / 255.0f
-		};
-		RenderGeneralTextInputSettingRow(
-			"OverlayColor",
-			ICON_FA_EYE,
-			T("Text Color"),
-			T("Choose the overlay text color."),
-			[&]() {
-				const bool colorChanged = ImGui::ColorEdit4("##OverlayColor", overlayColor, ImGuiColorEditFlags_NoInputs);
-#ifdef HOLLYCAST_TEST_HARNESS
-				annotateTestColor("settings.overlay", "OverlayColor", T("Text Color"), "##OverlayColor", overlayColor);
-#endif
-				if (colorChanged)
-					cfgSaveInt("rend", "OverlayColor", static_cast<int>(std::round(overlayColor[0] * 255.f))
-						| (static_cast<int>(std::round(overlayColor[1] * 255.f)) << 8)
-						| (static_cast<int>(std::round(overlayColor[2] * 255.f)) << 16)
-						| (static_cast<int>(std::round(overlayColor[3] * 255.f)) << 24));
-			},
-			T("Text Color\nControls the overlay text color."), false, 220.0f, "color");
-	}
-}
-
-void renderAudioTab()
-{
-	ScopedTwoLineRowStyle audioRowStyle(12.0f, true, 0.5f);
-
-
-	// Audio Playback Section
-	if (RenderCollapsingHeader("PlaybackSection", ICON_FA_VOLUME_HIGH, T("Playback"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-	#ifdef USE_HIKARU
-		if (settings.platform.isHikaru())
-			RenderGeneralToggleSettingRow(
-				"HikaruAudioPacing", ICON_FA_VOLUME_HIGH,
-				T("Match audio to game speed"), T("Keep pitch steady when the game runs slowly"),
-				static_cast<bool>(config::HikaruAudioPacing),
-				[](bool enabled) { config::HikaruAudioPacing.set(enabled); },
-				T("Match audio to game speed\nWhen the game runs slowly, slows audio to match while keeping its pitch. Adds some audio latency."));
-	#endif
-
-		RenderGeneralToggleSettingRow(
-			"EnableDSP",
-			ICON_FA_SLIDERS,
-			T("Enable DSP"),
-			T("Dreamcast Digital Sound Processor"),
-			static_cast<bool>(config::DSPEnabled),
-			[](bool enabled) { config::DSPEnabled.set(enabled); },
-			T(
-				"Enable DSP\n"
-				"Enables the Dreamcast Digital Sound Processor.\n"
-				"Only recommended on fast platforms. If you experience audio stutter or performance drops, try disabling this."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"EnableVmuSounds",
-			ICON_FA_BELL,
-			T("VMU Sounds"),
-			T("Play VMU beeps when enabled"),
-			static_cast<bool>(config::VmuSound),
-			[](bool enabled) { config::VmuSound.set(enabled); },
-			T(
-				"VMU Sounds\n"
-				"Plays VMU beep sounds when enabled.\n"
-				"Purely cosmetic; disable if you prefer silence or want to avoid extra audio events."
-			));
-
-	// Volume Level
-	{
-		static int volumeTemp = config::AudioVolume.get();
-
-		SettingsUI::PopupSliderConfig volumeConfig {};
-		volumeConfig.label = T("Volume Level");
-		volumeConfig.icon = ICON_FA_VOLUME_HIGH;
-		volumeConfig.tooltip = T("Adjust the emulator's audio level");
-		volumeConfig.popupID = Tnop("VolumeLevelPopup");
-		volumeConfig.description = T("Adjust the emulator's audio level");
-		volumeConfig.currentValue = &volumeTemp;
-		volumeConfig.minValue = 0;
-		volumeConfig.maxValue = 100;
-		volumeConfig.defaultValue = 100;
-		volumeConfig.format = "%d%%";
-		volumeConfig.applyButtonText = T("Apply");
-		volumeConfig.onApply = nullptr;
-		volumeConfig.onValueChange = []() {
-			config::AudioVolume.set(volumeTemp);
-			config::AudioVolume.calcDbPower();
-		};
-		volumeConfig.iconSize = 20.0f;
-		volumeConfig.iconSpacing = 8.0f;
-		volumeConfig.valueWidth = 220.0f;
-		volumeConfig.sliderWidth = 320.0f;
-		volumeConfig.showApplyFlag = nullptr;
-		volumeConfig.hasPendingChanges = false;
-
-		SettingsUI::PopupConfig volumePopupCfg {};
-		volumePopupCfg.type = SettingsUI::PopupType::Slider;
-		volumePopupCfg.slider = volumeConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("VolumeLevelSetting"),
-				T("Master audio volume."),
-				volumePopupCfg,
-				T(
-					"Volume Level\n"
-					"Adjusts the emulator's master audio volume.\n"
-					"If audio clips or is too quiet, tune this before changing latency settings."
-				));
-	}
-
-	}
-
-	const bool showAudioLatency = RenderCollapsingHeader("AudioLatencySection", ICON_FA_CLOCK, T("Audio Latency"), ImGuiTreeNodeFlags_DefaultOpen);
-	if (showAudioLatency)
-	{
-		// Audio Latency Section
-#ifdef __ANDROID__
-		// Automatic Latency (Android only)
-		if (config::AudioBackend.get() == "auto" || config::AudioBackend.get() == "android")
-	{
-			RenderGeneralToggleSettingRow(
-				"AutoLatency",
-				ICON_FA_WAND_MAGIC,
-				T("Automatic Latency"),
-				T("Automatically set audio latency"),
-				static_cast<bool>(config::AutoLatency),
-				[](bool enabled) { config::AutoLatency.set(enabled); },
-				T(
-					"Automatic Latency\n"
-					"Automatically chooses an audio buffer size.\n"
-					"Recommended for most users. Disable only if you need to manually tune latency vs stability."
-				));
-	}
-#endif
-
-	// Manual Latency Control
-	if (!config::AutoLatency
-		|| (config::AudioBackend.get() != "auto" && config::AudioBackend.get() != "android"))
-	{
-		static int latencyTemp = (int)roundf(config::AudioBufferSize.get() * 1000.f / 44100.f);
-		static int openingAudioBufferSize = 0;
-
-		SettingsUI::PopupSliderConfig latencyConfig {};
-		latencyConfig.label = T("Audio Latency");
-		latencyConfig.icon = ICON_FA_STOPWATCH;
-		latencyConfig.tooltip = T("Buffer size in milliseconds");
-		latencyConfig.popupID = Tnop("AudioLatencyPopup");
-		latencyConfig.description = T("Lower values reduce audio lag but may cause audio issues. "
-		                            "Higher values are more stable but increase latency.");
-		latencyConfig.currentValue = &latencyTemp;
-		latencyConfig.minValue = 12;
-		latencyConfig.maxValue = 512;
-		latencyConfig.defaultValue = 64;
-		latencyConfig.format = "%d ms";
-		latencyConfig.applyButtonText = T("Apply");
-		latencyConfig.onApply = nullptr;
-		latencyConfig.onOpen = []() {
-			openingAudioBufferSize = config::AudioBufferSize.get();
-			latencyTemp = (int)roundf(openingAudioBufferSize * 1000.f / 44100.f);
-		};
-		latencyConfig.onCancel = []() {
-			// Milliseconds round the sample count. Restore the exact original
-			// samples rather than round-tripping through the displayed value.
-			config::AudioBufferSize.set(openingAudioBufferSize);
-		};
-		latencyConfig.onValueChange = []() {
-			config::AudioBufferSize.set((int)roundf(latencyTemp * 44100.f / 1000.f));
-		};
-		latencyConfig.iconSize = 20.0f;
-		latencyConfig.iconSpacing = 8.0f;
-		latencyConfig.valueWidth = 220.0f;
-		latencyConfig.sliderWidth = 320.0f;
-		latencyConfig.showApplyFlag = nullptr;
-		latencyConfig.hasPendingChanges = false;
-
-		SettingsUI::PopupConfig latencyPopupCfg {};
-		latencyPopupCfg.type = SettingsUI::PopupType::Slider;
-		latencyPopupCfg.slider = latencyConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("AudioLatencySetting"),
-				T("Audio buffer size in milliseconds."),
-				latencyPopupCfg,
-				T(
-					"Audio Latency\n"
-					"Lower values reduce audio lag but can cause crackling/stutter if your system cannot keep up.\n"
-					"Higher values are more stable but add latency.\n\n"
-					"If you hear pops, increase latency. If audio feels delayed, decrease it carefully."
-				));
-		}
-	}
-
-		// Audio Driver Selection
-	if (RenderCollapsingHeader("AudioDriverSection", ICON_FA_HEADPHONES, T("Audio Driver"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-
-		// Get current backend name for display
-		AudioBackend *currentBackend = AudioBackend::getBackend(config::AudioBackend.get());
-		std::string currentBackendName = currentBackend ? currentBackend->getName() : T("Unknown");
-
-		// Build dynamic options list
-		int backendCount = (int)AudioBackend::getCount();
-		std::vector<std::string> backendLabels(backendCount);
-		for (int i = 0; i < backendCount; i++)
-		{
-			const AudioBackend* backend = AudioBackend::getBackend(i);
-			backendLabels[i] = backend->slug + " - " + backend->getName();
-		}
-
-		std::vector<const char*> backendOptions(backendCount);
-		for (int i = 0; i < backendCount; i++)
-			backendOptions[i] = backendLabels[i].c_str();
-
-		// Find current index
-		int currentBackendIndex = 0;
-		for (int i = 0; i < backendCount; i++)
-		{
-			if (config::AudioBackend.get() == AudioBackend::getBackend(i)->slug)
-				{
-				currentBackendIndex = (int)i;
-				break;
-			}
-		}
-
-		// Static storage for selected index
-		static int selectedBackendIndex = currentBackendIndex;
-
-		SettingsUI::PopupOptionsConfig driverConfig {};
-		driverConfig.label = T("Audio Driver");
-		driverConfig.icon = ICON_FA_HEADPHONES;
-		driverConfig.popupID = Tnop("AudioDriverPopup");
-		driverConfig.options = backendOptions.data();
-		driverConfig.optionCount = backendCount;
-		driverConfig.currentValue = &selectedBackendIndex;
-		driverConfig.valueToString = nullptr;  // Use options array directly
-		driverConfig.storageIndexMap = nullptr;
-		driverConfig.onChange = [](int selectedIndex) {
-			const AudioBackend* backend = AudioBackend::getBackend(selectedIndex);
-			if (backend)
-			{
-				config::AudioBackend.set(backend->slug);
-				selectedBackendIndex = selectedIndex;
-			}
-			return true;
-		};
-		driverConfig.disabled = false;
-		driverConfig.iconSize = 20.0f;
-		driverConfig.iconSpacing = 8.0f;
-		driverConfig.valueWidth = 220.0f;
-
-		SettingsUI::PopupConfig driverPopupCfg {};
-		driverPopupCfg.type = SettingsUI::PopupType::Options;
-		driverPopupCfg.options = driverConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("AudioDriverSetting"),
-				T("Select the host audio backend/driver."),
-				driverPopupCfg,
-				T(
-					"Audio Driver\n"
-					"Selects the audio backend used to submit sound to your OS.\n"
-					"If you have crackling, missing audio, or unusually high latency, try changing the driver.\n\n"
-					"After changing drivers, re-check Audio Latency settings."
-				));
-
-		AudioBackend *current_backend = currentBackend;
-
-		// Backend-specific options
-		if (current_backend != nullptr)
-		{
-			// Get backend specific options
-			int option_count;
-			const AudioBackend::Option *options = current_backend->getOptions(&option_count);
-
-			if (option_count > 0 && RenderCollapsingHeader("DriverOptionsSection", ICON_FA_SLIDERS, T("Driver Options"), ImGuiTreeNodeFlags_DefaultOpen))
-			{
-				for (int o = 0; o < option_count; o++)
-				{
-					std::string value = cfgLoadStr(current_backend->slug, options->name, "");
-
-					if (options->type == AudioBackend::Option::integer)
-					{
-						static std::unordered_map<std::string, int> g_audioBackendIntValues;
-						const std::string optionKey = current_backend->slug + "." + options->name;
-						const std::string popupId = Tnop("AudioBackendInt_") + optionKey;
-						const int cfgVal = stoi(value);
-
-						if (!ImGui::IsPopupOpen(popupId.c_str()))
-							g_audioBackendIntValues[optionKey] = cfgVal;
-
-						int& tempVal = g_audioBackendIntValues[optionKey];
-
-						SettingsUI::PopupSliderConfig backendIntCfg {};
-						backendIntCfg.label = options->caption.c_str();
-						backendIntCfg.icon = ICON_FA_SLIDERS;
-						backendIntCfg.popupID = popupId.c_str();
-						backendIntCfg.description = options->caption.c_str();
-						backendIntCfg.currentValue = &tempVal;
-						backendIntCfg.minValue = options->minValue;
-						backendIntCfg.maxValue = options->maxValue;
-						backendIntCfg.defaultValue = options->minValue;
-						backendIntCfg.format = "%d";
-						backendIntCfg.valueWidth = 220.0f;
-						backendIntCfg.sliderWidth = 320.0f;
-						backendIntCfg.onValueChange = [&]() {
-							cfgSaveStr(current_backend->slug, options->name, std::to_string(tempVal));
-						};
-
-						SettingsUI::PopupConfig backendIntPopupCfg {};
-						backendIntPopupCfg.type = SettingsUI::PopupType::Slider;
-						backendIntPopupCfg.slider = backendIntCfg;
-
-						RenderGeneralPopupSettingRow(
-							popupId.c_str(),
-							options->caption.c_str(),
-							backendIntPopupCfg);
-					}
-					else if (options->type == AudioBackend::Option::checkbox)
-					{
-						bool check = value == "1";
-						const std::string optionName = options->name;
-						const std::string rowId = "AudioBackendOption_" + optionName;
-						RenderGeneralToggleSettingRow(
-							rowId.c_str(),
-							ICON_FA_CHECK,
-							options->caption.c_str(),
-							"",
-							check,
-							[&, optionName](bool enabled) {
-								cfgSaveStr(current_backend->slug, optionName, enabled ? "1" : "0");
-							},
-							options->caption.c_str());
-					}
-					else if (options->type == AudioBackend::Option::list)
-					{
-						std::vector<const char*> listOptions;
-						std::vector<std::string> listLabels;
-						listLabels.reserve(options->values.size());
-						listOptions.reserve(options->values.size());
-						for (const auto& cur : options->values)
-						{
-							listLabels.push_back(cur);
-							listOptions.push_back(listLabels.back().c_str());
-						}
-
-						int currentIndex = 0;
-						for (size_t idx = 0; idx < options->values.size(); idx++)
-						{
-							if (options->values[idx] == value)
-							{
-								currentIndex = static_cast<int>(idx);
-								break;
-							}
-						}
-
-						static std::unordered_map<std::string, int> g_audioBackendListIndex;
-						const std::string optionKey = current_backend->slug + "." + options->name;
-						const std::string popupId = Tnop("AudioBackendList_") + optionKey;
-						if (!ImGui::IsPopupOpen(popupId.c_str()))
-							g_audioBackendListIndex[optionKey] = currentIndex;
-						int& tempIndex = g_audioBackendListIndex[optionKey];
-
-						SettingsUI::PopupOptionsConfig listCfg {};
-						listCfg.label = options->caption.c_str();
-						listCfg.icon = ICON_FA_LIST;
-						listCfg.popupID = popupId.c_str();
-						listCfg.options = listOptions.data();
-						listCfg.optionCount = static_cast<int>(listOptions.size());
-						listCfg.currentValue = &tempIndex;
-						listCfg.valueWidth = 220.0f;
-						listCfg.onChange = [&](int selectedIndex) {
-							if (selectedIndex < 0 || selectedIndex >= static_cast<int>(options->values.size()))
-								return false;
-							cfgSaveStr(current_backend->slug, options->name, options->values[selectedIndex]);
-							return true;
-						};
-
-						SettingsUI::PopupConfig listPopupCfg {};
-						listPopupCfg.type = SettingsUI::PopupType::Options;
-						listPopupCfg.options = listCfg;
-
-						RenderGeneralPopupSettingRow(
-							popupId.c_str(),
-							options->caption.c_str(),
-							listPopupCfg);
-					}
-					else
-					{
-						WARN_LOG(RENDERER, "Unknown audio backend option type");
-					}
-
-					options++;
-				}
-			}
-		}
-	}
-}
-
-static std::string vmuSlotLabel(int bus, int slot)
-{
-	std::string label;
-	label.push_back(static_cast<char>('A' + bus));
-	label.push_back(static_cast<char>('1' + slot));
-	return label;
-}
-
-static std::string defaultVmuFileNameForSlot(int bus, int slot)
-{
-	return "vmu_save_" + vmuSlotLabel(bus, slot) + ".bin";
-}
-
-static bool isSharedVmuSlotActive(int bus, int slot)
-{
-	if (config::MapleMainDevices[bus] == MDT_None)
-		return false;
-	return config::MapleExpansionDevices[bus][slot] == MDT_SegaVMU;
-}
-
-static std::string normalizeVmuFileName(std::string name)
-{
-	if (name.find('.') == std::string::npos)
-		return name + ".bin";
-
-	std::string lower = name;
-	string_tolower(lower);
-	const bool hasVmuExtension = lower.size() >= 4
-		&& (lower.compare(lower.size() - 4, 4, ".bin") == 0
-			|| lower.compare(lower.size() - 4, 4, ".vmu") == 0);
-	if (!hasVmuExtension)
-		name += ".bin";
-	return name;
-}
-
-static bool isLikelyPerGameA1VmuFileName(const std::string& fileName)
-{
-	static constexpr std::string_view suffix = "_vmu_save_A1.bin";
-	return fileName.size() >= suffix.size()
-		&& fileName.compare(fileName.size() - suffix.size(), suffix.size(), suffix.data()) == 0;
-}
-
-static void setConfiguredVmuSlotFileName(int bus, int slot, const std::string& fileName)
-{
-	config::MapleVmuSlotFileNames[bus][slot].get() =
-		fileName == defaultVmuFileNameForSlot(bus, slot) ? "" : fileName;
-}
-
-static bool isManualVmuSlotEditable(int bus, int slot, bool perGameEnabled)
-{
-	return isSharedVmuSlotActive(bus, slot) && !(perGameEnabled && bus == 0 && slot == 0);
-}
-
-static std::string currentSlotVmuFileName(int bus, int slot)
-{
-	const std::string configuredName = config::MapleVmuSlotFileNames[bus][slot].get();
-	if (hostfs::isConfiguredVmuFileNameValid(configuredName))
-		return configuredName;
-	return defaultVmuFileNameForSlot(bus, slot);
-}
-
-static void applyVmuSlotSelection(int bus, int slot, const std::string& fileName)
-{
-	// Slot selection stores only the file name; getVmuPath resolves the active VMU folder.
-	setConfiguredVmuSlotFileName(bus, slot, fileName);
-	g_mapleDevicesChangedInSettings = true;
-}
-
-static std::string getVmuCardManagerFolder()
-{
-	const std::string customVmuPath = config::VMUPath.get();
-	return customVmuPath.empty() ? get_writable_data_path("") : customVmuPath;
-}
-
-static bool getVmuCardManagerFilePath(const std::string& fileName, std::string& fullPath, std::string& error)
-{
-	if (!hostfs::isConfiguredVmuFileNameValid(fileName))
-	{
-		error = T("Invalid file name.");
-		return false;
-	}
-
-	try {
-		const std::string customVmuPath = config::VMUPath.get();
-		fullPath = customVmuPath.empty()
-			? get_writable_data_path(fileName)
-			: hostfs::storage().getSubPath(customVmuPath, fileName);
-	} catch (const hostfs::StorageException&) {
-		error = T("Invalid VMU folder.");
-		return false;
-	}
-	return true;
-}
-
-static std::string makeVmuCopyFileName(const std::string& fileName)
-{
-	std::string base = fileName;
-	std::string extension = ".bin";
-	const size_t dot = fileName.find_last_of('.');
-	if (dot != std::string::npos)
-	{
-		base = fileName.substr(0, dot);
-		extension = fileName.substr(dot);
-	}
-
-	for (int i = 1; i < 1000; i++)
-	{
-		std::string candidate = base + (i == 1 ? "_copy" : "_copy" + std::to_string(i)) + extension;
-		std::string path;
-		std::string error;
-		if (!getVmuCardManagerFilePath(candidate, path, error) || !hostfs::storage().exists(path))
-			return candidate;
-	}
-
-	return base + "_copy" + extension;
-}
-
-static bool createBlankVmuFile(const std::string& fileName, std::string& error)
-{
-	std::string fullPath;
-	if (!getVmuCardManagerFilePath(fileName, fullPath, error))
-		return false;
-
-	if (hostfs::storage().exists(fullPath))
-	{
-		error = T("A file with that name already exists.");
-		return false;
-	}
-
-	FILE *f = nowide::fopen(fullPath.c_str(), "wb");
-	if (f == nullptr)
-	{
-		error = T("Failed to create file.");
-		return false;
-	}
-
-	std::array<u8, 128_KB> vmuImage {};
-	if (!buildDefaultVmuImage(vmuImage.data(), vmuImage.size()))
-	{
-		std::fclose(f);
-		nowide::remove(fullPath.c_str());
-		error = T("Failed to build default VMU image.");
-		return false;
-	}
-	if (std::fwrite(vmuImage.data(), 1, vmuImage.size(), f) != vmuImage.size())
-	{
-		std::fclose(f);
-		nowide::remove(fullPath.c_str());
-		error = T("Failed to write VMU image.");
-		return false;
-	}
-	std::fclose(f);
-	return true;
-}
-
-static bool copyVmuCardFile(const std::string& sourceName, const std::string& copyName, std::string& error)
-{
-	std::string sourcePath;
-	if (!getVmuCardManagerFilePath(sourceName, sourcePath, error))
-		return false;
-
-	std::string copyPath;
-	if (!getVmuCardManagerFilePath(copyName, copyPath, error))
-		return false;
-
-	if (hostfs::storage().exists(copyPath))
-	{
-		error = T("A file with that name already exists.");
-		return false;
-	}
-
-	{
-		std::unique_ptr<FILE, decltype(&fclose)> source(nowide::fopen(sourcePath.c_str(), "rb"), &fclose);
-		if (source == nullptr)
-		{
-			error = T("Failed to open source VMU.");
-			return false;
-		}
-
-		std::unique_ptr<FILE, decltype(&fclose)> copy(nowide::fopen(copyPath.c_str(), "wb"), &fclose);
-		if (copy == nullptr)
-		{
-			error = T("Failed to create copy.");
-			return false;
-		}
-
-		std::array<u8, 16 * 1024> buffer {};
-		while (true)
-		{
-			const size_t bytesRead = std::fread(buffer.data(), 1, buffer.size(), source.get());
-			if (bytesRead > 0 && std::fwrite(buffer.data(), 1, bytesRead, copy.get()) != bytesRead)
-			{
-				error = T("Failed to write VMU copy.");
-				break;
-			}
-			if (bytesRead < buffer.size())
-			{
-				if (std::ferror(source.get()))
-					error = T("Failed to read source VMU.");
-				break;
-			}
-		}
-	}
-
-	if (!error.empty())
-	{
-		nowide::remove(copyPath.c_str());
-		return false;
-	}
-	return true;
-}
-
-static bool isVmuCardFile(const hostfs::FileInfo& info)
-{
-	if (info.isDirectory)
-		return false;
-
-	size_t fileSize = info.size;
-	if (fileSize == 0)
-	{
-		try {
-			fileSize = hostfs::storage().getFileInfo(info.path).size;
-		} catch (const hostfs::StorageException&) {
-			return false;
-		}
-	}
-	return fileSize == 128_KB && hostfs::isConfiguredVmuFileNameValid(info.name);
-}
-
-static void listVmuCardFiles(std::vector<hostfs::FileInfo>& out)
-{
-	out.clear();
-	try {
-		const std::string dataDir = getVmuCardManagerFolder();
-		for (const auto& entry : hostfs::storage().listContent(dataDir)) {
-			if (isVmuCardFile(entry))
-				out.push_back(entry);
-		}
-	} catch (const hostfs::StorageException&) {
-	}
-
-	std::sort(out.begin(), out.end(), [](const hostfs::FileInfo& a, const hostfs::FileInfo& b) {
-		return a.name < b.name;
-	});
-}
-
-static void findAssignedVmuSlot(const std::string& fileName, bool perGameEnabled, int& sourceBus, int& sourceSlot);
-
-static bool renameVmuCardFile(const std::string& oldName, const std::string& newName, bool perGameEnabled,
-		std::string& error)
-{
-	std::string oldPath;
-	if (!getVmuCardManagerFilePath(oldName, oldPath, error))
-		return false;
-
-	std::string newPath;
-	if (!getVmuCardManagerFilePath(newName, newPath, error))
-		return false;
-	if (hostfs::storage().exists(newPath))
-	{
-		error = T("A file with that name already exists.");
-		return false;
-	}
-
-	int sourceBus = -1;
-	int sourceSlot = -1;
-	findAssignedVmuSlot(oldName, perGameEnabled, sourceBus, sourceSlot);
-
-	int targetBus = -1;
-	int targetSlot = -1;
-	findAssignedVmuSlot(newName, perGameEnabled, targetBus, targetSlot);
-
-	if (nowide::rename(oldPath.c_str(), newPath.c_str()) != 0)
-	{
-		error = T("Rename failed.");
-		return false;
-	}
-
-	// Keep rename consistent with Insert: one active VMU slot owns one file name.
-	if (sourceBus >= 0)
-	{
-		if (targetBus >= 0 && (targetBus != sourceBus || targetSlot != sourceSlot))
-			applyVmuSlotSelection(targetBus, targetSlot, oldName);
-		applyVmuSlotSelection(sourceBus, sourceSlot, newName);
-	}
-	return true;
-}
-
-static void findAssignedVmuSlot(const std::string& fileName, bool perGameEnabled, int& sourceBus, int& sourceSlot)
-{
-	sourceBus = -1;
-	sourceSlot = -1;
-	for (int bus = 0; bus < MAPLE_PORTS; bus++)
-	{
-		for (int slot = 0; slot < 2; slot++)
-		{
-			if (isManualVmuSlotEditable(bus, slot, perGameEnabled)
-					&& currentSlotVmuFileName(bus, slot) == fileName)
-			{
-				sourceBus = bus;
-				sourceSlot = slot;
-				return;
-			}
-		}
-	}
-}
-
-static void selectVmuCardAndRefresh(const std::string& fileName, std::string& selectedVmuName, bool& refreshVmuList)
-{
-	selectedVmuName = fileName;
-	refreshVmuList = true;
-}
-
-static void renderVmuCardManager()
-{
-	static std::string selectedVmuName;
-	static std::string createVmuName = "new_vmu.bin";
-	static std::string copyVmuName;
-	static std::string renameVmuName;
-	static std::string vmuOpError;
-	static std::vector<hostfs::FileInfo> cachedVmuFiles;
-	static bool refreshVmuList = true;
-
-	const bool perGameEnabled = static_cast<bool>(config::PerGameVmu);
-
-	ImGui::TextDisabled("%s", config::VMUPath.get().empty() ? T("Memory Cards (Data Folder)") : T("Memory Cards (VMU Folder)"));
-	if (perGameEnabled)
-		ImGui::TextDisabled("%s", T("Per Game VMU manages A1 automatically; other shared slots remain editable."));
-
-	if (refreshVmuList)
-	{
-		listVmuCardFiles(cachedVmuFiles);
-		refreshVmuList = false;
-	}
-
-	int selectedIndex = -1;
-	for (int i = 0; i < static_cast<int>(cachedVmuFiles.size()); i++)
-	{
-		if (cachedVmuFiles[i].name == selectedVmuName)
-		{
-			selectedIndex = i;
-			break;
-		}
-	}
-	const bool hasSelection = selectedIndex >= 0 && selectedIndex < static_cast<int>(cachedVmuFiles.size());
-	const std::string selectedName = hasSelection ? cachedVmuFiles[selectedIndex].name : "";
-
-	int selectedBus = -1;
-	int selectedSlot = -1;
-	if (hasSelection)
-		findAssignedVmuSlot(selectedName, perGameEnabled, selectedBus, selectedSlot);
-
-	const bool selectedLooksPerGameA1 = perGameEnabled && hasSelection && isLikelyPerGameA1VmuFileName(selectedName);
-	const bool selectedIsAssigned = selectedBus >= 0;
-	const bool selectedIsSlotDefault = selectedIsAssigned
-		&& selectedName == defaultVmuFileNameForSlot(selectedBus, selectedSlot);
-	const bool canEjectSelection = selectedIsAssigned && !selectedIsSlotDefault;
-
-	if (ImGui::Button(T("Refresh")))
-	{
-		vmuOpError.clear();
-		refreshVmuList = true;
-	}
-	ImGui::SameLine();
-	if (ImGui::Button(T("Create New Card")))
-	{
-		vmuOpError.clear();
-		ImGui::OpenPopup(T("Create VMU Card"));
-	}
-	ImGui::SameLine();
-	{
-		DisabledScope renameDisabled(!hasSelection);
-		if (ImGui::Button(T("Rename")))
-		{
-			vmuOpError.clear();
-			renameVmuName = selectedName;
-			ImGui::OpenPopup(T("Rename VMU Card"));
-		}
-	}
-	ImGui::SameLine();
-	{
-		DisabledScope copyDisabled(!hasSelection);
-		if (ImGui::Button(T("Copy")))
-		{
-			vmuOpError.clear();
-			copyVmuName = makeVmuCopyFileName(selectedName);
-			ImGui::OpenPopup(T("Copy VMU Card"));
-		}
-	}
-	ImGui::SameLine();
-	{
-		DisabledScope insertDisabled(!hasSelection || selectedLooksPerGameA1);
-		if (ImGui::Button(T("Insert")))
-		{
-			vmuOpError.clear();
-			ImGui::OpenPopup(T("Insert VMU Card"));
-		}
-	}
-	if (selectedLooksPerGameA1 && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-		ImGui::SetTooltip("%s", T("Copy this Per Game A1 VMU before inserting it into another slot."));
-	ImGui::SameLine();
-	{
-		DisabledScope ejectDisabled(!canEjectSelection);
-		if (ImGui::Button(T("Eject")))
-		{
-			vmuOpError.clear();
-			applyVmuSlotSelection(selectedBus, selectedSlot, defaultVmuFileNameForSlot(selectedBus, selectedSlot));
-			refreshVmuList = true;
-		}
-	}
-
-	auto slotLabelsForFile = [&](const std::string& fileName) {
-		std::string labels;
-		for (int bus = 0; bus < MAPLE_PORTS; bus++)
-		{
-			for (int slot = 0; slot < 2; slot++)
-			{
-				if (!isManualVmuSlotEditable(bus, slot, perGameEnabled)
-						|| currentSlotVmuFileName(bus, slot) != fileName) {
-					continue;
-				}
-				if (!labels.empty())
-					labels += ", ";
-				labels += vmuSlotLabel(bus, slot);
-			}
-		}
-		return labels;
-	};
-
-	const float listHeight = SettingsLayoutScaled(220.0f);
-	ImGui::BeginChild("VmuCardManager", ImVec2(0.0f, listHeight), true,
-		ImGuiWindowFlags_DragScrolling);
-	if (ImGui::BeginTable("VmuCardTable", 2,
-			ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_NoSavedSettings))
-	{
-		ImGui::TableSetupColumn(T("Name"), ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn(T("Slot"), ImGuiTableColumnFlags_WidthFixed, SettingsLayoutScaled(90.0f));
-		ImGui::TableHeadersRow();
-
-		for (int i = 0; i < static_cast<int>(cachedVmuFiles.size()); i++)
-		{
-			const hostfs::FileInfo& info = cachedVmuFiles[i];
-			ImGui::TableNextRow();
-			ImGui::TableSetColumnIndex(0);
-
-			const bool isSelected = i == selectedIndex;
-			if (ImGui::Selectable(info.name.c_str(), isSelected, ImGuiSelectableFlags_SpanAllColumns))
-				selectedVmuName = info.name;
-
-			ImGui::TableSetColumnIndex(1);
-			const std::string labels = slotLabelsForFile(info.name);
-			ImGui::TextUnformatted(labels.empty() ? "-" : labels.c_str());
-		}
-		ImGui::EndTable();
-	}
-	// Match the Settings panels: an Android finger drag starting over a card row
-	// scrolls this vertical list instead of selecting the row beneath the finger.
-	scrollWhenDraggingOnVoid();
-	windowDragScroll(false);
-	ImGui::EndChild();
-
-	if (ImGui::BeginPopupModal(T("Create VMU Card"), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-	{
-		ImGui::InputText(T("File name"), &createVmuName);
-		if (!vmuOpError.empty())
-			ImGui::TextColored(SettingsErrorColor(), "%s", vmuOpError.c_str());
-
-		if (ImGui::Button(T("Create")))
-		{
-			const std::string name = normalizeVmuFileName(createVmuName);
-			std::string err;
-			if (createBlankVmuFile(name, err))
-			{
-				selectVmuCardAndRefresh(name, selectedVmuName, refreshVmuList);
-				ImGui::CloseCurrentPopup();
-			}
-			else
-			{
-				vmuOpError = err;
-			}
-		}
-		ImGui::SameLine();
-		if (ImGui::Button(T("Cancel")) || ControllerPopupCancelPressed())
-			ImGui::CloseCurrentPopup();
-		ImGui::EndPopup();
-	}
-
-	if (ImGui::BeginPopupModal(T("Copy VMU Card"), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-	{
-		ImGui::InputText(T("New file name"), &copyVmuName);
-		if (!vmuOpError.empty())
-			ImGui::TextColored(SettingsErrorColor(), "%s", vmuOpError.c_str());
-
-		if (ImGui::Button(T("Copy")))
-		{
-			if (!hasSelection)
-			{
-				ImGui::CloseCurrentPopup();
-			}
-			else
-			{
-				const std::string newName = normalizeVmuFileName(copyVmuName);
-				if (!hostfs::isConfiguredVmuFileNameValid(newName))
-				{
-					vmuOpError = T("Invalid file name.");
-				}
-				else
-				{
-					std::string err;
-					if (copyVmuCardFile(selectedName, newName, err))
-					{
-						selectVmuCardAndRefresh(newName, selectedVmuName, refreshVmuList);
-						ImGui::CloseCurrentPopup();
-					}
-					else
-					{
-						vmuOpError = err;
-					}
-				}
-			}
-		}
-		ImGui::SameLine();
-		if (ImGui::Button(T("Cancel")) || ControllerPopupCancelPressed())
-			ImGui::CloseCurrentPopup();
-		ImGui::EndPopup();
-	}
-
-	if (ImGui::BeginPopupModal(T("Rename VMU Card"), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-	{
-		const bool showPerGameRenameWarning = perGameEnabled
-			&& hasSelection
-			&& isLikelyPerGameA1VmuFileName(selectedName);
-		if (showPerGameRenameWarning)
-		{
-			ImVec4 warningColor = CustomTheme::roleColor("warning", ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered], "settings.feedback");
-			ImGui::TextColored(warningColor, "%s %s", ICON_FA_TRIANGLE_EXCLAMATION, T("Per Game VMU Rename Warning"));
-			ImGui::TextWrapped("%s", T(
-				"This looks like an auto-named Per Game VMU for A1.\n"
-				"Renaming it can stop Hollycast from auto-loading it while Per Game VMUs is enabled.\n"
-				"To restore automatic pickup later, rename it back to its original file name."));
-			ImGui::Separator();
-		}
-		ImGui::InputText(T("New name"), &renameVmuName);
-		if (!vmuOpError.empty())
-			ImGui::TextColored(SettingsErrorColor(), "%s", vmuOpError.c_str());
-
-		if (ImGui::Button(T("Apply")))
-		{
-			if (!hasSelection)
-			{
-				ImGui::CloseCurrentPopup();
-			}
-			else
-			{
-				const std::string oldName = cachedVmuFiles[selectedIndex].name;
-				const std::string newName = normalizeVmuFileName(renameVmuName);
-				if (newName == oldName)
-				{
-					ImGui::CloseCurrentPopup();
-				}
-				else if (!hostfs::isConfiguredVmuFileNameValid(newName))
-				{
-					vmuOpError = T("Invalid file name.");
-				}
-				else
-				{
-					std::string err;
-					if (renameVmuCardFile(oldName, newName, perGameEnabled, err))
-					{
-						selectVmuCardAndRefresh(newName, selectedVmuName, refreshVmuList);
-						ImGui::CloseCurrentPopup();
-					}
-					else
-					{
-						vmuOpError = err;
-					}
-				}
-			}
-		}
-		ImGui::SameLine();
-		if (ImGui::Button(T("Cancel")) || ControllerPopupCancelPressed())
-			ImGui::CloseCurrentPopup();
-		ImGui::EndPopup();
-	}
-
-	if (ImGui::BeginPopupModal(T("Insert VMU Card"), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-	{
-		if (!hasSelection)
-		{
-			ImGui::TextUnformatted(T("No VMU selected."));
-		}
-		else
-		{
-			const std::string sourceName = cachedVmuFiles[selectedIndex].name;
-			ImGui::Text(T("Insert \"%s\" into:"), sourceName.c_str());
-			if (!vmuOpError.empty())
-				ImGui::TextColored(SettingsErrorColor(), "%s", vmuOpError.c_str());
-
-			if (perGameEnabled && isLikelyPerGameA1VmuFileName(sourceName))
-			{
-				ImGui::TextWrapped("%s", T(
-					"This looks like an auto-named Per Game VMU for A1.\n"
-					"Copy it first, then insert the copy into another slot."));
-			}
-			else
-			{
-				bool anySlot = false;
-				for (int bus = 0; bus < MAPLE_PORTS; bus++)
-				{
-					for (int slot = 0; slot < 2; slot++)
-					{
-						if (!isSharedVmuSlotActive(bus, slot))
-							continue;
-
-						const std::string label = vmuSlotLabel(bus, slot);
-						if (perGameEnabled && bus == 0 && slot == 0)
-						{
-							const std::string lockedLabel = label + " (" + T("Per Game VMU") + ")";
-							DisabledScope disabled(true);
-							ImGui::Selectable(lockedLabel.c_str());
-							continue;
-						}
-
-						anySlot = true;
-						if (ImGui::Selectable(label.c_str()))
-						{
-							int sourceBus = -1;
-							int sourceSlot = -1;
-							findAssignedVmuSlot(sourceName, perGameEnabled, sourceBus, sourceSlot);
-
-							if (sourceBus == bus && sourceSlot == slot)
-							{
-								ImGui::CloseCurrentPopup();
-								continue;
-							}
-
-							// Keep one active VMU slot per file so two emulated cards never write the same save.
-							const std::string targetName = currentSlotVmuFileName(bus, slot);
-							if (sourceBus >= 0)
-								applyVmuSlotSelection(sourceBus, sourceSlot, targetName);
-							applyVmuSlotSelection(bus, slot, sourceName);
-							refreshVmuList = true;
-							ImGui::CloseCurrentPopup();
-						}
-					}
-				}
-				if (!anySlot)
-					ImGui::TextDisabled("%s", T("No active shared VMU slots are available."));
-			}
-		}
-
-		ImGui::Spacing();
-		if (ImGui::Button(T("Close")) || ControllerPopupCancelPressed())
-			ImGui::CloseCurrentPopup();
-		ImGui::EndPopup();
-	}
-}
-
-void renderControlsTab()
-{
-	uiLanguageHandler.init();
-
-	ScopedTwoLineRowStyle controlsRowStyle(12.0f, true, 0.5f);
-
-
-	if (RenderCollapsingHeader("PhysicalDevicesSection", ICON_FA_GAMEPAD, T("Physical Devices"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::PushFont(settingsTitleFont);
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ScaledVec2(4, 3));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ScaledVec2(8, 4));
-		ImVec4 deviceTableBorderColor = ImGui::GetStyleColorVec4(ImGuiCol_Border);
-		deviceTableBorderColor.w *= 0.35f;
-		ImGui::PushStyleColor(ImGuiCol_TableBorderLight, deviceTableBorderColor);
-		if (ImGui::BeginTable("physicalDevices", 5,
-				ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings
-				| ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV))
-		{
-			ImGui::TableSetupColumn(T("System"), ImGuiTableColumnFlags_WidthFixed);
-			ImGui::TableSetupColumn(T("Name"), ImGuiTableColumnFlags_WidthStretch);
-			ImGui::TableSetupColumn(T("Status"), ImGuiTableColumnFlags_WidthFixed);
-			ImGui::TableSetupColumn(T("Actions"), ImGuiTableColumnFlags_WidthFixed);
-			ImGui::TableSetupColumn(T("Port"), ImGuiTableColumnFlags_WidthFixed);
-
-			const float portComboWidth = ImGui::CalcTextSize("None").x + ImGui::GetStyle().FramePadding.x * 2.0f + ImGui::GetFrameHeight();
-			const ImVec2 deviceButtonSize(0.0f, SettingsLayoutScaled(24.0f));
-			const ImVec4 gray = ImGui::GetStyle().Colors[ImGuiCol_TextDisabled];
-
-			ImGui::TableNextRow(ImGuiTableRowFlags_None, SettingsLayoutScaled(24.0f));
-			ImGui::TableSetColumnIndex(0);
-			ImGui::TextColored(gray, "%s", T("System"));
-
-			ImGui::TableSetColumnIndex(1);
-			ImGui::TextColored(gray, "%s", T("Name"));
-
-			ImGui::TableSetColumnIndex(2);
-			ImGui::TextColored(gray, "%s", T("Status"));
-
-			ImGui::TableSetColumnIndex(3);
-			ImGui::TextColored(gray, "%s", T("Actions"));
-
-			ImGui::TableSetColumnIndex(4);
-			ImGui::TextColored(gray, "%s", T("Port"));
-
-			// Iterate through all detected gamepads
-			for (int i = 0; i < GamepadDevice::GetGamepadCount(); i++)
-			{
-				std::shared_ptr<GamepadDevice> gamepad = GamepadDevice::GetGamepad(i);
-				if (!gamepad)
-					continue;
-				char gamepad_row_id[32];
-				snprintf(gamepad_row_id, sizeof(gamepad_row_id), "gamepad_row_%d", i);
-				ImguiID gamepadRowId(gamepad_row_id);
-				(void)gamepadRowId;
-
-				ImGui::TableNextRow(ImGuiTableRowFlags_None, SettingsLayoutScaled(24.0f));
-				ImGui::TableSetColumnIndex(0);
-				ImGui::Text("%s", gamepad->api_name().c_str());
-
-				ImGui::TableSetColumnIndex(1);
-				ImGui::Text("%s", gamepad->name().c_str());
-
-				ImGui::TableSetColumnIndex(2);
-#if defined(USE_DREAMLINK_DEVICES)
-				DreamLinkSDLGamepad* dreamLinkGamepad = dynamic_cast<DreamLinkSDLGamepad*>(gamepad.get());
-				if (dreamLinkGamepad != nullptr) {
-					ImGui::Text("%s", dreamLinkGamepad->dreamLinkStatus());
-				}
-#endif
-
-				ImGui::TableSetColumnIndex(4);
-				char port_name[32];
-				snprintf(port_name, sizeof(port_name), "##mapleport%d", i);
-				ImguiID _(port_name);
-				ImGui::SetNextItemWidth(portComboWidth);
-
-				// Port selection combo (None, A, B, C, D, All)
-				const char* current_port = kMaplePorts[gamepad->maple_port() + 1];
-#ifdef HOLLYCAST_TEST_HARNESS
-				const bool mappingOnlyTestDevice = gamepad->remappable()
-					&& gamepad->api_name() == test_harness::ControllerApiName
-					&& gamepad->unique_id() == "hollycast-test-mapping-device";
-				if (mappingOnlyTestDevice)
-					ImGui::BeginDisabled(true);
-#endif
-				const bool portPopupOpen = ImGui::BeginCombo(port_name, current_port);
-#ifdef HOLLYCAST_TEST_HARNESS
-				if (test_harness::ui::collectingInspection())
-				{
-					const auto portItemId = test_harness::ui::lastItemId();
-					if (portItemId != 0)
-					{
-						using test_harness::Json;
-						Json options = Json::array();
-						for (int port = -1; port <= 4; ++port)
-							options.push_back({{"value", port}, {"label", kMaplePorts[port + 1]},
-								{"selected", gamepad->maple_port() == port}});
-						const std::string semanticId = "controls.physical.port." + gamepad->unique_id();
-						const std::string semanticLabel = std::string(gamepad->name()) + " Port";
-						test_harness::ui::annotateItem(portItemId, {{"semantic_id", semanticId},
-							{"semantic_label", semanticLabel}, {"kind", "options"}, {"value", gamepad->maple_port()},
-							{"value_label", current_port}, {"options", std::move(options)},
-							{"requires_apply", !mappingOnlyTestDevice}});
-					}
-				}
-#endif
-#ifdef HOLLYCAST_TEST_HARNESS
-				if (mappingOnlyTestDevice)
-					ImGui::EndDisabled();
-#endif
-				if (portPopupOpen)
-				{
-					for (int j = -1; j < IM_ARRAYSIZE(kMaplePorts) - 1; j++)
-					{
-						bool is_selected = gamepad->maple_port() == j;
-						if (ImGui::Selectable(kMaplePorts[j + 1], &is_selected))
-						{
-							gamepad->set_maple_port(j);
-							g_mapleDevicesChangedInSettings = true;
-						}
-						if (is_selected)
-							ImGui::SetItemDefaultFocus();
-					}
-					ImGui::EndCombo();
-				}
-
-				ImGui::TableSetColumnIndex(3);
-				ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-
-				// Map button for controller mapping
-				if (gamepad->remappable())
-				{
-					const bool mapClicked = ImGui::Button(T("Map"), deviceButtonSize);
-#ifdef HOLLYCAST_TEST_HARNESS
-					if (test_harness::ui::collectingInspection())
-					{
-						const std::string semanticId = "controls.device.mapping." + gamepad->unique_id();
-						const std::string semanticLabel = std::string(gamepad->name()) + " Mapping";
-						test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", semanticId},
-							{"semantic_label", semanticLabel}, {"kind", "button"}});
-					}
-#endif
-					if (mapClicked)
-					{
-						ResetControllerMappingRuntime();
-						g_currentGamepadForMapping = gamepad;
-						g_currentGamepadForMapping->listenButtons(buttonListener);
-						g_gamepad_port_for_mapping = 0;
-						ImGui::OpenPopup(T("Controller Mapping"));
-					}
-				}
-
-				// Virtual controllers open the live editor; physical controllers keep
-				// the rumble, deadzone, and saturation popup.
-				if (gamepad->is_rumble_enabled() || gamepad->has_analog_stick() || gamepad->is_virtual_gamepad())
-				{
-					ImGui::SameLine(0, SettingsLayoutScaled(16.0f));
-					const bool settingsClicked = ImGui::Button(T("Settings"), deviceButtonSize);
-#ifdef HOLLYCAST_TEST_HARNESS
-					if (test_harness::ui::collectingInspection())
-					{
-						const std::string semanticId = "controls.device.settings." + gamepad->unique_id();
-						const std::string semanticLabel = std::string(gamepad->name()) + " Settings";
-						test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", semanticId},
-							{"semantic_label", semanticLabel}, {"kind", "button"}});
-					}
-#endif
-					if (settingsClicked)
-					{
-						if (gamepad->is_virtual_gamepad())
-						{
-							g_currentGamepadForSettings.reset();
-							vgamepad::startEditing();
-							vgamepad::pauseEditing();
-							gui_setState(GuiState::VJoyEditCommands);
-						}
-						else
-						{
-							g_currentGamepadForSettings = gamepad;
-							ImGui::OpenPopup(T("Gamepad Settings"));
-						}
-					}
-				}
-
-				// Render the gamepad settings popup for this gamepad
-				if (g_currentGamepadForSettings == gamepad)
-				{
-					gamepadSettingsPopup(gamepad);
-					if (!ImGui::IsPopupOpen(T("Gamepad Settings")))
-						g_currentGamepadForSettings.reset();
-				}
-
-				// Render controller mapping popup for the selected gamepad
-				if (g_currentGamepadForMapping == gamepad)
-				{
-					controller_mapping_popup(gamepad);
-					if (!ImGui::IsPopupOpen(T("Controller Mapping")))
-						ResetControllerMappingRuntime();
-				}
-			}
-			ImGui::EndTable();
-		}
-		ImGui::PopStyleColor();
-		ImGui::PopStyleVar(2);
-		ImGui::PopFont();
-	}
-
-	ImGui::Spacing();
-
-#ifdef USE_HIKARU
-	// Platform alone stays Hikaru after unload. Gate cabinet controls on the
-	// published loaded descriptor so another title never exposes these options.
-	const auto* hikaruGame = hikaru::frontend::loadedGame();
-	if (hikaruGame && RenderCollapsingHeader("HikaruCompatibilityBindings", ICON_FA_GAMEPAD,
-		T("Game compatibility controls"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::TextUnformatted(hikaruGame->title);
-		ImGui::TextWrapped("%s", T("Enabled gamepad controls use a built-in preset. Disable them to use your saved mapping. Wheels keep their mapped axes. L3 inserts a coin, R3 opens cabinet test, and Back opens the menu."));
-		auto* regionOption = hikaruGame == &hikaru::StarWarsRacerGame ? &config::HikaruStarWarsRacerRegion
-			: hikaruGame == &hikaru::SegaNascarGame ? &config::HikaruNascarRegion
-			: hikaruGame == &hikaru::AirTrixGame ? &config::HikaruAirTrixRegion
-			: hikaruGame == &hikaru::BraveFirefightersGame ? &config::HikaruBraveRegion
-			: hikaruGame == &hikaru::VirtualOn4Game ? &config::HikaruVirtualOn4Region : &config::HikaruPlanetRegion;
-		const char* regionLabels[] = {T("Keep saved region"), T("Japan"), T("USA (English)"), T("Export")};
-		int regionSelection = std::clamp(regionOption->get(), -1, 2) + 1;
-		SettingsUI::PopupConfig regionCfg {};
-		regionCfg.type = SettingsUI::PopupType::Options;
-		regionCfg.options.label = T("Cabinet region");
-		regionCfg.options.icon = ICON_FA_GLOBE;
-		regionCfg.options.popupID = Tnop("HikaruCabinetRegionPopup");
-		regionCfg.options.options = regionLabels;
-		regionCfg.options.optionCount = 4;
-		regionCfg.options.currentValue = &regionSelection;
-		regionCfg.options.valueWidth = 220.0f;
-		regionCfg.options.onChange = [regionOption](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex > 3 || regionOption->get() == selectedIndex - 1) return false;
-			regionOption->set(selectedIndex - 1);
-			hikaru::frontend::requestCabinetRegion();
-			return true;
-		};
-		RenderGeneralPopupSettingRow(Tnop("HikaruCabinetRegionSetting"),
-			T("Choose a region for this game. Changing it restarts the cabinet; calibration and saved records are retained. A backup is kept before the first change."), regionCfg);
-		ImGui::TextWrapped("%s", T("USA selects the English cabinet configuration. Export uses the game's export language options. New cabinets must finish creating their settings before the region can apply."));
-		if (hikaruGame == &hikaru::StarWarsRacerGame) {
-			RenderGeneralToggleSettingRow("HikaruStarWarsRacerGamepad", ICON_FA_GAMEPAD,
-				T("Gamepad pod controls"), T("Use triggers and shoulders while both thumbs operate the pod levers"),
-				bool(config::HikaruStarWarsRacerGamepad),
-				[](bool enabled) { config::HikaruStarWarsRacerGamepad.set(enabled); GamepadDevice::RefreshGamepadPresets(); },
-				T("Disable to use only the individually mapped cabinet buttons. The two analog levers keep their assignments."));
-			ImGui::TextWrapped("%s", T("Push the left and right sticks forward to advance their respective pod levers. A is boost, B is brake, and X/Y are the left/right buttons."));
-			ImGui::TextWrapped("%s", T("With the default arcade gamepad layout, this option also maps LT to boost, RT to brake, and the left/right shoulders or D-pad to the corresponding left/right buttons. Coin and Start use their normal arcade bindings."));
-		} else if (hikaruGame == &hikaru::SegaNascarGame) {
-			RenderGeneralToggleSettingRow("HikaruNascarGamepad", ICON_FA_GAMEPAD,
-				T("Gamepad driving controls"), T("Keep the selected gear engaged and allow D-pad steering"),
-				bool(config::HikaruNascarGamepad),
-				[](bool enabled) { config::HikaruNascarGamepad.set(enabled); GamepadDevice::RefreshGamepadPresets(); },
-				T("Disable for a physical shifter whose gear buttons remain held. Analog steering and pedals always keep their cabinet assignments."));
-			ImGui::TextWrapped("%s", T("Standard cabinet: left stick steers, RT is gas, LT is brake. With the preset enabled, A/B/X/Y select gears 1/2/3/4, right shoulder changes view, and left shoulder selects neutral. L3 inserts a coin and Start begins the race."));
-			ImGui::TextWrapped("%s", T("Map Steering wheel, Gas pedal and Brake pedal above. Use Game Test > Input Assignments for calibration; select Automatic transmission in the game if you do not want to shift manually."));
-		} else if (hikaruGame == &hikaru::AirTrixGame) {
-			RenderGeneralToggleSettingRow("HikaruAirTrixDpadBoard", ICON_FA_GAMEPAD,
-				T("D-pad board steering"), T("Use the D-pad for board yaw and roll, alongside the analog stick"),
-				bool(config::HikaruAirTrixDpadBoard),
-				[](bool enabled) { config::HikaruAirTrixDpadBoard.set(enabled); GamepadDevice::RefreshGamepadPresets(); },
-				T("When disabled, D-pad up/down operate the original nose/tail kick switches. Action buttons always provide separate kicks."));
-			ImGui::TextWrapped("%s", T("Map Tail kick, Nose kick, Cabinet left/right, Coin, Yaw and Roll using Controller Mapping above. With the default arcade gamepad layout: A is tail kick, B is nose kick, X/Y are cabinet left/right, and the right shoulder inserts a coin."));
-			ImGui::TextWrapped("%s", T("Tricks combine board motion and kick timing. If steering is ignored, calibrate both axes in Game Test Mode > Calibration > Volume Calibration, then return to the center and save."));
-		} else if (hikaruGame == &hikaru::BraveFirefightersGame) {
-			RenderGeneralToggleSettingRow("HikaruBraveGamepad", ICON_FA_GAMEPAD,
-				T("Gamepad hose controls"), T("Use the built-in gamepad layout for this cabinet"),
-				bool(config::HikaruBraveGamepad),
-				[](bool enabled) { config::HikaruBraveGamepad.set(enabled); GamepadDevice::RefreshGamepadPresets(); },
-				T("Disable to use your saved controller mapping."));
-			RenderGeneralToggleSettingRow("HikaruBraveMouseAim", ICON_FA_CROSSHAIRS,
-				T("Mouse aim (Brave Firefighters)"), T("Pointer aims the hose; left sprays, right is fog, middle is Start, wheel up inserts a coin"),
-				bool(config::HikaruBraveMouseAim),
-				[](bool enabled) { config::HikaruBraveMouseAim.set(enabled); },
-				T("Uses the pointer position as the hose aim, like touch. Existing keyboard and gamepad bindings keep working."));
-			ImGui::TextWrapped("%s", T("Controller Mapping provides Spray, Fog, Horizontal aim and Vertical aim for this cabinet."));
-		} else if (hikaruGame == &hikaru::VirtualOn4Game) {
-			RenderGeneralToggleSettingRow("HikaruVirtualOn4TwinStick", ICON_FA_GAMEPAD,
-				T("Single-controller bindings"), T("Use both sticks and triggers of controller A for one cabinet"),
-				bool(config::HikaruVirtualOn4TwinStick),
-				[](bool enabled) { config::HikaruVirtualOn4TwinStick.set(enabled); GamepadDevice::RefreshGamepadPresets(); },
-				T("When disabled, controllers A and B each provide one lever. These are the two levers of one player, not linked cabinets."));
-			ImGui::TextWrapped("%s", T("Left/right sticks move the two levers. LT/RT fire. X/Y activate left/right turbo, L3 inserts a coin, and Start begins the game. Right shoulder opens personal information."));
-		} else if (hikaruGame == &hikaru::PlanetHarriersGame) {
-			RenderGeneralToggleSettingRow("HikaruPlanetDpadStick", ICON_FA_GAMEPAD,
-				T("D-pad flight controls"), T("Use the D-pad for full-range flight movement, alongside the analog stick"),
-				bool(config::HikaruPlanetDpadStick),
-				[](bool enabled) { config::HikaruPlanetDpadStick.set(enabled); GamepadDevice::RefreshGamepadPresets(); },
-				T("Disable to steer only with the mapped analog stick. Bullet, Missile, Bomb and View buttons keep their existing bindings."));
-			ImGui::TextWrapped("%s", T("Controller Mapping provides Bullet, Missile, Bomb, View left/right and Stick horizontal/vertical for this cabinet."));
-		}
-		ImGui::Spacing();
-	}
-#endif
-
-	if (RenderCollapsingHeader("Mouse&RawInputSection", ICON_FA_CROSSHAIRS, T("Mouse & Raw Input"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-
-		{
-			// Temp storage for popup slider
-			static int sensitivityTemp = config::MouseSensitivity.get();
-
-			SettingsUI::PopupSliderConfig sensitivityConfig {};
-			sensitivityConfig.label = T("Sensitivity");
-			sensitivityConfig.icon = ICON_FA_BULLSEYE;
-			sensitivityConfig.tooltip = T("Mouse sensitivity for light gun and mouse emulation");
-			sensitivityConfig.popupID = Tnop("SensitivityPopup");
-			sensitivityConfig.description = T("Adjust the mouse sensitivity for light gun and mouse emulation. "
-			                               "Higher values make the cursor move faster.");
-			sensitivityConfig.currentValue = &sensitivityTemp;
-			sensitivityConfig.minValue = 1;
-			sensitivityConfig.maxValue = 500;
-			sensitivityConfig.defaultValue = 100;
-			sensitivityConfig.format = "%d";
-			sensitivityConfig.applyButtonText = T("Apply");
-			sensitivityConfig.onApply = nullptr;
-			sensitivityConfig.onValueChange = []() {
-				config::MouseSensitivity.set(sensitivityTemp);
-			};
-			sensitivityConfig.iconSize = 20.0f;
-			sensitivityConfig.iconSpacing = 8.0f;
-			sensitivityConfig.valueWidth = 220.0f;
-			sensitivityConfig.sliderWidth = 320.0f;
-			sensitivityConfig.showApplyFlag = nullptr;
-			sensitivityConfig.hasPendingChanges = false;
-
-			SettingsUI::PopupConfig sensitivityPopupCfg {};
-			sensitivityPopupCfg.type = SettingsUI::PopupType::Slider;
-			sensitivityPopupCfg.slider = sensitivityConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("SensitivitySetting"),
-				T("Mouse/light gun sensitivity."),
-				sensitivityPopupCfg,
-				T(
-					"Sensitivity\n"
-					"Adjusts mouse and light gun sensitivity.\n"
-					"Higher values make the cursor move faster.\n\n"
-					"Tip: tune this in actual gameplay (not just menus) and keep it consistent across devices when possible."
-				));
-		}
-
-#if defined(_WIN32) && !defined(TARGET_UWP)
-		RenderGeneralToggleSettingRow(
-			"UseRawInput",
-			ICON_FA_CROSSHAIRS,
-			T("Use Raw Input"),
-			T("Supports multiple pointing devices (mice, light guns) and keyboards"),
-			static_cast<bool>(config::UseRawInput),
-			[](bool enabled) { config::UseRawInput.set(enabled); },
-			T(
-				"Use Raw Input\n"
-				"Enables raw input so multiple pointing devices (mice, light guns) and keyboards can be handled more accurately.\n"
-				"Recommended if you use light guns or multiple input devices."
-			));
-#endif
-	}
-
-	ImGui::Spacing();
-
-	if (RenderCollapsingHeader("DreamcastDevicesSection", ICON_FA_PLUG, T("Dreamcast Devices"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-
-		// Helper lambda to get device name
-		auto maple_device_name = [](MapleDeviceType type) -> const char* {
-			switch (type)
-			{
-			case MDT_SegaController: return maple_device_types[1];
-			case MDT_LightGun: return maple_device_types[2];
-			case MDT_Keyboard: return maple_device_types[3];
-			case MDT_Mouse: return maple_device_types[4];
-			case MDT_TwinStick: return maple_device_types[5];
-			case MDT_AsciiStick: return maple_device_types[6];
-			case MDT_MaracasController: return maple_device_types[7];
-			case MDT_FishingController: return maple_device_types[8];
-			case MDT_PopnMusicController: return maple_device_types[9];
-			case MDT_RacingController: return maple_device_types[10];
-			case MDT_DenshaDeGoController: return maple_device_types[11];
-			case MDT_SegaControllerXL: return maple_device_types[12];
-			case MDT_None: default: return maple_device_types[0];
-			}
-		};
-
-		// Helper lambda for device type conversion
-		auto maple_device_type_from_index = [](int idx) -> MapleDeviceType {
-			switch (idx)
-			{
-			case 1: return MDT_SegaController;
-			case 2: return MDT_LightGun;
-			case 3: return MDT_Keyboard;
-			case 4: return MDT_Mouse;
-			case 5: return MDT_TwinStick;
-			case 6: return MDT_AsciiStick;
-			case 7: return MDT_MaracasController;
-			case 8: return MDT_FishingController;
-			case 9: return MDT_PopnMusicController;
-			case 10: return MDT_RacingController;
-			case 11: return MDT_DenshaDeGoController;
-			case 12: return MDT_SegaControllerXL;
-			case 0: default: return MDT_None;
-			}
-		};
-
-		bool is_there_any_xhair = false;
-
-		ImGui::PushFont(settingsTitleFont);
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ScaledVec2(4, 3));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ScaledVec2(8, 4));
-		ImVec4 deviceTableBorderColor = ImGui::GetStyleColorVec4(ImGuiCol_Border);
-		deviceTableBorderColor.w *= 0.35f;
-		ImGui::PushStyleColor(ImGuiCol_TableBorderLight, deviceTableBorderColor);
-		if (ImGui::BeginTable("dreamcastDevices", 4,
-				ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings
-				| ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV,
-				ImVec2(0, 0), SettingsLayoutScaled(8)))
-		{
-			const float comboWidthPadding = ImGui::GetStyle().FramePadding.x * 2.0f + ImGui::GetFrameHeight();
-			float mainComboWidth = comboWidthPadding;
-			for (int i = 0; i < IM_ARRAYSIZE(maple_device_types); i++)
-			{
-				mainComboWidth = std::max(
-					ImGui::CalcTextSize(maple_device_types[i]).x + comboWidthPadding,
-					mainComboWidth
-				);
-			}
-
-			// Externally managed expansion device types
-			static constexpr int MDT_DreamPotato = MDT_Count;
-			static constexpr int MDT_DreamLink = MDT_Count + 1;
-
-			struct MapleExpansionDeviceDesc
-			{
-				int deviceType;
-				const char* name;
-			};
-
-			const std::list<MapleExpansionDeviceDesc> static_maple_expansion_device_types = {
-				{MDT_None, T("None")},
-				{MDT_SegaVMU, T("Sega VMU")},
-				{MDT_PurupuruPack, T("Vibration Pack")},
-				{MDT_Microphone, T("Microphone")},
-				{MDT_DreamPotato, T("DreamPotato")},
-			};
-
-			float expComboWidth = comboWidthPadding;
-			for (const auto& devIter : static_maple_expansion_device_types)
-			{
-				expComboWidth = std::max(
-					ImGui::CalcTextSize(devIter.name).x + comboWidthPadding,
-					expComboWidth
-				);
-			}
-
-			// DreamLink device names for main device
-			const char* dream_link_names[MAPLE_PORTS]{};
-			const char* dream_link_ext_labels[MAPLE_PORTS]{};
-			for (int bus = 0; bus < MAPLE_PORTS; bus++)
-			{
-				auto link = MapleLinkRegistry::GetMapleLink(bus, MAPLE_MAIN_DEV_IDX); // Registered controller, if any
-				if (link && (link->dreamlink->getIssueDescription() == nullptr))
-				{
-					dream_link_names[bus] = link->dreamlink->getName();
-					mainComboWidth = std::max(
-						ImGui::CalcTextSize(dream_link_names[bus]).x + comboWidthPadding,
-						mainComboWidth
-					);
-
-					dream_link_ext_labels[bus] = link->dreamlink->getProductName();
-					expComboWidth = std::max(
-						ImGui::CalcTextSize(dream_link_ext_labels[bus]).x + comboWidthPadding,
-						expComboWidth
-					);
-				}
-				else
-				{
-					dream_link_names[bus] = "";
-					dream_link_ext_labels[bus] = "";
-				}
-			}
-
-			// Settings 3-22: Dreamcast Device Ports (4 ports x device + expansion)
-			for (int bus = 0; bus < MAPLE_PORTS; bus++)
-			{
-				const char* dream_link_name = dream_link_names[bus];
-				const bool has_dream_link = (*dream_link_name != '\0');
-				const char* selected_name = nullptr;
-
-				if (has_dream_link)
-					selected_name = dream_link_name;
-				else
-					selected_name = maple_device_name(config::MapleMainDevices[bus]);
-
-				ImGui::TableNextRow(ImGuiTableRowFlags_None, SettingsLayoutScaled(24.0f));
-				ImGui::TableSetColumnIndex(0);
-				ImGui::Text(T("Port %c"), bus + 'A');
-
-				ImGui::TableSetColumnIndex(1);
-				char device_name[32];
-				snprintf(device_name, sizeof(device_name), "##device%d", bus);
-				float w = ImGui::CalcItemWidth() / 3;
-				ImGui::PushItemWidth(w);
-				ImGui::SetNextItemWidth(mainComboWidth);
-
-				if (has_dream_link)
-				{
-					// Using real hardware for this - disable selection
-					ImGui::BeginDisabled();
-				}
-
-				if (ImGui::BeginCombo(device_name, selected_name, ImGuiComboFlags_None))
-				{
-#if defined(__ANDROID__)
-					// BeginCombo has no window-flags argument. Opt this popup into
-					// the existing touch-drag handling before submitting its rows.
-					ImGui::GetCurrentWindow()->Flags |= ImGuiWindowFlags_DragScrolling;
-#endif
-					for (int i = 0; i < IM_ARRAYSIZE(maple_device_types); i++)
-					{
-						bool is_selected = config::MapleMainDevices[bus] == maple_device_type_from_index(i);
-						if (ImGui::Selectable(maple_device_types[i], &is_selected))
-						{
-							config::MapleMainDevices[bus] = maple_device_type_from_index(i);
-							g_mapleDevicesChangedInSettings = true;
-						}
-						if (is_selected)
-							ImGui::SetItemDefaultFocus();
-					}
-#if defined(__ANDROID__)
-					scrollWhenDraggingOnVoid();
-					windowDragScroll(false);
-#endif
-					ImGui::EndCombo();
-				}
-
-				std::list<MapleExpansionDeviceDesc> maple_expansion_device_types = static_maple_expansion_device_types;
-				int port_count = 0;
-				if (has_dream_link)
-				{
-					// Using real hardware for this - done with disable section
-					ImGui::EndDisabled();
-
-					port_count = 2;
-					maple_expansion_device_types.push_back({MDT_DreamLink, dream_link_ext_labels[bus]});
-				}
-				else
-				{
-					port_count = maple_getPortCount(config::MapleMainDevices[bus], MaplePortType::user_accessible);
-				}
-
-				for (int port = 0; port < port_count; port++)
-				{
-					const bool port_has_dream_link = has_dream_link && (MapleLinkRegistry::GetMapleLink(bus, port) != std::nullopt);
-
-					ImGui::TableSetColumnIndex(2 + port);
-					snprintf(device_name, sizeof(device_name), "##device%d.%d", bus, port + 1);
-					ImguiID _(device_name);
-					ImGui::SetNextItemWidth(expComboWidth);
-					int subtype = config::MapleExpansionDevices[bus][port];
-					if (subtype == MDT_SegaVMU && config::NetworkExpansionDevices[bus][port] == 1) {
-						subtype = MDT_DreamPotato;
-					}
-					else if (port_has_dream_link && (config::DreamLinkSelect[bus][port])) {
-						subtype = MDT_DreamLink;
-					}
-
-					auto selectedDevIter = std::find_if(
-						maple_expansion_device_types.begin(),
-						maple_expansion_device_types.end(),
-						[subtype](const MapleExpansionDeviceDesc& dev){return subtype == dev.deviceType;}
-					);
-					if (selectedDevIter == maple_expansion_device_types.end())
-						selectedDevIter = maple_expansion_device_types.begin(); // Use None as default
-
-					if (ImGui::BeginCombo(device_name, selectedDevIter->name, ImGuiComboFlags_None))
-					{
-#if defined(__ANDROID__)
-						// Expansion-device lists use the same vertical touch scrolling.
-						ImGui::GetCurrentWindow()->Flags |= ImGuiWindowFlags_DragScrolling;
-#endif
-						for (const auto& devIter : maple_expansion_device_types)
-						{
-							bool is_selected = (selectedDevIter->deviceType == devIter.deviceType);
-							if (ImGui::Selectable(devIter.name, &is_selected))
-							{
-								subtype = devIter.deviceType;
-								if (subtype == MDT_DreamLink) {
-									config::DreamLinkSelect[bus][port] = true;
-								}
-								else if (port_has_dream_link) {
-									config::DreamLinkSelect[bus][port] = false;
-								}
-
-								if (subtype == MDT_DreamPotato) {
-									config::MapleExpansionDevices[bus][port] = MDT_SegaVMU;
-									config::NetworkExpansionDevices[bus][port] = 1;
-								}
-								else {
-									if (subtype != MDT_DreamLink) {
-										config::MapleExpansionDevices[bus][port] = (MapleDeviceType)subtype;
-									}
-									config::NetworkExpansionDevices[bus][port] = 0;
-								}
-
-								g_mapleDevicesChangedInSettings = true;
-							}
-							if (is_selected)
-								ImGui::SetItemDefaultFocus();
-						}
-#if defined(__ANDROID__)
-						scrollWhenDraggingOnVoid();
-						windowDragScroll(false);
-#endif
-						ImGui::EndCombo();
-					}
-				}
-
-				// Light gun crosshair color
-				if (config::MapleMainDevices[bus] == MDT_LightGun)
-				{
-					ImGui::TableSetColumnIndex(3);
-					snprintf(device_name, sizeof(device_name), "##device%d.xhair", bus);
-					ImguiID _(device_name);
-
-					u32 color = config::CrosshairColor[bus];
-					float xhairColor[4] {
-						(color & 0xff) / 255.f,
-						((color >> 8) & 0xff) / 255.f,
-						((color >> 16) & 0xff) / 255.f,
-						((color >> 24) & 0xff) / 255.f
-					};
-					bool enabled = color != 0;
-
-					// Toggle switch (clickable row)
-					float rowHeight = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
-					ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, SettingsLayoutScaled(8.0f));
-					bool rowClicked = ImGui::Selectable("##crosshair_row", false,
-						ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap,
-						ImVec2(0, rowHeight));
-					ImGui::PopStyleVar();
-
-					if (rowClicked)
-					{
-						enabled = !enabled;
-						if (enabled)
-						{
-							config::CrosshairColor[bus] = (u8)(std::round(xhairColor[0] * 255.f))
-									| ((u8)(std::round(xhairColor[1] * 255.f)) << 8)
-									| ((u8)(std::round(xhairColor[2] * 255.f)) << 16)
-									| ((u8)(std::round(xhairColor[3] * 255.f)) << 24);
-							if (config::CrosshairColor[bus] == 0)
-								config::CrosshairColor[bus] = 0xC0FFFFFF;
-						}
-						else
-						{
-							config::CrosshairColor[bus] = 0;
-						}
-					}
-#ifdef HOLLYCAST_TEST_HARNESS
-					if (test_harness::ui::collectingInspection())
-						annotateTestToggle("controls.crosshair", std::to_string(bus).c_str(), T("Crosshair"), enabled);
-#endif
-
-					ImGui::SameLine(0, 0);
-
-					// Icon
-					SettingIcon(ICON_FA_CROSSHAIRS, SettingsLayoutSize(16.0f, 16.0f));
-					ImGui::SameLine(0, SettingsLayoutScaled(6.0f));
-
-					// Label
-					ImGui::Text("%s", T("Crosshair"));
-
-					// Toggle switch
-					ImGui::SameLine(ImGui::GetContentRegionAvail().x - SettingsLayoutScaled(40));
-					float toggleHeight = SettingsLayoutScaled(20.0f);
-					float verticalOffset = (rowHeight - toggleHeight) * 0.5f;
-					ImVec2 cursorPos = ImGui::GetCursorPos();
-					ImGui::SetCursorPos(ImVec2(cursorPos.x, cursorPos.y + verticalOffset));
-					RenderToggleSwitchVisual(enabled);
-
-					// Color picker on same line
-					ImGui::SameLine(0, SettingsLayoutScaled(16));
-					bool colorChanged = ImGui::ColorEdit4("##crosshair_color", xhairColor,
-						ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf
-						| ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoLabel);
-#ifdef HOLLYCAST_TEST_HARNESS
-					if (test_harness::ui::collectingInspection())
-						annotateTestColor("controls.crosshair.color", std::to_string(bus).c_str(), T("Crosshair color"),
-							"##crosshair_color", xhairColor);
-#endif
-
-					if (colorChanged)
-					{
-						if (enabled)
-						{
-							config::CrosshairColor[bus] = (u8)(std::round(xhairColor[0] * 255.f))
-									| ((u8)(std::round(xhairColor[1] * 255.f)) << 8)
-									| ((u8)(std::round(xhairColor[2] * 255.f)) << 16)
-									| ((u8)(std::round(xhairColor[3] * 255.f)) << 24);
-							if (config::CrosshairColor[bus] == 0)
-								config::CrosshairColor[bus] = 0xC0FFFFFF;
-						}
-					}
-
-					is_there_any_xhair |= enabled;
-				}
-
-				ImGui::PopItemWidth();
-			}
-			ImGui::EndTable();
-		}
-		ImGui::PopStyleColor();
-		ImGui::PopStyleVar(2);
-		ImGui::PopFont();
-
-		// Setting 23: Crosshair Size (10-100)
-		{
-			DisabledScope scope(!is_there_any_xhair);
-
-			// Temp storage for popup slider
-			static int crosshairSizeTemp = config::CrosshairSize.get();
-
-			SettingsUI::PopupSliderConfig crosshairConfig {};
-			crosshairConfig.label = T("Crosshair Size");
-			crosshairConfig.icon = ICON_FA_CROSSHAIRS;
-			crosshairConfig.tooltip = T("Adjust the size of the on-screen crosshair");
-			crosshairConfig.popupID = Tnop("CrosshairSizePopup");
-			crosshairConfig.description = T("Adjust the size of the on-screen crosshair for light guns. "
-											"Only available when a light gun device is connected.");
-			crosshairConfig.currentValue = &crosshairSizeTemp;
-			crosshairConfig.minValue = 10;
-			crosshairConfig.maxValue = 100;
-			crosshairConfig.defaultValue = 50;
-			crosshairConfig.format = "%d";
-			crosshairConfig.applyButtonText = T("Apply");
-			crosshairConfig.onApply = nullptr;
-			crosshairConfig.onValueChange = []() {
-				config::CrosshairSize.set(crosshairSizeTemp);
-			};
-			crosshairConfig.iconSize = 20.0f;
-			crosshairConfig.iconSpacing = 8.0f;
-			crosshairConfig.valueWidth = 220.0f;
-			crosshairConfig.sliderWidth = 320.0f;
-			crosshairConfig.showApplyFlag = nullptr;
-			crosshairConfig.hasPendingChanges = false;
-
-			SettingsUI::PopupConfig crosshairPopupCfg {};
-			crosshairPopupCfg.type = SettingsUI::PopupType::Slider;
-			crosshairPopupCfg.slider = crosshairConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("CrosshairSizeSetting"),
-				T("Crosshair size for light guns."),
-				crosshairPopupCfg,
-				T(
-					"Crosshair Size\n"
-					"Adjusts the size of the on-screen crosshair for light guns.\n"
-					"Only available when a light gun device is connected.\n\n"
-					"Choose a size that is visible without covering targets."
-				),
-				!is_there_any_xhair);
-		}
-	}
-
-	ImGui::Spacing();
-	if (RenderCollapsingHeader("VMUSettingsSection", ICON_FA_MICROCHIP, T("VMU Settings"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		RenderGeneralToggleSettingRow(
-			"PerGameVmu",
-			ICON_FA_MICROCHIP,
-			T("Per Game VMU A1"),
-			T("When enabled, each game has its own VMU on port 1 of controller A"),
-			static_cast<bool>(config::PerGameVmu),
-			[](bool enabled) { config::PerGameVmu.set(enabled); },
-			T(
-				"Per Game VMU\n"
-				"When enabled, each game has its own VMU on port 1 of controller A.\n"
-				"Useful to prevent save-file conflicts between games."
-			));
-
-		renderVmuCardManager();
-
-#ifdef USE_DREAMLINK_DEVICES
-		RenderGeneralToggleSettingRow(
-			"UsePhysicalVmuMemory",
-			ICON_FA_MEMORY,
-			T("Use External VMU Storage"),
-			T("Enables read and write access to physical/external VMU storage via DreamPicoPort or DreamPotato. "
-				"VMUs may appear to reconnect after loading state."),
-			static_cast<bool>(config::UsePhysicalVmuMemory),
-			[](bool enabled) { config::UsePhysicalVmuMemory.set(enabled); },
-			T("Use External VMU Storage\n"
-			"Enables read and write access to physical/external VMU storage via DreamPicoPort or DreamPotato. "
-				"VMUs may appear to reconnect after loading state."),
-			game_started);
-#endif
-
-#ifdef DREAMPOTATO_INTEGRATED_MODE
-		RenderGeneralToggleSettingRow(
-			"DreamPotatoIntegratedMode",
-			ICON_FA_PLUG,
-			T("DreamPotato Integrated Mode"),
-			T("Automatically launch DreamPotato (VMU emulator) using the standard VMU file for the given slot."),
-			static_cast<bool>(config::DreamPotatoIntegratedMode),
-			[](bool enabled) { config::DreamPotatoIntegratedMode.set(enabled); },
-			T("DreamPotato Integrated Mode\n"
-				"Automatically launch DreamPotato (VMU emulator) using the standard VMU file for the given slot.\n"
-				"Applies to all slots which use a DreamPotato device.\n"
-				"When this is disabled, DreamPotato devices will connect to a manually-launched standalone instance instead."),
-			game_started);
-
-		if (config::DreamPotatoIntegratedMode && hostfs::getDreamPotatoPath().empty())
-		{
-			ImVec4 warningColor = CustomTheme::roleColor("warning", ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered], "settings.feedback");
-			ImGui::TextColored(warningColor, "%s", T("(!) DreamPotato executable not found. Please set DreamPotato Path in General > Custom Paths."));
-		}
-#endif
-	}
-}
-
-void renderNetworkTab()
-{
-	ScopedTwoLineRowStyle networkRowStyle(12.0f, true, 0.5f);
-
-
-	if (RenderCollapsingHeader("NetworkTypeSection", ICON_FA_GLOBE, T("Network Type"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		// Network Type Selection - Options Popup
-		{
-			static int netType = 0;
-			if (config::GGPOEnable)
-				netType = 1;
-			else if (config::NetworkEnable)
-				netType = 2;
-			else if (config::BattleCableEnable)
-				netType = 3;
-			else
-				netType = 0;
-
-			const char* const networkTypeOptions[] = {
-				T("Disabled"),
-				T("GGPO"),
-				T("Naomi"),
-				T("Battle Cable")
-			};
-
-			SettingsUI::PopupConfig networkTypeCfg {};
-			networkTypeCfg.type = SettingsUI::PopupType::Options;
-			networkTypeCfg.options.label = T("Network Type");
-			networkTypeCfg.options.icon = ICON_FA_GLOBE;
-			networkTypeCfg.options.popupID = Tnop("NetworkTypePopup");
-			networkTypeCfg.options.options = networkTypeOptions;
-			networkTypeCfg.options.optionCount = IM_ARRAYSIZE(networkTypeOptions);
-			networkTypeCfg.options.currentValue = &netType;
-			networkTypeCfg.options.valueWidth = 220.0f;
-			networkTypeCfg.options.onChange = [](int selectedType) {
-				config::GGPOEnable = (selectedType == 1);
-				config::NetworkEnable = (selectedType == 2);
-				config::BattleCableEnable = (selectedType == 3);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("NetworkTypeSetting"),
-				T("Choose which network feature is active."),
-				networkTypeCfg,
-				T(
-					"Network Type\n"
-					"Selects the active network mode:\n"
-					"GGPO for rollback netplay, Naomi for Naomi network games, or Battle Cable.\n\n"
-					"Only one network type should be enabled at a time."
-				));
-		}
-
-		// Show configuration section if any network type is enabled
-		if (config::GGPOEnable || config::NetworkEnable || config::BattleCableEnable)
-		{
-			ImGui::Spacing();
-
-			if (RenderCollapsingHeader("ConfigurationSection", ICON_FA_SLIDERS, T("Configuration"), ImGuiTreeNodeFlags_DefaultOpen))
-			{
-				// GGPO Settings
-				if (config::GGPOEnable)
-				{
-					config::NetworkEnable = false;
-
-					RenderGeneralToggleSettingRow(
-						"PlayAsPlayer1",
-						ICON_FA_USER,
-						T("Play as Player 1"),
-						T("Host the game session"),
-						static_cast<bool>(config::ActAsServer),
-						[](bool enabled) { config::ActAsServer = enabled; },
-						T(
-							"Play as Player 1\n"
-							"When enabled, you host the session (Player 1).\n"
-							"Deselect to connect as Player 2."
-						));
-
-					// Peer Address
-					RenderGeneralTextInputSettingRow(
-						"GGPONetPeerRow",
-						ICON_FA_NETWORK_WIRED,
-						T("Peer"),
-						T("Your peer IP address and optional port"),
-						[]() {
-							InputText("##PeerInput", &config::NetworkServer.get(),
-								ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-								dnsCharFilter);
-						},
-						T(
-							"GGPO Peer\n"
-							"Enter your peer's IP address (and optional port).\n"
-							"Use this when connecting directly without matchmaking."
-						));
-
-					// Frame Delay
-					{
-						static int ggpoDelayTemp = config::GGPODelay.get();
-
-						SettingsUI::PopupSliderConfig ggpoDelayCfg {};
-						ggpoDelayCfg.label = T("Frame Delay");
-						ggpoDelayCfg.icon = ICON_FA_CLOCK;
-						ggpoDelayCfg.popupID = Tnop("GGPOFrameDelayPopup");
-						ggpoDelayCfg.description = T("Sets Frame Delay, advisable for sessions with ping >100 ms.");
-						ggpoDelayCfg.currentValue = &ggpoDelayTemp;
-						ggpoDelayCfg.minValue = 0;
-						ggpoDelayCfg.maxValue = 20;
-						ggpoDelayCfg.defaultValue = 0;
-						ggpoDelayCfg.format = "%d";
-						ggpoDelayCfg.valueWidth = 220.0f;
-						ggpoDelayCfg.sliderWidth = 320.0f;
-						ggpoDelayCfg.onValueChange = []() {
-							config::GGPODelay.set(ggpoDelayTemp);
-						};
-
-						SettingsUI::PopupConfig ggpoDelayPopupCfg {};
-						ggpoDelayPopupCfg.type = SettingsUI::PopupType::Slider;
-						ggpoDelayPopupCfg.slider = ggpoDelayCfg;
-
-						RenderGeneralPopupSettingRow(
-							Tnop("GGPOFrameDelaySetting"),
-							T("Extra buffering for higher ping sessions."),
-							ggpoDelayPopupCfg,
-							T(
-								"Frame Delay\n"
-								"Adds a fixed frame delay to help stabilize gameplay for higher-latency connections.\n"
-								"Often advisable when ping is > 100 ms.\n\n"
-								"Too much delay increases input lag; use the lowest value that feels stable."
-							));
-					}
-
-					// Analog Axes Configuration
-					if (RenderCollapsingHeader("AnalogAxesSection", ICON_FA_GAMEPAD, T("Analog Axes"), ImGuiTreeNodeFlags_DefaultOpen))
-					{
-						{
-							const char* axesOptions[] = { T("Disabled"), T("Horizontal"), T("Full") };
-							int axesSelection = config::GGPOAnalogAxes.get();
-							if (axesSelection < 0 || axesSelection > 2)
-								axesSelection = 0;
-
-							SettingsUI::PopupConfig axesCfg {};
-							axesCfg.type = SettingsUI::PopupType::Options;
-							axesCfg.options.label = T("Left Thumbstick");
-							axesCfg.options.icon = ICON_FA_GAMEPAD;
-							axesCfg.options.popupID = Tnop("GGPOAnalogAxesPopup");
-							axesCfg.options.options = axesOptions;
-							axesCfg.options.optionCount = IM_ARRAYSIZE(axesOptions);
-							axesCfg.options.currentValue = &axesSelection;
-							axesCfg.options.valueWidth = 220.0f;
-							axesCfg.options.onChange = [&](int selectedIndex) {
-								config::GGPOAnalogAxes.set(selectedIndex);
-								return true;
-							};
-
-							RenderGeneralPopupSettingRow(
-								Tnop("GGPOAnalogAxesSetting"),
-								T("Control how the left thumbstick is used in GGPO."),
-								axesCfg,
-								T(
-									"Left Thumbstick (GGPO)\n"
-									"Configures how the left thumbstick is mapped during GGPO sessions:\n"
-									"Disabled, Horizontal only, or Full analog axes.\n\n"
-									"Choose the option that matches the game and your preferred control style."
-								));
-						}
-
-						RenderGeneralToggleSettingRow(
-							"EnableChat",
-							ICON_FA_COMMENTS,
-							T("Enable Chat"),
-							T("Open chat on message received"),
-							static_cast<bool>(config::GGPOChat),
-							[](bool enabled) { config::GGPOChat.set(enabled); },
-							T(
-								"Enable Chat\n"
-								"Opens the chat window when a message is received during GGPO sessions."
-							));
-
-						if (config::GGPOChat)
-						{
-							RenderGeneralToggleSettingRow(
-								"GGPOChatTimeoutToggle",
-								ICON_FA_HOURGLASS,
-								T("Chat Auto-Close"),
-								T("Automatically close chat window"),
-								static_cast<bool>(config::GGPOChatTimeoutToggle),
-								[](bool enabled) { config::GGPOChatTimeoutToggle = enabled; },
-								T(
-									"Chat Auto-Close\n"
-									"Automatically closes the chat window after a timeout.\n"
-									"Useful if you want chat notifications without leaving the overlay open."
-								));
-
-							if (config::GGPOChatTimeoutToggle)
-							{
-								ImGui::PushID("GGPOChatTimeoutRow");
-								const bool rowActivated = BeginTwoLineSettingRow(
-									"##row",
-									T(
-										"Chat Window Timeout\n"
-										"Controls how long the chat window stays open after receiving a new message.\n\n"
-										"Increase this if you want more time to read messages.\n"
-										"Decrease it if you only want brief notifications without the overlay staying on screen."
-									));
-								const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-								SettingIcon(ICON_FA_HOURGLASS, SettingsLayoutSize(20.0f, 20.0f));
-								ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-								ImGui::PushFont(largeFont);
-								ImGui::TextUnformatted(T("Chat Window Timeout (s)"));
-								ImGui::PopFont();
-
-								const float inputWidth = SettingsLayoutScaled(220.0f);
-								ImGui::SameLine(RightColumnX(inputWidth));
-								if (rowActivated)
-									ImGui::SetKeyboardFocusHere();
-								ImGui::SetNextItemWidth(inputWidth);
-								char chatTimeout[256];
-								snprintf(chatTimeout, sizeof(chatTimeout), "%d", (int)config::GGPOChatTimeout);
-								if (InputText("##ChatTimeoutInput", chatTimeout, sizeof(chatTimeout), ImGuiInputTextFlags_CharsDecimal))
-									config::GGPOChatTimeout.set(atoi(chatTimeout));
-
-								RenderTwoLineSettingDescription(line1Start, T("Sets duration that chat window stays open after new message is received"));
-								EndTwoLineSettingRow();
-								ImGui::PopID();
-							}
-						}
-					}
-
-					RenderGeneralToggleSettingRow(
-						"NetworkStats",
-						ICON_FA_CHART_BAR,
-						T("Network Statistics"),
-						T("Display netplay stats on screen"),
-						static_cast<bool>(config::NetworkStats),
-						[](bool enabled) { config::NetworkStats = enabled; },
-						T(
-							"Network Statistics\n"
-							"Shows a small on-screen overlay with live netplay information.\n"
-							"This is useful for diagnosing stutter, desyncs, or “why does this feel laggy?” situations.\n\n"
-							"If you are tuning settings for a stable experience, enable this along with the FPS counter and test during real gameplay.\n"
-							"Look for stable latency/jitter and minimal dropped or delayed packets."
-						));
-				}
-				// Naomi Network Settings
-				else if (config::NetworkEnable)
-				{
-					int role = 0;
-					if (!config::ActAsServer)
-						role = config::NaomiSatellite ? 2 : 1;
-
-					const char* const networkRoles[] = {
-						T("Server"),
-						T("Client"),
-						T("Satellite")
-					};
-
-					SettingsUI::PopupConfig networkRoleCfg {};
-					networkRoleCfg.type = SettingsUI::PopupType::Options;
-					networkRoleCfg.options.label = T("Network Role");
-					networkRoleCfg.options.icon = ICON_FA_GLOBE;
-					networkRoleCfg.options.popupID = Tnop("NetworkRolePopup");
-					networkRoleCfg.options.options = networkRoles;
-					networkRoleCfg.options.optionCount = IM_ARRAYSIZE(networkRoles);
-					networkRoleCfg.options.currentValue = &role;
-					networkRoleCfg.options.valueWidth = 220.0f;
-					networkRoleCfg.options.onChange = [](int selectedType) {
-						switch (selectedType) {
-						case 0:
-							config::ActAsServer = true;
-							config::NaomiSatellite = false;
-							break;
-						case 1:
-							config::ActAsServer = false;
-							config::NaomiSatellite = false;
-							break;
-						case 2:
-							config::ActAsServer = false;
-							config::NaomiSatellite = true;
-							break;
-						}
-						return true;
-					};
-					RenderGeneralPopupSettingRow(
-						Tnop("NetworkRoleSetting"),
-						T("Choose the network role."),
-						networkRoleCfg,
-						T(
-							"Network Role\n"
-							"Selects the active network role:\n"
-							"Server to create a local server for Naomi network games, client to connect to a server, "
-							"satellite to monitor games that support it (Virtual-On Oratorio Tangram and Club Kart)\n\n"
-							"If you cannot connect to each other, check firewalls/NAT rules and confirm both players are using the same game/version.\n"
-							"Use the Local Port setting if you need to match a specific port or avoid conflicts."
-						)
-					);
-
-					// Server Address (only when not acting as server)
-					if (!config::ActAsServer)
-					{
-						RenderGeneralTextInputSettingRow(
-							"NaomiServerRow",
-							ICON_FA_NETWORK_WIRED,
-							T("Server"),
-							T("The server to connect to. Leave blank to find a server automatically on the default port"),
-							[]() {
-								InputText("##ServerInput", &config::NetworkServer.get(),
-									ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-									dnsCharFilter);
-							},
-							T(
-								"Naomi Netplay: Server Address\n"
-								"Enter the host to connect to (for example: a hostname or an IP address).\n"
-								"If a port is supported by your setup, it is typically written as `host:port`.\n\n"
-								"Leave this field blank to use automatic discovery (when available) on the default port.\n"
-								"If you have connection issues, try entering the host explicitly and verify your Local Port and firewall/NAT rules."
-							));
-					}
-
-					// Local Port
-					{
-						ImGui::PushID("NaomiLocalPortRow");
-						const bool rowActivated = BeginTwoLineSettingRow(
-							"##row",
-							T(
-								"Local Port\n"
-								"Sets the local UDP port used for Naomi netplay / Battle Cable connections.\n\n"
-								"If you cannot connect, make sure both players are using compatible settings and that your firewall/router is not blocking this port.\n"
-								"Only change this if you have a port conflict or you need to match a specific setup."
-							));
-						const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-						SettingIcon(ICON_FA_KEY, SettingsLayoutSize(20.0f, 20.0f));
-						ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-						ImGui::PushFont(largeFont);
-						ImGui::TextUnformatted(T("Local Port"));
-						ImGui::PopFont();
-
-						const float inputWidth = SettingsLayoutScaled(220.0f);
-						ImGui::SameLine(RightColumnX(inputWidth));
-						if (rowActivated)
-							ImGui::SetKeyboardFocusHere();
-						ImGui::SetNextItemWidth(inputWidth);
-						char localPort[256];
-						snprintf(localPort, sizeof(localPort), "%d", (int)config::LocalPort);
-						if (InputText("##LocalPortInput", localPort, sizeof(localPort), ImGuiInputTextFlags_CharsDecimal))
-							config::LocalPort.set(atoi(localPort));
-
-						RenderTwoLineSettingDescription(line1Start, T("The local UDP port to use"));
-						EndTwoLineSettingRow();
-						ImGui::PopID();
-					}
-				}
-			}
-		}
-		// Battle Cable Settings
-		else if (config::BattleCableEnable)
-		{
-#if defined(USE_ICE) && defined(USE_WEBSOCKET)
-			if (ImGui::BeginTabBar("battleMode", ImGuiTabBarFlags_NoTooltip))
-			{
-				// Match Code Tab
-				const std::string matchCodeTabLabel = std::string(T("Match Code")) + "###Match Code";
-				if (ImGui::BeginTabItem(matchCodeTabLabel.c_str()))
-				{
-					ice::State state = ice::getState();
-					ImGuiInputTextFlags textFlags = state == ice::Offline ?
-						ImGuiInputTextFlags_CharsNoBlank : ImGuiInputTextFlags_ReadOnly;
-					static std::string matchCode;
-					const std::string matchCodeLabel = std::string(T("Code")) + "###Match Code";
-					InputText(matchCodeLabel.c_str(), &matchCode, textFlags);
-					ImGui::SameLine();
-					ShowFooterHelpMarker(T("Choose a unique word or number and share it with your opponent"));
-
-					if (state == ice::Offline)
-					{
-						if (ImGui::Button(T("Connect")) && !matchCode.empty())
-							ice::init(matchCode, true);
-					}
-					else
-					{
-						if (ImGui::Button(T("Disconnect")))
-							try { ice::term(); } catch (...) {}
-					}
-
-					// Display connection status
-					std::string status;
-					switch (state)
-					{
-					case ice::Offline:
-						status = ice::getStatusText();
-						break;
-					case ice::Online:
-						status = T("Waiting at meeting point...");
-						break;
-					case ice::ChalAccepted:
-						status = T("Preparing game...");
-						break;
-					case ice::Playing:
-						status = T("Playing ") + matchCode + " (" + ice::getStatusText() + ")";
-						break;
-					default:
-						break;
-					}
-					ImGui::TextDisabled("%s", status.c_str());
-
-						RenderGeneralToggleSettingRow(
-							"NetworkStatsBattleCable",
-							ICON_FA_CHART_BAR,
-							T("Network Stats"),
-							T("Display network statistics"),
-							static_cast<bool>(config::NetworkStats),
-							[](bool enabled) { config::NetworkStats = enabled; },
-							T(
-								"Network Statistics\n"
-								"Shows a small on-screen overlay with live connection information.\n\n"
-								"Use this to diagnose lag spikes, unstable connections, or dropped packets during Battle Cable sessions.\n"
-								"For best results, enable the FPS counter too and test during actual gameplay."
-							));
-
-					ImGui::EndTabItem();
-				}
-
-				// Manual Tab
-				const std::string manualTabLabel = std::string(T("Manual")) + "###Manual";
-				if (ImGui::BeginTabItem(manualTabLabel.c_str()))
-				{
-#endif
-					RenderGeneralTextInputSettingRow(
-						"BattlePeerRow",
-						ICON_FA_NETWORK_WIRED,
-						T("Peer"),
-						T("The peer to connect to. Leave blank to find a player automatically on the default port"),
-						[]() {
-							InputText("##BattlePeerInput", &config::NetworkServer.get(),
-								ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-								dnsCharFilter);
-						},
-						T(
-							"Battle Cable: Peer Address\n"
-							"Enter the opponent to connect to (hostname or IP address).\n"
-							"If your setup supports specifying a port, it is typically written as `host:port`.\n\n"
-							"Leave this field blank to use automatic discovery (when available) on the default port.\n"
-							"If matchmaking fails, try entering the peer explicitly and verify your Local Port and firewall/NAT rules."
-						));
-
-					{
-						ImGui::PushID("BattleLocalPortRow");
-						const bool rowActivated = BeginTwoLineSettingRow(
-							"##row",
-							T(
-								"Local Port\n"
-								"Sets the local UDP port used for Battle Cable sessions.\n\n"
-								"If you cannot connect, verify firewall/router rules and ensure both peers are using the same port.\n"
-								"Leave this at the default unless you have a reason to change it."
-							));
-						const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-						SettingIcon(ICON_FA_KEY, SettingsLayoutSize(20.0f, 20.0f));
-						ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-						ImGui::PushFont(largeFont);
-						ImGui::TextUnformatted(T("Local Port"));
-						ImGui::PopFont();
-
-						const float inputWidth = SettingsLayoutScaled(220.0f);
-						ImGui::SameLine(RightColumnX(inputWidth));
-						if (rowActivated)
-							ImGui::SetKeyboardFocusHere();
-						ImGui::SetNextItemWidth(inputWidth);
-						char localPort[256];
-						snprintf(localPort, sizeof(localPort), "%d", (int)config::LocalPort);
-						if (InputText("##BattleLocalPortInput", localPort, sizeof(localPort), ImGuiInputTextFlags_CharsDecimal))
-							config::LocalPort.set(atoi(localPort));
-
-						RenderTwoLineSettingDescription(line1Start, T("The local UDP port to use"));
-						EndTwoLineSettingRow();
-						ImGui::PopID();
-					}
-#if defined(USE_ICE) && defined(USE_WEBSOCKET)
-					ImGui::EndTabItem();
-				}
-				ImGui::EndTabBar();
-			}
-#endif
-
-			RenderGeneralToggleSettingRow(
-				"ActAsMaster",
-				ICON_FA_CROWN,
-				T("Act as Master"),
-				T("Host for Maximum Speed mode"),
-				static_cast<bool>(config::ActAsServer),
-				[](bool enabled) { config::ActAsServer = enabled; },
-				T(
-					"Maximum Speed: Master Peer\n"
-					"Only used by Maximum Speed mode.\n"
-					"Exactly one peer must be the master for the session to work correctly.\n\n"
-					"If you run into connection problems, try switching which player is master.\n"
-					"In general, the player with the more stable connection and lower latency is a good choice."
-				));
-		}
-	}
-
-	ImGui::Spacing();
-
-	if (RenderCollapsingHeader("NetworkOptionsSection", ICON_FA_GEAR, T("Network Options"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		RenderGeneralToggleSettingRow(
-			"EnableUPnP",
-			ICON_FA_NETWORK_WIRED,
-			T("Enable UPnP"),
-			T("Automatically configure your network router for netplay"),
-			static_cast<bool>(config::EnableUPnP),
-			[](bool enabled) { config::EnableUPnP.set(enabled); },
-			T(
-				"Enable UPnP\n"
-				"Attempts to automatically create the required port mappings on your router.\n\n"
-				"This can make hosting/connecting easier on home networks, but it depends on your router supporting UPnP and allowing it.\n"
-				"If it does not work (or if you prefer not to use UPnP), disable this and use manual port forwarding instead."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"BroadcastOutputs",
-			ICON_FA_TOWER_BROADCAST,
-			T("Broadcast Digital Outputs"),
-			T("Broadcast audio/video"),
-			static_cast<bool>(config::NetworkOutput),
-			[](bool enabled) { config::NetworkOutput.set(enabled); },
-			T(
-				"Broadcast Digital Outputs\n"
-				"Exports certain arcade I/O “outputs” over the network (for example, values used by some Naomi driving/force-feedback setups).\n\n"
-				"This is not a general gameplay video/audio streaming feature.\n"
-				"Enable it only if you are using external tooling or hardware that expects network output data."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"BroadbandAdapter",
-			ICON_FA_SERVER,
-			T("Broadband Adapter"),
-			T("Emulate the Ethernet Broadband Adapter (BBA) instead of the Modem"),
-			static_cast<bool>(config::EmulateBBA),
-			[](bool enabled) { config::EmulateBBA.set(enabled); },
-			T(
-				"Broadband Adapter (BBA)\n"
-				"Emulates the Dreamcast Ethernet Broadband Adapter (BBA) instead of the modem.\n\n"
-				"Use this for games and features that expect Ethernet networking.\n"
-				"If a title expects the modem path (or you are troubleshooting connectivity), try toggling this and re-testing."
-			),
-			game_started);
-
-		RenderGeneralToggleSettingRow(
-			"DCNet",
-			ICON_FA_CLOUD,
-			T("DCNet Cloud"),
-			T("Dreamcast Internet via cloud"),
-			static_cast<bool>(config::UseDCNet),
-			[](bool enabled) { config::UseDCNet.set(enabled); },
-			T(
-				"DCNet Cloud\n"
-				"Routes Dreamcast networking through a cloud-backed service instead of relying entirely on your local network configuration.\n\n"
-				"This can simplify getting “online” in certain scenarios, but it also changes the networking path.\n"
-				"If you have trouble connecting, try toggling this setting and re-testing with the same game and the same network options."
-			));
-
-		// ISP Username
-		std::string& ispUsername = config::ISPUsername.get();
-		RenderGeneralTextInputSettingRow(
-			"ISPUsernameRow",
-			ICON_FA_USER,
-			T("ISP Username"),
-			T("The ISP user name stored in the console Flash RAM. Used by some online games as the player name. Leave blank to keep the current Flash RAM value"),
-			[&]() {
-				InputText("##ISPUsernameInput", &ispUsername,
-					ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-					[](ImGuiInputTextCallbackData* data) {
-						return static_cast<int>(data->EventChar <= ' ' || data->EventChar > '~');
-					});
-				auto it = std::remove_if(ispUsername.begin(), ispUsername.end(),
-					[](char c) { return c <= ' ' || c > '~'; });
-				ispUsername.erase(it, ispUsername.end());
-			});
-
-#if !defined(NDEBUG) || defined(DEBUGFAST)
-		// DNS Server (debug builds only)
-		RenderGeneralTextInputSettingRow(
-			"DNSServerRow",
-			ICON_FA_ADDRESS_BOOK,
-			T("DNS Server"),
-			T("DNS server name or IP address"),
-			[]() {
-				InputText("##DNSInput", &config::DNS.get(),
-					ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-					dnsCharFilter);
-			},
-			T(
-				"DNS Server\n"
-				"Overrides the DNS server used by the emulated network stack.\n\n"
-				"Only change this if you know you need a specific DNS provider or you are debugging connectivity.\n"
-				"Note: When DCNet Cloud is enabled, DNS behavior may be handled differently and this field may not apply."
-			),
-			config::UseDCNet);
-#endif
-	}
-
-	// Remote Play: play on phones through a Cloudflare quick tunnel.
-	ImGui::Spacing();
-	if (RenderCollapsingHeader("RemotePlaySection", ICON_FA_MOBILE_SCREEN, T("Remote Play (Phone)"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		remoteplay::ServerStatus rp = remoteplay::serverStatus();
-		remoteplay::TunnelStatus tunnel = remoteplay::tunnelStatus();
-		ImGui::TextWrapped("%s", T("Play on your phone: start Remote Play, open the address on your phone, and enter the PIN. Up to four phones can connect, one per controller. Video is streamed from this computer, so keep it running."));
-		if (!rp.running)
-		{
-			if (ImGui::Button(T("Start Remote Play")))
-			{
-				std::string error;
-				if (remoteplay::serverStart(error) && config::RemotePlayAutoTunnel)
-				{
-					std::string tunnelError;
-					remoteplay::tunnelStart((int)config::RemotePlayPort, tunnelError);
-				}
-			}
-		}
-		else
-		{
-			if (ImGui::Button(T("Stop Remote Play")))
-				remoteplay::serverStop();
-			ImGui::Text("%s: %s", T("PIN"), rp.pin.c_str());
-			ImGui::Text("%s: %s", T("On this computer"), rp.localUrl.c_str());
-			if (!tunnel.publicUrl.empty())
-			{
-				ImGui::Text("%s:", T("On your phone"));
-				ImGui::TextWrapped("%s", tunnel.publicUrl.c_str());
-				if (ImGui::Button(T("Copy phone address")))
-					ImGui::SetClipboardText(tunnel.publicUrl.c_str());
-			}
-			else if (tunnel.state == remoteplay::TunnelState::Starting)
-				ImGui::Text("%s", T("Opening Cloudflare tunnel..."));
-			else if (tunnel.state == remoteplay::TunnelState::Failed)
-				ImGui::TextWrapped("%s: %s", T("Tunnel failed"), tunnel.error.c_str());
-			int connected = 0;
-			for (remoteplay::PlayerState state : rp.players)
-				connected += state == remoteplay::PlayerState::Connected ? 1 : 0;
-			ImGui::Spacing();
-			ImGui::Text("%s: %d / 4", T("Players connected"), connected);
-			if (ImGui::BeginTable("RemotePlayPlayers", 3,
-					ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_NoSavedSettings))
-			{
-				ImGui::TableSetupColumn(T("Player"));
-				ImGui::TableSetupColumn(T("Controller"));
-				ImGui::TableSetupColumn(T("Status"), ImGuiTableColumnFlags_WidthStretch);
-				ImGui::TableHeadersRow();
-				for (int i = 0; i < 4; i++)
-				{
-					ImGui::TableNextRow();
-					ImGui::TableSetColumnIndex(0);
-					ImGui::Text("%s %d", T("Player"), i + 1);
-					ImGui::TableSetColumnIndex(1);
-					ImGui::Text("%s %c", T("Port"), 'A' + i);
-					ImGui::TableSetColumnIndex(2);
-					switch (rp.players[i])
-					{
-					case remoteplay::PlayerState::Connected: ImGui::TextUnformatted(T("Connected")); break;
-					case remoteplay::PlayerState::Joining: ImGui::TextUnformatted(T("Joining...")); break;
-					case remoteplay::PlayerState::Available: ImGui::TextDisabled("%s", T("Available")); break;
-					}
-				}
-				ImGui::EndTable();
-			}
-		}
-		if (!rp.error.empty())
-			ImGui::TextWrapped("%s", rp.error.c_str());
-		if (tunnel.binaryPath.empty())
-		{
-			remoteplay::InstallStatus install = remoteplay::installStatus();
-			if (install.state == remoteplay::InstallState::Downloading || install.state == remoteplay::InstallState::Extracting)
-				ImGui::TextWrapped("%s", install.message.c_str());
-			else
-			{
-				ImGui::TextWrapped("%s", T("cloudflared is not installed. Hollycast can download it from Cloudflare into its data folder (no administrator password needed), or you can install it yourself from cloudflare.com. Remote Play still works on this computer without it."));
-				if (install.state == remoteplay::InstallState::Failed)
-					ImGui::TextWrapped("%s", install.message.c_str());
-				if (ImGui::Button(T("Install cloudflared")))
-					remoteplay::installCloudflared();
-			}
-		}
-		int port = (int)config::RemotePlayPort;
-		if (ImGui::InputInt(T("Port"), &port))
-			config::RemotePlayPort = std::max(1, std::min(65535, port));
-		int fps = (int)config::RemotePlayFps;
-		if (ImGui::SliderInt(T("Stream frame rate"), &fps, 10, 60))
-			config::RemotePlayFps = fps;
-		int width = (int)config::RemotePlayWidth;
-		if (ImGui::SliderInt(T("Stream width"), &width, 320, 1280))
-			config::RemotePlayWidth = width;
-		bool autoTunnel = (bool)config::RemotePlayAutoTunnel;
-		if (ImGui::Checkbox(T("Open Cloudflare tunnel automatically"), &autoTunnel))
-			config::RemotePlayAutoTunnel = autoTunnel;
-		bool bindLan = (bool)config::RemotePlayBindLan;
-		if (ImGui::Checkbox(T("Also allow connections on the local network"), &bindLan))
-			config::RemotePlayBindLan = bindLan;
-	}
-
-#ifdef NAOMI_MULTIBOARD
-	// Multiboard Screens
-	ImGui::Spacing();
-
-	if (RenderCollapsingHeader("MultiboardSection", ICON_FA_TABLE, T("Multiboard"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		OptionRadioButton<int>(T("1 (Twin, Satellite)"), config::MultiboardSlaves, 1,
-			T("One screen configuration (F355 Twin, Derby Owners Club satellite)"));
-		ImGui::SameLine();
-		OptionRadioButton<int>(T("2+ (Deluxe, Main screen)"), config::MultiboardSlaves, 2,
-			T("Two or three screens configuration (Airline Pilot, Derby Owners Club main screen, F355 Deluxe, Sega Strike Fighter)"));
-	}
-#endif
-}
 
 void renderAdvancedTab()
 {
@@ -10073,6 +4605,89 @@ void renderAdvancedTab()
 				"Checks Hollycast's selected update track after the startup intro.\n\n"
 				"If an update is available, Hollycast shows its details. Download and installation start only after you confirm."
 			));
+	}
+
+	if (RenderCollapsingHeader("RewindSection", ICON_FA_BACKWARD, T("Rewind"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		RenderGeneralToggleSettingRow(
+			"RewindEnable",
+			ICON_FA_BACKWARD,
+			T("Enable Rewind"),
+			T("Keep recent gameplay in memory. Hold your mapped Rewind button to rewind (Backspace on a new keyboard mapping; assign it under Controls if your saved mapping has none)."),
+			static_cast<bool>(config::RewindEnable),
+			[](bool enabled) { config::RewindEnable.set(enabled); },
+			T("Rewind\n"
+				"This setting takes effect the next time a game starts and can only be changed while no game is running.\n\n"
+				"When available, Rewind uses the shared emulation/rendering thread and may reduce performance. It is unavailable for Hikaru, System SP, "
+				"Hardcore mode, online or multiboard play, NetDIMM cartridges, arcade card readers or medal hoppers, "
+				"host serial output, passthrough hardware, and phone sharing."),
+			game_started);
+
+		static constexpr int rewindIntervals[] = { 100, 250, 500, 1000 };
+		const char* rewindIntervalLabels[] = { T("0.1 s"), T("0.25 s"), T("0.5 s"), T("1 s") };
+		char customIntervalLabel[16];
+		SettingsUI::PopupConfig rewindIntervalCfg {};
+		rewindIntervalCfg.type = SettingsUI::PopupType::Options;
+		rewindIntervalCfg.options.label = T("Snapshot Interval");
+		rewindIntervalCfg.options.icon = ICON_FA_CLOCK;
+		rewindIntervalCfg.options.popupID = Tnop("RewindIntervalPopup");
+		rewindIntervalCfg.options.options = rewindIntervalLabels;
+		rewindIntervalCfg.options.optionCount = IM_ARRAYSIZE(rewindIntervalLabels);
+		rewindIntervalCfg.options.currentValue = &config::RewindInterval.get();
+		rewindIntervalCfg.options.storageIndexMap = [](int index) {
+			return index >= 0 && index < IM_ARRAYSIZE(rewindIntervals) ? rewindIntervals[index] : 250;
+		};
+		rewindIntervalCfg.options.valueToString = [&rewindIntervalLabels, &customIntervalLabel](int milliseconds) -> const char* {
+			// Match the effective interval used by rewind for hand-edited configurations.
+			milliseconds = std::clamp(milliseconds, rewindIntervals[0], rewindIntervals[IM_ARRAYSIZE(rewindIntervals) - 1]);
+			for (int i = 0; i < IM_ARRAYSIZE(rewindIntervals); ++i)
+				if (rewindIntervals[i] == milliseconds)
+					return rewindIntervalLabels[i];
+			std::snprintf(customIntervalLabel, sizeof(customIntervalLabel), "%d.%03d s",
+				milliseconds / 1000, milliseconds % 1000);
+			return customIntervalLabel;
+		};
+		rewindIntervalCfg.options.valueWidth = 170.0f;
+		RenderGeneralPopupSettingRow(
+			Tnop("RewindIntervalSetting"),
+			T("Time between snapshots in guest time."),
+			rewindIntervalCfg,
+			T("Choose the guest-time interval between rewind snapshots. Changes clear recorded history, so this can only be changed while no game is running."),
+			game_started);
+
+		const char* rewindCompressionLabels[] = { T("Fast"), T("Balanced"), T("Maximum") };
+		SettingsUI::PopupConfig rewindCompressionCfg {};
+		rewindCompressionCfg.type = SettingsUI::PopupType::Options;
+		rewindCompressionCfg.options.label = T("Compression");
+		rewindCompressionCfg.options.icon = ICON_FA_MEMORY;
+		rewindCompressionCfg.options.popupID = Tnop("RewindCompressionPopup");
+		rewindCompressionCfg.options.options = rewindCompressionLabels;
+		rewindCompressionCfg.options.optionCount = IM_ARRAYSIZE(rewindCompressionLabels);
+		rewindCompressionCfg.options.currentValue = &config::RewindCompression.get();
+		rewindCompressionCfg.options.valueWidth = 170.0f;
+		RenderGeneralPopupSettingRow(
+			Tnop("RewindCompressionSetting"),
+			T("Trade capture speed for memory. Higher compression can reduce memory use for the target history window, but costs more CPU per snapshot."),
+			rewindCompressionCfg,
+			T("Fast favors smooth gameplay. Balanced and Maximum reduce memory use and can cost performance. Changes clear recorded history, so this can only be changed while no game is running."),
+			game_started);
+
+		SettingsUI::PopupConfig rewindDurationCfg {};
+		rewindDurationCfg.type = SettingsUI::PopupType::Slider;
+		rewindDurationCfg.slider.label = T("History Duration");
+		rewindDurationCfg.slider.icon = ICON_FA_HOURGLASS_HALF;
+		rewindDurationCfg.slider.popupID = Tnop("RewindDurationPopup");
+		rewindDurationCfg.slider.description = T("Target length of recorded gameplay.");
+		rewindDurationCfg.slider.currentValue = &config::RewindDuration.get();
+		rewindDurationCfg.slider.minValue = 5;
+		rewindDurationCfg.slider.maxValue = 120;
+		rewindDurationCfg.slider.defaultValue = 30;
+		rewindDurationCfg.slider.format = "%d s";
+		rewindDurationCfg.slider.valueWidth = 170.0f;
+		RenderGeneralPopupSettingRow(
+			Tnop("RewindDurationSetting"),
+			T("How much gameplay to keep. Memory limits and skipped captures can shorten the recorded history."),
+			rewindDurationCfg, nullptr, game_started);
 	}
 
 	// CPU & Emulation Section
@@ -10273,6 +4888,8 @@ void renderAdvancedTab()
 				"If you encounter game-specific boot issues or unusual behavior, try disabling HLE BIOS (and using a real BIOS if available) for maximum compatibility."
 			));
 
+		const bool rewindForcingShared = game_started && rewind_state::requiresSharedThread()
+			&& !config::ThreadedRendering;
 		RenderGeneralToggleSettingRow(
 			"MultiThreaded",
 			ICON_FA_GEAR,
@@ -10284,9 +4901,11 @@ void renderAdvancedTab()
 				"Multi-threading\n"
 				"Allows Hollycast to use more than one CPU thread for certain emulation/rendering work.\n\n"
 				"On modern multi-core devices this can improve performance or reduce stutter.\n"
-				"On some drivers/devices it can introduce instability or odd timing issues.\n\n"
+				"On some drivers/devices it can introduce instability or odd timing issues.\n"
+				"When Rewind is available and enabled, it uses the shared emulation/rendering thread, so multi-threading is disabled.\n\n"
 				"If you see new crashes, visual glitches, or inconsistent frame pacing after enabling it, try turning it off and re-testing."
-			));
+			),
+			rewindForcingShared || gui_has_held_netplay_session());
 
 		ImGui::Spacing();
 
@@ -10340,6 +4959,7 @@ void renderAdvancedTab()
 			T(
 				"GDB Server\n"
 				"Starts a GDB debug server for developers.\n\n"
+				"By default, it accepts connections from this machine only.\n"
 				"When enabled, Hollycast can pause startup and wait for a debugger to attach.\n"
 				"Leave this disabled unless you are actively debugging."
 			));
@@ -10348,6 +4968,19 @@ void renderAdvancedTab()
 		if (config::GDB.get())
 		{
 			ImGui::Indent();
+			RenderGeneralToggleSettingRow(
+				"GDBRemote",
+				ICON_FA_LINK,
+				T("Allow Remote Connections"),
+				T("Allow GDB connections from other devices"),
+				static_cast<bool>(config::GDBRemote),
+				[](bool enabled) { config::GDBRemote.set(enabled); },
+				T(
+					"Allow Remote GDB Connections\n"
+					"Allows GDB clients on other devices to connect over the network.\n\n"
+					"The GDB server has no authentication. Enable this only on a trusted network.\n"
+					"This setting takes effect the next time the GDB server starts."
+				));
 
 			// Wait for connection - 2x Row Pattern
 			RenderGeneralToggleSettingRow(
@@ -10749,303 +5382,17 @@ void renderAdvancedTab()
 	}
 }
 
-static constexpr char kHollycastAsciiTextPath[] = "picture/hollycast_ascii.txt";
 
-static const std::string& GetHollycastAsciiText()
-{
-	static const std::string text = [] {
-		size_t dataSize = 0;
-		std::unique_ptr<u8[]> data = resource::load(kHollycastAsciiTextPath, dataSize);
-		if (data == nullptr || dataSize == 0)
-			return std::string{};
-		return std::string(reinterpret_cast<const char*>(data.get()), dataSize);
-	}();
-	return text;
-}
 
-static void RenderHollycastAsciiText()
-{
-	const std::string& text = GetHollycastAsciiText();
-	ImFont* font = aboutAsciiFont != nullptr ? aboutAsciiFont : ImGui::GetFont();
-	const float availableWidth = ImGui::GetContentRegionAvail().x - 2.0f;
-	if (text.empty() || font == nullptr || availableWidth <= 0.0f)
-		return;
 
-	size_t maxColumns = 0;
-	size_t currentColumns = 0;
-	size_t lineCount = 0;
-	for (char character : text)
-	{
-		if (character == '\n')
-		{
-			maxColumns = std::max(maxColumns, currentColumns);
-			currentColumns = 0;
-			lineCount++;
-		}
-		else if (character != '\r')
-		{
-			currentColumns++;
-		}
-	}
-	if (text.back() != '\n')
-	{
-		maxColumns = std::max(maxColumns, currentColumns);
-		lineCount++;
-	}
-	if (maxColumns == 0 || lineCount == 0)
-		return;
 
-	const float referenceSize = font->LegacySize;
-	const char space = ' ';
-	const float columnWidth = font->CalcTextSizeA(referenceSize, FLT_MAX, 0.0f, &space, &space + 1).x;
-	if (referenceSize <= 0.0f || columnWidth <= 0.0f)
-		return;
 
-	// Follow Settings UI scaling, but never allow a row to exceed the content
-	// width. No wrapping is used because it would corrupt the ASCII artwork.
-#if defined(__ANDROID__)
-	constexpr float AsciiFontScale = 0.25f;
-	const float desiredFontSize = SettingsPreviewFontSize(font) * AsciiFontScale;
-#else
-	// Desktop artwork needs a larger lower bound to preserve the original glyph
-	// detail. Start at the previous mapping's size at UI scale 90 (effective
-	// scale 150). Each subsequent UI scale step adds half its normal amount
-	// to the artwork only; values below 50 cannot lower this baseline.
-	constexpr float AsciiFontScale = 0.375f;
-	constexpr float MinimumUiScale = 50.0f;
-	constexpr float MinimumAsciiUiScale = 150.0f;
-	constexpr float AsciiUiScaleStep = 0.5f;
-	const float uiScale = static_cast<float>(config::UIScaling);
-	const float effectiveUiScale = MinimumAsciiUiScale
-			+ std::max(0.0f, uiScale - MinimumUiScale) * AsciiUiScaleStep;
-	const float desiredFontSize = SettingsPreviewFontSize(font) * AsciiFontScale
-			* effectiveUiScale / std::max(uiScale, 1.0f);
-#endif
-	const float fittingFontSize = referenceSize * availableWidth / (columnWidth * maxColumns);
-	const float fontSize = std::min(desiredFontSize, fittingFontSize);
-	if (fontSize <= 0.0f)
-		return;
 
-	ImVec2 position = ImGui::GetCursorScreenPos();
-#if !defined(__ANDROID__)
-	// Center the complete monospaced row without modifying the supplied text.
-	const float artworkWidth = columnWidth * maxColumns * fontSize / referenceSize;
-	position.x += std::max(0.0f, (ImGui::GetContentRegionAvail().x - artworkWidth) * 0.5f);
-#endif
-	// Normal text leading separates the ASCII rows into visible horizontal
-	// bands. Draw the original lines closer together without reflowing them.
-	constexpr float AsciiLineSpacing = 0.75f;
-	const float lineAdvance = fontSize * AsciiLineSpacing;
-	ImDrawList* drawList = ImGui::GetWindowDrawList();
-	const ImU32 color = ImGui::GetColorU32(ImGuiCol_Text);
-	size_t lineStart = 0;
-	size_t row = 0;
-	while (lineStart < text.size())
-	{
-		const size_t newline = text.find('\n', lineStart);
-		const size_t lineEnd = newline == std::string::npos ? text.size() : newline;
-		drawList->AddText(font, fontSize,
-			ImVec2(position.x, position.y + static_cast<float>(row) * lineAdvance), color,
-			text.data() + lineStart, text.data() + lineEnd, 0.0f);
-		if (newline == std::string::npos)
-			break;
-		lineStart = newline + 1;
-		++row;
-	}
-	// Reserve the full last row too, so the next section cannot overlap it.
-	ImGui::Dummy(ImVec2(0.0f, lineAdvance * static_cast<float>(lineCount - 1) + fontSize));
-}
-
-void renderAboutTab()
-{
-	// Use TextDisabled for the title (theme-aware)
-
-	// Center content for better appearance
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ScaledVec2(20, 20));
-
-	ImGui::Spacing();
-	RenderHollycastAsciiText();
-
-	ImGui::Spacing();
-	ImGui::Spacing();
-
-	// Version Information
-	if (RenderCollapsingHeader("VersionInformationSection", ICON_FA_TAG, T("Version Information"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::Text(T("Version: %s"), app_updates::detail::versionLabel(HOLLYCAST_UPDATE_CHANNEL, GIT_HASH).c_str());
-		ImGui::Text(T("Git Hash: %s"), GIT_HASH);
-		ImGui::Text(T("Build Date: %s"), BUILD_DATE);
-		ImGui::Spacing();
-	}
-
-	// Platform Information
-	if (RenderCollapsingHeader("PlatformSection", ICON_FA_COMPUTER, T("Platform"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::Text(T("CPU: %s"),
-	#if HOST_CPU == CPU_X86
-		T("x86")
-	#elif HOST_CPU == CPU_ARM
-		T("ARM")
-#elif HOST_CPU == CPU_X64
-		T("x86_64")
-#elif HOST_CPU == CPU_ARM64
-		T("ARM64")
-	#else
-		T("Unknown")
-	#endif
-		);
-		ImGui::Text(T("Operating System: %s"),
-	#ifdef __ANDROID__
-		T("Android")
-	#elif defined(__unix__)
-		T("Linux")
-#elif defined(__APPLE__)
-#ifdef TARGET_IPHONE
-		T("iOS")
-#else
-		T("macOS")
-#endif
-#elif defined(TARGET_UWP)
-		T("Windows Universal Platform")
-#elif defined(_WIN32)
-		T("Windows")
-#elif defined(__SWITCH__)
-		T("Nintendo Switch")
-	#else
-		T("Unknown")
-	#endif
-		);
-#ifdef TARGET_IPHONE
-		extern const char *getIosJitStatus();
-		ImGui::Text(T("JIT Status: %s"), getIosJitStatus());
-#endif
-		ImGui::Spacing();
-	}
-
-	// Graphics Information
-	{
-		std::string graphicsTitle = T("Graphics");
-		if (isOpenGL(config::RendererType))
-			graphicsTitle = T("Graphics - OpenGL");
-		else if (isVulkan(config::RendererType))
-			graphicsTitle = T("Graphics - Vulkan");
-		else if (isMetal(config::RendererType))
-			graphicsTitle = T("Graphics - Metal");
-		else if (isDirectX(config::RendererType))
-			graphicsTitle = T("Graphics - DirectX");
-
-		if (RenderCollapsingHeader("GraphicsSection", ICON_FA_DISPLAY, graphicsTitle.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
-		{
-			ImGui::Text(T("Driver: %s"), GraphicsContext::Instance()->getDriverName().c_str());
-			ImGui::Text(T("Version: %s"), GraphicsContext::Instance()->getDriverVersion().c_str());
-
-#if defined(__ANDROID__) && HOST_CPU == CPU_ARM64 && USE_VULKAN
-			if (isVulkan(config::RendererType))
-			{
-				ImGui::Spacing();
-				if (config::CustomGpuDriver)
-				{
-					std::string name, description, vendor, version;
-					if (getCustomGpuDriverInfo(name, description, vendor, version))
-					{
-						ImGui::Text("%s", T("Custom Driver:"));
-						ImGui::Indent();
-						ImGui::Text("%s - %s", name.c_str(), description.c_str());
-						ImGui::Text("%s - %s", vendor.c_str(), version.c_str());
-						ImGui::Unindent();
-					}
-				}
-			}
-#endif
-			ImGui::Spacing();
-		}
-	}
-
-	// Project Description
-	const std::string aboutHeader = std::string(T("About")) + "##Section";
-	if (ImGui::CollapsingHeader(aboutHeader.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::TextWrapped("%s", T(
-			"Hollycast is a multi-platform emulator for Sega Dreamcast, "
-			"Naomi, Naomi 2, and Atomiswave arcade systems."
-		));
-		ImGui::TextWrapped("%s", T(
-			"Based on Flycast, providing accurate emulation with enhancements "
-			"for modern systems."
-		));
-		ImGui::Spacing();
-	}
-
-	// Links Section
-	if (RenderCollapsingHeader("LinksSection", ICON_FA_LINK, T("Links"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		// Website (colored text to look like a link)
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered]);
-		ImGui::Text("%s", T("Website"));
-		ImGui::PopStyleColor();
-		ImGui::SameLine();
-		ImGui::TextDisabled("https://github.com/nexus382/Hollycast#readme");
-
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered]);
-		ImGui::Text("%s", T("Source Code"));
-		ImGui::PopStyleColor();
-		ImGui::SameLine();
-		ImGui::TextDisabled("https://github.com/nexus382/Hollycast");
-		ImGui::Spacing();
-	}
-
-	// License Information
-	if (RenderCollapsingHeader("LicenseSection", ICON_FA_FILE_CONTRACT, T("License"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::TextWrapped("%s", T(
-			"Copyright (C) 2019-2025 flyinghead and contributors. "
-			"Portions Copyright 2026 The Hollycast Authors"
-		));
-		ImGui::TextWrapped("%s", T(
-			"Hollycast is free software; you can redistribute it and/or modify "
-			"it under the terms of the GNU General Public License as published by "
-			"the Free Software Foundation; either version 2 of the License, or "
-			"(at your option) any later version."
-		));
-		ImGui::Spacing();
-		const struct { const char* title; const char* path; } bundledLicenses[] = {
-			{"Noto Sans CJK (SIL Open Font License)", "fonts/NotoSansCJK-LICENSE.txt"},
-			{"Noto Sans Devanagari (SIL Open Font License)", "fonts/NotoSansDevanagari-LICENSE.txt"},
-			{"HarfBuzz", "fonts/HarfBuzz-LICENSE.txt"},
-		};
-		for (const auto& bundledLicense : bundledLicenses)
-		{
-			if (!ImGui::TreeNode(bundledLicense.title))
-				continue;
-			size_t licenseSize = 0;
-			auto license = resource::load(bundledLicense.path, licenseSize);
-			if (license)
-			{
-				const std::string text(reinterpret_cast<const char*>(license.get()), licenseSize);
-				ImGui::TextWrapped("%s", text.c_str());
-			}
-			ImGui::TreePop();
-		}
-	}
-
-	// Credits
-	if (RenderCollapsingHeader("CreditsSection", ICON_FA_USERS, T("Credits"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::TextWrapped("%s", T(
-			"This emulator is based on the work of many talented developers "
-			"who have contributed to the project and its dependencies."
-		));
-		ImGui::TextWrapped("%s", T(
-			"Special thanks to all contributors who make this project possible."
-		));
-	}
-
-	ImGui::PopStyleVar();
-}
 
 // Main entry point - renders the entire settings UI
 void renderSettingsNew()
 {
+	ScrollSettingsFromController();
 	if (!g_controllerPopupWasOpen && !IsAnySettingsPopupOpen()
 			&& g_controllerSection != ControllerSection::None)
 	{
@@ -11054,7 +5401,7 @@ void renderSettingsNew()
 			ImGui::ClearActiveID();
 			ImGui::NavMoveRequestCancel();
 			if (g_tabSlideStart >= 0.0)
-				g_state.currentTab = g_tabSlideTarget;
+				SelectSettingsTab(g_tabSlideTarget);
 			g_tabSlideStart = -1.0;
 			g_focusSettingsContent = false;
 			g_focusSettingsNavigation = g_controllerSection == ControllerSection::Content;
@@ -11064,15 +5411,18 @@ void renderSettingsNew()
 		// right only change tabs after entering that tab's content pane.
 		else if (!g_controllerEditing && g_controllerSection == ControllerSection::Content)
 		{
+			// The stick scrolls wide child lists while the D-pad still changes tabs.
+			const ImGuiWindow* focused = GImGui->NavWindow;
+			const bool stickScrollsHorizontally = focused != nullptr && focused->ScrollMax.x > 0.f && focused->ScrollbarX;
 			const bool left = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true)
-					|| ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft, true);
+					|| (!stickScrollsHorizontally && ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft, true));
 			const bool right = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true)
-					|| ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight, true);
+					|| (!stickScrollsHorizontally && ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight, true));
 			if (left != right)
 			{
 				ImGui::NavMoveRequestCancel();
 				if (g_tabSlideStart >= 0.0)
-					g_state.currentTab = g_tabSlideTarget;
+					SelectSettingsTab(g_tabSlideTarget);
 				g_tabSlideDirection = right ? 1 : -1;
 				g_tabSlideTarget = static_cast<SettingsTab>((static_cast<int>(g_state.currentTab)
 						+ g_tabSlideDirection + static_cast<int>(SettingsTab::Count)) % static_cast<int>(SettingsTab::Count));
@@ -11086,12 +5436,7 @@ void renderSettingsNew()
 	{
 		const double elapsed = ImGui::GetTime() - g_tabSlideStart;
 		if (elapsed >= kTabSlideSeconds * 0.5 && g_state.currentTab != g_tabSlideTarget)
-		{
-			g_state.currentTab = g_tabSlideTarget;
-			if (g_contentWindow != nullptr)
-				ImGui::SetScrollY(g_contentWindow, 0.0f);
-			ResetSettingsFooter();
-		}
+			SelectSettingsTab(g_tabSlideTarget);
 		if (elapsed >= kTabSlideSeconds)
 		{
 			g_tabSlideStart = -1.0;
@@ -11123,16 +5468,17 @@ void renderSettingsNew()
 		if (pushedSettingsFont)
 			ImGui::PushFont(settingsTitleFont);
 
+		const bool fromGame = game_started && !gui_has_held_netplay_session();
 		const std::function<void()> exitSettings = [&]() {
 			applyPendingSettings();
 
-			if (game_started)
+			if (fromGame)
 				gui_setState(GuiState::Commands);
 			else
 				gui_setState(GuiState::Main);
 		};
 
-		const char* backLabel = game_started ? T("Back to Game") : T("Back to library");
+		const char* backLabel = fromGame ? T("Back to Game") : T("Back to library");
 
 		// Split into left navigation rail and right content area
 		renderNavigationRail(exitSettings, backLabel);

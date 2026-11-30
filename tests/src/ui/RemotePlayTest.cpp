@@ -141,25 +141,6 @@ TEST(RemotePlayTest, RejectsMalformedInputMessages)
 	EXPECT_FALSE(parseRemoteInputMessage("{\"t\":\"explode\"}", event));
 }
 
-TEST(RemotePlayTest, CloudflaredDownloadUrlIsOfficialReleaseForPlatform)
-{
-	std::string url = cloudflaredDownloadUrl();
-	EXPECT_EQ(url.rfind("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-", 0), 0u);
-#if defined(__APPLE__) && defined(__aarch64__)
-	EXPECT_NE(url.find("cloudflared-darwin-arm64.tgz"), std::string::npos);
-#endif
-}
-
-TEST(RemotePlayTest, InstalledCloudflaredPathLivesInDataFolder)
-{
-	std::string path = installedCloudflaredPath();
-#ifdef _WIN32
-	EXPECT_NE(path.find("cloudflared.exe"), std::string::npos);
-#else
-	EXPECT_EQ(path.substr(path.size() - 11), "cloudflared");
-#endif
-}
-
 TEST(RemotePlayTest, ParsesQuickTunnelUrlFromCloudflaredOutput)
 {
 	EXPECT_EQ(parseQuickTunnelUrl("INF https://brave-river-1234.trycloudflare.com |"), "https://brave-river-1234.trycloudflare.com");

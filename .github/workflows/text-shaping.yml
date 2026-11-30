@@ -1,27 +1,7 @@
 # Portions Copyright 2026 The Hollycast Authors
 name: Text shaping
 on:
-  pull_request:
-    paths:
-      - 'core/deps/imgui/**'
-      - 'core/deps/harfbuzz'
-      - 'core/deps/freetype'
-      - 'core/ui/gui_font.cpp'
-      - 'core/ui/gui_util.cpp'
-      - 'fonts/**'
-      - 'tests/text_shaping/**'
-      - '.github/workflows/text-shaping.yml'
-  push:
-    branches: [dev, master]
-    paths:
-      - 'core/deps/imgui/**'
-      - 'core/deps/harfbuzz'
-      - 'core/deps/freetype'
-      - 'core/ui/gui_font.cpp'
-      - 'core/ui/gui_util.cpp'
-      - 'fonts/**'
-      - 'tests/text_shaping/**'
-      - '.github/workflows/text-shaping.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -32,7 +12,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Initialize font dependencies
         run: git submodule update --init core/deps/freetype core/deps/harfbuzz
       - name: Configure

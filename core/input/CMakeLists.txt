@@ -18,7 +18,8 @@ if(NOT LIBRETRO)
             mapping.cpp
             mapping.h
             mouse.cpp
-            mouse.h
-            remote_gamepad.cpp
-            remote_gamepad.h)
+            mouse.h)
+endif()
+if(HOLLYCAST_HAVE_REMOTE_PLAY)
+    target_sources(${PROJECT_NAME} PRIVATE remote_gamepad.cpp remote_gamepad.h)
 endif()

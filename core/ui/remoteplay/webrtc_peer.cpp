@@ -27,6 +27,9 @@
 #include "cfg/option.h"
 
 #include <rtc/rtc.hpp>
+#if defined(__ANDROID__) && !defined(NDEBUG)
+#include <android/log.h>
+#endif
 #endif
 
 #include <atomic>
@@ -125,6 +128,14 @@ std::shared_ptr<RtcSession> getSession(int player)
 
 void createPeer(int player, const std::shared_ptr<RtcSession>& session)
 {
+#if defined(__ANDROID__) && !defined(NDEBUG)
+	static std::once_flag rtcLogging;
+	std::call_once(rtcLogging, [] {
+		rtc::InitLogger(rtc::LogLevel::Info, [](rtc::LogLevel, std::string message) {
+			__android_log_write(ANDROID_LOG_INFO, "HollycastWebRTC", message.c_str());
+		});
+	});
+#endif
 	rtc::Configuration config;
 	config.forceMediaTransport = true;
 	config.disableAutoNegotiation = true;

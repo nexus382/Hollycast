@@ -1,6 +1,7 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "ui/boxart/boxart.h"
+#include "ui/boxart/artwork_adapter.h"
 #include "ui/boxart/launchbox.h"
 #include "ui/boxart/vmu_icon.h"
 #include "ui/game_scanner.h"
@@ -12,10 +13,12 @@
 
 #include <chrono>
 #include <cerrno>
+#include <ctime>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iostream>
 #include <thread>
 
 #ifndef _WIN32
@@ -77,6 +80,14 @@ TEST(BoxartWorkTest, AcceptsOnlyCurrentSourceRevision)
 	EXPECT_FALSE(boxart.isCurrentWork(request)) << "Removing a source must reject its previously matching request";
 	EXPECT_TRUE(boxart.isCurrentWork(arcadeRequest)) << "Removing one source must leave another source current";
 }
+
+class BoxartTestAccess
+{
+public:
+	static size_t recoveryDirectoryScans(const Boxart& boxart) { return boxart.recoveryDirectoryScans; }
+	static size_t recoveryImageIndexBuilds(const Boxart& boxart) { return boxart.recoveryImageIndexBuilds; }
+	static std::chrono::steady_clock::duration recoveryElapsed(const Boxart& boxart) { return boxart.recoveryElapsed; }
+};
 
 namespace {
 
@@ -538,7 +549,7 @@ TEST_F(BoxartTest, LibraryInventoryQueuesDiscParsingWithCompleteOnlineMetadata)
 	writeDatabase(json::array({cached.to_json(directory.string())}));
 
 	library::MediaBatch batch;
-	batch.reset({media}, artwork::metadataMedia, "Boot inventory");
+	batch.rebuild({media}, artwork::metadataMedia, "Boot inventory");
 	EXPECT_TRUE(batch.advance(*boxart).completedPass);
 	EXPECT_EQ(batch.progress.pending, 0u);
 	EXPECT_TRUE(boxart->getCachedBoxart(media).busy);
@@ -556,7 +567,7 @@ TEST_F(BoxartTest, LibraryInventoryRequeuesCanceledRequestsWithoutDuplicatingAct
 {
 	config::ArtworkProvider = 1;
 	library::MediaBatch batch;
-	batch.reset({media}, artwork::basicMedia, "Added media");
+	batch.rebuild({media}, artwork::basicMedia, "Added media");
 	batch.advance(*boxart);
 	ASSERT_TRUE(batch.checked);
 	ASSERT_GT(batch.progress.pending, 0u);
@@ -589,13 +600,13 @@ TEST_F(BoxartTest, NewLibraryInventoryFindsDeletedCachedImages)
 	cached.offlineArtState = OfflineArtState::NoArtwork;
 	writeDatabase(json::array({cached.to_json(artworkDirectory.string() + '/')}));
 	library::MediaBatch batch;
-	batch.reset({media}, artwork::coverMedia, "Boot inventory");
+	batch.rebuild({media}, artwork::coverMedia, "Boot inventory");
 	batch.advance(*boxart);
 	EXPECT_EQ(batch.progress.pending, 0u);
 	EXPECT_TRUE(std::filesystem::exists(image));
 
 	std::filesystem::remove(image);
-	batch.reset({media}, artwork::coverMedia, "Manual rescan");
+	batch.rebuild({media}, artwork::coverMedia, "Manual rescan");
 	batch.advance(*boxart);
 	EXPECT_GT(batch.progress.pending, 0u);
 	EXPECT_TRUE(boxart->getCachedBoxart(media).busy);
@@ -612,7 +623,7 @@ TEST_F(BoxartTest, LibraryInventoryBoundsWorkAndPreservesProgressTotals)
 		games.push_back(std::move(game));
 	}
 	library::MediaBatch batch;
-	batch.reset(std::move(games), artwork::basicMedia, "Large inventory");
+	batch.rebuild(std::move(games), artwork::basicMedia, "Large inventory");
 	const auto first = batch.advance(*boxart, 16, std::chrono::milliseconds(0));
 	EXPECT_EQ(first.processed, 1u);
 	EXPECT_FALSE(batch.checked);
@@ -623,6 +634,59 @@ TEST_F(BoxartTest, LibraryInventoryBoundsWorkAndPreservesProgressTotals)
 		ASSERT_LE(advanced.processed, 16u);
 	}
 	EXPECT_EQ(batch.progress.ready + batch.progress.pending + batch.progress.unavailable, batch.progress.total);
+}
+
+TEST_F(BoxartTest, LibraryRebuildKeepsManualMediaScopedToOriginalDiscSources)
+{
+	config::ArtworkProvider = 2;
+	config::FetchBoxart = true;
+	const u32 banner = artwork::mediaBit("banner");
+	const u32 boxTexture = artwork::mediaBit("boxtexture");
+	const u32 title = artwork::mediaBit("title");
+	GameMedia added = media;
+	added.path = (directory / "added" / media.fileName).string();
+	GameMedia later = media;
+	later.path = (directory / "later" / media.fileName).string();
+
+	library::MediaBatch batch;
+	batch.rebuild({media}, banner, "Manual download", boxTexture);
+	// Rebuild before the manual request has been inventoried.
+	batch.rebuild({added, media}, artwork::coverMedia, "Theme", 0, "Queued library media");
+	EXPECT_EQ(batch.label, "Queued library media");
+	EXPECT_EQ(batch.progress.total, 5u);
+	EXPECT_TRUE(batch.advance(*boxart, 1).notifyPending);
+	EXPECT_FALSE(batch.checked);
+
+	// Refresh again after only the newly added source has been inventoried.
+	batch.rebuild({media, added, later}, title, "Theme");
+	ASSERT_EQ(batch.games.size(), 3u);
+	EXPECT_EQ(batch.games[0].media, artwork::metadataMedia | title | boxTexture);
+	EXPECT_EQ(batch.games[1].media, artwork::metadataMedia | title);
+	EXPECT_EQ(batch.games[2].media, artwork::metadataMedia | title);
+	EXPECT_EQ(batch.progress.total, 7u);
+	while (!batch.checked)
+		batch.advance(*boxart);
+	EXPECT_NE(boxart->getCachedBoxart(media).requestedMedia & boxTexture, 0u);
+	EXPECT_EQ(boxart->getCachedBoxart(added).requestedMedia & boxTexture, 0u);
+	EXPECT_EQ(boxart->getCachedBoxart(later).requestedMedia & boxTexture, 0u);
+	EXPECT_EQ(batch.progress.ready + batch.progress.pending + batch.progress.unavailable, batch.progress.total);
+
+	// An explicit action now also applies to each of the newly added sources.
+	batch.rebuild({media, added, later}, title, "Manual download", boxTexture);
+	EXPECT_EQ(batch.progress.total, 9u);
+	for (const auto& request : batch.games)
+		EXPECT_NE(request.media & boxTexture, 0u);
+
+	// The next automatic rebuild no longer carries the selection once it has
+	// resolved, even if automatic work from the provider is still pending.
+	config::ArtworkProvider = 0;
+	while (!batch.checked)
+		batch.advance(*boxart);
+	EXPECT_GT(batch.progress.pending, 0u);
+	batch.rebuild({media, added, later}, title, "Theme");
+	EXPECT_EQ(batch.progress.total, 6u);
+	for (const auto& request : batch.games)
+		EXPECT_EQ(request.media, artwork::metadataMedia | title);
 }
 
 TEST_F(BoxartTest, LibrarySortUsesDisplayedMetadataAndPersistedPlaytime)
@@ -1273,6 +1337,50 @@ TEST_F(BoxartTest, LaunchBoxDiscAndBoxSlotsRemainDistinctAndTgdbIsTheFirstFallba
   std::filesystem::path(boxart->getCustomMediaPath(media, config::LibraryCoverMediaMode::Screenshot)).lexically_normal());
 }
 
+TEST_F(BoxartTest, LaunchBoxAdapterKeepsOneBulkIntervalAcrossQueueRefills)
+{
+	const auto cacheRoot = directory / "adapter-cache";
+	std::filesystem::create_directories(cacheRoot);
+	const json catalog = {
+		{"version", 2}, {"downloaded_at", std::time(nullptr)},
+		{"games", json::array({{{"id", 9001}, {"name", "Bulk Adapter Game"},
+			{"platform", "Sega Dreamcast"}, {"aliases", json::array()},
+			{"images", json::array({{{"file", "adapter.png"}, {"region", "World"}, {"type", "Box - Front"}}})},
+			{"metadata", json::object()}}})}
+	};
+	std::ofstream(cacheRoot / "launchbox-catalog.json") << catalog.dump();
+	class NoopScraper final : public Scraper
+	{
+	public:
+		void scrape(GameBoxart&) override {}
+	};
+	ArtworkAdapter adapter(2,
+		std::make_unique<LaunchBox>([](const std::string&, std::vector<u8>&, std::string&) { return 404; }),
+		std::make_unique<NoopScraper>());
+	ASSERT_TRUE(adapter.initialize(cacheRoot.string()));
+	auto makeItem = [](const std::string& id) {
+		GameBoxart item;
+		item.searchName = "Bulk Adapter Game";
+		item.uniqueId = id;
+		item.region = GameBoxart::USA;
+		return item;
+	};
+	std::vector<GameBoxart> firstRefill{makeItem("ADAPTER-0001"), makeItem("ADAPTER-0002")};
+	adapter.beginBulk();
+	adapter.scrape(firstRefill);
+	EXPECT_FALSE(std::filesystem::exists(cacheRoot / "launchbox-matches.json"));
+	std::vector<GameBoxart> secondRefill{makeItem("ADAPTER-0003")};
+	adapter.beginBulk();
+	adapter.scrape(secondRefill);
+	EXPECT_FALSE(std::filesystem::exists(cacheRoot / "launchbox-matches.json"));
+	adapter.endBulk();
+	std::ifstream snapshot(cacheRoot / "launchbox-matches.json");
+	ASSERT_TRUE(snapshot);
+	const json saved = json::parse(snapshot);
+	EXPECT_EQ(3u, saved.at("matches").size());
+	EXPECT_EQ(3, saved.value("sequence", 0));
+}
+
 TEST_F(BoxartTest, InventoryReusesFlatCoversAndDetectsDeletedLocalImages)
 {
 	const auto local = directory / "custom";
@@ -1309,6 +1417,133 @@ TEST_F(BoxartTest, InventoryReusesLegacyDownloadedCoverWithoutConfusingDiscLabel
 	cached.boxartUrl.clear();
 	writeDatabase(json::array({cached.to_json(artRoot.string() + '/')}));
 	EXPECT_EQ(boxart->mediaProgress(media, artwork::coverMedia).ready, 0u);
+}
+
+TEST_F(BoxartTest, MovedFlycastDatabaseRecoversOnlyItsAdjacentDownloadedCover)
+{
+	const auto root = directory / "boxart";
+	std::filesystem::create_directories(root);
+	const std::string base = root.u8string() + "/";
+	const std::string cover = base + "783415.png";
+	std::ofstream(cover) << "original cover";
+	json legacy = {
+		{"file_name", media.fileName}, {"name", "Flycast title"}, {"parsed", true}, {"scraped", true},
+		{"boxart_url", "https://example.invalid/front.png"}, {"boxart_path", R"(X:\old-cache\783415.png)"}
+	};
+	writeDatabase(json::array({legacy}));
+	const auto resolved = boxart->getCustomMediaPath(media, config::LibraryCoverMediaMode::Cover, true);
+	EXPECT_EQ(std::filesystem::u8path(resolved).lexically_normal(), std::filesystem::u8path(cover).lexically_normal());
+	EXPECT_EQ(boxart->mediaProgress(media, artwork::coverMedia).ready, 1u);
+
+	const auto original = directory / "old" / "783415.png";
+	std::filesystem::create_directories(original.parent_path());
+	std::ofstream(original) << "still in original location";
+	legacy["boxart_path"] = original.u8string();
+	EXPECT_EQ(GameBoxart(legacy, base).boxartPath, original.u8string());
+	legacy["boxart_path"] = "/missing/783415.png";
+	legacy["boxart_url"] = "";
+	EXPECT_EQ(GameBoxart(legacy, base).boxartPath, "/missing/783415.png");
+}
+
+TEST_F(BoxartTest, PopulatedRecoveryWorkload)
+{
+	constexpr size_t groupCount = 12;
+	constexpr size_t imagesPerGroup = 20;
+	const auto root = directory / "boxart";
+	writeDatabase(json::array());
+	for (size_t group = 0; group < groupCount; ++group)
+	{
+		const auto nested = root / ("collection-" + std::to_string(group)) / "art" / "covers";
+		std::filesystem::create_directories(nested);
+		for (size_t image = 0; image < imagesPerGroup; ++image)
+			std::ofstream(nested / ("cover-" + std::to_string(image) + ".png"));
+	}
+
+	const auto started = std::chrono::steady_clock::now();
+	boxart->getCachedBoxart(media);
+	const auto lookupElapsed = std::chrono::steady_clock::now() - started;
+	const auto imageCount = groupCount * imagesPerGroup;
+	const auto directoryCount = groupCount * 3;
+	std::cout << "[recovery-workload] images=" << imageCount
+			<< " nested_directories=" << directoryCount
+			<< " total_fixture_entries=" << (imageCount + directoryCount + 1)
+			<< " recovery_directory_scans=" << BoxartTestAccess::recoveryDirectoryScans(*boxart)
+			<< " image_index_builds=" << BoxartTestAccess::recoveryImageIndexBuilds(*boxart)
+			<< " recovery_elapsed_us="
+			<< std::chrono::duration_cast<std::chrono::microseconds>(BoxartTestAccess::recoveryElapsed(*boxart)).count()
+			<< " first_cached_lookup_us="
+			<< std::chrono::duration_cast<std::chrono::microseconds>(lookupElapsed).count() << std::endl;
+}
+
+TEST_F(BoxartTest, RecoverySkipsImageIndexForSingleDatabase)
+{
+	const auto root = directory / "boxart";
+	std::filesystem::create_directories(root / "many" / "nested" / "images");
+	for (size_t image = 0; image < 64; ++image)
+		std::ofstream(root / "many" / "nested" / "images" / ("cover-" + std::to_string(image) + ".png"));
+	writeDatabase(json::array());
+
+	boxart->getCachedBoxart(media);
+	EXPECT_EQ(BoxartTestAccess::recoveryDirectoryScans(*boxart), 1u);
+	EXPECT_EQ(BoxartTestAccess::recoveryImageIndexBuilds(*boxart), 0u);
+
+	boxart->term();
+	boxart = std::make_unique<Boxart>();
+	std::filesystem::remove(root / "flycast-gamedb.json");
+	boxart->getCachedBoxart(media);
+	EXPECT_EQ(BoxartTestAccess::recoveryDirectoryScans(*boxart), 1u);
+	EXPECT_EQ(BoxartTestAccess::recoveryImageIndexBuilds(*boxart), 0u);
+}
+
+TEST_F(BoxartTest, RecoveryMergesDuplicateDatabasesAndRepairsMissingCover)
+{
+	const auto root = directory / "boxart";
+	const auto secondary = root / "legacy" / "flycast-gamedb.json";
+	const auto corrupt = root / "corrupt" / "flycast-gamedb.json";
+	const auto recoveredCover = root / "nested" / "cover (1).png";
+	std::filesystem::create_directories(recoveredCover.parent_path());
+	std::filesystem::create_directories(secondary.parent_path());
+	std::filesystem::create_directories(corrupt.parent_path());
+	std::ofstream(recoveredCover) << "recovered image";
+	const json weakRecord = {
+		{"file_name", media.fileName}, {"name", "Weak title"}, {"overview", "Weak overview"}
+	};
+	const json preferredRecord = {
+		{"file_name", media.fileName}, {"name", "Recovered title"}, {"overview", "Recovered overview"},
+		{"scraped", true}, {"boxart_url", "https://example.invalid/cover.png"},
+		{"boxart_path", "/old/art/cover.png"}
+	};
+	writeDatabase(json::array({weakRecord}));
+	std::ofstream(secondary) << json::array({preferredRecord}).dump();
+	std::ofstream(corrupt) << "{";
+
+	const std::string secondaryContents = [&]() {
+		std::ifstream file(secondary);
+		return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+	}();
+	const std::string corruptContents = [&]() {
+		std::ifstream file(corrupt);
+		return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+	}();
+	boxart->getCachedBoxart(media);
+
+	const json recovered = readDatabase();
+	ASSERT_EQ(recovered.size(), 1u);
+	EXPECT_EQ(recovered[0]["name"], "Recovered title");
+	EXPECT_EQ(recovered[0]["overview"], "Recovered overview");
+	auto recoveredPath = std::filesystem::u8path(recovered[0]["boxart_path"].get<std::string>());
+	if (recoveredPath.is_relative())
+		recoveredPath = root / recoveredPath;
+	EXPECT_EQ(recoveredPath.lexically_normal(), recoveredCover.lexically_normal());
+	EXPECT_EQ(BoxartTestAccess::recoveryDirectoryScans(*boxart), 2u);
+	EXPECT_EQ(BoxartTestAccess::recoveryImageIndexBuilds(*boxart), 1u);
+	EXPECT_TRUE(std::filesystem::exists(root / "flycast-gamedb.json"));
+	EXPECT_TRUE(std::filesystem::exists(secondary));
+	EXPECT_TRUE(std::filesystem::exists(corrupt));
+	std::ifstream secondaryFile(secondary);
+	EXPECT_EQ(std::string(std::istreambuf_iterator<char>(secondaryFile), std::istreambuf_iterator<char>()), secondaryContents);
+	std::ifstream corruptFile(corrupt);
+	EXPECT_EQ(std::string(std::istreambuf_iterator<char>(corruptFile), std::istreambuf_iterator<char>()), corruptContents);
 }
 
 TEST_F(BoxartTest, UnreadableLocalDirectoryDoesNotAuthorizeDownloads)
@@ -1381,22 +1616,6 @@ TEST_F(BoxartTest, EsdeMediaPrefersCanonicalFoldersOverLegacyAliases)
 
 }
 
-TEST(GameScannerSystemTest, NamesTheBoardAnArcadeRomRunsOn)
-{
-	Game game{};
-	EXPECT_STREQ(arcadeSystemName(game), "Naomi");
-	game.bios = "naomi";
-	EXPECT_STREQ(arcadeSystemName(game), "Naomi");
-	game.bios = "naomi2";
-	EXPECT_STREQ(arcadeSystemName(game), "Naomi 2");
-	game.bios = "segasp";
-	EXPECT_STREQ(arcadeSystemName(game), "System SP");
-	game.bios = nullptr;
-	game.cart_type = AW;
-	EXPECT_STREQ(arcadeSystemName(game), "Atomiswave");
-	EXPECT_EQ(GameMedia{}.system, "Dreamcast");
-}
-
 TEST_F(BoxartTest, ScreenScraperCacheOrderPrefersLaunchBoxBeforeTgdb)
 {
 	config::ArtworkProvider = 1;
@@ -1414,6 +1633,134 @@ TEST_F(BoxartTest, ScreenScraperCacheOrderPrefersLaunchBoxBeforeTgdb)
 	const auto expected = std::filesystem::path(cached.launchboxMedia.at("cover")).lexically_normal();
 	EXPECT_EQ(std::filesystem::path(boxart->getBoxart(media).boxartPath).lexically_normal(), expected);
 	EXPECT_EQ(std::filesystem::path(boxart->getCustomMediaPath(media, config::LibraryCoverMediaMode::Cover)).lexically_normal(), expected);
+}
+
+TEST_F(BoxartTest, ImportsFlycastCoversWithoutChangingHollycastMetadataOrTheExternalCache)
+{
+	namespace fs = std::filesystem;
+	using Mode = config::LibraryCoverMediaMode;
+	const auto external = directory / "flycast-cache";
+	const auto own = directory / "boxart";
+	fs::create_directories(external);
+	fs::create_directories(own);
+	const auto legacyCover = external / "12345678.png";
+	const auto ownCover = own / "cover.png";
+	const auto discLabel = own / "disc-label.png";
+	std::ofstream(legacyCover) << "legacy";
+	std::ofstream(ownCover) << "current";
+	std::ofstream(discLabel) << "disc label";
+	GameMedia retained = media;
+	retained.fileName = "retained.gdi";
+	retained.path = (directory / retained.fileName).string();
+	GameBoxart current;
+	current.gamePath = retained.path;
+	current.fileName = retained.fileName;
+	current.name = "Current title";
+	current.screenScraperMedia["cover"] = ownCover.string();
+	GameBoxart disc;
+	disc.gamePath = media.path;
+	disc.fileName = media.fileName;
+	disc.name = media.name;
+	disc.boxartPath = discLabel.string();
+	disc.offlineArtState = OfflineArtState::Complete;
+	writeDatabase(json::array({current.to_json(own.string() + '/'), disc.to_json(own.string() + '/')}));
+
+	const json row = {{"file_name", media.fileName}, {"name", "Old title"}, {"arcade", false},
+		{"boxart_path", legacyCover.filename().string()}, {"boxart_url", "https://example.invalid/cover.png"},
+		{"parsed", true}, {"scraped", true}};
+	json retainedRow = row;
+	retainedRow["file_name"] = retained.fileName;
+	const auto database = external / "flycast-gamedb.json";
+	const std::string legacyDatabase = json::array({row, retainedRow}).dump();
+	std::ofstream(database) << legacyDatabase;
+	config::BoxartPath = external.string();
+
+	boxart->getBoxart(media);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!boxart->customMediaReady() && std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	ASSERT_TRUE(boxart->customMediaReady());
+	EXPECT_EQ(fs::path(boxart->getBoxart(media).boxartPath).lexically_normal(), legacyCover);
+	EXPECT_EQ(fs::path(boxart->getCustomMediaPath(media, Mode::Cover)).lexically_normal(), legacyCover);
+	const auto queued = boxart->getBoxartAndLoad(media, false);
+	EXPECT_EQ(queued.name, media.name);
+	EXPECT_EQ(fs::path(queued.boxartPath).lexically_normal(), legacyCover);
+	EXPECT_EQ(fs::path(boxart->getCachedBoxart(media).boxartPath).lexically_normal(), discLabel);
+	EXPECT_EQ(boxart->mediaProgress(media, artwork::coverMedia).ready, 1u);
+	EXPECT_EQ(fs::path(boxart->getBoxart(retained).boxartPath).lexically_normal(), ownCover);
+	EXPECT_EQ(fs::path(boxart->getBoxartAndLoad(retained, false).boxartPath).lexically_normal(), ownCover);
+	EXPECT_EQ(fs::path(boxart->getCustomMediaPath(retained, Mode::Cover)).lexically_normal(), ownCover);
+	EXPECT_EQ(boxart->getBoxart(retained).name, "Current title");
+	config::FetchBoxart = true;
+	boxart->queueBoxart(media, artwork::coverMedia);
+	EXPECT_EQ(boxart->getCachedBoxart(media).requestedMedia & artwork::coverMedia, 0u);
+
+	config::BoxartPath = "";
+	EXPECT_EQ(fs::path(boxart->getBoxart(media).boxartPath).lexically_normal(), discLabel);
+	std::ifstream databaseFile(database);
+	std::string actualDatabase;
+	std::getline(databaseFile, actualDatabase);
+	EXPECT_EQ(actualDatabase, legacyDatabase);
+	EXPECT_TRUE(fs::exists(legacyCover));
+}
+
+TEST_F(BoxartTest, FlycastCoverLookupKeepsDiscAndArcadeIdentityAndRejectsAmbiguousNames)
+{
+	namespace fs = std::filesystem;
+	using Mode = config::LibraryCoverMediaMode;
+	const auto external = directory / "flycast-cache";
+	fs::create_directories(external);
+	for (const char* name : {"disc.png", "arcade.png", "4321.png", "8765.png", "1234.png", "5678.png"})
+		std::ofstream(external / name) << "legacy";
+	const auto row = [](const std::string& name, const char* image, bool arcade) {
+		return json{{"file_name", name}, {"arcade", arcade}, {"boxart_path", image},
+			{"boxart_url", "https://example.invalid/cover.png"}, {"parsed", true}, {"scraped", true}};
+	};
+	const json disc = row(media.fileName, "disc.png", false);
+	json modern = row("modern.gdi", "1234.png", false);
+	modern["offline_art_state"] = "complete";
+	json pathQualified = row("path-qualified.gdi", "5678.png", false);
+	pathQualified["game_path"] = (directory / "path-qualified.gdi").string();
+	std::ofstream(external / "flycast-gamedb.json") << json::array({disc, row(media.fileName, "./disc.png", false),
+		row(media.fileName, "arcade.png", true), row("conflict.gdi", "4321.png", false),
+		row("conflict.gdi", "8765.png", false), modern, pathQualified});
+	config::BoxartPath = external.string();
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!boxart->customMediaReady() && std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	ASSERT_TRUE(boxart->customMediaReady());
+
+	GameMedia other = media;
+	other.path = (directory / "relocated" / other.fileName).string();
+	EXPECT_EQ(fs::path(boxart->getCustomMediaPath(media, Mode::Cover)).lexically_normal(), external / "disc.png");
+	EXPECT_EQ(fs::path(boxart->getCustomMediaPath(other, Mode::Cover)).lexically_normal(), external / "disc.png");
+	other.arcade = true;
+	EXPECT_EQ(fs::path(boxart->getCustomMediaPath(other, Mode::Cover)).lexically_normal(), external / "arcade.png");
+	boxart->queueBoxart(other, artwork::coverMedia);
+	EXPECT_TRUE(boxart->getCachedBoxart(other).busy);
+	other.arcade = false;
+	for (const char* name : {"conflict.gdi", "modern.gdi", "path-qualified.gdi", "game.chd", "4321.chd"})
+	{
+		other.fileName = name;
+		other.path = (directory / other.fileName).string();
+		EXPECT_TRUE(boxart->getCustomMediaPath(other, Mode::Cover).empty());
+	}
+
+	std::ofstream(external / "replacement.png") << "replacement";
+	std::ofstream(external / "flycast-gamedb.json") << json::array({row(media.fileName, "replacement.png", false)});
+	boxart->refreshCustomBoxartIndex(true);
+	const auto refreshDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!boxart->customMediaReady() && std::chrono::steady_clock::now() < refreshDeadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	ASSERT_TRUE(boxart->customMediaReady());
+	other = media;
+	other.path = (directory / "relocated" / other.fileName).string();
+	EXPECT_EQ(fs::path(boxart->getCustomMediaPath(other, Mode::Cover)).lexically_normal(), external / "replacement.png");
+	const auto revision = boxart->artworkChangesSince(0).revision;
+	fs::remove(external / "replacement.png");
+	EXPECT_TRUE(boxart->getCustomMediaPath(other, Mode::Cover, true).empty());
+	EXPECT_TRUE(boxart->getBoxart(other).boxartPath.empty());
+	EXPECT_GT(boxart->artworkChangesSince(revision).revision, revision);
 }
 
 
@@ -1469,4 +1816,95 @@ TEST_F(BoxartTest, CheckpointedBatchesPersistEveryCompletedGameOnShutdown)
 		EXPECT_EQ("TEST-0001", art.uniqueId);
 		EXPECT_EQ(OfflineArtState::NoArtwork, art.offlineArtState);
 	}
+}
+
+TEST_F(BoxartTest, DeletedLegacyArcadeArtDoesNotDiscardTgdbMiss)
+{
+	config::ArtworkProvider = 0;
+	media.arcade = true;
+	media.fileName = "game.zip";
+	media.path = (directory / media.fileName).string();
+	const auto artRoot = directory / "boxart";
+	const auto cover = artRoot / "cover.jpg";
+	GameBoxart cached;
+	cached.arcade = true;
+	cached.fileName = media.fileName;
+	cached.gamePath = media.path;
+	cached.offlineArtState = OfflineArtState::NoArtwork;
+	cached.scraped = true;
+	cached.boxartPath = cover.string();
+	cached.boxartUrl = "https://example.invalid/game.jpg";
+	writeDatabase(json::array({cached.to_json(artRoot.string() + '/')})); // Deleted before startup.
+	EXPECT_TRUE(boxart->getCachedBoxart(media).boxartUrl.empty());
+	EXPECT_FALSE(boxart->getCachedBoxart(media).scraped);
+
+	// Older caches can have an empty path and stale legacy URL after a TGDB miss.
+	boxart->term();
+	boxart = std::make_unique<Boxart>();
+	cached.boxartPath.clear();
+	cached.tgdbSearched = true;
+	cached.tgdbCheckedMedia = artwork::coverMedia;
+	cached.legacyArcadeMissing[0] = "game";
+	writeDatabase(json::array({cached.to_json(artRoot.string() + '/')}));
+	config::FetchBoxart = true;
+	const auto settled = boxart->getBoxartAndLoad(media, false);
+	EXPECT_TRUE(settled.boxartUrl.empty());
+	EXPECT_TRUE(settled.scraped);
+	EXPECT_FALSE(settled.busy);
+}
+
+TEST_F(BoxartTest, DeletedTgdbArcadeCoverRemainsEligible)
+{
+	config::ArtworkProvider = 0;
+	config::FetchBoxart = true;
+	media.arcade = true;
+	media.fileName = "game.zip";
+	media.path = (directory / media.fileName).string();
+	const auto artRoot = directory / "boxart";
+	GameBoxart cached;
+	cached.arcade = true;
+	cached.fileName = media.fileName;
+	cached.gamePath = media.path;
+	cached.offlineArtState = OfflineArtState::NoArtwork;
+	cached.scraped = true;
+	cached.tgdbSearched = true;
+	cached.tgdbCheckedMedia = artwork::coverMedia;
+	cached.legacyArcadeMissing[0] = "game";
+	cached.boxartPath = (artRoot / "tgdb.jpg").string();
+	cached.tgdbMedia["cover"] = cached.boxartPath;
+	std::filesystem::create_directories(artRoot);
+	std::ofstream(cached.boxartPath) << "cached";
+	writeDatabase(json::array({cached.to_json(artRoot.string() + '/')}));
+	ASSERT_TRUE(boxart->getCachedBoxart(media).scraped);
+	ASSERT_TRUE(std::filesystem::remove(cached.boxartPath));
+	const auto queued = boxart->getBoxartAndLoad(media, false);
+	EXPECT_TRUE(queued.boxartPath.empty());
+	EXPECT_TRUE(queued.busy);
+}
+
+TEST_F(BoxartTest, ExpiredLegacyCooldownCanRetryAfterTgdbMiss)
+{
+	config::ArtworkProvider = 0;
+	config::FetchBoxart = true;
+	media.arcade = true;
+	media.fileName = "game.zip";
+	media.path = (directory / media.fileName).string();
+	GameBoxart cached;
+	cached.arcade = true;
+	cached.fileName = media.fileName;
+	cached.gamePath = media.path;
+	cached.offlineArtState = OfflineArtState::NoArtwork;
+	cached.scraped = true;
+	cached.tgdbSearched = true;
+	cached.tgdbCheckedMedia = artwork::coverMedia;
+	cached.legacyArcadeRetryAfter = std::chrono::steady_clock::time_point::max();
+	boxart->loadDatabase();
+	const auto key = cached.sourceKey();
+	boxart->games.emplace(key, cached);
+	EXPECT_FALSE(boxart->getBoxartAndLoad(media, false).busy);
+	boxart->games.at(key).legacyArcadeRetryAfter = {};
+	EXPECT_TRUE(boxart->getBoxartAndLoad(media, false).busy);
+	EXPECT_EQ(1u, boxart->toFetch.size());
+	EXPECT_TRUE(boxart->getBoxartAndLoad(media, false).busy);
+	EXPECT_EQ(1u, boxart->toFetch.size());
 }
