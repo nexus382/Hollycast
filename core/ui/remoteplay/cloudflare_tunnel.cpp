@@ -82,7 +82,7 @@ HRSRC embeddedCloudflared()
 
 std::string extractCloudflared(HRSRC resource)
 {
-	const DWORD size = SizeofResource(nullptr, resource);
+	const size_t size = SizeofResource(nullptr, resource);
 	const HGLOBAL loaded = LoadResource(nullptr, resource);
 	const auto* bytes = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
 	if (!bytes || size == 0)

@@ -22,7 +22,7 @@ jobs:
       matrix:
         config:
           - { name: i686-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x86, cmakeArgs: -G Ninja -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
-          - { name: apple-darwin, os: macos-latest, shell: sh, cmakeArgs: -G Xcode -DUSE_DISCORD=ON -DMOLTENVK_DYLIB=$MOLTENVK_DYLIB, destDir: osx, buildType: RelWithDebInfo, packagePath: artifact/Hollycast-apple-darwin.zip }
+          - { name: apple-darwin, os: macos-latest, shell: sh, cmakeArgs: -G Xcode -DUSE_DISCORD=ON -DMOLTENVK_DYLIB=$MOLTENVK_DYLIB -DOPENSSL_ROOT_DIR="$HOLLYCAST_UNIVERSAL_OPENSSL" -DOPENSSL_USE_STATIC_LIBS=ON, destDir: osx, buildType: RelWithDebInfo, packagePath: artifact/Hollycast-apple-darwin.zip }
           - { name: x86_64-pc-linux-gnu, os: ubuntu-22.04, shell: sh, cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DUSE_LIBCDIO=ON, destDir: linux, buildType: RelWithDebInfo }
           - { name: x86_64-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x64, cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
           - { name: x86_64-w64-mingw32, os: windows-2022, shell: 'msys2 {0}', cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DUSE_LIBCDIO=ON, destDir: win, buildType: RelWithDebInfo, packagePath: artifact/Hollycast-x86_64-w64-mingw32.zip }
@@ -133,6 +133,46 @@ jobs:
           done
           echo "CMAKE_PREFIX_PATH=$CMAKE_PREFIX_PATH" >> $GITHUB_ENV
         if: matrix.config.name == 'apple-darwin'
+
+      - name: Compile universal OpenSSL for macOS WebRTC
+        if: matrix.config.name == 'apple-darwin'
+        run: |
+          version=3.5.9
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/openssl/openssl/releases/download/openssl-$version/openssl-$version.tar.gz" \
+            -o hollycast-openssl.tar.gz
+          echo '603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a  hollycast-openssl.tar.gz' | shasum -a 256 -c
+          tar -xf hollycast-openssl.tar.gz
+          prefix="$RUNNER_TEMP/hollycast-openssl"
+          for arch in arm64 x86_64; do
+            mkdir -p "$prefix/build-$arch"
+            (
+              cd "$prefix/build-$arch"
+              export MACOSX_DEPLOYMENT_TARGET=10.15
+              perl "$RUNNER_TEMP/openssl-$version/Configure" "darwin64-$arch-cc" \
+                no-shared no-tests --prefix="$prefix/$arch" --libdir=lib
+              make -j "$(sysctl -n hw.logicalcpu)"
+              make install_dev
+            )
+          done
+          mkdir -p "$prefix/lib"
+          cp -R "$prefix/arm64/include" "$prefix/include"
+          for arch in arm64 x86_64; do
+            cp "$prefix/$arch/include/openssl/configuration.h" "$prefix/include/openssl/configuration-$arch.h"
+          done
+          cat > "$prefix/include/openssl/configuration.h" <<'HEADER'
+          #if defined(__arm64__) || defined(__aarch64__)
+          # include "configuration-arm64.h"
+          #elif defined(__x86_64__)
+          # include "configuration-x86_64.h"
+          #endif
+          HEADER
+          for lib in libssl.a libcrypto.a; do
+            lipo -create "$prefix/arm64/lib/$lib" "$prefix/x86_64/lib/$lib" -output "$prefix/lib/$lib"
+            lipo "$prefix/lib/$lib" -verify_arch arm64 x86_64
+          done
+          echo "HOLLYCAST_UNIVERSAL_OPENSSL=$prefix" >> "$GITHUB_ENV"
 
       - uses: actions/cache@v6
         with:
