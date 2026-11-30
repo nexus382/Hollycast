@@ -1899,6 +1899,9 @@ void OpenGLRenderer::initVideoRoutingFrameBuffer()
 
 void OpenGLRenderer::Term()
 {
+#if defined(HOLLYCAST_HAVE_REMOTE_PLAY) && !defined(GLES2)
+	remotePlayReadback.reset();
+#endif
 	termGpuTiming();
 	TexCache.Clear();
 	clearGpuPreloadedTextures();

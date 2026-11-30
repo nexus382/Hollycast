@@ -1,0 +1,2 @@
+HOLLYCAST_CLOUDFLARED RCDATA "@cloudflared_binary@"
+HOLLYCAST_CLOUDFLARED_LICENSE RCDATA "@cloudflared_license@"
