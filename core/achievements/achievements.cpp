@@ -22,6 +22,7 @@
 #include "achievements.h"
 #include "serialize.h"
 #ifdef USE_RACHIEVEMENTS
+#include "audio/ui_sound.h"
 #include "oslib/directory.h"
 #include "oslib/http_client.h"
 #include "hw/sh4/sh4_mem.h"
@@ -114,7 +115,7 @@ private:
 	static void emuEventCallback(Event event, void *arg);
 
 	rc_client_t *rc_client = nullptr;
-	bool loggedOn = false;
+	std::atomic_bool loggedOn {};
 	std::atomic_bool loadingGame {};
 	bool active = false;
 	bool paused = false;
@@ -212,8 +213,8 @@ void Achievements::asyncTask(std::function<void()>&& f) {
 }
 
 void Achievements::stopThreads() {
-	taskThread.stop();
 	idleThread.stop();
+	taskThread.stop();
 }
 
 bool Achievements::init()
@@ -383,6 +384,7 @@ void Achievements::term()
 	stopThreads();
 	rc_client_destroy(rc_client);
 	rc_client = nullptr;
+	loggedOn = false;
 }
 
 void Achievements::authenticationSuccess(const rc_client_user_t *user)
@@ -396,7 +398,7 @@ void Achievements::authenticationSuccess(const rc_client_user_t *user)
 		{
 			std::string image = getOrDownloadImage(url.c_str());
 			std::string text = strprintf(i18n::T("User %s authenticated"), config::AchievementsUserName.get().c_str());
-			notifier.notify(Notification::Login, image, text);
+			notifier.notify(Notification::Login, image, text, {}, {}, AchievementSound::Login);
 		});
 	}
 	loggedOn = true;
@@ -583,9 +585,6 @@ void Achievements::clientEventHandler(const rc_client_event_t* event, rc_client_
 	case RC_CLIENT_EVENT_LEADERBOARD_FAILED:
 		achievements->handleLeaderboardFailed(event);
 		break;
-	case RC_CLIENT_EVENT_LEADERBOARD_SUBMITTED:
-		achievements->handleLeaderboardSubmitted(event);
-		break;
 	case RC_CLIENT_EVENT_LEADERBOARD_TRACKER_SHOW:
 		achievements->handleShowLeaderboardTracker(event);
 		break;
@@ -595,7 +594,10 @@ void Achievements::clientEventHandler(const rc_client_event_t* event, rc_client_
 	case RC_CLIENT_EVENT_LEADERBOARD_TRACKER_UPDATE:
 		achievements->handleUpdateLeaderboardTracker(event);
 		break;
-// TODO case RC_CLIENT_EVENT_LEADERBOARD_SCOREBOARD:
+	case RC_CLIENT_EVENT_LEADERBOARD_SCOREBOARD:
+		// SUBMITTED only means the attempt was sent. The scoreboard confirms acceptance.
+		achievements->handleLeaderboardSubmitted(event);
+		break;
 
 	case RC_CLIENT_EVENT_DISCONNECTED:
 		notifyError(i18n::Ts("RetroAchievements disconnected"));
@@ -633,7 +635,7 @@ void Achievements::handleUnlockEvent(const rc_client_event_t *event)
 		asyncTask([this, url, title, description]() {
 			std::string image = getOrDownloadImage(url.c_str());
 			std::string text = strprintf(i18n::T("Achievement %s unlocked!"), title.c_str());
-			notifier.notify(Notification::Login, image, text, description);
+			notifier.notify(Notification::Login, image, text, description, {}, AchievementSound::Unlock);
 		});
 	}
 }
@@ -680,14 +682,14 @@ void Achievements::handleLeaderboardFailed(const rc_client_event_t *event)
 	const rc_client_leaderboard_t *leaderboard = event->leaderboard;
 	INFO_LOG(COMMON, "RA: Leaderboard failed: %s", leaderboard->title);
 	std::string text = strprintf(i18n::T("Leaderboard %s failed"), leaderboard->title);
-	notifier.notify(Notification::Unlocked, "", text, leaderboard->description);
+	notifier.notify(Notification::Unlocked, "", text, leaderboard->description, {}, AchievementSound::LeaderboardCancel);
 }
 void Achievements::handleLeaderboardSubmitted(const rc_client_event_t *event)
 {
 	const rc_client_leaderboard_t *leaderboard = event->leaderboard;
 	INFO_LOG(COMMON, "RA: Leaderboard submitted: %s", leaderboard->title);
 	std::string text = strprintf(i18n::T("Leaderboard %s submitted"), leaderboard->title);
-	notifier.notify(Notification::Unlocked, "", text, leaderboard->description);
+	notifier.notify(Notification::Unlocked, "", text, leaderboard->description, {}, AchievementSound::Leaderboard);
 }
 void Achievements::handleShowLeaderboardTracker(const rc_client_event_t *event)
 {
@@ -725,7 +727,7 @@ void Achievements::handleGameCompleted(const rc_client_event_t *event)
 		std::string image;
 		if (!url.empty())
 			image = getOrDownloadImage(url.c_str());
-		notifier.notify(Notification::Mastery, image, text1, text2, text3);
+		notifier.notify(Notification::Mastery, image, text1, text2, text3, AchievementSound::GameComplete);
 	});
 }
 
@@ -986,12 +988,13 @@ void Achievements::gameLoaded(int result, const char *errorMessage)
 		text2 = strprintf(i18n::T("You have %d of %d achievements unlocked."), summary.num_unlocked_achievements, summary.num_core_achievements);
 	else
 		text2 = i18n::Ts("This game has no achievements.");
-	asyncTask([this, url, text1, text2]() {
+	const auto sound = summary.num_core_achievements > 0 ? AchievementSound::GameSet : AchievementSound::Count;
+	asyncTask([this, url, text1, text2, sound]() {
 		std::string image;
 		if (!url.empty())
 			image = getOrDownloadImage(url.c_str());
 		std::string text3 = settings.raHardcoreMode ? i18n::T("Hardcore Mode") : "";
-		notifier.notify(Notification::Login, image, text1, text2, text3);
+		notifier.notify(Notification::GameLoaded, image, text1, text2, text3, sound);
 	});
 }
 

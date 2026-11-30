@@ -20,14 +20,18 @@
  */
 
 #include "audiostream.h"
+#include "ui_sound.h"
 #include "cfg/option.h"
 #include "emulator.h"
 #include <chrono>
 #include <limits>
+#include <mutex>
 
 #include <cstring>
 
 static void registerForEvents();
+static void initAudio();
+static void termAudio();
 
 struct SoundFrame { s16 l; s16 r; };
 
@@ -52,6 +56,7 @@ std::vector<AudioBackend *> *AudioBackend::backends;
 static bool audio_recording_started;
 static bool eight_khz;
 static bool uiAudioOpen; // The backend was opened for interface sounds, not a game.
+static std::mutex audioLifecycleMutex;
 
 AudioBackend *AudioBackend::getBackend(const std::string& slug)
 {
@@ -95,6 +100,14 @@ void WriteSample(s16 r, s16 l)
 	{
 		if (currentBackend != nullptr)
 		{
+			s16 cue[SAMPLE_COUNT * 2];
+			const float volume = config::AudioVolume.dbPower();
+			const u32 cueFrames = takeAchievementAudio(cue, SAMPLE_COUNT);
+			for (u32 i = 0; i < cueFrames; ++i)
+			{
+				Buffer[i].l = std::clamp(Buffer[i].l + static_cast<int>(cue[i * 2] * volume), -32768, 32767);
+				Buffer[i].r = std::clamp(Buffer[i].r + static_cast<int>(cue[i * 2 + 1] * volume), -32768, 32767);
+			}
 			const bool wait = config::LimitFPS && !settings.input.fastForwardMode;
 			if (settings.platform.isHikaru() && wait && !currentBackend->hasQueueControl()) {
 				const auto start = std::chrono::steady_clock::now();
@@ -109,11 +122,14 @@ void WriteSample(s16 r, s16 l)
 
 void PushUiAudio(const s16 *frames, u32 count)
 {
-	if (emu.running())
+	const std::lock_guard lock(audioLifecycleMutex);
+	// Android can report a paused game before its emulation thread has closed
+	// the backend. Only write UI audio to an output opened by the UI.
+	if (emu.running() || (currentBackend != nullptr && !uiAudioOpen))
 		return;
 	if (currentBackend == nullptr)
 	{
-		InitAudio();
+		initAudio();
 		uiAudioOpen = currentBackend != nullptr;
 	}
 	if (currentBackend == nullptr)
@@ -135,14 +151,21 @@ void PushUiAudio(const s16 *frames, u32 count)
 
 void StopUiAudio()
 {
+	const std::lock_guard lock(audioLifecycleMutex);
 	if (uiAudioOpen)
-		TermAudio();
+		termAudio();
 }
 
 void InitAudio()
 {
+	const std::lock_guard lock(audioLifecycleMutex);
+	initAudio();
+}
+
+static void initAudio()
+{
 	registerForEvents();
-	TermAudio();
+	termAudio();
 	requestedFrames = 0; silentFrames = 0; underruns = 0; droppedFrames = 0;
 
 	std::string slug = config::AudioBackend;
@@ -185,6 +208,13 @@ void InitAudio()
 
 void TermAudio()
 {
+	const std::lock_guard lock(audioLifecycleMutex);
+	termAudio();
+}
+
+static void termAudio()
+{
+	clearAchievementAudio();
 	uiAudioOpen = false;
 	if (currentBackend == nullptr)
 		return;
@@ -200,6 +230,7 @@ void TermAudio()
 
 void ClearAudioOutput()
 {
+	clearAchievementAudio();
 	writePtr = 0;
 	if (currentBackend != nullptr) {
 		if (currentBackend->hasQueueControl())

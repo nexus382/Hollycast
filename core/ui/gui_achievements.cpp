@@ -45,7 +45,7 @@ static constexpr u64 END_ANIM_TIME = 1000;
 static constexpr u64 NEVER_ENDS = 1000000000000;
 
 void Notification::notify(Type type, const std::string& image, const std::string& text1,
-		const std::string& text2, const std::string& text3)
+		const std::string& text2, const std::string& text3, AchievementSound sound)
 {
 	verify(type != Challenge && type != Leaderboard);
 	std::lock_guard<std::mutex> _(mutex);
@@ -72,6 +72,7 @@ void Notification::notify(Type type, const std::string& image, const std::string
 		endTime = startTime + DISPLAY_TIME;
 	}
 	this->type = type;
+	pendingSound = sound;
 	this->image = { image };
 	text[0] = text1;
 	text[1] = text2;
@@ -113,6 +114,7 @@ void Notification::showLeaderboard(u32 id, const std::string& text)
 		if (leaderboards.empty())
 		{
 			this->type = Leaderboard;
+			pendingSound = AchievementSound::Count;
 			startTime = getTimeMs();
 			endTime = NEVER_ENDS;
 		}
@@ -134,17 +136,21 @@ void Notification::hideLeaderboard(u32 id)
 		endTime = getTimeMs();
 }
 
-bool Notification::draw()
+bool Notification::draw(bool menu)
 {
-	if (!config::ShowAchievementPopups)
-		return false;
-
 	std::lock_guard<std::mutex> _(mutex);
+	if (!config::ShowAchievementPopups)
+	{
+		pendingSound = AchievementSound::Count;
+		return false;
+	}
+
 	if (type == None)
 		return false;
 	u64 now = getTimeMs();
 	if (now > endTime + END_ANIM_TIME)
 	{
+		pendingSound = AchievementSound::Count;
 		if (!leaderboards.empty())
 		{
 			// Show current leaderboards
@@ -166,6 +172,8 @@ bool Notification::draw()
 			return false;
 		}
 	}
+	if (menu && (type == Challenge || type == Leaderboard))
+		return false;
 	float alpha = 1.f;
 	if (now > endTime)
 		// Fade out
@@ -276,6 +284,12 @@ bool Notification::draw()
 			const ImU32 col = alphaOverride(i == 0 ? 0xffffff : 0x00ffff, alpha);
 			dl->AddText(font, fontSize, pos, col, &text[i].front(), &text[i].back() + 1, maxW);
 			pos.y += textSize[i].y + vspacing;
+		}
+		// The first visible frame owns the cue. Replaced and expired popups stay silent.
+		if (pendingSound != AchievementSound::Count && alpha > 0.f && animY < 1.f)
+		{
+			queueAchievementSound(pendingSound);
+			pendingSound = AchievementSound::Count;
 		}
 	}
 

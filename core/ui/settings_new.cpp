@@ -4368,6 +4368,41 @@ static void renderSettingsContentTab(SettingsTab tab)
 				)
 			);
 
+			RenderGeneralToggleSettingRow(
+				"AchievementsSoundEffects",
+				ICON_FA_VOLUME_HIGH,
+				T("Achievement Sounds"),
+				T("Choose which RetroAchievements events play a sound."),
+				static_cast<bool>(config::AchievementsSoundEffects),
+				[](bool enabled) { config::AchievementsSoundEffects = enabled; },
+				T("Replace individual sounds with 44.1 kHz, 16-bit PCM WAV files in the RetroAchievements sound folder. Restart Hollycast after changing files.")
+			);
+			if (config::AchievementsSoundEffects)
+			{
+				const struct {
+					const char* id;
+					const char* label;
+					const char* description;
+					config::Option<bool>* option;
+				} soundOptions[] = {
+					{"AchievementsLoginSound", T("Sign-in Sound"), T("Play a tone after a successful RetroAchievements sign-in."), &config::AchievementsLoginSound},
+					{"AchievementsGameSetSound", T("Achievement Set Loaded Sound"), T("Play a tone when a game with a RetroAchievements set loads."), &config::AchievementsGameSetSound},
+					{"AchievementsUnlockSound", T("Achievement Unlock Sound"), T("Play a tone when you unlock an achievement."), &config::AchievementsUnlockSound},
+					{"AchievementsLeaderboardSound", T("Leaderboard Submission Sound"), T("Play a tone when RetroAchievements returns a scoreboard for your submission."), &config::AchievementsLeaderboardSound},
+					{"AchievementsGameCompleteSound", T("Game Completion Sound"), T("Play a tone when you complete or master an achievement set."), &config::AchievementsGameCompleteSound},
+					{"AchievementsLeaderboardCancelSound", T("Leaderboard Cancellation Sound"), T("Play a tone when an active leaderboard attempt is canceled or fails."), &config::AchievementsLeaderboardCancelSound},
+				};
+				for (const auto& sound : soundOptions)
+					RenderGeneralToggleSettingRow(sound.id, ICON_FA_VOLUME_HIGH, sound.label, sound.description,
+							static_cast<bool>(*sound.option), [option = sound.option](bool enabled) { *option = enabled; },
+							sound.description);
+#ifdef _WIN32
+				ImGui::TextWrapped("%s: data/sounds/", T("Custom achievement sounds folder"));
+#else
+				ImGui::TextWrapped("%s: %s", T("Custom achievement sounds folder"), get_writable_data_path("sounds/").c_str());
+#endif
+			}
+
 			ImGui::Spacing();
 
 			RenderGeneralToggleSettingRow(

@@ -6,6 +6,7 @@
 #include "hw/mem/addrspace.h"
 #include "cfg/cfg.h"
 #include "cfg/option.h"
+#include "achievements/achievements.h"
 #include "log/LogManager.h"
 #include "ui/gui.h"
 #include "oslib/oslib.h"
@@ -128,6 +129,12 @@ int flycast_init(int argc, char* argv[])
 		os_CreateWindow();
 		os_SetupInput();
 
+#ifdef USE_RACHIEVEMENTS
+		if (config::EnableAchievements && !settings.naomi.slave
+				&& !config::AchievementsUserName.get().empty() && !config::AchievementsToken.get().empty())
+			achievements::init();
+#endif
+
 		if(config::GDB)
 			debugger::init(config::GDBPort + config::loadInt("naomi", "BoardId"));
 		lua::init();
@@ -194,6 +201,9 @@ void flycast_term()
 	SaveSettings();
 	lua::term();
 	emu.term();
+#ifdef USE_RACHIEVEMENTS
+	achievements::term();
+#endif
 	os_DestroyWindow();
 	gui_term();
 	os_TermInput();

@@ -368,6 +368,13 @@ Option<std::string, false> LuaFileName("LuaFileName", "flycast.lua");
 
 Option<bool> EnableAchievements("Enabled", false, "achievements");
 Option<bool> ShowAchievementPopups("Show", true, "achievements");
+Option<bool> AchievementsSoundEffects("SoundEffects", false, "achievements");
+Option<bool> AchievementsLoginSound("LoginSound", false, "achievements");
+Option<bool> AchievementsUnlockSound("UnlockSound", false, "achievements");
+Option<bool> AchievementsLeaderboardSound("LeaderboardSound", false, "achievements");
+Option<bool> AchievementsGameCompleteSound("GameCompleteSound", false, "achievements");
+Option<bool> AchievementsGameSetSound("GameSetSound", false, "achievements");
+Option<bool> AchievementsLeaderboardCancelSound("LeaderboardCancelSound", false, "achievements");
 Option<bool> AchievementsHardcoreMode("HardcoreMode", false, "achievements");
 OptionString AchievementsUserName("UserName", "", "achievements");
 OptionString AchievementsToken("Token", "", "achievements");

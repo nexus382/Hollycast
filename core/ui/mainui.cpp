@@ -73,6 +73,7 @@ bool mainui_rend_frame()
 	gui_apply_pending_restart();
 	SettingsNew::processShaderLoading();
 	os_DoEvents();
+	tickUiSound();
 	os_UpdateInputState();
 	rewind_state::poll(gui_state == GuiState::Loading && !game_started);
 	test_harness::poll();
@@ -203,8 +204,6 @@ void mainui_loop(bool forceStart)
 	while (mainui_enabled)
 	{
 		fc_profiler::startThread("main");
-		tickUiSound();
-
 #ifdef USE_HIKARU
 		static const bool traceHikaru = std::getenv("HIKARU_TRACE_TIMING") != nullptr;
 		const bool measure = traceHikaru && settings.platform.isHikaru() && !gui_is_open();
