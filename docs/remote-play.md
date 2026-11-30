@@ -1,5 +1,5 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
-# Remote Play (phone)
+# Remote Play
 
 The host runs Hollycast and shares the game with up to four browser guests,
 one per controller port. The browser acts as a controller. For GGPO rollback
@@ -22,12 +22,31 @@ netplay, each player runs the same compatible game in Hollycast.
    session PIN and pick a controller (or "First
    available").
 
-Start a game on the computer first (or after connecting — the stream follows
-whatever Hollycast is showing). Touch controls: D-pad, analog stick, A/B/X/Y,
-L/R triggers and Start. A Bluetooth controller paired to the phone also works.
-When a phone connects, Hollycast automatically adds a Sega Controller to
-that player's port if it was set to "None" (the default for Players 2-4),
-so games can detect every phone.
+Start a game on the host device first (or after connecting — the stream follows
+whatever Hollycast is showing). The host can be an Android phone or a supported
+desktop computer. Guests can join in a browser on a phone or computer. Select
+an available player slot; for a two-player game, a guest can choose Player 2.
+Touch controls include a D-pad, analog stick, A/B/X/Y, L/R triggers and Start.
+A controller paired to the guest device can also work in a compatible browser.
+When a guest connects, Hollycast automatically adds a Sega Controller to that
+player's port if it was set to "None" (the default for Players 2–4), so games
+can detect every guest.
+
+## Stream settings and connection quality
+
+Open **Stream settings** in the Remote Play panel. Frame rate, stream width,
+WebRTC video bitrate and JPEG fallback quality can be changed while hosting;
+release the slider to apply a change. Stream height follows the game's aspect
+ratio. Higher width and frame rate require more work from the host, and a
+higher bitrate needs more upload bandwidth. If video skips, try lowering the
+bitrate, width or frame rate and compare again. The default video bitrate is
+1,500 kbps (1.5 Mbps); audio and network overhead use additional bandwidth,
+so the host needs some headroom. A speed test alone cannot guarantee smooth
+play: changes in cellular signal, latency and packet loss also matter.
+
+On builds with WebRTC, **Send game audio to guests** can be switched off and
+back on during a session. This controls audio sent by the host; the guest's
+sound button controls its own playback. JPEG fallback has no game audio.
 
 ## Notes and limits
 
@@ -44,9 +63,9 @@ so games can detect every phone.
   game's rendering state and dropping captures while the GPU is busy.
 - Direct WebRTC may require a TURN relay on restrictive networks. Configure
   the TURN URL and credentials below if the connection repeatedly falls back.
-- The phone's sound button mutes or enables its game audio. If its browser
-  blocks audible autoplay, tap **Enable sound**. The computer keeps its own
-  volume control; turning host volume down does not mute the phone.
+- The guest's sound button mutes or enables its game audio. If its browser
+  blocks audible autoplay, tap **Enable sound**. The host keeps its own
+  volume control; turning host volume down does not mute the guest.
 - The host's Remote Play settings list all four players and their controller
   ports (A–D). Each row shows **Joining...**, **Connected**, or **Available**;
   the connected count updates as phone pages connect and close.
@@ -68,7 +87,8 @@ so games can detect every phone.
 | `RemotePlayWidth` | 640 | Stream width in pixels (160–1920) |
 | `RemotePlayJpegQuality` | 70 | JPEG quality (30–95) |
 | `RemotePlayCloudflaredPath` | (auto) | Explicit path to the `cloudflared` binary |
-| `RemotePlayBitrateKbps` | 1500 | H.264 target bitrate in kilobits per second |
+| `RemotePlayBitrateKbps` | 1500 | H.264 target bitrate in kilobits per second (200–16000) |
+| `RemotePlaySendAudio` | true | Send game audio to WebRTC guests |
 | `RemotePlayTurnUrl` | (empty) | Optional TURN relay URL |
 | `RemotePlayTurnUsername` | (empty) | TURN username |
 | `RemotePlayTurnPassword` | (empty) | TURN password |

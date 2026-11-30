@@ -51,7 +51,7 @@ jobs:
       - name: Prepare Android Remote Play dependencies
         run: |
           ndk_version='29.0.14206865'
-          sdkmanager "ndk;$ndk_version"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_version"
           bash shell/android-studio/prepare-remote-play.sh "$RUNNER_TEMP/hollycast-remote-play" "$ANDROID_HOME/ndk/$ndk_version"
           cp core/deps/opus/COPYING "$RUNNER_TEMP/hollycast-remote-play/notices/licenses/opus.txt"
           cp core/deps/libdatachannel/LICENSE "$RUNNER_TEMP/hollycast-remote-play/notices/licenses/libdatachannel.txt"
