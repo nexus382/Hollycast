@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -25,7 +26,15 @@
 #include "hw/pvr/Renderer_if.h"
 #include "emulator.h"
 #include "dx11_driver.h"
+#include "dx11_quad.h"
+#ifdef USE_HIKARU
+#include "dx11_shader_chain.h"
+#include "hw/hikaru/frontend.h"
+#include "ui/settings_new.h"
+#include "ui/shader_preview_layout.h"
+#endif
 #include "imgui_impl_dx11.h"
+#include "ui/performance_overlay.h"
 #include <dxgi1_6.h>
 #ifdef TARGET_UWP
 #include <windows.h>
@@ -199,6 +208,7 @@ bool DX11Context::init(bool keepCurrentWindow)
 	}
 
 	imguiDriver = std::unique_ptr<ImGuiDriver>(new DX11Driver(pDevice, pDeviceContext));
+	initGpuTiming();
 	resize();
 	shaders.init(pDevice, &D3DCompile);
 	overlay.init(pDevice, pDeviceContext, &shaders, &samplers);
@@ -211,7 +221,21 @@ bool DX11Context::init(bool keepCurrentWindow)
 void DX11Context::term()
 {
 	NOTICE_LOG(RENDERER, "DX11 Context terminating");
+#ifdef USE_HIKARU
+	// Release native board resources before device loss/recreation or API switch.
+	if (settings.platform.isHikaru() || isHikaruContext())
+		hikaru::frontend::suspendGraphics();
+	resetHikaruPresentation();
+	externalQuad.reset();
+#endif
 	overlay.term();
+	gpuTimingActive = false;
+	gpuTimingAvailable = false;
+	gpuTimingReadIndex = 0;
+	gpuTimingWriteIndex = 0;
+	gpuTimingWaitingCount = 0;
+	gpuTimingQueries = {};
+	performance_overlay::setGpuTimingSupported(false);
 	samplers.term();
 	shaders.term();
 	imguiDriver.reset();
@@ -226,6 +250,113 @@ void DX11Context::term()
 	pDeviceContext.reset();
 	pDevice.reset();
 	d3dcompiler = nullptr;
+}
+
+bool DX11Context::initGpuTiming()
+{
+	gpuTimingQueries = {};
+	gpuTimingReadIndex = 0;
+	gpuTimingWriteIndex = 0;
+	gpuTimingWaitingCount = 0;
+	gpuTimingActive = false;
+	gpuTimingAvailable = false;
+	if (!pDevice)
+		return false;
+
+	for (GpuTimingQuery& query : gpuTimingQueries)
+	{
+		D3D11_QUERY_DESC desc {};
+		desc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+		if (FAILED(pDevice->CreateQuery(&desc, &query.disjoint.get())))
+		{
+			gpuTimingQueries = {};
+			return false;
+		}
+		desc.Query = D3D11_QUERY_TIMESTAMP;
+		if (FAILED(pDevice->CreateQuery(&desc, &query.start.get())) || FAILED(pDevice->CreateQuery(&desc, &query.end.get())))
+		{
+			gpuTimingQueries = {};
+			return false;
+		}
+	}
+	gpuTimingAvailable = true;
+	return true;
+}
+
+void DX11Context::pollGpuTiming()
+{
+	if (!gpuTimingAvailable || !pDeviceContext)
+		return;
+
+	while (gpuTimingWaitingCount != 0)
+	{
+		GpuTimingQuery& query = gpuTimingQueries[gpuTimingReadIndex];
+		D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint {};
+		const HRESULT disjointResult = pDeviceContext->GetData(query.disjoint, &disjoint, sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+		if (disjointResult == S_FALSE)
+			break;
+		if (FAILED(disjointResult))
+		{
+			gpuTimingAvailable = false;
+			performance_overlay::setGpuTimingSupported(false);
+			return;
+		}
+
+		UINT64 start = 0;
+		UINT64 end = 0;
+		const HRESULT startResult = pDeviceContext->GetData(query.start, &start, sizeof(start), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+		const HRESULT endResult = pDeviceContext->GetData(query.end, &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+		if (startResult == S_FALSE || endResult == S_FALSE)
+			break;
+		if (FAILED(startResult) || FAILED(endResult))
+		{
+			gpuTimingAvailable = false;
+			performance_overlay::setGpuTimingSupported(false);
+			return;
+		}
+
+		if (!disjoint.Disjoint && end >= start && disjoint.Frequency != 0)
+		{
+			const double nanoseconds = static_cast<double>(end - start) * 1000000000.0 / static_cast<double>(disjoint.Frequency);
+			performance_overlay::recordGpuTimingSample(static_cast<std::uint64_t>(nanoseconds), query.epoch);
+		}
+		gpuTimingReadIndex = (gpuTimingReadIndex + 1) % GpuTimingQueryCount;
+		--gpuTimingWaitingCount;
+	}
+}
+
+void DX11Context::BeginGpuTiming()
+{
+	// Retire completed queries even while timing is disabled so samples from a
+	// previous enabled interval cannot leak into a later one.
+	pollGpuTiming();
+	if (!performance_overlay::isGpuTimingRequested())
+		return;
+	performance_overlay::setGpuTimingSupported(gpuTimingAvailable);
+	if (!gpuTimingAvailable || !pDeviceContext)
+		return;
+
+	if (gpuTimingActive || gpuTimingWaitingCount == GpuTimingQueryCount)
+		return;
+
+	GpuTimingQuery& query = gpuTimingQueries[gpuTimingWriteIndex];
+	query.epoch = performance_overlay::getGpuTimingEpoch();
+	pDeviceContext->Begin(query.disjoint);
+	pDeviceContext->End(query.start);
+	gpuTimingActive = true;
+}
+
+void DX11Context::EndGpuTiming()
+{
+	if (!gpuTimingActive || !pDeviceContext)
+		return;
+
+	GpuTimingQuery& query = gpuTimingQueries[gpuTimingWriteIndex];
+	pDeviceContext->End(query.end);
+	pDeviceContext->End(query.disjoint);
+	gpuTimingWriteIndex = (gpuTimingWriteIndex + 1) % GpuTimingQueryCount;
+	++gpuTimingWaitingCount;
+	gpuTimingActive = false;
 }
 
 void DX11Context::Present()
@@ -245,6 +376,9 @@ void DX11Context::Present()
 	else {
 		hr = swapchain->Present(0, allowTearing ? DXGI_PRESENT_ALLOW_TEARING : DXGI_PRESENT_DO_NOT_WAIT);
 	}
+	// Occluded and DO_NOT_WAIT failures do not submit a visible output frame.
+	if (hr == S_OK)
+		performance_overlay::recordPresentedFrame();
 	if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
 		WARN_LOG(RENDERER, "Present failed: device removed/reset");
 		handleDeviceLost();
@@ -253,6 +387,108 @@ void DX11Context::Present()
 		WARN_LOG(RENDERER, "Present failed %x", hr);
 	}
 }
+
+#ifdef USE_HIKARU
+void DX11Context::drawExternalFrame(unsigned sourceWidth, unsigned sourceHeight)
+{
+	if (!externalFrame || !renderTargetView)
+		return;
+	const int topInset = std::max(0, getScaledTopInset());
+	int width = settings.display.width;
+	int height = settings.display.height - topInset;
+	const bool preview = SettingsNew::shaderLiveTuneActive();
+	if (preview) {
+		const auto layout = SettingsNew::shaderPreviewLayout(width, settings.display.height, topInset);
+		width = layout.gameWidth;
+		height = layout.gameHeight;
+	}
+	if (width <= 0 || height <= 0)
+		return;
+	const D3D11_VIEWPORT viewport { 0.f, float(topInset), float(width), float(height), 0.f, 1.f };
+	if (!externalQuad) {
+		externalQuad = std::make_unique<Quad>();
+		externalQuad->init(pDevice, pDeviceContext, &shaders);
+	}
+	// Pause and menu redraws reuse the last completed frame without advancing a temporal shader.
+	const bool newFrame = sourceWidth != 0 && sourceHeight != 0;
+	if (newFrame) {
+		if (postprocess::hasConfiguredShaderSelection()) {
+			if (!externalShaderChain) {
+				externalShaderChain = std::make_unique<Dx11ShaderChain>();
+				externalShaderChain->init(pDevice, pDeviceContext, externalQuad.get());
+			}
+			postprocess::ShaderFrameInfo frame;
+			frame.sourceWidth = static_cast<int>(sourceWidth);
+			frame.sourceHeight = static_cast<int>(sourceHeight);
+			frame.viewportWidth = width;
+			frame.viewportHeight = height;
+			bool presentationTransformApplied = false;
+			externalShaderGeneration = postprocess::shaderChainReloadGeneration();
+			if (externalShaderChain->render(externalFrame, frame, externalShaderFrame, presentationTransformApplied,
+					externalDepth))
+				externalShaderViewport = viewport;
+			else
+				externalShaderFrame.reset();
+		}
+		else if (externalShaderChain) {
+			externalShaderChain->term();
+			externalShaderChain.reset();
+		}
+	}
+	pDeviceContext->OMSetRenderTargets(1, &renderTargetView.get(), nullptr);
+	pDeviceContext->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+	if (preview && newFrame) {
+		const FLOAT black[4] { 0.f, 0.f, 0.f, 1.f };
+		pDeviceContext->ClearRenderTargetView(renderTargetView, black);
+	}
+	// Hikaru has already fitted the game inside this canvas, including its borders.
+	pDeviceContext->RSSetViewports(1, &viewport);
+	const bool filtered = externalShaderFrame && viewport.Width == externalShaderViewport.Width
+			&& viewport.Height == externalShaderViewport.Height && viewport.TopLeftY == externalShaderViewport.TopLeftY
+			&& postprocess::hasConfiguredShaderSelection()
+			&& postprocess::shaderChainReloadGeneration() == externalShaderGeneration;
+	externalQuad->draw(filtered ? externalShaderFrame : externalFrame, samplers.getSampler(false));
+}
+
+bool DX11Context::hikaruNeedsSceneDepth() const
+{
+	return externalShaderChain && postprocess::hasConfiguredShaderSelection()
+			&& externalShaderGeneration == postprocess::shaderChainReloadGeneration()
+			&& externalShaderChain->needsSceneDepth();
+}
+
+void DX11Context::presentHikaruFrame(const ComPtr<ID3D11ShaderResourceView>& image, unsigned width, unsigned height,
+		const ComPtr<ID3D11ShaderResourceView>& depth)
+{
+	externalFrame = image;
+	externalDepth = image ? depth : ComPtr<ID3D11ShaderResourceView>{};
+	externalShaderFrame.reset();
+	if (!externalFrame)
+		return;
+	drawExternalFrame(width, height);
+	const bool previousOverlay = overlayOnly;
+	overlayOnly = true;
+	try {
+		gui_display_osd();
+	} catch (...) {
+		overlayOnly = previousOverlay;
+		throw;
+	}
+	overlayOnly = previousOverlay;
+	frameRendered = true;
+}
+
+void DX11Context::resetHikaruPresentation()
+{
+	externalFrame.reset();
+	externalDepth.reset();
+	externalShaderFrame.reset();
+	if (externalShaderChain) {
+		externalShaderChain->term();
+		externalShaderChain.reset();
+	}
+}
+#endif
 
 void DX11Context::EndImGuiFrame()
 {
@@ -266,6 +502,11 @@ void DX11Context::EndImGuiFrame()
 			pDeviceContext->OMSetRenderTargets(1, &renderTargetView.get(), nullptr);
 			const FLOAT black[4] { 0.f, 0.f, 0.f, 1.f };
 			pDeviceContext->ClearRenderTargetView(renderTargetView, black);
+#ifdef USE_HIKARU
+			if (externalFrame)
+				drawExternalFrame();
+			else
+#endif
 			if (renderer != nullptr)
 				renderer->RenderLastFrame();
 		}
@@ -334,6 +575,8 @@ void DX11Context::resize()
 			settings.display.height = desc.BufferDesc.Height;
 			NOTICE_LOG(RENDERER, "Swapchain resized: %d x %d", desc.BufferDesc.Width, desc.BufferDesc.Height);
 		}
+		settings.display.width = std::max(settings.display.width, 1);
+		settings.display.height = std::max(settings.display.height, 1);
 	}
 	// TODO minimized window
 }

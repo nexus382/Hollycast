@@ -19,10 +19,12 @@
 #include <cstdarg>
 #include <math.h>
 #include "types.h"
+#include "audio/sample_rate.h"
 #ifndef _WIN32
 #include <sys/time.h>
 #endif
 #include <mutex>
+#include "libretro_helpers.h"
 
 #ifdef __SWITCH__
 #include <stdlib.h>
@@ -51,10 +53,13 @@
 #include "rend/dx11/dx11context_lr.h"
 #endif
 #include "emulator.h"
+#include "hw/gdrom/gdromv3.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_sched.h"
 #include "keyboard_map.h"
 #include "hw/maple/maple_cfg.h"
+#include "hw/naomi/systemsp.h"
+#include "hw/pvr/elan.h"
 #include "hw/maple/maple_if.h"
 #include "hw/pvr/pvr_regs.h"
 #include "hw/pvr/Renderer_if.h"
@@ -68,7 +73,7 @@
 #include "oslib/oslib.h"
 #include "rend/CustomTexture.h"
 #include "oslib/i18n.h"
-#include "input/dreampotato.h"
+#include "input/dreamlink/dreampotato.h"
 #include "storage.h"
 
 // SMB support does not work when the path contains a back-slash, so just stick to using the portable forward-slash instead.
@@ -184,6 +189,8 @@ static int maxFramebufferWidth;
 static int maxFramebufferHeight;
 static float framebufferAspectRatio = 4.f / 3.f;
 static double fps_current;
+static double fps_spg;
+static PendingFps pending_fps_spg;
 
 float libretro_expected_audio_samples_per_run;
 unsigned libretro_vsync_swap_interval = 1;
@@ -229,7 +236,41 @@ static std::vector<std::string> disk_paths;
 static std::vector<std::string> disk_labels;
 static bool disc_tray_open = false;
 
+// Fwd decls
+static void retro_keyboard_event(bool down, unsigned keycode, uint32_t character, uint16_t key_modifiers);
 static bool set_variable_visibility(void);
+
+static bool double_is_equal(double a, double b) { return fabs(a - b) < 1e-5; }
+
+/* LED interface */
+extern GD_StatusT get_gd_status(void);
+static retro_set_led_state_t led_state_cb = NULL;
+static unsigned int retro_led_state[2] = {0};
+static void retro_led_interface(void)
+{
+   /* 0: Power
+    * 1: GD */
+
+   unsigned int led_state[2] = {0};
+   unsigned int l            = 0;
+
+   led_state[0] = (emu.running()) ? 1 : 0;
+   led_state[1] = (get_gd_status().BSY || SecNumber.Status == GD_PLAY) ? 1 : 0;
+
+   for (l = 0; l < sizeof(led_state)/sizeof(led_state[0]); l++)
+   {
+      if (retro_led_state[l] != led_state[l])
+      {
+         retro_led_state[l] = led_state[l];
+         led_state_cb(l, led_state[l]);
+      }
+   }
+}
+
+/* Coin limit */
+unsigned coin_inserted = 0;
+unsigned coin_limit    = 0;
+static bool select_pressed[4] = {false};
 
 void retro_set_video_refresh(retro_video_refresh_t cb)
 {
@@ -314,11 +355,15 @@ void retro_set_environment(retro_environment_t cb)
 			{ 0 },
 	};
 	environ_cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void*)ports);
+
 	const bool b = true;
 	environ_cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, (void *)&b);
-}
 
-static void retro_keyboard_event(bool down, unsigned keycode, uint32_t character, uint16_t key_modifiers);
+	struct retro_led_interface led_interface;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_LED_INTERFACE, &led_interface))
+		if (led_interface.set_led_state && !led_state_cb)
+			led_state_cb = led_interface.set_led_state;
+}
 
 // Now comes the interesting stuff
 void retro_init()
@@ -335,7 +380,7 @@ void retro_init()
 	else
 		log_cb = NULL;
 	LogManager::Init((void *)log_cb);
-	NOTICE_LOG(BOOT, "retro_init");
+	INFO_LOG(BOOT, "retro_init");
 
 	if (environ_cb(RETRO_ENVIRONMENT_GET_PERF_INTERFACE, &perf_cb))
 		perf_get_cpu_features_cb = perf_cb.get_cpu_features;
@@ -402,6 +447,8 @@ void retro_deinit()
 	emu.term();
 #endif
 	libretro_supports_bitmasks = false;
+	led_state_cb = NULL;
+	memset(retro_led_state, 0, sizeof(retro_led_state));
 	categoriesSupported = false;
 	platformIsDreamcast = true;
 	platformIsArcade = false;
@@ -441,6 +488,9 @@ static bool set_variable_visibility(void)
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 		option_display.visible = settings.platform.isNaomi();
 		option_display.key = CORE_OPTION_NAME "_force_freeplay";
+		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
+		option_display.visible = settings.platform.isArcade();
+		option_display.key = CORE_OPTION_NAME "_coin_limit";
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 
 		// Show/hide Dreamcast options
@@ -701,28 +751,29 @@ static void setGameGeometry(retro_game_geometry& geometry)
 
 bool setAVInfo(retro_system_av_info& avinfo)
 {
-	double sample_rate = 44100.0;
-	double fps = SPG_CONTROL.isPAL() ? 50.0 : 59.94;
-
-	// 240p NTSC rate
-	if (framebufferHeight == 240 && !SPG_CONTROL.isNTSC() && !SPG_CONTROL.isPAL())
-		fps = 59.82366;
+	double fps = (fps_spg) ? fps_spg : SPG_CONTROL.isPAL() ? 50.0 : 59.945300;
 
 	setGameGeometry(avinfo.geometry);
-	avinfo.timing.sample_rate = sample_rate;
+	avinfo.timing.sample_rate = audio::OutputSampleRate;
 	avinfo.timing.fps = fps / (double)libretro_vsync_swap_interval;
 
-	libretro_expected_audio_samples_per_run = sample_rate / fps;
+	libretro_expected_audio_samples_per_run = audio::OutputSampleRate / fps;
 
 	// Avoid video reinit with same timings
-	if (avinfo.timing.fps == fps_current)
+	if (double_is_equal(avinfo.timing.fps, fps_current))
 		return false;
 
 	fps_current = avinfo.timing.fps;
 	return true;
 }
 
-static bool retro_refresh_av_info(void)
+void retro_setfps(double fps)
+{
+	if (fps > 0 && fps < 100)
+		pending_fps_spg.publish(fps);
+}
+
+static bool retro_refresh_av_info()
 {
 	retro_system_av_info avinfo;
 
@@ -741,6 +792,8 @@ static bool retro_refresh_av_info(void)
 void retro_resize_renderer(int w, int h, float aspectRatio)
 {
 	if (w == framebufferWidth && h == framebufferHeight && aspectRatio == framebufferAspectRatio)
+		return;
+	if (w < 4 || h < 4)
 		return;
 	framebufferWidth = w;
 	framebufferHeight = h;
@@ -833,6 +886,13 @@ static void update_variables(bool first_startup)
 			config::RenderResolution = strtoul(pch, NULL, 0);
 
 		DEBUG_LOG(COMMON, "Got height: %u", (int)config::RenderResolution);
+	}
+
+	var.key   = CORE_OPTION_NAME "_coin_limit";
+	var.value = NULL;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+	{
+		coin_limit = atoi(var.value);
 	}
 
 	var.key = CORE_OPTION_NAME "_alpha_sorting";
@@ -1211,6 +1271,26 @@ void retro_run()
 	if (devices_need_refresh)
 		refresh_devices(false);
 
+	if (custom_texture.needsRefresh())
+	{
+		custom_texture.refresh();
+	}
+	else if (!custom_texture.isInitialized())
+		custom_texture.init();
+	const bool customTexturePreloading = custom_texture.isPreloading();
+	if (customTexturePreloading)
+	{
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+		if (isOpenGL(config::RendererType))
+			glsm_ctl(GLSM_CTL_STATE_BIND, nullptr);
+#endif
+		rend_process_custom_texture_preloads();
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+		if (isOpenGL(config::RendererType))
+			glsm_ctl(GLSM_CTL_STATE_UNBIND, nullptr);
+#endif
+	}
+
 	if (custom_texture.isPreloading())
 	{
 		int texLoaded, texTotal;
@@ -1239,6 +1319,14 @@ void retro_run()
 	// On the first call, we start the emulator
 	if (first_run)
 		emu.start();
+
+	// SPG timing is calculated on the emulation thread. Consume it here so
+	// fps_spg and frontend environment callbacks remain frontend-thread-only.
+	updatePendingFps(pending_fps_spg, fps_spg, [](double) {
+		retro_system_av_info avinfo;
+		if (setAVInfo(avinfo))
+			environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &avinfo);
+	});
 
 	poll_cb();
 	os_UpdateInputState();
@@ -1269,6 +1357,10 @@ void retro_run()
 	if (isOpenGL(config::RendererType))
 		glsm_ctl(GLSM_CTL_STATE_UNBIND, nullptr);
 #endif
+
+	/* LED interface */
+	if (led_state_cb)
+		retro_led_interface();
 
 	// Unless VGA cable is selected, We need to update
 	// the refresh rate for PAL games with a 60Hz mode
@@ -1310,6 +1402,9 @@ void retro_reset()
 	std::lock_guard<std::mutex> lock(mtx_serialization);
 
 	emu.unloadGame();
+	// unloadGame stops the emulation thread, but dc_reset may have queued one
+	// last timing update while shutting down the previous game.
+	resetPendingFps(pending_fps_spg, fps_spg);
 
 	config::ScreenStretching = 100;
 	loadGame();
@@ -1322,8 +1417,9 @@ void retro_reset()
 	environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
 	blankVmus();
 	retro_audio_flush_buffer();
+	coin_inserted = 0;
 
-	emu.start();
+	first_run = true;
 }
 
 #if defined(HAVE_OIT) || defined(HAVE_VULKAN) || defined(HAVE_D3D11)
@@ -2039,7 +2135,13 @@ static bool set_opengl_hw_render(u32 preferred)
 	if (config::RendererType == RenderType::OpenGL_OIT || config::RendererType == RenderType::DirectX11_OIT || config::RendererType == RenderType::Vulkan_OIT)
 	{
 		config::RendererType = RenderType::OpenGL_OIT;
-#ifndef HAVE_OPENGLES
+#ifdef HAVE_OPENGLES
+		// The PPLL renderer only needs GLES 3.1. Request it explicitly instead
+		// of relying on the frontend to return a newer context for OPENGLES3.
+		params.context_type = RETRO_HW_CONTEXT_OPENGLES_VERSION;
+		params.major = 3;
+		params.minor = 1;
+#else
 		params.context_type = (retro_hw_context_type)preferred;
 		if (preferred == RETRO_HW_CONTEXT_OPENGL)
 		{
@@ -2061,7 +2163,10 @@ static bool set_opengl_hw_render(u32 preferred)
 	else
 #endif
 	{
-#ifndef HAVE_OPENGLES
+#ifdef HAVE_OPENGLES
+		params.context_type = preferred == RETRO_HW_CONTEXT_OPENGLES_VERSION
+				? RETRO_HW_CONTEXT_OPENGLES3 : (retro_hw_context_type)preferred;
+#else
 		params.context_type          = (retro_hw_context_type)preferred;
 		params.major                 = 3;
 		params.minor                 = preferred == RETRO_HW_CONTEXT_OPENGL_CORE ? 2 : 0;
@@ -2072,7 +2177,12 @@ static bool set_opengl_hw_render(u32 preferred)
 	if (glsm_ctl(GLSM_CTL_STATE_CONTEXT_INIT, &params))
 		return true;
 
-#if defined(HAVE_GL3)
+#if defined(HAVE_OPENGLES)
+	params.context_type       = preferred == RETRO_HW_CONTEXT_OPENGLES_VERSION
+			? RETRO_HW_CONTEXT_OPENGLES3 : (retro_hw_context_type)preferred;
+	params.major              = 0;
+	params.minor              = 0;
+#elif defined(HAVE_GL3)
 	params.context_type       = (retro_hw_context_type)preferred;
 	params.major              = 3;
 	params.minor              = 0;
@@ -2383,6 +2493,9 @@ void retro_unload_game()
 {
 	INFO_LOG(COMMON, "Hollycast unloading game");
 	emu.unloadGame();
+	// Clear timing only after the producer has stopped; unload/reset may
+	// calculate SPG timing as part of device teardown.
+	resetPendingFps(pending_fps_spg, fps_spg);
 	dreampotato::term();
 	game_data.clear();
 	disk_paths.clear();
@@ -2409,22 +2522,16 @@ size_t retro_get_memory_size(unsigned type)
 size_t retro_serialize_size()
 {
 	DEBUG_LOG(SAVESTATE, "retro_serialize_size");
-	std::lock_guard<std::mutex> lock(mtx_serialization);
-
-	if (!first_run)
-		try {
-			emu.stop();
-		} catch (const FlycastException& e) {
-			ERROR_LOG(COMMON, "%s", e.what());
-			return 0;
-		}
-
-	Serializer ser;
-	dc_serialize(ser);
-	if (!first_run)
-		emu.start();
-
-	return ser.size();
+	// A frontend may size its buffer once, but a state grows and shrinks with the
+	// devices plugged in and the frames being drawn. Report memory regions plus
+	// the allowance GGPO makes for everything else, including System SP media.
+	size_t size = settings.platform.ram_size + settings.platform.vram_size
+			+ settings.platform.aram_size;
+	if (settings.platform.isNaomi2())
+		size += elan::ERAM_SIZE;
+	if (settings.platform.isSystemSP() && systemsp::SystemSpCart::Instance != nullptr)
+		size += systemsp::SystemSpCart::Instance->getSerializedMediaSize();
+	return size + (settings.platform.isNaomi() || settings.platform.isSystemSP() ? 20_MB : 10_MB);
 }
 
 bool retro_serialize(void *data, size_t size)
@@ -2443,6 +2550,10 @@ bool retro_serialize(void *data, size_t size)
 	try {
 		Serializer ser(data, size);
 		dc_serialize(ser);
+		// serialize_size() intentionally includes frontend-safe headroom. Avoid
+		// exposing stale bytes from the frontend's larger buffer as part of the
+		// savestate payload.
+		clearSerializePadding(data, size, ser.size());
 		result = true;
 	} catch (const Serializer::Exception& e) {
 		ERROR_LOG(SAVESTATE, "Saving state failed: %s", e.what());
@@ -2514,7 +2625,7 @@ void retro_get_system_info(struct retro_system_info *info)
 
 void retro_get_system_av_info(retro_system_av_info *info)
 {
-	NOTICE_LOG(RENDERER, "retro_get_system_av_info: Res=%d", (int)config::RenderResolution);
+	INFO_LOG(RENDERER, "retro_get_system_av_info: Res=%d", (int)config::RenderResolution);
 
 	if (cheatManager.isWidescreen())
 	{
@@ -2969,6 +3080,23 @@ static void UpdateInputStateNaomi(u32 port)
 					else
 						setDeviceButtonStateFromBitmap(ret, port, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_L);
 					break;
+				case RETRO_DEVICE_ID_JOYPAD_SELECT:
+					if (ret & (1 << id) && !select_pressed[port])
+					{
+						if ((coin_limit && coin_inserted < coin_limit) || !coin_limit)
+						{
+							select_pressed[port] = true;
+							coin_inserted++;
+						}
+
+						if (!select_pressed[port])
+							ret &= ~(1 << id);
+					}
+					else if (!(ret & (1 << id)) && select_pressed[port])
+						select_pressed[port] = false;
+
+					setDeviceButtonStateFromBitmap(ret, port, RETRO_DEVICE_JOYPAD, id);
+					break;
 				default:
 					setDeviceButtonStateFromBitmap(ret, port, RETRO_DEVICE_JOYPAD, id);
 					break;
@@ -3072,6 +3200,7 @@ static void UpdateInputStateNaomi(u32 port)
 
 static int16_t getBitmask(u32 port, int deviceType)
 {
+	deviceType &= RETRO_DEVICE_MASK;
 	int16_t ret = 0;
 	if (libretro_supports_bitmasks)
 		ret = input_cb(port, deviceType, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
@@ -3628,12 +3757,14 @@ static bool retro_set_eject_state(bool ejected)
 	if (ejected)
 	{
 		emu.openGdrom();
+		custom_texture.init();
 		return true;
 	}
 	else
 	{
 		try {
 			emu.insertGdrom(disk_paths[disk_index]);
+			custom_texture.init();
 			return true;
 		} catch (const FlycastException& e) {
 			ERROR_LOG(GDROM, "%s", e.what());
@@ -3660,6 +3791,7 @@ static bool retro_set_image_index(unsigned index)
 		{
 			// No disk in drive
 			emu.insertGdrom("");
+			custom_texture.init();
 			return true;
 		}
 
@@ -3667,6 +3799,7 @@ static bool retro_set_image_index(unsigned index)
 			return true;
 
 		emu.insertGdrom(disk_paths[index]);
+		custom_texture.init();
 		return true;
 	} catch (const FlycastException& e) {
 		ERROR_LOG(GDROM, "%s", e.what());
@@ -3802,6 +3935,7 @@ static bool read_m3u(const char *file)
 		return false;
 	}
 
+	unsigned disk_index = 0;
 	while (filestream_gets(f, line, sizeof(line)) && disk_index <= disk_paths.size())
 	{
 		if (line[0] == '#')

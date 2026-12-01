@@ -1,5 +1,6 @@
 /*
 	Copyright 2025 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -18,6 +19,9 @@
  */
 #include "settings.h"
 #include "settings_new.h"
+#include "log/Log.h"
+
+#include <cstdlib>
 
 namespace {
 
@@ -27,8 +31,14 @@ SettingsNew::SettingsTab toSettingsNewTab(GuiSettingsTab tab)
 	{
 	case GuiSettingsTab::General:
 		return SettingsNew::SettingsTab::General;
+	case GuiSettingsTab::Library:
+		return SettingsNew::SettingsTab::Library;
 	case GuiSettingsTab::Video:
 		return SettingsNew::SettingsTab::Video;
+	case GuiSettingsTab::Shader:
+		return SettingsNew::SettingsTab::Shader;
+	case GuiSettingsTab::OnScreenDisplay:
+		return SettingsNew::SettingsTab::OnScreenDisplay;
 	case GuiSettingsTab::Audio:
 		return SettingsNew::SettingsTab::Audio;
 	case GuiSettingsTab::Controls:
@@ -39,9 +49,10 @@ SettingsNew::SettingsTab toSettingsNewTab(GuiSettingsTab tab)
 		return SettingsNew::SettingsTab::Advanced;
 	case GuiSettingsTab::About:
 		return SettingsNew::SettingsTab::About;
+	default:
+		ERROR_LOG(RENDERER, "Unknown GuiSettingsTab value: %d", static_cast<int>(tab));
+	    std::abort();
 	}
-
-	return SettingsNew::SettingsTab::General;
 }
 
 } // namespace

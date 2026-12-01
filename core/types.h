@@ -49,6 +49,7 @@ typedef double f64;
 namespace nowide {
 FILE *fopen(char const *file_name, char const *mode);
 int remove(const char *pathname);
+int rename(const char* old_name, const char* new_name);
 }
 #endif
 
@@ -70,6 +71,7 @@ inline static void JITWriteProtect(bool enabled) {
 #endif
 
 //includes from c++rt
+#include <atomic>
 #include <string>
 #include <stdexcept>
 
@@ -103,6 +105,8 @@ enum class RenderType {
 	DirectX9 = 1,
 	DirectX11 = 2,
 	DirectX11_OIT = 6,
+	Metal = 7,
+	Metal_OIT = 8,
 };
 
 static inline bool isOpenGL(RenderType renderType)  {
@@ -113,6 +117,26 @@ static inline bool isVulkan(RenderType renderType) {
 }
 static inline bool isDirectX(RenderType renderType) {
 	return renderType == RenderType::DirectX9 || renderType == RenderType::DirectX11 || renderType == RenderType::DirectX11_OIT;
+}
+
+static inline bool isMetal(RenderType renderType) {
+	return renderType == RenderType::Metal || renderType == RenderType::Metal_OIT;
+}
+static inline bool isPerPixel(RenderType renderType) {
+	return renderType == RenderType::OpenGL_OIT || renderType == RenderType::Vulkan_OIT
+			|| renderType == RenderType::DirectX11_OIT || renderType == RenderType::Metal_OIT;
+}
+
+// Hikaru supplies its own transparency passes. The host still owns window/UI
+// resources, and must return to the requested OIT renderer for other systems.
+static inline RenderType hostRendererType(RenderType requested, bool hikaru) {
+	if (hikaru) {
+		if (isOpenGL(requested)) return RenderType::OpenGL;
+		if (isVulkan(requested)) return RenderType::Vulkan;
+		if (isMetal(requested)) return RenderType::Metal;
+		if (requested == RenderType::DirectX11_OIT) return RenderType::DirectX11;
+	}
+	return requested;
 }
 
 enum class KeyboardLayout {
@@ -150,6 +174,7 @@ struct settings_t
 		bool isNaomi1() const { return system == DC_PLATFORM_NAOMI; }
 		bool isNaomi2() const { return system == DC_PLATFORM_NAOMI2; }
 		bool isNaomi() const { return isNaomi1() || isNaomi2(); }
+		bool isHikaru() const { return system == DC_PLATFORM_HIKARU; }
 		bool isAtomiswave() const { return system == DC_PLATFORM_ATOMISWAVE; }
 		bool isArcade() const { return !isConsole(); }
 		bool isConsole() const { return system == DC_PLATFORM_DREAMCAST; }
@@ -178,6 +203,7 @@ struct settings_t
 		std::string title;
 		u8 arcadeRegionMask = 0;
 		std::string arcadeReleaseDate;
+		bool windowsCE;
 
 		void reset()
 		{
@@ -187,6 +213,7 @@ struct settings_t
 			title.clear();
 			arcadeRegionMask = 0;
 			arcadeReleaseDate.clear();
+			windowsCE = false;
 		}
 	} content;
 
@@ -202,7 +229,7 @@ struct settings_t
 
 	struct
 	{
-		bool online;
+		std::atomic_bool online{false}; // The render thread also reads network transitions.
 		struct
 		{
 			u8 game[16];
@@ -222,7 +249,7 @@ struct settings_t
 		int drivingSimSlave;
 	} naomi;
 
-	bool raHardcoreMode;
+	std::atomic<bool> raHardcoreMode{false}; // Updated by achievement server callbacks.
 };
 
 extern settings_t settings;

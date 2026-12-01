@@ -22,8 +22,16 @@
 #include "hw/pvr/ta.h"
 #include "hw/pvr/pvr_mem.h"
 #include "ui/gui.h"
+#ifndef LIBRETRO
+#include "ui/performance_overlay.h"
+#include "ui/settings_new.h"
+#include "ui/shader_preview_layout.h"
+#endif
 #include "rend/sorter.h"
+#include "cfg/option.h"
+#include "rend/postprocess/shader_chain.h"
 #include "rend/osd.h"
+#include "rend/sample_filter.h"
 
 #include <memory>
 
@@ -52,6 +60,7 @@ bool DX11Renderer::Init()
 		WARN_LOG(RENDERER, "Null device or device context. Aborting");
 		return false;
 	}
+	custom_texture.setCapabilities(DX11Texture::getCustomTextureCapabilities());
 
 	shaders = &DX11Context::Instance()->getShaders();
 	samplers = &DX11Context::Instance()->getSamplers();
@@ -158,6 +167,10 @@ bool DX11Renderer::Init()
 
 	quad = std::make_unique<Quad>();
 	quad->init(device, deviceContext, shaders);
+#ifndef LIBRETRO
+	shaderChain = std::make_unique<Dx11ShaderChain>();
+	shaderChain->init(device, deviceContext, quad.get());
+#endif
 	n2Helper.init(device, deviceContext);
 
 	updateFogTable = true;
@@ -175,6 +188,9 @@ bool DX11Renderer::Init()
 void DX11Renderer::Term()
 {
 	NOTICE_LOG(RENDERER, "DX11 renderer terminating");
+	texCache.Clear();
+	texCache.Cleanup();
+	clearGpuPreloadedTextures();
 #ifdef VIDEO_ROUTING
 	os_VideoRoutingTermDX();
 #endif
@@ -187,6 +203,15 @@ void DX11Renderer::Term()
 	fbScaledRenderTarget.reset();
 	fbScaledTextureView.reset();
 	fbScaledTexture.reset();
+#ifndef LIBRETRO
+	shaderChain.reset();
+	shaderDepthView.reset();
+	shaderDepthTexture.reset();
+	sceneDepthValid = false;
+#endif
+	fbSecondAccum.reset();
+	fbSecondAccumView.reset();
+	fbSecondAccumTex.reset();
 	quad.reset();
 	deviceContext.reset();
 	device.reset();
@@ -194,6 +219,18 @@ void DX11Renderer::Term()
 	vrStagingTextureSRV.reset();
 	vrScaledTexture.reset();
 	vrScaledRenderTarget.reset();
+}
+
+void DX11Renderer::processCustomTexturePreloads()
+{
+	custom_texture.processGpuPreloads([this](u32 hash,
+			const PreparedCustomTexture& texture) {
+		GpuPreloadedTexture::Ptr gpuTexture = DX11Texture::createGpuPreloadedTexture(texture);
+		if (!gpuTexture)
+			return false;
+		addGpuPreloadedTexture(hash, std::move(gpuTexture));
+		return true;
+	});
 }
 
 void DX11Renderer::createDepthTexAndView(ComPtr<ID3D11Texture2D>& texture, ComPtr<ID3D11DepthStencilView>& view, int width, int height, DXGI_FORMAT format, UINT bindFlags)
@@ -209,6 +246,13 @@ void DX11Renderer::createDepthTexAndView(ComPtr<ID3D11Texture2D>& texture, ComPt
 	desc.SampleDesc.Count = 1;
 	desc.Usage = D3D11_USAGE_DEFAULT;
 	desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | bindFlags;
+#ifndef LIBRETRO
+	// Keep the same depth/stencil precision while allowing display effects to
+	// sample the completed scene through a separate read-only depth view.
+	if (desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT)
+		desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+	desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+#endif
 	HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture.get());
 	if (FAILED(hr))
 		WARN_LOG(RENDERER, "Depth/stencil creation failed");
@@ -305,15 +349,18 @@ BaseTextureCacheData *DX11Renderer::GetTexture(TSP tsp, TCW tcw, int area)
 	//update if needed
 	if (tf->NeedsUpdate())
 	{
+		ComPtr<ID3D11Texture2D> oldTexture = tf->texture;
 		if (!tf->Update())
 			tf = nullptr;
+		else if (tf->is_custom_replaced && oldTexture
+				&& oldTexture.get() != tf->texture.get())
+			texCache.DeleteLater(std::move(oldTexture));
 	}
 	else if (tf->IsCustomTextureAvailable())
 	{
-		texCache.DeleteLater(tf->texture);
-		tf->texture.reset();
-		// FIXME textureView
-		tf->loadCustomTexture();
+		ComPtr<ID3D11Texture2D> oldTexture = tf->texture;
+		if (tf->CheckCustomTexture() && oldTexture)
+			texCache.DeleteLater(std::move(oldTexture));
 	}
 	return tf;
 }
@@ -475,10 +522,16 @@ void DX11Renderer::setupPixelShaderConstants()
 
 bool DX11Renderer::Render()
 {
+	const bool is_rtt = rendContext->isRTT;
+#ifndef LIBRETRO
+	DX11GpuTimingScope gpuTiming(DX11Context::Instance(), !is_rtt);
+#endif
 	resetContextState();
-	bool is_rtt = rendContext->isRTT;
 	if (!is_rtt)
 	{
+#ifndef LIBRETRO
+		sceneDepthValid = true;
+#endif
 		resize(rendContext->framebufferWidth, rendContext->framebufferHeight);
 		deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), depthTexView);
 		deviceContext->ClearDepthStencilView(depthTexView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 0);
@@ -537,20 +590,7 @@ bool DX11Renderer::Render()
 void DX11Renderer::displayFramebuffer()
 {
 #ifndef LIBRETRO
-	D3D11_VIEWPORT vp{};
-	vp.Width = (FLOAT)settings.display.width;
-	vp.Height = (FLOAT)settings.display.height;
-	vp.MinDepth = 0.f;
-	vp.MaxDepth = 1.f;
-	deviceContext->RSSetViewports(1, &vp);
-
-	const D3D11_RECT r = { 0, 0, settings.display.width, settings.display.height };
-	deviceContext->RSSetScissorRects(1, &r);
-	float colors[4];
-	VO_BORDER_COL.getRGBColor(colors);
-	colors[3] = 1.f;
-	deviceContext->ClearRenderTargetView(DX11Context::Instance()->getRenderTarget(), colors);
-
+	ComPtr<ID3D11ShaderResourceView> displayTexture = fbTextureView;
 	float shiftX, shiftY;
 	getVideoShift(shiftX, shiftY);
 	shiftX *=  2.f / width;
@@ -578,8 +618,85 @@ void DX11Renderer::displayFramebuffer()
 	
 	float x = (float)dx;
 	float y = (float)dy;
-	float w = (float)(outwidth - leftInset - 2 * dx);
-	float h = (float)(outheight - topInset - 2 * dy);
+	int viewportWidth = outwidth - leftInset - 2 * dx;
+	int viewportHeight = outheight - topInset - 2 * dy;
+	const bool shaderPreview = SettingsNew::shaderLiveTuneActive();
+	int previewX = 0, previewY = 0, previewWidth = 0, previewHeight = 0;
+	if (shaderPreview) {
+		const auto layout = SettingsNew::shaderPreviewLayout(settings.display.width, settings.display.height, getScaledTopInset());
+		int previewDx = 0, previewDy = 0;
+		getWindowboxDimensions(layout.gameWidth, layout.gameHeight, aspectRatio, previewDx, previewDy, config::Rotate90);
+		previewX = previewDx;
+		previewY = getScaledTopInset() + previewDy;
+		previewWidth = layout.gameWidth - previewDx * 2;
+		previewHeight = layout.gameHeight - previewDy * 2;
+		viewportWidth = config::Rotate90 ? previewHeight : previewWidth;
+		viewportHeight = config::Rotate90 ? previewWidth : previewHeight;
+	}
+	float w = (float)viewportWidth;
+	float h = (float)viewportHeight;
+#ifndef LIBRETRO
+	performance_overlay::recordOutputViewport(viewportWidth, viewportHeight);
+#endif
+	bool presentationTransformApplied = false;
+	bool fullPresentation = false;
+	int presentationWidth = settings.display.width;
+	int presentationHeight = settings.display.height - getScaledTopInset();
+	if (shaderPreview) {
+		const auto layout = SettingsNew::shaderPreviewLayout(settings.display.width, settings.display.height, getScaledTopInset());
+		presentationWidth = layout.gameWidth;
+		presentationHeight = layout.gameHeight;
+	}
+	if (shaderChain) {
+		if (shaderDepthTexture.get() != depthTex.get()) {
+			shaderDepthView.reset();
+			shaderDepthTexture = depthTex;
+			if (depthTex) {
+				D3D11_TEXTURE2D_DESC depthDescription {};
+				depthTex->GetDesc(&depthDescription);
+				D3D11_SHADER_RESOURCE_VIEW_DESC depthViewDescription {};
+				depthViewDescription.Format = depthDescription.Format == DXGI_FORMAT_R32G8X24_TYPELESS
+						? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+				depthViewDescription.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+				depthViewDescription.Texture2D.MipLevels = 1;
+				if (FAILED(device->CreateShaderResourceView(depthTex, &depthViewDescription, &shaderDepthView.get())))
+					WARN_LOG(RENDERER, "Scene depth is unavailable for display shaders");
+			}
+		}
+		postprocess::ShaderFrameInfo shaderFrame { static_cast<int>(width), static_cast<int>(height),
+						config::Rotate90 ? viewportHeight : viewportWidth,
+						config::Rotate90 ? viewportWidth : viewportHeight,
+						FrameCount, config::Rotate90, config::Rotate90 ? 1.f / aspectRatio : aspectRatio };
+		// Fit in physical display coordinates after excluding the menu/pane.
+		// The legacy pre-rotation rectangle subtracts its inset after fitting.
+		int presentationDx = 0, presentationDy = 0;
+		getWindowboxDimensions(presentationWidth, presentationHeight, aspectRatio,
+				presentationDx, presentationDy, config::Rotate90);
+		shaderFrame.presentation = { presentationWidth, presentationHeight,
+				presentationDx, presentationDy,
+				presentationWidth - 2 * presentationDx, presentationHeight - 2 * presentationDy,
+				{ VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f } };
+		const bool processed = shaderChain->render(fbTextureView, shaderFrame, displayTexture, presentationTransformApplied,
+				sceneDepthValid ? shaderDepthView : ComPtr<ID3D11ShaderResourceView> {});
+		fullPresentation = processed && shaderChain->startsInDisplaySpace() && shaderFrame.presentation.hasBorders();
+	}
+
+	// Shader passes bind their own intermediate render targets. The final blit
+	// and OSD must always return to the swapchain target.
+	deviceContext->OMSetRenderTargets(1, &DX11Context::Instance()->getRenderTarget().get(), nullptr);
+	D3D11_VIEWPORT vp{};
+	vp.Width = (FLOAT)settings.display.width;
+	vp.Height = (FLOAT)settings.display.height;
+	vp.MinDepth = 0.f;
+	vp.MaxDepth = 1.f;
+	deviceContext->RSSetViewports(1, &vp);
+
+	const D3D11_RECT r = { 0, 0, settings.display.width, settings.display.height };
+	deviceContext->RSSetScissorRects(1, &r);
+	float colors[4];
+	VO_BORDER_COL.getRGBColor(colors);
+	colors[3] = 1.f;
+	deviceContext->ClearRenderTargetView(DX11Context::Instance()->getRenderTarget(), colors);
 
 	// Normalize
 	x = x * 2.f / outwidth - 1.f;
@@ -589,8 +706,46 @@ void DX11Renderer::displayFramebuffer()
 	// Shift
 	x += shiftX;
 	y += shiftY;
-	deviceContext->OMSetBlendState(blendStates.getState(false), nullptr, 0xffffffff);
-	quad->draw(fbTextureView, samplers->getSampler(config::LinearInterpolation), nullptr, x, y, w, h, config::Rotate90);
+	if (presentationTransformApplied && config::Rotate90) {
+		// The legacy DX presenter describes the rectangle in pre-rotation clip
+		// space. Once the chain consumes rotation, apply that same transform to
+		// the rectangle instead of rotating the already-rotated shader output.
+		const float rotatedX = -(y + h);
+		const float rotatedY = x;
+		x = rotatedX;
+		y = rotatedY;
+		std::swap(w, h);
+	}
+	if (shaderPreview) {
+		const float outputWidth = static_cast<float>(settings.display.width);
+		const float outputHeight = static_cast<float>(settings.display.height);
+		x = previewX * 2.f / outputWidth - 1.f;
+		y = 1.f - (previewY + previewHeight) * 2.f / outputHeight;
+		w = previewWidth * 2.f / outputWidth;
+		h = previewHeight * 2.f / outputHeight;
+		x += (config::Rotate90 ? -shiftY : shiftX) * previewWidth / outputWidth;
+		y += (config::Rotate90 ? shiftX : shiftY) * previewHeight / outputHeight;
+		if (config::Rotate90 && !presentationTransformApplied) {
+			// Invert the presenter's rotation so the final rectangle stays in its pane.
+			const float beforeRotationX = y;
+			y = -(x + w);
+			x = beforeRotationX;
+			std::swap(w, h);
+		}
+	}
+	// Preserve the cleared alpha for video-routing receivers that blend frames.
+	deviceContext->OMSetBlendState(blendStates.getState(false, 0, 0, false, false), nullptr, 0xffffffff);
+	if (fullPresentation) {
+		x = -1.f;
+		y = 1.f - (getScaledTopInset() + presentationHeight) * 2.f / settings.display.height;
+		w = presentationWidth * 2.f / settings.display.width;
+		h = presentationHeight * 2.f / settings.display.height;
+		x += (config::Rotate90 ? -shiftY : shiftX) * (shaderPreview ? static_cast<float>(previewWidth) / settings.display.width : 1.f);
+		y += (config::Rotate90 ? shiftX : shiftY) * (shaderPreview ? static_cast<float>(previewHeight) / settings.display.height : 1.f);
+		performance_overlay::recordOutputViewport(presentationWidth, presentationHeight);
+	}
+	quad->draw(displayTexture, samplers->getSampler(config::LinearInterpolation), nullptr, x, y, w, h,
+			config::Rotate90 && !presentationTransformApplied);
 #endif
 }
 
@@ -632,6 +787,9 @@ template <u32 Type, bool SortingEnabled>
 void DX11Renderer::setRenderState(const PolyParam *gp)
 {
 	PixelPolyConstants constants;
+	const sample_filter::Settings filter(gp->pcw.Texture && gp->tcw.PixelFmt != PixelBumpMap
+			? config::SampleTextureFilter.get() : 0, config::MaxFilteredTextureSize.get());
+
 	if (gp->pcw.Texture && gp->tsp.FilterMode > 1 && Type != ListType_Punch_Through && gp->tcw.MipMapped == 1)
 	{
 		constants.trilinearAlpha = 0.25f * (gp->tsp.MipMapD & 0x3);
@@ -639,8 +797,9 @@ void DX11Renderer::setRenderState(const PolyParam *gp)
 			// Trilinear pass A
 			constants.trilinearAlpha = 1.f - constants.trilinearAlpha;
 	}
-	else
+	else {
 		constants.trilinearAlpha = 1.f;
+	}
 
 	bool color_clamp = gp->tsp.ColorClamp && (rendContext->fog_clamp_min.full != 0 || rendContext->fog_clamp_max.full != 0xffffffff);
 	int fog_ctrl = config::Fog ? gp->tsp.FogCtrl : 2;
@@ -656,6 +815,27 @@ void DX11Renderer::setRenderState(const PolyParam *gp)
 			gpuPalette = 1; // force nearest
 		else if (config::TextureFiltering == 2)
 			gpuPalette = 2; // force linear
+	}
+
+	if (gp->tsp.DstSelect == 1)
+	{
+		if (!renderingToSecAccum)
+		{
+			renderingToSecAccum = true;
+			makeSecondAccumFB();
+			ID3D11ShaderResourceView * const nullView = nullptr;
+			deviceContext->PSSetShaderResources(6, 1, &nullView);
+			deviceContext->OMSetRenderTargets(1, &fbSecondAccum.get(), depthTexView);
+		}
+	}
+	else if (renderingToSecAccum)
+	{
+		renderingToSecAccum = false;
+		if (rendContext->isRTT)
+			deviceContext->OMSetRenderTargets(1, &rttRenderTarget.get(), depthTexView);
+		else
+			deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), depthTexView);
+		deviceContext->PSSetShaderResources(6, 1, &fbSecondAccumView.get());
 	}
 
 	ComPtr<ID3D11VertexShader> vertexShader = shaders->getVertexShader(gp->pcw.Gouraud, gp->isNaomi2());
@@ -674,7 +854,10 @@ void DX11Renderer::setRenderState(const PolyParam *gp)
 			gp->pcw.Gouraud,
 			Type == ListType_Punch_Through,
 			clipmode == TileClipping::Inside,
-			dithering);
+			dithering,
+			filter.mode,
+			filter.maxSize,
+			gp->tsp.SrcSelect == 1);
 	deviceContext->PSSetShader(pixelShader, nullptr, 0);
 
 	if (gpuPalette != 0)
@@ -703,8 +886,11 @@ void DX11Renderer::setRenderState(const PolyParam *gp)
 	if (texture != nullptr)
 	{
         deviceContext->PSSetShaderResources(0, 1, &texture->textureView.get());
+		const bool reconstruct = filter.appliesTo(texture->sampledWidth());
 		bool linearFiltering;
 		if (gpuPalette != 0)
+			linearFiltering = false;
+		else if (reconstruct)
 			linearFiltering = false;
 		else if (config::TextureFiltering == 0)
 			linearFiltering = gp->tsp.FilterMode != 0;
@@ -712,7 +898,7 @@ void DX11Renderer::setRenderState(const PolyParam *gp)
 			linearFiltering = false;
 		else
 			linearFiltering = true;
-        auto sampler = samplers->getSampler(linearFiltering, gp->tsp.ClampU, gp->tsp.ClampV, gp->tsp.FlipU, gp->tsp.FlipV, Type == ListType_Punch_Through);
+		auto sampler = samplers->getSampler(linearFiltering, gp->tsp.ClampU, gp->tsp.ClampV, gp->tsp.FlipU, gp->tsp.FlipV, Type == ListType_Punch_Through, reconstruct);
         deviceContext->PSSetSamplers(0, 1, &sampler.get());
 	}
 
@@ -807,6 +993,9 @@ void DX11Renderer::drawSorted(int first, int count, bool multipass)
 				true,
 				false,
 				false,
+				false,
+				0,
+				0,
 				false);
 		deviceContext->PSSetShader(pixelShader, nullptr, 0);
 
@@ -914,6 +1103,7 @@ void DX11Renderer::drawModVols(int first, int count)
 
 void DX11Renderer::drawStrips()
 {
+	renderingToSecAccum = false;
 	RenderPass previous_pass {};
     for (int render_pass = 0; render_pass < (int)rendContext->render_passes.size(); render_pass++)
     {
@@ -977,6 +1167,9 @@ void DX11Renderer::RenderFramebuffer(const FramebufferInfo& info)
 		ReadFramebuffer<BGRAPacker>(info, pb, width, height);
 	}
 
+#ifndef LIBRETRO
+	DX11GpuTimingScope gpuTiming(DX11Context::Instance(), true);
+#endif
 	if (dcfbTexture)
 	{
 		D3D11_TEXTURE2D_DESC desc;
@@ -1014,6 +1207,9 @@ void DX11Renderer::RenderFramebuffer(const FramebufferInfo& info)
 
 #ifndef LIBRETRO
 	ID3D11ShaderResourceView *nullResView = nullptr;
+	// VRAM framebuffer uploads contain color only; an older 3D depth surface
+	// must never masquerade as depth for this image.
+	sceneDepthValid = false;
     deviceContext->PSSetShaderResources(0, 1, &nullResView);
 	resize(width, height);
 	deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), nullptr);
@@ -1044,6 +1240,7 @@ void DX11Renderer::RenderFramebuffer(const FramebufferInfo& info)
 	drawOSD();
 	renderVideoRouting();
 	DX11Context::Instance()->setFrameRendered();
+	performance_overlay::recordRenderedResolution(width, height, width, height);
 #else
 	ID3D11RenderTargetView *nullView = nullptr;
 	deviceContext->OMSetRenderTargets(1, &nullView, nullptr);
@@ -1159,6 +1356,10 @@ void DX11Renderer::readRttRenderTarget(u32 texAddress)
 			DX11Texture* texture = texCache.getRTTexture(texAddress, rendContext->fb_W_CTRL.fb_packmode, wpo2, hpo2);
 
 			texture->texture = rttTexture;
+			// RTT resolution scaling can make the GPU texture wider than its native cache entry.
+			D3D11_TEXTURE2D_DESC desc;
+			rttTexture->GetDesc(&desc);
+			texture->uploadedWidth = desc.Width;
 			rttTexture.reset();
 			rttRenderTarget.reset();
 			texture->textureView.reset();
@@ -1463,6 +1664,7 @@ void DX11Renderer::renderVideoRouting()
 			deviceContext->OMSetRenderTargets(1, &vrScaledRenderTarget.get(), nullptr);
 			deviceContext->RSSetViewports(1, &scaledViewPort);
 			deviceContext->CopyResource(vrStagingTexture.get(), backBufferTexture);
+			deviceContext->OMSetBlendState(blendStates.getState(false), nullptr, 0xffffffff);
 			quad->draw(vrStagingTextureSRV, samplers->getSampler(true));
 			os_VideoRoutingPublishFrameTexture(vrScaledTexture);
 
@@ -1480,6 +1682,40 @@ void DX11Renderer::renderVideoRouting()
 		os_VideoRoutingTermDX();
 	}
 #endif
+}
+
+void DX11Renderer::makeSecondAccumFB()
+{
+	u32 width, height;
+	if (rendContext->isRTT) {
+		width = rendContext->framebufferWidth;
+		height = rendContext->framebufferHeight;
+	}
+	else {
+		width = this->width;
+		height = this->height;
+	}
+	if (fbSecondAccumTex != nullptr)
+	{
+		D3D11_TEXTURE2D_DESC desc;
+		fbSecondAccumTex->GetDesc(&desc);
+		if (desc.Width != width || desc.Height != height)
+		{
+			fbSecondAccumTex.reset();
+			fbSecondAccum.reset();
+			fbSecondAccumView.reset();
+		}
+	}
+	if (fbSecondAccumTex == nullptr)
+	{
+		createTexAndRenderTarget(fbSecondAccumTex, fbSecondAccum, width, height);
+
+		D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+		viewDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+		viewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		viewDesc.Texture2D.MipLevels = 1;
+		device->CreateShaderResourceView(fbSecondAccumTex, &viewDesc, &fbSecondAccumView.get());
+	}
 }
 
 Renderer *rend_DirectX11()

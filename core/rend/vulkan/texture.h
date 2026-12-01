@@ -2,6 +2,7 @@
  *  Created on: Oct 3, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -22,6 +23,7 @@
 #include "vulkan_context.h"
 #include "buffer.h"
 #include "rend/TexCache.h"
+#include "rend/sample_filter.h"
 
 #include <algorithm>
 #include <map>
@@ -32,6 +34,8 @@
 #include <vector>
 
 void setImageLayout(vk::CommandBuffer const& commandBuffer, vk::Image image, vk::Format format, u32 mipmapLevels, vk::ImageLayout oldImageLayout, vk::ImageLayout newImageLayout);
+
+class VulkanGpuPreloadedTexture;
 
 class Texture final : public BaseTextureCacheData
 {
@@ -47,21 +51,34 @@ public:
 		std::swap(needsStaging, other.needsStaging);
 		std::swap(stagingBufferData, other.stagingBufferData);
 		std::swap(commandBuffer, other.commandBuffer);
+		std::swap(flightManager, other.flightManager);
 		std::swap(allocation, other.allocation);
 		std::swap(image, other.image);
 		std::swap(imageView, other.imageView);
 		std::swap(readOnlyImageView, other.readOnlyImageView);
 		std::swap(physicalDevice, other.physicalDevice);
 		std::swap(device, other.device);
+		std::swap(customTextureResource, other.customTextureResource);
+		std::swap(vulkanGpuPreloadedTexture, other.vulkanGpuPreloadedTexture);
 	}
 
 	void UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded = false) override;
+	bool uploadCustomTexture(const PreparedCustomTexture& texture, bool mipmapped) override;
+	bool useGpuPreloadedTexture(const GpuPreloadedTexture::Ptr& texture) override;
+	bool Delete() override;
+	static GpuPreloadedTexture::Ptr createGpuPreloadedTexture(
+			const PreparedCustomTexture& texture, vk::CommandBuffer commandBuffer);
+	static void releaseGpuPreloadStaging(const GpuPreloadedTexture::Ptr& texture);
+	static CustomTextureCapabilities getCustomTextureCapabilities();
 	u64 GetIntId() { return (u64)reinterpret_cast<uintptr_t>(this); }
 	std::string GetId() override { char s[20]; snprintf(s, sizeof(s), "%p", this); return s; }
-	vk::ImageView GetImageView() const { return *imageView; }
-	vk::Image GetImage() const { return *image; }
-	vk::ImageView GetReadOnlyImageView() const { return readOnlyImageView ? readOnlyImageView : *imageView; }
-	void SetCommandBuffer(vk::CommandBuffer commandBuffer) { this->commandBuffer = commandBuffer; }
+	vk::ImageView GetImageView() const;
+	vk::Image GetImage() const;
+	vk::ImageView GetReadOnlyImageView() const;
+	void SetCommandBuffer(vk::CommandBuffer commandBuffer, FlightManager *manager = nullptr) {
+		this->commandBuffer = commandBuffer;
+		this->flightManager = manager;
+	}
 	bool Force32BitTexture(TextureType type) const override { return !VulkanContext::Instance()->IsFormatSupported(type); }
 	vk::Extent2D getSize() const { return extent; }
 	void deferDeleteResource(FlightManager *manager);
@@ -71,7 +88,8 @@ private:
 	void SetImage(u32 size, const void *data, bool isNew, bool genMipmaps);
 	void CreateImage(vk::ImageTiling tiling, vk::ImageUsageFlags usage, vk::ImageLayout initialLayout,
 			vk::ImageAspectFlags aspectMask);
-	void GenerateMipmaps();
+	void generateMipmaps(vk::Image image, vk::Extent2D extent, u32 mipmapLevels,
+			bool usesStagingBuffer);
 
 	vk::Format format = vk::Format::eUndefined;
 	vk::Extent2D extent;
@@ -80,6 +98,9 @@ private:
 	bool needsStaging = false;
 	std::unique_ptr<BufferData> stagingBufferData;
 	vk::CommandBuffer commandBuffer;
+	FlightManager *flightManager = nullptr;
+	bool customTextureResource = false;
+	VulkanGpuPreloadedTexture *vulkanGpuPreloadedTexture = nullptr;
 
 	Allocation allocation;
 	vk::UniqueImage image;
@@ -104,18 +125,25 @@ public:
 	vk::Sampler GetSampler(const PolyParam& poly, bool punchThrough, bool texture1 = false)
 	{
 		TSP tsp = texture1 ? poly.tsp1 : poly.tsp;
-		if (poly.texture != nullptr && poly.texture->gpuPalette)
+		BaseTextureCacheData *texture = texture1 ? poly.texture1 : poly.texture;
+		const sample_filter::Settings filter(config::SampleTextureFilter.get(), config::MaxFilteredTextureSize.get());
+		const bool reconstruct = texture != nullptr && poly.tcw.PixelFmt != PixelBumpMap
+				&& filter.appliesTo(static_cast<Texture*>(texture)->getSize().width);
+		if (texture != nullptr && texture->gpuPalette)
+			tsp.FilterMode = 0;
+		else if (reconstruct)
 			tsp.FilterMode = 0;
 		else if (config::TextureFiltering == 1)
 			tsp.FilterMode = 0;
 		else if (config::TextureFiltering == 2)
 			tsp.FilterMode = 1;
-		return GetSampler(tsp, punchThrough);
+		return GetSampler(tsp, punchThrough, reconstruct);
 	}
 
-	vk::Sampler GetSampler(TSP tsp, bool punchThrough = false)
+	vk::Sampler GetSampler(TSP tsp, bool punchThrough = false, bool baseLevel = false)
 	{
-		const u32 samplerHash = (tsp.full & TSP_Mask) | punchThrough;	// MipMapD, FilterMode, ClampU, ClampV, FlipU, FlipV
+		// Keep reconstruction separate from legacy point samplers, which still use mipmaps.
+		const u32 samplerHash = (tsp.full & TSP_Mask) | (punchThrough ? 1u : 0u) | (baseLevel ? 2u : 0u);	// MipMapD, FilterMode, ClampU, ClampV, FlipU, FlipV
 		const auto& it = samplers.find(samplerHash);
 		if (it != samplers.end())
 			return it->second.get();
@@ -145,7 +173,7 @@ public:
 							mipmapMode, uRepeat, vRepeat, wRepeat, mipLodBias,
 							anisotropicFiltering, std::min((float)config::AnisotropicFiltering, VulkanContext::Instance()->GetMaxSamplerAnisotropy()),
 							false, vk::CompareOp::eNever,
-							0.0f, vk::LodClampNone, vk::BorderColor::eFloatOpaqueBlack)))).first->second.get();
+							0.0f, baseLevel ? 0.0f : vk::LodClampNone, vk::BorderColor::eFloatOpaqueBlack)))).first->second.get();
 	}
 	static const u32 TSP_Mask = 0x7ef00;
 
@@ -182,7 +210,7 @@ private:
 	vk::Device device;
 };
 
-class TextureCache final : public BaseTextureCache<Texture>
+class TextureCache final : public BaseTextureCache<Texture, false>
 {
 public:
 	TextureCache() {

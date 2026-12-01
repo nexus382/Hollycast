@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "build.h"
 
 #if FEAT_SHREC == DYNAREC_JIT && HOST_CPU == CPU_X64
@@ -425,6 +426,12 @@ public:
 
 			case shop_fmac:
 				{
+					// Use the interpreter's fused result across hosts, including x64 CPUs without FMA.
+					if (config::GGPOEnable)
+					{
+						shil_chf[op.op](&op);
+						break;
+					}
 					Xbyak::Xmm rs1 = regalloc.MapXRegister(op.rs1);
 					Xbyak::Xmm rs2 = regalloc.MapXRegister(op.rs2);
 					Xbyak::Xmm rs3 = regalloc.MapXRegister(op.rs3);
@@ -448,7 +455,7 @@ public:
 					{
 						movss(rd, rs1);
 					}
-					if (cpu.has(Cpu::tFMA) && !config::GGPOEnable)
+					if (cpu.has(Cpu::tFMA))
 						vfmadd231ss(rd, rs2, rs3);
 					else
 					{
@@ -1328,6 +1335,10 @@ public:
 			ccCompiler->compile(block, smc_checks, optimise);
 		} catch (const Xbyak::Error& e) {
 			ERROR_LOG(DYNAREC, "Fatal xbyak error: %s", e.what());
+			delete ccCompiler;
+			ccCompiler = nullptr;
+			virtmem::jit_set_exec(protStart, protSize, true);
+			throw FlycastException(strprintf("Recompilation error: %s", e.what()));
 		}
 		delete ccCompiler;
 		ccCompiler = nullptr;
@@ -1408,6 +1419,8 @@ public:
 			compiler.genMainloop();
 		} catch (const Xbyak::Error& e) {
 			ERROR_LOG(DYNAREC, "Fatal xbyak error: %s", e.what());
+			virtmem::jit_set_exec(protStart, protSize, true);
+			throw FlycastException(strprintf("Recompilation error: %s", e.what()));
 		}
 		virtmem::jit_set_exec(protStart, protSize, true);
 	}

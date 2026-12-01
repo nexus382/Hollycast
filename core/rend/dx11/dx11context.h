@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -25,10 +26,16 @@
 #include <windows.h>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
+#include <array>
 #include "windows/comptr.h"
 #include "windows/dynlink.h"
 #include "dx11_overlay.h"
 #include "wsi/context.h"
+
+class Quad;
+#ifdef USE_HIKARU
+class Dx11ShaderChain;
+#endif
 
 class DX11Context : public GraphicsContext
 {
@@ -37,7 +44,16 @@ public:
 	static DX11Context *Instance() { return static_cast<DX11Context *>(GraphicsContext::Instance()); }
 
 	void EndImGuiFrame();
+#ifdef USE_HIKARU
+	// An empty view invalidates the retained Hikaru frame when its canvas is replaced.
+	bool hikaruNeedsSceneDepth() const;
+	void presentHikaruFrame(const ComPtr<ID3D11ShaderResourceView>& image, unsigned width = 0, unsigned height = 0,
+			const ComPtr<ID3D11ShaderResourceView>& depth = {});
+	void resetHikaruPresentation();
+#endif
 	void Present();
+	void BeginGpuTiming();
+	void EndGpuTiming();
 	const ComPtr<ID3D11Device>& getDevice() const { return pDevice; }
 	const ComPtr<ID3D11DeviceContext>& getDeviceContext() const { return pDeviceContext; }
 	ComPtr<ID3D11RenderTargetView>& getRenderTarget() { return renderTargetView; }
@@ -84,9 +100,14 @@ private:
 	DX11Context(void *window, void *display);
 	~DX11Context();
 	bool init(bool keepCurrentWindow = false);
+#ifdef USE_HIKARU
+	void drawExternalFrame(unsigned sourceWidth = 0, unsigned sourceHeight = 0);
+#endif
 	void term();
 	void handleDeviceLost();
 	bool checkTextureSupport();
+	bool initGpuTiming();
+	void pollGpuTiming();
 
 	ComPtr<ID3D11Device> pDevice;
 	ComPtr<ID3D11DeviceContext> pDeviceContext;
@@ -94,6 +115,15 @@ private:
 	ComPtr<IDXGISwapChain1> swapchain1;
 	ComPtr<ID3D11RenderTargetView> renderTargetView;
 	bool overlayOnly = false;
+#ifdef USE_HIKARU
+	ComPtr<ID3D11ShaderResourceView> externalFrame;
+	ComPtr<ID3D11ShaderResourceView> externalDepth;
+	ComPtr<ID3D11ShaderResourceView> externalShaderFrame;
+	std::unique_ptr<Quad> externalQuad;
+	std::unique_ptr<Dx11ShaderChain> externalShaderChain;
+	D3D11_VIEWPORT externalShaderViewport {};
+	uint64_t externalShaderGeneration = 0;
+#endif
 	DX11Overlay overlay;
 	bool allowTearing = false;
 	bool swapOnVSync = false;
@@ -110,8 +140,46 @@ private:
 	pD3DCompile d3dcompiler = nullptr;
 	int gameSwapInterval = 1;
 
+	struct GpuTimingQuery
+	{
+		ComPtr<ID3D11Query> disjoint;
+		ComPtr<ID3D11Query> start;
+		ComPtr<ID3D11Query> end;
+		u32 epoch = 0;
+	};
+	static constexpr std::size_t GpuTimingQueryCount = 4;
+	std::array<GpuTimingQuery, GpuTimingQueryCount> gpuTimingQueries {};
+	std::size_t gpuTimingReadIndex = 0;
+	std::size_t gpuTimingWriteIndex = 0;
+	std::size_t gpuTimingWaitingCount = 0;
+	bool gpuTimingActive = false;
+	bool gpuTimingAvailable = false;
+
 	static constexpr UINT VENDOR_INTEL = 0x8086;
 	static constexpr UINT VENDOR_ATI = 0x1002;
 	static constexpr UINT VENDOR_AMD = 0x1022;
+};
+
+// Both standard and per-pixel DX11 renderers need exception-safe query closure.
+class DX11GpuTimingScope
+{
+public:
+	explicit DX11GpuTimingScope(DX11Context *context, bool enabled)
+		: context(enabled ? context : nullptr)
+	{
+		if (this->context != nullptr)
+			this->context->BeginGpuTiming();
+	}
+
+	~DX11GpuTimingScope()
+	{
+		if (context != nullptr)
+			context->EndGpuTiming();
+	}
+	DX11GpuTimingScope(const DX11GpuTimingScope&) = delete;
+	DX11GpuTimingScope& operator=(const DX11GpuTimingScope&) = delete;
+
+private:
+	DX11Context *const context;
 };
 #endif

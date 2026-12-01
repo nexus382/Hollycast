@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -56,6 +57,14 @@ void D3DTexture::UploadToGPU(int width, int height, const u8* temp_tex_buffer, b
 		}
 	}
 
+	// Auto-generated mipmaps report one accessible level.
+	if (texture != nullptr)
+	{
+		D3DSURFACE_DESC desc;
+		if (FAILED(texture->GetLevelDesc(0, &desc)) || desc.Width != (UINT)width || desc.Height != (UINT)height
+				|| desc.Format != d3dFormat || texture->GetLevelCount() != (DWORD)mipmapLevels)
+			texture.reset();
+	}
 	D3DLOCKED_RECT rect;
 	while (true)
 	{
@@ -115,15 +124,26 @@ bool D3DTexture::Delete()
 	return true;
 }
 
-void D3DTexture::loadCustomTexture()
+bool D3DTexture::uploadCustomTexture(const PreparedCustomTexture& customTexture, bool mipmapped)
 {
-	u32 size = custom_width * custom_height;
-	u8 *p = custom_image_data;
-	while (size--)
+	if (customTexture.nativeFormat != NativeTextureFormat::Rgba8Unorm
+			|| customTexture.levels.size() != 1)
+		return false;
+	std::vector<u8> bgra = customTexture.bytes;
+	for (size_t offset = 0; offset < bgra.size(); offset += 4)
 	{
 		// RGBA -> BGRA
-		std::swap(p[0], p[2]);
-		p += 4;
+		std::swap(bgra[offset], bgra[offset + 2]);
 	}
-	CheckCustomTexture();
+	ComPtr<IDirect3DTexture9> oldTexture = texture;
+	texture.reset();
+	tex_type = TextureType::_8888;
+	UploadToGPU(customTexture.width, customTexture.height, bgra.data(),
+			mipmapped && customTexture.generateMipmaps, false);
+	if (!texture)
+	{
+		texture = std::move(oldTexture);
+		return false;
+	}
+	return true;
 }

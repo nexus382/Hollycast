@@ -1,5 +1,6 @@
 /*
 	Copyright 2025 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -19,6 +20,8 @@
 #include "ini.h"
 #include "types.h"
 #include "stdclass.h"
+
+#include <cctype>
 
 namespace config {
 
@@ -71,7 +74,7 @@ bool IniFile::getBool(const std::string& section, const std::string& entry, bool
 static bool hasHexPrefix(const std::string& s)
 {
 	size_t pos = 0;
-	while (pos < s.length() - 1 && std::isspace((int8_t)s[pos]))
+	while (pos + 1 < s.length() && std::isspace(static_cast<unsigned char>(s[pos])))
 		pos++;
 	if (pos + 1 >= s.length())
 		return false;
@@ -89,9 +92,18 @@ int IniFile::getInt(const std::string& section, const std::string& entry, int de
 		ss.setf(std::ios_base::hex, std::ios_base::basefield);
 	else
 		ss.setf(std::ios_base::dec, std::ios_base::basefield);
-	unsigned value = defaultValue;
+	unsigned value = static_cast<unsigned>(defaultValue);
 	ss >> value;
-	return (int)value;
+	if (ss)
+		return static_cast<int>(value);
+	// Compatibility for options migrated from Option<bool> to Option<int>.
+	std::string token = *pValue;
+	string_tolower(token);
+	if (token == "yes" || token == "true" || token == "on")
+		return 1;
+	if (token == "no" || token == "false" || token == "off")
+		return 0;
+	return defaultValue;
 }
 
 int64_t IniFile::getInt64(const std::string& section, const std::string& entry, int64_t defaultValue) const
@@ -217,9 +229,9 @@ void IniFile::load(const std::string& data, bool cEscape)
 			}
 			std::string value = line.substr(pos + 1);
 			// Space characters before and after the equal sign are for readability, and not part of the entry name or value
-			if (value[0] == ' ')
+			if (!value.empty() && value[0] == ' ')
 				value = value.substr(1);
-			if (value[0] == '"')
+			if (!value.empty() && value[0] == '"')
 			{
 				// quoted value
 				size_t end = value.rfind('"');

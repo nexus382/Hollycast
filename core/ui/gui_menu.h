@@ -1,5 +1,6 @@
 /*
 	Copyright 2026 The Hollycast Authors
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Hollycast.
 
@@ -20,6 +21,8 @@
 
 #include <string>
 
+struct ImGuiStyle;
+
 namespace GuiMenu {
 
 bool openUrlInShell(const char* url);
@@ -33,6 +36,12 @@ extern bool menuVisible;
 // Renders all menu items and handles user interaction
 void renderMainMenuBar();
 
+#if defined(__ANDROID__)
+// Capture the Android menu geometry at its fixed, DPI-aware reference scale.
+// The menu uses this style without changing the scale of any other UI.
+void setAndroidMenuStyle(const ImGuiStyle& unscaledStyle, float referenceScale);
+#endif
+
 // Individual menu renderers
 // Each function renders a specific menu dropdown and handles its items
 
@@ -43,13 +52,15 @@ void renderFileMenu();
 // System Menu - emulation control
 // Items: Start, Pause, Reset, Settings, Close
 void renderSystemMenu();
+// Shared contents for the gameplay menu and the touch-friendly pause popup.
+void renderCardsMenu();
 
 // Tools Menu - utilities and debugging
 // Items: Cheats, Achievements, Profiler, Network, Disk Swap
 void renderToolsMenu();
 
 // Settings Menu - configuration
-// Items: General, Video, Audio, Controls, Network, Advanced
+// Items: General, Library, Video, Shader, On Screen Display, Audio, Controls, Network, Advanced
 void renderSettingsMenu();
 
 // Help Menu - documentation and support
@@ -70,6 +81,11 @@ bool isMenuBarVisible();
 // Current effective menu bar height for laying out full-screen UI.
 float mainMenuBarHeight();
 
+// Returns whether an ImGui-space touch belongs to the gameplay menu or its
+// top reveal area. Android uses this before virtual-gamepad hit testing so
+// menu interactions have the same input priority as their draw order.
+bool isTouchTarget(float x, float y);
+
 // Shared menu actions. Native platform menus call these so behavior stays
 // aligned with the ImGui menu implementation.
 void addRomDirectory(const std::string& path);
@@ -85,7 +101,10 @@ void takeScreenshot();
 void openCheats();
 void openCustomBoxartSettings();
 void openGeneralSettings();
+void openLibrarySettings();
 void openVideoSettings();
+void openShaderSettings();
+void openOnScreenDisplaySettings();
 void openAudioSettings();
 void openControlsSettings();
 void openNetworkSettings();

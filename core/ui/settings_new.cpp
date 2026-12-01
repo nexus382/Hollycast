@@ -18,7 +18,21 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "settings_new.h"
+#include "settings_new_internal.h"
+#include "shader_preview_layout.h"
+#include "gui_menu.h"
+#include "app_update_package.h"
+#ifdef USE_METAL
+#include "rend/metal/metal_api.h"
+#endif
+#include "custom_theme.h"
+#include "theme.h"
+#include "theme_browser.h"
 #include "gui_util.h"
+#ifdef HOLLYCAST_TEST_HARNESS
+#include "test_harness.h"
+#include "test_harness_ui.h"
+#endif
 #include "imgui.h"
 #include "imgui_stdlib.h"
 #include "audio/audiostream.h"
@@ -30,31 +44,74 @@
 #include "widgets/widgets.h"
 #include "version.h"
 #include "wsi/context.h"
-#include "input/dreampotato.h"
+#include "input/dreamlink/dreampotato.h"
 #include "input/gamepad_device.h"
 #include "input/keyboard_device.h"
-#include "input/maplelinkregistry.h"
+#include "input/dreamlink/maplelinkregistry.h"
 #include "input/mouse.h"
 #include "hw/maple/maple_devs.h"
 #include "hw/maple/maple_cfg.h"
 #include "hw/maple/maple_if.h"
+#include "hw/pvr/Renderer_if.h"
+#ifdef USE_HIKARU
+#include "hw/hikaru/frontend.h"
+#include "hw/hikaru/roms.h"
+#endif
 #ifdef USE_DREAMLINK_DEVICES
-#include "sdl/dreamlink/dreamlinkgamepad.h"
+#include "sdl/dreamlink/dreamlink_sdl_gamepad.h"
 #endif
 #include "log/LogManager.h"
 #include "hw/mem/addrspace.h"
 #include "settings.h"
+#include "emulator.h"
+#include "rewind.h"
 #include "gui.h"
 #include "boxart/boxart.h"
+#include "boxart/screenscraper.h"
+#include "boxart/gamesdb.h"
+#include "boxart/artwork_adapter.h"
 #include "IconsFontAwesome6.h"
 #include "mainui.h"
+#include "oslib/oslib.h"
+#include "oslib/resources.h"
 #include "oslib/storage.h"
+#include "rend/postprocess/shader_chain.h"
+#include "json.hpp"
 #include "stdclass.h"
 #include "achievements/achievements.h"
 #include "vgamepad.h"
+#include "rend/vmu_window.h"
+#include "network/phone_vmu_backup.h"
+#ifdef HAVE_PHONE_VMU
+#include "deps/qrcodegen/qrcodegen.hpp"
+#endif
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <cctype>
 #include <cstring>
 #include <cfloat>
+#ifdef TARGET_MAC
+#include <cerrno>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <thread>
+extern char **environ;
+#endif
+#include <future>
+#include <functional>
+#include <cstdio>
+#include <ctime>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <filesystem>
+#include <mutex>
+#include <stdexcept>
+#include <vector>
 #ifdef __ANDROID__
 #if HOST_CPU == CPU_ARM64 && USE_VULKAN
 #include "rend/vulkan/adreno.h"
@@ -65,43 +122,190 @@ extern ImFont *largeFont;
 extern ImFont *settingsTitleFont;
 extern ImFont *settingsRightValueFont;
 extern ImFont *settingsIconFont;
+extern ImFont *aboutAsciiFont;
 
 namespace SettingsNew {
 
-static std::string cfgLoadStr(const std::string& section, const std::string& key, const std::string& def)
+static bool g_applyThemeAfterSettings = false;
+static bool g_reloadThemeFontsAfterSettings = false;
+
+#ifdef HOLLYCAST_TEST_HARNESS
+void annotateTestToggle(const char* prefix, const char* id, const char* label, bool value)
+{
+	if (!test_harness::ui::collectingInspection())
+		return;
+	const auto itemId = test_harness::ui::lastItemId();
+	if (itemId != 0)
+		test_harness::ui::annotateItem(itemId, {{"semantic_id", std::string(prefix) + "." + id},
+			{"semantic_label", label ? label : ""}, {"kind", "toggle"}, {"value", value}});
+}
+
+void annotateTestFloat(const char* prefix, const char* id, const char* label,
+		float value, float minimum, float maximum)
+{
+	if (!test_harness::ui::collectingInspection())
+		return;
+	const auto itemId = test_harness::ui::lastItemId();
+	if (itemId != 0)
+		test_harness::ui::annotateItem(itemId, {{"semantic_id", std::string(prefix) + "." + id},
+			{"semantic_label", label ? label : ""}, {"kind", "slider"}, {"value_type", "float32"}, {"value", value},
+			{"range", {{"min", minimum}, {"max", maximum}}}});
+}
+
+void annotateTestInteger(const char* prefix, const char* id, const char* label,
+		int value, int minimum, int maximum)
+{
+	if (!test_harness::ui::collectingInspection())
+		return;
+	const auto itemId = test_harness::ui::lastItemId();
+	if (itemId != 0)
+		test_harness::ui::annotateItem(itemId, {{"semantic_id", std::string(prefix) + "." + id},
+			{"semantic_label", label ? label : ""}, {"kind", "slider"}, {"value", value},
+			{"range", {{"min", minimum}, {"max", maximum}}}});
+}
+
+void annotateTestVector2(const char* prefix, const char* id, const char* label,
+		const char* widgetLabel, const ImVec2& value, float minimum, float maximum)
+{
+	if (!test_harness::ui::collectingInspection())
+		return;
+	const ImGuiID groupId = ImGui::GetID(widgetLabel);
+	const std::string semanticId = std::string(prefix) + "." + id;
+	for (int component = 0; component < 2; ++component)
+	{
+		const ImGuiID componentId = ImGui::GetIDWithSeed(component, groupId);
+		const ImGuiID itemId = ImGui::GetIDWithSeed("", nullptr, componentId);
+		const char axis = component == 0 ? 'X' : 'Y';
+		const std::string componentLabel = std::string(label ? label : "") + " " + axis;
+		test_harness::ui::annotateItem(itemId, {{"semantic_id", semanticId + (component == 0 ? ".x" : ".y")},
+			{"semantic_label", componentLabel}, {"kind", "slider"}, {"value_type", "float32"}, {"value", component == 0 ? value.x : value.y},
+			{"range", {{"min", minimum}, {"max", maximum}}}});
+	}
+}
+
+void annotateTestColor(const char* prefix, const char* id, const char* label,
+		const char* widgetLabel, const float value[4])
+{
+	if (!test_harness::ui::collectingInspection())
+		return;
+	const ImGuiID colorEditId = ImGui::GetID(widgetLabel);
+	const ImGuiID colorButtonId = ImGui::GetIDWithSeed("##ColorButton", nullptr, colorEditId);
+	test_harness::ui::annotateItem(colorButtonId, {{"semantic_id", std::string(prefix) + "." + id},
+		{"semantic_label", label ? label : ""}, {"kind", "color"},
+		{"value", {value[0], value[1], value[2], value[3]}}});
+}
+
+void annotateTestText(const char* prefix, const char* id, const char* label)
+{
+	if (!test_harness::ui::collectingInspection())
+		return;
+	const auto itemId = test_harness::ui::lastItemId();
+	if (itemId != 0)
+		test_harness::ui::annotateItem(itemId, {{"semantic_id", std::string(prefix) + "." + id},
+			{"semantic_label", label ? label : ""}, {"kind", "text"}});
+}
+#endif
+
+struct ThemeEditorState {
+	bool open = false;
+	bool editing = false;
+	bool previewing = false;
+	bool fontChanged = false;
+	bool fontReloadPending = false;
+	std::string filename;
+	std::string newFilename = "My Theme.json";
+	std::string exportFolder;
+	std::string error;
+	std::string colorSearch;
+	CustomTheme::Theme draft;
+};
+static ThemeEditorState g_themeEditor;
+
+static std::string themeFilenameWithExtension(std::string filename)
+{
+	if (filename.size() < 5 || filename.compare(filename.size() - 5, 5, ".json") != 0)
+		filename += ".json";
+	return filename;
+}
+
+static bool completePendingThemeMigration(std::string& error)
+{
+	const std::string directory = CustomTheme::directory();
+	int id = -1;
+	std::string filename;
+	std::string migrationError;
+	if (!CustomTheme::readPendingBuiltinMigration(directory, id, filename, migrationError)) {
+		if (migrationError.empty())
+			return true;
+		error = "Failed to read pending theme migration: " + migrationError;
+		return false;
+	}
+	if (!CustomTheme::markLegacyBuiltinMigrationComplete(directory, id, filename, migrationError)) {
+		error = "Failed to record theme migration completion: " + migrationError;
+		return false;
+	}
+	if (CustomTheme::clearPendingBuiltinMigration(directory, migrationError))
+		return true;
+	error = "Failed to clear pending theme migration: " + migrationError;
+	return false;
+}
+
+ImVec4 SettingsErrorColor()
+{
+	const ImVec4 accent = ImGui::GetStyle().Colors[ImGuiCol_ButtonActive];
+	const ImVec4 error(0.88f, 0.26f, 0.24f, 1.0f);
+	constexpr float errorWeight = 0.62f;
+	const ImVec4 fallback(accent.x + (error.x - accent.x) * errorWeight,
+			accent.y + (error.y - accent.y) * errorWeight,
+			accent.z + (error.z - accent.z) * errorWeight, 1.0f);
+	return CustomTheme::roleColor("error", fallback, "settings.feedback");
+}
+
+static ImVec4 SettingsAccentColor()
+{
+	return CustomTheme::roleColor("accent", ImVec4(0.93f, 0.51f, 0.39f, 1.0f), "settings.accent");
+}
+
+static ImVec4 SettingsSuccessColor()
+{
+	return CustomTheme::roleColor("success", ImVec4(0.36f, 0.77f, 0.46f, 1.0f), "settings.feedback");
+}
+
+static ImVec4 SettingsWarningColor()
+{
+	return CustomTheme::roleColor("warning", ImVec4(0.93f, 0.64f, 0.36f, 1.0f), "settings.feedback");
+}
+
+std::string cfgLoadStr(const std::string& section, const std::string& key, const std::string& def)
 {
 	return config::loadStr(section, key, def);
 }
 
-static void cfgSaveStr(const std::string& section, const std::string& key, const std::string& value)
+void cfgSaveStr(const std::string& section, const std::string& key, const std::string& value)
 {
 	config::saveStr(section, key, value);
 }
 
-static bool cfgLoadBool(const std::string& section, const std::string& key, bool def)
+bool cfgLoadBool(const std::string& section, const std::string& key, bool def)
 {
 	return config::loadBool(section, key, def);
 }
 
-static void cfgSaveBool(const std::string& section, const std::string& key, bool value)
+void cfgSaveBool(const std::string& section, const std::string& key, bool value)
 {
 	config::saveBool(section, key, value);
 }
 
-static void cfgSaveInt(const std::string& section, const std::string& key, int value)
+void cfgSaveInt(const std::string& section, const std::string& key, int value)
 {
 	config::saveInt(section, key, value);
 }
 
-static int getResourceMonitorMode()
+int cfgLoadInt(const std::string& section, const std::string& key, int def)
 {
-	return config::loadInt("rend", "ResourceMonitorMode", 0);
+	return config::loadInt(section, key, def);
 }
 
-static void setResourceMonitorMode(int mode)
-{
-	config::saveInt("rend", "ResourceMonitorMode", mode);
-}
 
 #if defined(USE_DREAMLINK_DEVICES)
 static void reconnectDreamLinks()
@@ -112,19 +316,33 @@ static void reconnectDreamLinks()
 #endif
 
 // Static state for gamepad settings popup
-static std::shared_ptr<GamepadDevice> g_currentGamepadForSettings;
-static float g_twoLineRowExtraHeightPx = 0.0f;
-static bool g_twoLineRowSeparatorsEnabled = false;
-static float g_twoLineRowSeparatorAlpha = 0.5f;
+float g_twoLineRowExtraHeightPx = 0.0f;
+bool g_twoLineRowSeparatorsEnabled = false;
+float g_twoLineRowSeparatorAlpha = 0.5f;
 static float g_twoLineRowStartScreenX = 0.0f;
 static float g_twoLineRowEndScreenX = 0.0f;
 static float g_twoLineRowEndScreenY = 0.0f;
-static bool g_mapleDevicesChangedInSettings = false;
+bool g_mapleDevicesChangedInSettings = false;
 static bool g_scrollToBoxArtSection = false;
+static bool g_resetSettingsContentScroll = false;
 static bool g_focusSettingsNavigation = false;
 static bool g_focusSettingsContent = false;
+static bool g_focusSettingsBack = false;
+static bool g_controllerPopupWasOpen = false;
+int g_controllerPopupDepth = 0;
+static bool g_controllerEditing = false;
+static ImGuiWindow* g_navigationWindow = nullptr;
+static ImGuiWindow* g_contentWindow = nullptr;
+static ImGuiID g_backButtonId = 0;
+enum class ControllerSection { None, Tabs, Content, Back };
+static ControllerSection g_controllerSection = ControllerSection::None;
+static double g_tabSlideStart = -1.0;
+static SettingsTab g_tabSlideTarget = SettingsTab::General;
+static int g_tabSlideDirection = 0;
+static bool g_tabSlideFocusContent = false;
+static constexpr double kTabSlideSeconds = 0.18;
 static std::string g_settingsFooterText;
-static constexpr float kSettingsFooterHeightPx = 152.0f;
+static constexpr float kSettingsFooterHeightPx = 42.0f;
 
 #if defined(__ANDROID__)
 struct SettingsAndroidScaleState
@@ -138,7 +356,7 @@ static SettingsAndroidScaleState& SettingsAndroidScaleStateCache()
 {
 	static SettingsAndroidScaleState state;
 
-	const float userScale = std::max(0.01f, static_cast<float>(config::UIScaling) / 100.0f);
+	const float userScale = uiUserScale();
 	if (state.activeUiScale != settings.display.uiScale)
 	{
 		state.activeUiScale = settings.display.uiScale;
@@ -158,33 +376,26 @@ static float SettingsAndroidBaseScale()
 static float SettingsTextPreviewScale()
 {
 #if defined(__ANDROID__)
-	const float userScale = std::max(0.01f, static_cast<float>(config::UIScaling) / 100.0f);
 	const float appliedUserScale = std::max(0.01f, SettingsAndroidScaleStateCache().appliedUserScale);
-	// Font atlas rebuilds only happen on Apply. This preview scale lets Android
-	// Settings text grow while dragging without also widening the nav rail or
-	// making the fixed footer taller.
-	return std::clamp(userScale / appliedUserScale, 0.5f, 2.0f);
+	// The font atlas contains the globally applied user scale. Compensate for it
+	// here so Settings text and geometry share the same bounded Android scale,
+	// both while previewing and after Apply rebuilds the atlas.
+	return uiUserScale() / appliedUserScale;
 #else
 	return 1.0f;
 #endif
 }
 
-static float SettingsPreviewFontSize(ImFont* font)
+float SettingsPreviewFontSize(ImFont* font)
 {
 	font = font != nullptr ? font : ImGui::GetFont();
 	return font->LegacySize * SettingsTextPreviewScale();
 }
 
-static float SettingsLayoutScaled(float px)
+float SettingsLayoutScaled(float px)
 {
 #if defined(__ANDROID__)
-	const float userScale = std::max(0.01f, static_cast<float>(config::UIScaling) / 100.0f);
-	const float compressedUserScale = 1.0f + (userScale - 1.0f) * 0.20f;
-	// Keep the Settings layout responsive while dragging the UI Scaling slider,
-	// but cache the applied base scale. The slider changes config::UIScaling
-	// before mainui_reinit(), so recalculating the base from every pending value
-	// makes lower percentages grow the panels instead of shrinking them.
-	return px * SettingsAndroidBaseScale() * compressedUserScale;
+	return px * SettingsAndroidBaseScale() * uiUserScale();
 #else
 	return uiScaled(px);
 #endif
@@ -193,9 +404,7 @@ static float SettingsLayoutScaled(float px)
 static float SettingsFixedLayoutScaled(float px)
 {
 #if defined(__ANDROID__)
-	// Android Settings lets text scale up for readability, but fixed frame pieces
-	// like the left rail and bottom details panel must not grow into the content.
-	return px * SettingsAndroidBaseScale();
+	return SettingsLayoutScaled(px);
 #else
 	return uiScaled(px);
 #endif
@@ -213,13 +422,13 @@ static float SettingsFixedFooterScaled(float px)
 static float SettingsFixedNavigationScaled(float px)
 {
 #if defined(__ANDROID__)
-	return SettingsFixedLayoutScaled(px) * 0.90f;
+	return SettingsFixedLayoutScaled(px);
 #else
 	return uiScaled(px);
 #endif
 }
 
-static ImVec2 SettingsLayoutSize(float width, float height)
+ImVec2 SettingsLayoutSize(float width, float height)
 {
 	return ImVec2(SettingsLayoutScaled(width), SettingsLayoutScaled(height));
 }
@@ -232,9 +441,17 @@ static bool UseCompactSettingsLayout()
 
 static float SettingsFooterHeight()
 {
+#if defined(__ANDROID__)
+	const float displayHeight = ImGui::GetIO().DisplaySize.y;
+	const float maximumHeight = displayHeight * 0.24f;
 	if (!UseCompactSettingsLayout())
-		return SettingsFixedFooterScaled(kSettingsFooterHeightPx);
-	return std::clamp(ImGui::GetIO().DisplaySize.y * 0.20f, SettingsFixedFooterScaled(104.0f), SettingsFixedFooterScaled(136.0f));
+		return std::min(SettingsFixedFooterScaled(kSettingsFooterHeightPx), maximumHeight);
+
+	const float minimumHeight = displayHeight * 0.14f;
+	return std::clamp(SettingsFixedFooterScaled(kSettingsFooterHeightPx), minimumHeight, maximumHeight);
+#else
+	return SettingsFixedFooterScaled(kSettingsFooterHeightPx);
+#endif
 }
 
 static float SettingsFooterGap()
@@ -245,7 +462,7 @@ static float SettingsFooterGap()
 // Visual-only toggle switch rendering (no interaction)
 // Renders the toggle switch appearance based on the boolean value
 // The parent Selectable handles all user input
-static void RenderToggleSwitchVisual(bool value)
+void RenderToggleSwitchVisual(bool value)
 {
 	ImGuiWindow* window = ImGui::GetCurrentWindow();
 	if (window->SkipItems)
@@ -278,21 +495,12 @@ static void RenderToggleSwitchVisual(bool value)
 	knob_pos.x = ImLerp(bb.Min.x + radius, bb.Max.x - radius, anim);
 	knob_pos.y = bb.Min.y + radius;
 
-	// Detect light vs dark theme based on window background luminance
-	ImGuiStyle& guiStyle = ImGui::GetStyle();
-	float bgLuminance = (guiStyle.Colors[ImGuiCol_WindowBg].x
-	                   + guiStyle.Colors[ImGuiCol_WindowBg].y
-	                   + guiStyle.Colors[ImGuiCol_WindowBg].z) / 3.0f;
-	bool isLightTheme = bgLuminance > 0.5f;
-
-	// Use CheckMark color for knob (theme's accent color) or contrasting color
-	ImU32 knobColor = isLightTheme
-		? ImGui::GetColorU32(ImGuiCol_Text)  // Dark text color for light themes
-		: IM_COL32(255, 255, 255, 255);      // White for dark themes
+	// Use the theme's text color for a knob that contrasts with both surfaces.
+	ImU32 knobColor = ImGui::GetColorU32(ImGuiCol_Text);
 	draw_list->AddCircleFilled(knob_pos, radius - 1.0f, knobColor);
 }
 
-static float TwoLineSettingContentHeight()
+float TwoLineSettingContentHeight()
 {
 	ImFont* primaryFont = largeFont != nullptr ? largeFont : ImGui::GetFont();
 	ImFont* secondaryFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
@@ -322,7 +530,7 @@ static float TwoLineSettingRowGap()
 	return SettingsLayoutScaled(2.0f);
 }
 
-static float RightColumnX(float itemWidth, float rightPadding = 28.0f)
+float RightColumnX(float itemWidth, float rightPadding)
 {
 	const float rowRightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
 	return rowRightX - itemWidth - SettingsLayoutScaled(rightPadding);
@@ -353,7 +561,7 @@ static void RenderScaledIconInRect(const char* icon, const ImVec2& min, const Im
 	);
 }
 
-static bool SettingsIconButton(const char* id, const char* icon, const ImVec2& size)
+bool SettingsIconButton(const char* id, const char* icon, const ImVec2& size)
 {
 	const bool pressed = ImGui::Button(id, size);
 	RenderScaledIconInRect(icon, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
@@ -366,8 +574,14 @@ static const char* GetTabHelpText(SettingsTab tab)
 	{
 	case SettingsTab::General:
 		return T("System, content, interface, and storage behavior. Highlight or select a setting to see a fuller explanation here.");
+	case SettingsTab::Library:
+		return T("Library layout, artwork, scraped media, game metadata, and VMU save icons. Highlight or select a setting to see a fuller explanation here.");
 	case SettingsTab::Video:
 		return T("Graphics quality, renderer behavior, scaling, and performance tuning. Highlight or select a setting to see what it changes and why it matters.");
+	case SettingsTab::Shader:
+		return T("Choose, order, and adjust display shader layers. Every selected layer must compile before the active stack is replaced.");
+	case SettingsTab::OnScreenDisplay:
+		return T("In-game information, VMU displays, performance metrics, and overlay appearance. Highlight or select a setting to see what it changes and why it matters.");
 	case SettingsTab::Audio:
 		return T("Audio backend, latency, mixing, and output behavior. Highlight or select a setting for practical guidance before changing it.");
 	case SettingsTab::Controls:
@@ -389,7 +603,17 @@ static void ResetSettingsFooter()
 	g_settingsFooterText = GetTabHelpText(g_state.currentTab);
 }
 
-static void SetSettingsFooterText(const char* text)
+static void SelectSettingsTab(SettingsTab tab)
+{
+	if (g_state.currentTab != tab)
+	{
+		g_state.currentTab = tab;
+		g_resetSettingsContentScroll = true;
+	}
+	ResetSettingsFooter();
+}
+
+void SetSettingsFooterText(const char* text)
 {
 	if (text != nullptr && text[0] != '\0')
 		g_settingsFooterText = text;
@@ -398,6 +622,74 @@ static void SetSettingsFooterText(const char* text)
 static bool IsAnySettingsPopupOpen()
 {
 	return ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+}
+
+void prepareControllerNavigation()
+{
+	SettingsUI::PrepareSliderPopupNavigation();
+	ImGuiContext& g = *GImGui;
+	// Capture before NewFrame closes popups: one B press must perform one step.
+	g_controllerPopupWasOpen = !g.OpenPopupStack.empty();
+	g_controllerPopupDepth = g.OpenPopupStack.Size;
+	g_controllerEditing = g.ActiveId != 0;
+	g_controllerSection = ControllerSection::None;
+	for (ImGuiWindow* window = g.NavWindow; window != nullptr; window = window->ParentWindow)
+	{
+		if (window == g_navigationWindow)
+		{
+			g_controllerSection = g.NavId == g_backButtonId ? ControllerSection::Back : ControllerSection::Tabs;
+			break;
+		}
+		if (window == g_contentWindow)
+		{
+			g_controllerSection = ControllerSection::Content;
+			break;
+		}
+	}
+	if (!g_controllerPopupWasOpen && g_controllerSection != ControllerSection::None)
+	{
+		const ImGuiID owner = ImHashStr("SettingsControllerNavigation");
+		ImGui::SetKeyOwner(ImGuiKey_GamepadFaceRight, owner);
+		if (!g_controllerEditing)
+			for (ImGuiKey key : {ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight,
+					ImGuiKey_GamepadLStickLeft, ImGuiKey_GamepadLStickRight})
+				ImGui::SetKeyOwner(key, owner);
+	}
+}
+
+static void ScrollSettingsFromController()
+{
+	ImGuiContext& g = *GImGui;
+	ImGuiWindow* focused = g.NavWindow;
+	if (focused == nullptr || focused->ScrollMax.y > 0.f || g.NavWindowingTarget != nullptr
+			|| !(g.IO.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) || !(g.IO.BackendFlags & ImGuiBackendFlags_HasGamepad))
+		return;
+	const float vertical = ImGui::GetKeyData(ImGuiKey_GamepadLStickDown)->AnalogValue
+			- ImGui::GetKeyData(ImGuiKey_GamepadLStickUp)->AnalogValue;
+	if (vertical == 0.f)
+		return;
+
+	// ImGui scrolls the focused window itself. A non-scrolling card inside
+	// a pane should use the same left-stick motion on its nearest scrollable parent.
+	for (ImGuiWindow* window = focused; (window->Flags & ImGuiWindowFlags_ChildWindow)
+			&& !(window->Flags & ImGuiWindowFlags_Popup);)
+	{
+		window = window->ParentWindow;
+		if (window->ScrollMax.y > 0.f && !(window->Flags & ImGuiWindowFlags_NoNavInputs))
+		{
+			const float speed = std::round(focused->FontRefSize * 100.f * g.IO.DeltaTime);
+			ImGui::SetScrollY(window, std::trunc(window->Scroll.y + vertical * speed));
+			break;
+		}
+	}
+}
+
+bool ControllerPopupCancelPressed()
+{
+	// A child popup may already have consumed B in NewFrame. Never cascade
+	// that press into the parent dialog as it renders later in the same frame.
+	return GImGui->BeginPopupStack.Size == g_controllerPopupDepth
+			&& ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
 }
 
 static void FocusCurrentSettingsItem()
@@ -413,7 +705,7 @@ static void FocusCurrentSettingsItem()
 	);
 }
 
-static void ShowFooterHelpMarker(const char* desc)
+void ShowFooterHelpMarker(const char* desc)
 {
 	ImGui::TextDisabled("%s", Tnop("(?)"));
 	if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
@@ -440,6 +732,31 @@ static void AddWeightedFooterText(ImDrawList* drawList, ImFont* font, float font
 		FooterTextWeightColor(color, 0.33f), text, nullptr, wrapWidth);
 }
 
+static void ResetGeneralPageSettings()
+{
+	// Every preference on the General page returns to its declared default.
+	// Content folders are user data, not a preference, so they are kept.
+	config::UILanguage = "";
+	config::UILanguage.save();
+	config::Language = 1;	// English
+	config::Region = 1;		// USA
+	config::Broadcast = 0;	// NTSC
+	config::Cable = 3;		// TV Composite
+	config::UITheme = 0;
+	config::UICustomTheme = "";
+	config::MenuBarVisibility = static_cast<int>(config::MenuBarMode::Auto);
+	config::UIScaling = 100;
+	config::HideLegacyNaomiRoms = true;
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+	config::UseSafFilePicker = true;
+#endif
+	SaveSettings();
+	i18n::reloadLanguage();
+	mainui_reinit();
+	gui_refresh_files();
+	g_applyThemeAfterSettings = true;
+}
+
 static void RenderSettingsFooterBar()
 {
 	const float footerHeight = SettingsFooterHeight();
@@ -448,255 +765,87 @@ static void RenderSettingsFooterBar()
 
 	ImDrawList* drawList = ImGui::GetWindowDrawList();
 	const ImVec2 footerMin = ImGui::GetWindowPos();
-	const ImVec2 footerMax(footerMin.x + ImGui::GetWindowSize().x, footerMin.y + ImGui::GetWindowSize().y);
+	const float footerWidth = ImGui::GetWindowSize().x;
+	const float padX = SettingsLayoutScaled(14.0f);
+	const bool isGeneral = g_state.currentTab == SettingsTab::General;
 	ImVec4 border = ImGui::GetStyleColorVec4(ImGuiCol_Border);
-	ImVec4 accent = ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive);
-	border.w = std::min(border.w + 0.10f, 1.0f);
-	accent.w = 1.0f;
+	drawList->AddLine(footerMin, ImVec2(footerMin.x + footerWidth, footerMin.y),
+		ImGui::ColorConvertFloat4ToU32(border), 1.0f);
 
-	const bool compactLayout = UseCompactSettingsLayout();
-	const float padX = compactLayout ? SettingsLayoutScaled(1.0f) : SettingsLayoutScaled(2.0f);
-	const float padY = compactLayout ? SettingsLayoutScaled(1.0f) : SettingsLayoutScaled(2.0f);
-	ImFont* titleFont = settingsTitleFont != nullptr ? settingsTitleFont : largeFont;
-	ImFont* bodyFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
-#if defined(__ANDROID__)
-	const float footerTextScale = (compactLayout ? 1.0f : 1.15f) * SettingsTextPreviewScale();
-#else
-	const float footerTextScale = 1.25f;
-#endif
-	const float titleFontSize = titleFont->LegacySize * (compactLayout ? 1.00f : 1.06f) * footerTextScale;
-	const float bodyFontSize = bodyFont->LegacySize * (compactLayout ? 0.89f : 0.93f) * footerTextScale;
-	const float textPadX = compactLayout ? SettingsLayoutScaled(10.0f) : SettingsLayoutScaled(12.0f);
-	const float textPadY = compactLayout ? SettingsLayoutScaled(8.0f) : SettingsLayoutScaled(10.0f);
-	const ImVec2 textBoxMin(footerMin.x + padX, footerMin.y + padY);
-	const ImVec2 textBoxMax(footerMax.x - padX, footerMax.y - padY);
-	ImVec4 textBoxBg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
-	textBoxBg.w = std::min(textBoxBg.w + 0.35f, 1.0f);
-	drawList->AddRectFilled(textBoxMin, textBoxMax,
-		ImGui::ColorConvertFloat4ToU32(textBoxBg), SettingsLayoutScaled(10.0f));
-	drawList->AddRect(textBoxMin, textBoxMax,
-		ImGui::ColorConvertFloat4ToU32(border), SettingsLayoutScaled(10.0f), 0, 1.0f);
-	drawList->AddRectFilled(
-		textBoxMin,
-		ImVec2(textBoxMax.x, textBoxMin.y + SettingsLayoutScaled(3.0f)),
-		ImGui::ColorConvertFloat4ToU32(accent),
-		SettingsLayoutScaled(10.0f),
-		ImDrawFlags_RoundCornersTop);
-
-	const char* footerText = g_settingsFooterText.empty()
-		? T("Highlight or select a setting to see details here.")
-		: g_settingsFooterText.c_str();
-	const ImVec2 clipMin(textBoxMin.x + textPadX, textBoxMin.y + textPadY);
-	const ImVec2 clipMax(textBoxMax.x - textPadX, textBoxMax.y - textPadY);
-	const ImVec2 bodyPos(clipMin.x, clipMin.y);
-	const float wrapWidth = std::max(0.0f, clipMax.x - clipMin.x);
-	const float bgLuminance = (textBoxBg.x + textBoxBg.y + textBoxBg.z) / 3.0f;
-	const ImVec4 bodyColor = bgLuminance > 0.5f
-		? ImVec4(0.08f, 0.08f, 0.08f, 1.0f)
-		: ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-	const char* bodyStart = footerText;
-	std::string titleLine;
-	if (const char* nl = strchr(footerText, '\n'); nl != nullptr)
+	// The General page can be returned to its defaults from here.
+	float resetWidth = 0.0f;
+	const float resetHeight = footerHeight - SettingsLayoutScaled(10.0f);
+	if (isGeneral)
 	{
-		titleLine.assign(footerText, nl);
-		bodyStart = nl + 1;
-	}
-	const auto normalizeFooterBody = [](const char* text) -> std::string
-	{
-		if (text == nullptr || text[0] == '\0')
-			return {};
-		std::string out;
-		out.reserve(strlen(text));
-		int newlineCount = 0;
-		for (const char* p = text; *p != '\0'; ++p)
-		{
-			char c = *p;
-			if (c == '\r')
-				continue;
-			if (c == '\n')
-			{
-				++newlineCount;
-				continue;
-			}
-
-			if (newlineCount > 0)
-			{
-				if (newlineCount >= 2)
-				{
-					while (!out.empty() && out.back() == ' ')
-						out.pop_back();
-					if (!out.empty() && out.back() != '\n')
-						out.push_back('\n');
-					out.push_back('\n');
-				}
-				else
-				{
-					if (!out.empty() && out.back() != ' ' && out.back() != '\n')
-						out.push_back(' ');
-				}
-				newlineCount = 0;
-			}
-
-			if (c == '\t')
-				c = ' ';
-			if (c == ' ')
-			{
-				if (out.empty() || out.back() == ' ' || out.back() == '\n')
-					continue;
-			}
-			out.push_back(c);
-		}
-
-		if (newlineCount >= 2)
-		{
-			while (!out.empty() && out.back() == ' ')
-				out.pop_back();
-			if (!out.empty() && out.back() != '\n')
-				out.push_back('\n');
-			out.push_back('\n');
-		}
-		else if (newlineCount == 1)
-		{
-			if (!out.empty() && out.back() != ' ' && out.back() != '\n')
-				out.push_back(' ');
-		}
-
-		while (!out.empty() && out.back() == ' ')
-			out.pop_back();
-		return out;
-	};
-	std::string bodyText = normalizeFooterBody(bodyStart);
-	const std::string displayTitle = titleLine.empty()
-		? std::string()
-		: std::string(T("Setting Details: ")) + titleLine;
-	const float titleSpacing = compactLayout ? uiScaled(3.0f) : uiScaled(5.0f);
-	const float availableHeight = std::max(0.0f, clipMax.y - clipMin.y);
-	float finalTitleSize = titleFontSize;
-	float finalBodySize = bodyFontSize;
-	if (availableHeight > 0.0f && (!displayTitle.empty() || !bodyText.empty()))
-	{
-		const auto measureFooterTextHeight = [&](float titleSize, float bodySize, const std::string& body) -> float
-		{
-			float totalHeight = 0.0f;
-			if (!displayTitle.empty())
-				totalHeight += titleFont->CalcTextSizeA(titleSize, FLT_MAX, wrapWidth, displayTitle.c_str()).y + titleSpacing;
-			if (!body.empty())
-				totalHeight += bodyFont->CalcTextSizeA(bodySize, FLT_MAX, wrapWidth, body.c_str()).y;
-			return totalHeight;
-		};
-		const auto compactOverflowBody = [](const std::string& text) -> std::string
-		{
-			std::string out;
-			out.reserve(text.size());
-			bool pendingSpace = false;
-			for (char c : text)
-			{
-				if (c == '\r' || c == '\n' || c == '\t' || c == ' ')
-				{
-					pendingSpace = !out.empty();
-					continue;
-				}
-				if (pendingSpace && !out.empty())
-				{
-					out.push_back(' ');
-					pendingSpace = false;
-				}
-				out.push_back(c);
-			}
-			return out;
-		};
-
-		float totalHeight = measureFooterTextHeight(titleFontSize, bodyFontSize, bodyText);
-#if defined(__ANDROID__)
-		// Keep paragraph breaks when they fit. At high Android UI scale, compact
-		// only overflowing footer copy so sentences use horizontal wrap space
-		// instead of being clipped below the fixed details box.
-		if (totalHeight > availableHeight)
-		{
-			std::string compactBodyText = compactOverflowBody(bodyText);
-			const float compactHeight = measureFooterTextHeight(titleFontSize, bodyFontSize, compactBodyText);
-			if (compactHeight < totalHeight)
-			{
-				bodyText = std::move(compactBodyText);
-				totalHeight = compactHeight;
-			}
-		}
-#endif
-		if (totalHeight > availableHeight)
-		{
-#if defined(__ANDROID__)
-			const float scale = std::clamp(availableHeight / totalHeight, 0.70f, 1.0f);
-#else
-			const float scale = std::clamp(availableHeight / totalHeight, 0.78f, 1.0f);
-#endif
-			finalTitleSize = titleFontSize * scale;
-			finalBodySize = bodyFontSize * scale;
-		}
+		ImFont* textFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
+		ImFont* iconFont = settingsIconFont != nullptr ? settingsIconFont : textFont;
+		const float fontSize = ImGui::GetFontSize();
+		resetWidth = textFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, T("Reset this page")).x
+			+ iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, ICON_FA_ROTATE_LEFT).x
+			+ SettingsLayoutScaled(26.0f);
+		ImGui::SetCursorPos(ImVec2(footerWidth - padX - resetWidth, (footerHeight - resetHeight) * 0.5f));
+		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_FrameBgHovered));
+		const bool resetPressed = ImGui::Button("##ResetThisPage", ImVec2(resetWidth, resetHeight));
+		ImGui::PopStyleColor(3);
+		const ImVec2 btnMin = ImGui::GetItemRectMin();
+		const ImVec2 btnMax = ImGui::GetItemRectMax();
+		const bool highlighted = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+		const ImU32 color = ImGui::GetColorU32(highlighted ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+		const ImVec4 clipRect(btnMin.x, btnMin.y, btnMax.x, btnMax.y);
+		float x = btnMin.x + SettingsLayoutScaled(8.0f);
+		const float y = btnMin.y + (btnMax.y - btnMin.y - ImGui::GetTextLineHeight()) * 0.5f;
+		drawList->AddText(iconFont, fontSize, ImVec2(x, y), color, ICON_FA_ROTATE_LEFT, nullptr, 0.0f, &clipRect);
+		x += iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, ICON_FA_ROTATE_LEFT).x + SettingsLayoutScaled(8.0f);
+		drawList->AddText(textFont, fontSize, ImVec2(x, y), color, T("Reset this page"), nullptr, 0.0f, &clipRect);
+		if (resetPressed)
+			ResetGeneralPageSettings();
 	}
 
-	ImVec2 textPos(std::floor(bodyPos.x), std::floor(bodyPos.y));
-	drawList->PushClipRect(clipMin, clipMax, true);
-	if (!displayTitle.empty())
+	// Autosave note on the left.
+	const float textY = (footerHeight - ImGui::GetTextLineHeight()) * 0.5f;
+	ImGui::SetCursorPos(ImVec2(padX, textY));
+	if (settingsIconFont != nullptr)
 	{
-		const ImVec4 titleColor2 = ImVec4(
-			std::min(bodyColor.x + 0.15f, 1.0f),
-			std::min(bodyColor.y + 0.15f, 1.0f),
-			std::min(bodyColor.z + 0.15f, 1.0f),
-			1.0f);
-		AddWeightedFooterText(
-			drawList,
-			titleFont,
-			finalTitleSize,
-			textPos,
-			titleColor2,
-			displayTitle.c_str(),
-			wrapWidth);
-		textPos.y = std::floor(textPos.y + finalTitleSize + titleSpacing);
+		ImGui::PushFont(settingsIconFont);
+		ImGui::PushStyleColor(ImGuiCol_Text, SettingsSuccessColor());
+		ImGui::TextUnformatted(ICON_FA_CIRCLE_CHECK);
+		ImGui::PopStyleColor();
+		ImGui::PopFont();
+		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
 	}
+	ImGui::TextUnformatted(T("Changes save automatically"));
 
-	if (!bodyText.empty())
+	// Context help: the first line of the current setting's explanation.
+	std::string helpTitle = g_settingsFooterText;
+	if (const size_t newline = helpTitle.find('\n'); newline != std::string::npos)
+		helpTitle.resize(newline);
+	if (!helpTitle.empty())
 	{
-		AddWeightedFooterText(
-			drawList,
-			bodyFont,
-			finalBodySize,
-			textPos,
-			bodyColor,
-			bodyText.c_str(),
-			wrapWidth);
+		ImFont* font = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
+		const float fontSize = SettingsPreviewFontSize(font);
+		const float autosaveWidth = (settingsIconFont != nullptr
+				? settingsIconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, ICON_FA_CIRCLE_CHECK).x + SettingsLayoutScaled(8.0f)
+				: 0.0f)
+			+ font->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, T("Changes save automatically")).x;
+		const float helpX = footerMin.x + padX + autosaveWidth + SettingsLayoutScaled(28.0f);
+		const float helpMaxX = footerMin.x + footerWidth - padX
+			- (isGeneral ? resetWidth + SettingsLayoutScaled(16.0f) : 0.0f);
+		if (helpMaxX > helpX)
+		{
+			drawList->PushClipRect(ImVec2(helpX, footerMin.y), ImVec2(helpMaxX, footerMin.y + footerHeight), true);
+			AddWeightedFooterText(drawList, font, fontSize,
+				ImVec2(helpX, footerMin.y + textY), ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
+				helpTitle.c_str(), 0.0f);
+			drawList->PopClipRect();
+		}
 	}
-	drawList->PopClipRect();
 
 	ImGui::EndChild();
 }
 
-class ScopedTwoLineRowStyle
-{
-public:
-	ScopedTwoLineRowStyle(float rowHeightExtraPx, bool drawSeparators, float separatorAlpha = 0.5f)
-		: m_prevRowHeightExtraPx(g_twoLineRowExtraHeightPx)
-		, m_prevDrawSeparators(g_twoLineRowSeparatorsEnabled)
-		, m_prevSeparatorAlpha(g_twoLineRowSeparatorAlpha)
-	{
-		g_twoLineRowExtraHeightPx = rowHeightExtraPx;
-		g_twoLineRowSeparatorsEnabled = drawSeparators;
-		g_twoLineRowSeparatorAlpha = separatorAlpha;
-	}
-
-	~ScopedTwoLineRowStyle()
-	{
-		g_twoLineRowExtraHeightPx = m_prevRowHeightExtraPx;
-		g_twoLineRowSeparatorsEnabled = m_prevDrawSeparators;
-		g_twoLineRowSeparatorAlpha = m_prevSeparatorAlpha;
-	}
-
-private:
-	float m_prevRowHeightExtraPx;
-	bool m_prevDrawSeparators;
-	float m_prevSeparatorAlpha;
-};
-
-static ImVec2 BeginTwoLineSettingRowContent()
+ImVec2 BeginTwoLineSettingRowContent()
 {
 	ImGui::SameLine(0, 0);
 	ImVec2 line1Start = ImGui::GetCursorPos();
@@ -705,7 +854,7 @@ static ImVec2 BeginTwoLineSettingRowContent()
 	return line1Start;
 }
 
-static bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip = nullptr, bool disabled = false)
+bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip, bool disabled)
 {
 	ImGuiSelectableFlags rowFlags = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap;
 	if (disabled)
@@ -739,14 +888,14 @@ static bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip = null
 	return clicked && !disabled;
 }
 
-static void EndTwoLineSettingRow()
+void EndTwoLineSettingRow()
 {
 	ImGui::SetCursorScreenPos(ImVec2(g_twoLineRowStartScreenX, g_twoLineRowEndScreenY));
 	ImguiStyleVar rowGapSpacing(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0.0f));
 	ImGui::Dummy(ImVec2(0.0f, TwoLineSettingRowGap()));
 }
 
-static void RenderTwoLineSettingDescription(const ImVec2& line1Start, const char* description)
+void RenderTwoLineSettingDescription(const ImVec2& line1Start, const char* description)
 {
 	if (description == nullptr || description[0] == '\0')
 		return;
@@ -784,27 +933,11 @@ static void RenderTwoLineSettingDescription(const ImVec2& line1Start, const char
 	));
 	ImGui::PushFont(settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont());
 
-	// Determine if we're on a light or dark theme
-	ImGuiStyle& guiStyle = ImGui::GetStyle();
-	float bgLuminance = (guiStyle.Colors[ImGuiCol_WindowBg].x
-	                   + guiStyle.Colors[ImGuiCol_WindowBg].y
-	                   + guiStyle.Colors[ImGuiCol_WindowBg].z) / 3.0f;
-	bool isLightTheme = bgLuminance > 0.5f;
-
-	// For dark themes: use solid white text
-	// For light themes: blend with disabled color for secondary text
-	ImVec4 textColor;
-	if (isLightTheme) {
-		ImVec4 normalColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-		ImVec4 disabledColor = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
-		textColor.x = (normalColor.x + disabledColor.x) * 0.5f;
-		textColor.y = (normalColor.y + disabledColor.y) * 0.5f;
-		textColor.z = (normalColor.z + disabledColor.z) * 0.5f;
-		textColor.w = 1.0f;
-	} else {
-		// Solid white for dark themes
-		textColor = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-	}
+	const ImVec4 normalColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+	const ImVec4 disabledColor = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+	const ImVec4 textColor((normalColor.x + disabledColor.x) * 0.5f,
+			(normalColor.y + disabledColor.y) * 0.5f,
+			(normalColor.z + disabledColor.z) * 0.5f, 1.0f);
 	ImGui::PushStyleColor(ImGuiCol_Text, textColor);
 	const float wrapWidth = std::max(SettingsLayoutScaled(80.0f),
 		g_twoLineRowEndScreenX - ImGui::GetCursorScreenPos().x - SettingsLayoutScaled(16.0f));
@@ -831,8 +964,9 @@ static const char* GetPopupId(const SettingsUI::PopupConfig& popupCfg)
 	}
 }
 
-static bool RenderGeneralPopupSettingRow(const char* id, const char* description,
-	SettingsUI::PopupConfig& popupCfg, const char* tooltip = nullptr, bool disabled = false)
+bool RenderGeneralPopupSettingRow(const char* id, const char* description,
+	SettingsUI::PopupConfig& popupCfg, const char* tooltip, bool disabled,
+	bool infoMarker)
 {
 	ImGui::PushID(id);
 
@@ -881,6 +1015,9 @@ static bool RenderGeneralPopupSettingRow(const char* id, const char* description
 	}
 
 	const bool rowActivated = BeginTwoLineSettingRow("##row", rowTooltip, disabled);
+#ifdef HOLLYCAST_TEST_HARNESS
+	const std::uint32_t rowItemId = test_harness::ui::collectingInspection() ? test_harness::ui::lastItemId() : 0;
+#endif
 	if (rowActivated)
 	{
 		const char* popupId = GetPopupId(popupCfg);
@@ -906,930 +1043,110 @@ static bool RenderGeneralPopupSettingRow(const char* id, const char* description
 		DisabledScope _(disabled);
 		SettingsUI::SettingPopup(popupCfg);
 	}
+#ifdef HOLLYCAST_TEST_HARNESS
+	if (rowItemId != 0)
+	{
+		using test_harness::Json;
+		Json metadata = {{"semantic_id", id ? id : ""}, {"semantic_label", popupCfg.type == SettingsUI::PopupType::Options
+			? (popupCfg.options.label ? popupCfg.options.label : "")
+			: (popupCfg.slider.label ? popupCfg.slider.label : "")}};
+		if (popupCfg.type == SettingsUI::PopupType::Options && popupCfg.options.currentValue != nullptr)
+		{
+			const auto& options = popupCfg.options;
+			const int currentValue = *options.currentValue;
+			metadata["kind"] = options.multiSelect ? "multi_select" : "options";
+			metadata["value"] = currentValue;
+			metadata["requires_apply"] = options.multiSelect;
+			Json entries = Json::array();
+			const int optionCount = std::min(options.optionCount, 128);
+			for (int i = 0; i < optionCount && options.options != nullptr; ++i)
+			{
+				const int storageValue = options.storageIndexMap ? options.storageIndexMap(i) : i;
+				const bool selected = options.multiSelect
+					? storageValue >= 0 && storageValue < 31 && (currentValue & (1 << storageValue)) != 0
+					: currentValue == storageValue;
+				entries.push_back({{"value", storageValue}, {"label", options.options[i] ? options.options[i] : ""},
+					{"selected", selected}});
+			}
+			metadata["options"] = std::move(entries);
+			if (options.valueToString)
+			{
+				const char* valueLabel = options.valueToString(currentValue);
+				if (valueLabel != nullptr)
+					metadata["value_label"] = valueLabel;
+			}
+			else if (!options.multiSelect && options.options != nullptr)
+			{
+				for (int i = 0; i < optionCount; ++i)
+				{
+					const int storageValue = options.storageIndexMap ? options.storageIndexMap(i) : i;
+					if (storageValue == currentValue && options.options[i] != nullptr)
+					{
+						metadata["value_label"] = options.options[i];
+						break;
+					}
+				}
+			}
+		}
+		else if (popupCfg.type == SettingsUI::PopupType::Slider && popupCfg.slider.currentValue != nullptr)
+		{
+			const auto& slider = popupCfg.slider;
+			const int currentValue = *slider.currentValue;
+			metadata["kind"] = "slider";
+			metadata["value"] = currentValue;
+			metadata["range"] = {{"min", slider.minValue}, {"max", slider.maxValue}};
+			metadata["requires_apply"] = slider.onApply != nullptr;
+			if (slider.valueFormatter)
+				metadata["value_label"] = slider.valueFormatter(currentValue);
+			else
+			{
+				char valueLabel[128];
+				std::snprintf(valueLabel, sizeof(valueLabel), slider.format ? slider.format : "%d", currentValue);
+				metadata["value_label"] = valueLabel;
+			}
+		}
+		test_harness::ui::annotateItem(rowItemId, metadata);
+	}
+#endif
+	if (infoMarker && settingsIconFont != nullptr && largeFont != nullptr
+			&& popupCfg.type == SettingsUI::PopupType::Options && popupCfg.options.label != nullptr)
+	{
+		// Small info glyph after the label; the row tooltip carries the text.
+		const float fontSize = SettingsPreviewFontSize(largeFont);
+		const float labelWidth = largeFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, popupCfg.options.label).x;
+		const ImVec2 windowPos = ImGui::GetWindowPos();
+		const float iconSize = ImGui::GetFontSize() * 0.85f;
+		const ImVec2 iconPos(
+			windowPos.x + line1Start.x + uiScaled(20.0f + 8.0f) + labelWidth + SettingsLayoutScaled(7.0f),
+			windowPos.y + line1Start.y + (fontSize - iconSize) * 0.5f - SettingsLayoutScaled(7.0f));
+		ImGui::GetWindowDrawList()->AddText(settingsIconFont, iconSize, iconPos,
+			ImGui::GetColorU32(ImGuiCol_TextDisabled), ICON_FA_CIRCLE_INFO);
+	}
 	RenderTwoLineSettingDescription(line1Start, description);
 	EndTwoLineSettingRow();
 	ImGui::PopID();
 	return rowActivated;
 }
 
-template <typename OnToggle>
-static bool RenderGeneralToggleSettingRow(const char* id, const char* icon, const char* label,
-	const char* description, bool value, OnToggle&& onToggle, const char* tooltip = nullptr,
-	bool disabled = false)
-{
-	ImGui::PushID(id);
 
-	const char* rowTooltip = tooltip != nullptr ? tooltip : description;
-	const bool rowActivated = BeginTwoLineSettingRow("##row", rowTooltip, disabled);
-	if (rowActivated)
-	{
-		value = !value;
-		onToggle(value);
-	}
 
-	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
 
-	{
-		DisabledScope _(disabled);
-		SettingIcon(icon, SettingsLayoutSize(20.0f, 20.0f));
-		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-		ImGui::PushFont(largeFont);
-		ImGui::TextUnformatted(label);
-		ImGui::PopFont();
 
-		const float toggleWidth = SettingsLayoutScaled(50.0f);
-		ImGui::SameLine(RightColumnX(toggleWidth));
-
-		const float toggleHeight = SettingsLayoutScaled(24.0f);
-		const float verticalOffset = (TwoLineSettingContentHeight() - toggleHeight) * 0.5f;
-		const ImVec2 togglePos = ImGui::GetCursorPos();
-		ImGui::SetCursorPos(ImVec2(togglePos.x, togglePos.y + verticalOffset));
-		RenderToggleSwitchVisual(value);
-	}
-
-	RenderTwoLineSettingDescription(line1Start, description);
-	EndTwoLineSettingRow();
-	ImGui::PopID();
-	return rowActivated;
-}
-
-template <typename DrawInput>
-static void RenderGeneralTextInputSettingRow(const char* id, const char* icon, const char* label,
-	const char* description, DrawInput&& drawInput, const char* tooltip = nullptr, bool disabled = false,
-	float inputWidthPx = 220.0f)
-{
-	ImGui::PushID(id);
-
-	const char* rowTooltip = tooltip != nullptr ? tooltip : description;
-	const bool rowActivated = BeginTwoLineSettingRow("##row", rowTooltip, disabled);
-	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-	{
-		DisabledScope _(disabled);
-		SettingIcon(icon, SettingsLayoutSize(20.0f, 20.0f));
-		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-		ImGui::PushFont(largeFont);
-		ImGui::TextUnformatted(label);
-		ImGui::PopFont();
-
-		const float inputWidth = SettingsLayoutScaled(inputWidthPx);
-		ImGui::SameLine(RightColumnX(inputWidth));
-		if (rowActivated)
-			ImGui::SetKeyboardFocusHere();
-		ImGui::SetNextItemWidth(inputWidth);
-		drawInput();
-	}
-
-	RenderTwoLineSettingDescription(line1Start, description);
-	EndTwoLineSettingRow();
-	ImGui::PopID();
-}
-
-// Gamepad Settings Popup (ported from settings_controls.cpp)
-// Handles rumble, deadzone, saturation, and virtual gamepad settings
-static void gamepadSettingsPopup(const std::shared_ptr<GamepadDevice>& gamepad)
-{
-	centerNextWindow();
-	ImGui::SetNextWindowSize(min(ImGui::GetIO().DisplaySize, ScaledVec2(450.f, 300.f)));
-
-	ImguiStyleVar _(ImGuiStyleVar_WindowRounding, 0);
-	const std::string gamepadSettingsTitle = std::string(T("Gamepad Settings")) + "###Gamepad Settings";
-	if (ImGui::BeginPopupModal(gamepadSettingsTitle.c_str(), nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_DragScrolling))
-	{
-		if (ImGui::Button(T("Done"), ScaledVec2(100, 30)))
-		{
-			gamepad->save_mapping();
-			// Update both console and arcade profile/mapping
-			int rumblePower = gamepad->get_rumble_power();
-			float deadzone = gamepad->get_dead_zone();
-			float saturation = gamepad->get_saturation();
-			int otherPlatform = settings.platform.isConsole() ? DC_PLATFORM_NAOMI : DC_PLATFORM_DREAMCAST;
-			if (!gamepad->find_mapping(otherPlatform))
-				if (otherPlatform == DC_PLATFORM_DREAMCAST || !gamepad->find_mapping(DC_PLATFORM_DREAMCAST))
-					gamepad->resetMappingToDefault(otherPlatform != DC_PLATFORM_DREAMCAST, true);
-			std::shared_ptr<InputMapping> mapping = gamepad->get_input_mapping();
-			if (mapping != nullptr)
-			{
-				if (gamepad->is_rumble_enabled() && rumblePower != mapping->rumblePower) {
-					mapping->rumblePower = rumblePower;
-					mapping->set_dirty();
-				}
-				if (gamepad->has_analog_stick())
-				{
-					if (deadzone != mapping->dead_zone) {
-						mapping->dead_zone = deadzone;
-						mapping->set_dirty();
-					}
-					if (saturation != mapping->saturation) {
-						mapping->saturation = saturation;
-						mapping->set_dirty();
-					}
-				}
-				if (mapping->is_dirty())
-					gamepad->save_mapping(otherPlatform);
-			}
-			gamepad->find_mapping();
-
-			ImGui::CloseCurrentPopup();
-			ImGui::EndPopup();
-			return;
-		}
-		ImGui::NewLine();
-		if (gamepad->is_virtual_gamepad())
-		{
-			if (gamepad->is_rumble_enabled()) {
-				header(T("Haptic"));
-				OptionSlider(T("Power"), config::VirtualGamepadVibration, 0, 100, T("Haptic feedback power"), "%d%%");
-			}
-			header(T("View"));
-			OptionSlider(T("Transparency"), config::VirtualGamepadTransparency, 0, 100, T("Virtual gamepad buttons transparency"), "%d%%");
-
-#if defined(__ANDROID__) || defined(TARGET_IPHONE)
-			vgamepad::ImguiVGamepadTexture tex;
-			ImGui::Image(tex.getId(), ScaledVec2(300.f, 150.f), ImVec2(0, 1), ImVec2(1, 0));
-#endif
-			const char *gamepadPngTitle = T("Select a PNG file");
-			if (ImGui::Button(T("Choose Image..."), ScaledVec2(150, 30)))
-#ifdef __ANDROID__
-			{
-				if (!hostfs::addStorage(false, false, gamepadPngTitle, [](bool cancelled, std::string path) {
-					if (!cancelled)
-						gui_runOnUiThread([path]() {
-							vgamepad::loadImage(path);
-						});
-				}, Tnop("image/png")))
-					ImGui::OpenPopup(gamepadPngTitle);
-			}
-#else
-			{
-				ImGui::OpenPopup(gamepadPngTitle);
-			}
-#endif
-			ImGui::SameLine();
-			if (ImGui::Button(T("Use Default"), ScaledVec2(150, 30)))
-				vgamepad::loadImage(Tnop(""));
-
-			select_file_popup(gamepadPngTitle, [](bool cancelled, std::string selection)
-				{
-					if (!cancelled)
-						gui_runOnUiThread([selection]() {
-							vgamepad::loadImage(selection);
-						});
-					return true;
-				}, true, Tnop("png"));
-		}
-		else if (gamepad->is_rumble_enabled())
-		{
-			header(T("Rumble"));
-			int power = gamepad->get_rumble_power();
-			ImGui::SetNextItemWidth(uiScaled(300));
-			if (ImGui::SliderInt(T("Power"), &power, 0, 100, "%d%%"))
-				gamepad->set_rumble_power(power);
-			ImGui::SameLine();
-			ShowFooterHelpMarker(T("Rumble power"));
-		}
-		if (gamepad->has_analog_stick())
-		{
-			header(T("Thumbsticks"));
-			int deadzone = std::round(gamepad->get_dead_zone() * 100.f);
-			ImGui::SetNextItemWidth(uiScaled(300));
-			if (ImGui::SliderInt(T("Dead zone"), &deadzone, 0, 100, "%d%%"))
-				gamepad->set_dead_zone(deadzone / 100.f);
-			ImGui::SameLine();
-			ShowFooterHelpMarker(T("Minimum deflection to register as input"));
-			int saturation = std::round(gamepad->get_saturation() * 100.f);
-			ImGui::SetNextItemWidth(uiScaled(300));
-			if (ImGui::SliderInt(T("Saturation"), &saturation, 50, 200, "%d%%"))
-				gamepad->set_saturation(saturation / 100.f);
-			ImGui::SameLine();
-			ShowFooterHelpMarker(T("Value sent to the game at 100% thumbstick deflection. "
-					"Values greater than 100% will saturate before full deflection of the thumbstick."));
-		}
-		scrollWhenDraggingOnVoid();
-		windowDragScroll();
-		ImGui::EndPopup();
-	}
-}
-
-// ============================================================
-// CONTROLLER MAPPING - Static state
-// ============================================================
-static std::shared_ptr<GamepadDevice> g_currentGamepadForMapping;
-static InputMapping::InputSet g_mapped_codes;  // Stores multiple buttons in the order they were entered
-static u64 g_map_start_time;
-static bool g_arcade_button_mode;
-static u32 g_gamepad_port_for_mapping;
-static std::unordered_set<DreamcastKey> g_buttonState;
-
-static const char* const kMaplePorts[] = { Tnop("None"), "A", "B", "C", "D", Tnop("All") };
-
-struct MappingEntry
-{
-	DreamcastKey key;
-	const char* name;
-};
-
-static constexpr MappingEntry dcButtons_src[] = {
-	{ EMU_BTN_NONE, Tnop("Directions") },
-	{ DC_DPAD_UP, Tnop("Up") },
-	{ DC_DPAD_DOWN, Tnop("Down") },
-	{ DC_DPAD_LEFT, Tnop("Left") },
-	{ DC_DPAD_RIGHT, Tnop("Right") },
-
-	{ DC_AXIS_UP, Tnop("Thumbstick Up") },
-	{ DC_AXIS_DOWN, Tnop("Thumbstick Down") },
-	{ DC_AXIS_LEFT, Tnop("Thumbstick Left") },
-	{ DC_AXIS_RIGHT, Tnop("Thumbstick Right") },
-
-	{ DC_AXIS2_UP, Tnop("R.Thumbstick Up") },
-	{ DC_AXIS2_DOWN, Tnop("R.Thumbstick Down") },
-	{ DC_AXIS2_LEFT, Tnop("R.Thumbstick Left") },
-	{ DC_AXIS2_RIGHT, Tnop("R.Thumbstick Right") },
-
-	{ DC_AXIS3_UP, Tnop("Axis 3 Up") },
-	{ DC_AXIS3_DOWN, Tnop("Axis 3 Down") },
-	{ DC_AXIS3_LEFT, Tnop("Axis 3 Left") },
-	{ DC_AXIS3_RIGHT, Tnop("Axis 3 Right") },
-
-	{ DC_DPAD2_UP, Tnop("DPad2 Up") },
-	{ DC_DPAD2_DOWN, Tnop("DPad2 Down") },
-	{ DC_DPAD2_LEFT, Tnop("DPad2 Left") },
-	{ DC_DPAD2_RIGHT, Tnop("DPad2 Right") },
-
-	{ EMU_BTN_NONE, Tnop("Buttons") },
-	{ DC_BTN_A, "A" },
-	{ DC_BTN_B, "B" },
-	{ DC_BTN_X, "X" },
-	{ DC_BTN_Y, "Y" },
-	{ DC_BTN_C, "C" },
-	{ DC_BTN_D, "D" },
-	{ DC_BTN_Z, "Z" },
-
-	{ EMU_BTN_NONE, Tnop("Triggers") },
-	{ DC_AXIS_LT, Tnop("Left Trigger") },
-	{ DC_AXIS_RT, Tnop("Right Trigger") },
-	{ DC_AXIS_LT2, Tnop("Left Trigger 2") },
-	{ DC_AXIS_RT2, Tnop("Right Trigger 2") },
-
-	{ EMU_BTN_NONE, Tnop("System Buttons") },
-	{ DC_BTN_START, Tnop("Start") },
-	{ DC_BTN_RELOAD, Tnop("Reload") },
-
-	{ EMU_BTN_NONE, Tnop("Emulator") },
-	{ EMU_BTN_MENU, Tnop("Menu") },
-	{ EMU_BTN_ESCAPE, Tnop("Exit") },
-	{ EMU_BTN_PAUSE, Tnop("Pause") },
-	{ EMU_BTN_FFORWARD, Tnop("Fast-forward") },
-	{ EMU_BTN_LOADSTATE, Tnop("Load State") },
-	{ EMU_BTN_SAVESTATE, Tnop("Save State") },
-	{ EMU_BTN_LOADSTATE_RAM, Tnop("Load State in RAM") },
-	{ EMU_BTN_SAVESTATE_RAM, Tnop("Save State in RAM") },
-	{ EMU_BTN_BYPASS_KB, Tnop("Bypass Emulated Keyboard") },
-	{ EMU_BTN_SCREENSHOT, Tnop("Save Screenshot") },
-
-	{ EMU_BTN_NONE, nullptr }
-};
-static MappingEntry dcButtons[std::size(dcButtons_src)];
-
-static constexpr MappingEntry arcadeButtons_src[] = {
-	{ EMU_BTN_NONE, Tnop("Directions") },
-	{ DC_DPAD_UP, Tnop("Up") },
-	{ DC_DPAD_DOWN, Tnop("Down") },
-	{ DC_DPAD_LEFT, Tnop("Left") },
-	{ DC_DPAD_RIGHT, Tnop("Right") },
-
-	{ DC_AXIS_UP, Tnop("Thumbstick Up") },
-	{ DC_AXIS_DOWN, Tnop("Thumbstick Down") },
-	{ DC_AXIS_LEFT, Tnop("Thumbstick Left") },
-	{ DC_AXIS_RIGHT, Tnop("Thumbstick Right") },
-
-	{ DC_AXIS2_UP, Tnop("R.Thumbstick Up") },
-	{ DC_AXIS2_DOWN, Tnop("R.Thumbstick Down") },
-	{ DC_AXIS2_LEFT, Tnop("R.Thumbstick Left") },
-	{ DC_AXIS2_RIGHT, Tnop("R.Thumbstick Right") },
-
-	{ EMU_BTN_NONE, Tnop("Buttons") },
-	{ DC_BTN_A, Tnop("Button 1") },
-	{ DC_BTN_B, Tnop("Button 2") },
-	{ DC_BTN_C, Tnop("Button 3") },
-	{ DC_BTN_X, Tnop("Button 4") },
-	{ DC_BTN_Y, Tnop("Button 5") },
-	{ DC_BTN_Z, Tnop("Button 6") },
-	{ DC_DPAD2_LEFT, Tnop("Button 7") },
-	{ DC_DPAD2_RIGHT, Tnop("Button 8") },
-
-	{ EMU_BTN_NONE, Tnop("Triggers") },
-	{ DC_AXIS_LT, Tnop("Left Trigger") },
-	{ DC_AXIS_RT, Tnop("Right Trigger") },
-	{ DC_AXIS_LT2, Tnop("Left Trigger 2") },
-	{ DC_AXIS_RT2, Tnop("Right Trigger 2") },
-
-	{ EMU_BTN_NONE, Tnop("System Buttons") },
-	{ DC_BTN_START, Tnop("Start") },
-	{ DC_BTN_RELOAD, Tnop("Reload") },
-	{ DC_BTN_D, Tnop("Coin") },
-	{ DC_DPAD2_UP, Tnop("Service") },
-	{ DC_DPAD2_DOWN, Tnop("Test") },
-	{ DC_BTN_INSERT_CARD, Tnop("Insert Card") },
-
-	{ EMU_BTN_NONE, Tnop("Emulator") },
-	{ EMU_BTN_MENU, Tnop("Menu") },
-	{ EMU_BTN_ESCAPE, Tnop("Exit") },
-	{ EMU_BTN_PAUSE, Tnop("Pause") },
-	{ EMU_BTN_FFORWARD, Tnop("Fast-forward") },
-	{ EMU_BTN_LOADSTATE, Tnop("Load State") },
-	{ EMU_BTN_SAVESTATE, Tnop("Save State") },
-	{ EMU_BTN_LOADSTATE_RAM, Tnop("Load State in RAM") },
-	{ EMU_BTN_SAVESTATE_RAM, Tnop("Save State in RAM") },
-	{ EMU_BTN_BYPASS_KB, Tnop("Bypass Emulated Keyboard") },
-	{ EMU_BTN_SCREENSHOT, Tnop("Save Screenshot") },
-
-	{ EMU_BTN_NONE, nullptr }
-};
-static MappingEntry arcadeButtons[std::size(arcadeButtons_src)];
-
-// Device type arrays for dropdowns
-static constexpr const char *maple_device_types_src[] =
-{
-	Tnop("None"),
-	Tnop("Sega Controller"),
-	Tnop("Light Gun"),
-	Tnop("Keyboard"),
-	Tnop("Mouse"),
-	Tnop("Twin Stick"),
-	Tnop("Arcade/Ascii Stick"),
-	Tnop("Maracas Controller"),
-	Tnop("Fishing Controller"),
-	Tnop("Pop'n Music controller"),
-	Tnop("Racing Controller"),
-	Tnop("Densha de Go! Controller"),
-	Tnop("Panther DC/Full Controller"),
-};
-static const char *maple_device_types[std::size(maple_device_types_src)];
-
-static constexpr const char *maple_ports_src[] = { Tnop("None"), "A", "B", "C", "D", Tnop("All") };
-static const char *maple_ports[std::size(maple_ports_src)];
-
-namespace {
-
-class UILanguageChangeHandler
-{
-public:
-	UILanguageChangeHandler() {
-		EventManager::listen(Event::LocaleChange, emuEvent);
-	}
-	~UILanguageChangeHandler() {
-		EventManager::unlisten(Event::LocaleChange, emuEvent);
-	}
-
-	static void init()
-	{
-		if (inited)
-			return;
-		inited = true;
-		memcpy(maple_device_types, maple_device_types_src, sizeof(maple_device_types));
-		for (auto& label : maple_device_types)
-			label = (char *)T(label);
-		memcpy(maple_ports, maple_ports_src, sizeof(maple_ports));
-		maple_ports[0] = (char *)T(maple_ports[0]);
-		maple_ports[5] = (char *)T(maple_ports[5]);
-		memcpy(dcButtons, dcButtons_src, sizeof(dcButtons));
-		for (auto&  button : dcButtons)
-			button.name = (char *)T(button.name);
-		memcpy(arcadeButtons, arcadeButtons_src, sizeof(arcadeButtons));
-		for (auto&  button : arcadeButtons)
-			button.name = (char *)T(button.name);
-	}
-
-private:
-	static void emuEvent(Event event, void *arg)
-	{
-		if (inited) {
-			inited = false;
-			init();
-		}
-	}
-	static bool inited;
-};
-bool UILanguageChangeHandler::inited;
-static UILanguageChangeHandler uiLanguageHandler;
-
-}
-
-static void buttonListener(int port, DreamcastKey key, bool pressed);
-
-static void ResetControllerMappingRuntime()
-{
-	if (g_currentGamepadForMapping != nullptr)
-	{
-		g_currentGamepadForMapping->cancel_detect_input();
-		g_currentGamepadForMapping->unlistenButtons(buttonListener);
-		g_currentGamepadForMapping.reset();
-	}
-	g_mapped_codes.clear();
-	g_buttonState.clear();
-}
-
-static void unmapControl(const std::shared_ptr<InputMapping>& mapping, u32 gamepad_port, DreamcastKey key)
-{
-	mapping->clear_button(gamepad_port, key);
-	mapping->clear_axis(gamepad_port, key);
-	g_buttonState.erase(key);
-}
-
-static DreamcastKey getOppositeDirectionKey(DreamcastKey key)
-{
-	switch (key)
-	{
-	case DC_DPAD_UP: return DC_DPAD_DOWN;
-	case DC_DPAD_DOWN: return DC_DPAD_UP;
-	case DC_DPAD_LEFT: return DC_DPAD_RIGHT;
-	case DC_DPAD_RIGHT: return DC_DPAD_LEFT;
-	case DC_DPAD2_UP: return DC_DPAD2_DOWN;
-	case DC_DPAD2_DOWN: return DC_DPAD2_UP;
-	case DC_DPAD2_LEFT: return DC_DPAD2_RIGHT;
-	case DC_DPAD2_RIGHT: return DC_DPAD2_LEFT;
-	case DC_AXIS_UP: return DC_AXIS_DOWN;
-	case DC_AXIS_DOWN: return DC_AXIS_UP;
-	case DC_AXIS_LEFT: return DC_AXIS_RIGHT;
-	case DC_AXIS_RIGHT: return DC_AXIS_LEFT;
-	case DC_AXIS2_UP: return DC_AXIS2_DOWN;
-	case DC_AXIS2_DOWN: return DC_AXIS2_UP;
-	case DC_AXIS2_LEFT: return DC_AXIS2_RIGHT;
-	case DC_AXIS2_RIGHT: return DC_AXIS2_LEFT;
-	case DC_AXIS3_UP: return DC_AXIS3_DOWN;
-	case DC_AXIS3_DOWN: return DC_AXIS3_UP;
-	case DC_AXIS3_LEFT: return DC_AXIS3_RIGHT;
-	case DC_AXIS3_RIGHT: return DC_AXIS3_LEFT;
-	default: return EMU_BTN_NONE;
-	}
-}
-
-static void displayLabelOrCode(const char* label, u32 code, const char* suffix = "")
-{
-	if (label != nullptr)
-		ImGui::Text("%s%s", label, suffix);
-	else
-		ImGui::Text("[%d]%s", code, suffix);
-}
-
-static void detect_input_popup(const MappingEntry* mapping)
-{
-	ImVec2 padding = ScaledVec2(20, 20);
-	ImguiStyleVar _(ImGuiStyleVar_WindowPadding, padding);
-	ImguiStyleVar _1(ImGuiStyleVar_ItemSpacing, padding);
-	const std::string mapControlTitle = std::string(T("Map Control")) + "###Map Control";
-	if (ImGui::BeginPopupModal(mapControlTitle.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove))
-	{
-		ImGui::Text(T("Waiting for control '%s'..."), mapping->name);
-		u64 now = getTimeMs();
-
-		if (now >= g_map_start_time)
-		{
-			bool still_detecting = g_currentGamepadForMapping != nullptr && g_currentGamepadForMapping->is_input_detecting();
-			int remaining = still_detecting ? static_cast<int>(5 - (now - g_map_start_time) / 1000) : 0;
-			if (remaining < 0)
-				remaining = 5;
-
-			if (still_detecting)
-				ImGui::Text(T("Time out in %d s"), remaining);
-
-			if (!g_mapped_codes.empty())
-			{
-				ImGui::Text("%s", T("Current inputs: "));
-				ImGui::SameLine();
-				bool first = true;
-				for (const InputMapping::InputDef& inputDef : g_mapped_codes)
-				{
-					if (!first)
-					{
-						ImGui::SameLine();
-						ImGui::Text("&");
-						ImGui::SameLine();
-					}
-
-					const char* name = nullptr;
-					if (inputDef.is_button())
-						name = g_currentGamepadForMapping->get_button_name(inputDef.code);
-					else
-						name = g_currentGamepadForMapping->get_axis_name(inputDef.code);
-
-					displayLabelOrCode(name, inputDef.code);
-					first = false;
-				}
-
-				if (ImGui::Button(T("Confirm")))
-					remaining = 0;
-			}
-
-			if (remaining <= 0)
-			{
-				std::shared_ptr<InputMapping> input_mapping = g_currentGamepadForMapping->get_input_mapping();
-				if (input_mapping != nullptr && !g_mapped_codes.empty())
-				{
-					unmapControl(input_mapping, g_gamepad_port_for_mapping, mapping->key);
-					if (g_mapped_codes.size() == 1 && g_mapped_codes.front().is_axis())
-					{
-						const InputMapping::InputDef& axisInputDef = g_mapped_codes.front();
-						const bool positive = (axisInputDef.type == InputMapping::InputDef::InputType::AXIS_POS);
-						input_mapping->set_axis(g_gamepad_port_for_mapping, mapping->key, axisInputDef.code, positive);
-						const DreamcastKey opposite = getOppositeDirectionKey(mapping->key);
-						if (opposite != EMU_BTN_NONE
-							&& input_mapping->get_axis_id(g_gamepad_port_for_mapping, axisInputDef.code, !positive) == EMU_BTN_NONE
-							&& input_mapping->get_axis_code(g_gamepad_port_for_mapping, opposite).first == static_cast<u32>(-1)
-							&& input_mapping->get_button_code(g_gamepad_port_for_mapping, opposite) == static_cast<u32>(-1))
-						{
-							input_mapping->set_axis(g_gamepad_port_for_mapping, opposite, axisInputDef.code, !positive);
-						}
-					}
-					else
-					{
-						input_mapping->set_button(g_gamepad_port_for_mapping, mapping->key, InputMapping::ButtonCombo{g_mapped_codes, true});
-					}
-				}
-
-				if (g_currentGamepadForMapping != nullptr)
-					g_currentGamepadForMapping->cancel_detect_input();
-				g_mapped_codes.clear();
-				ImGui::CloseCurrentPopup();
-			}
-		}
-		ImGui::EndPopup();
-	}
-}
-
-static void displayMappedControl(const std::shared_ptr<GamepadDevice>& gamepad, DreamcastKey key)
-{
-	std::shared_ptr<InputMapping> input_mapping = gamepad->get_input_mapping();
-	if (input_mapping == nullptr)
-		return;
-
-	InputMapping::ButtonCombo combo = input_mapping->get_button_combo(g_gamepad_port_for_mapping, key);
-	if (combo.inputs.empty())
-	{
-		const std::pair<u32, bool> pair = input_mapping->get_axis_code(g_gamepad_port_for_mapping, key);
-		const InputMapping::InputDef inputDef = InputMapping::InputDef::from_axis(pair.first, pair.second);
-		if (inputDef.is_valid())
-			displayLabelOrCode(gamepad->get_axis_name(inputDef.code), inputDef.code, inputDef.get_suffix());
-		return;
-	}
-
-	bool first = true;
-	for (const InputMapping::InputDef& inputDef : combo.inputs)
-	{
-		if (!first)
-		{
-			ImGui::SameLine();
-			ImGui::Text("&");
-			ImGui::SameLine();
-		}
-
-		const char* name = nullptr;
-		if (inputDef.is_button())
-			name = gamepad->get_button_name(inputDef.code);
-		else if (inputDef.is_axis())
-			name = gamepad->get_axis_name(inputDef.code);
-
-		displayLabelOrCode(name, inputDef.code, inputDef.get_suffix());
-		first = false;
-	}
-
-	if (combo.inputs.size() > 1)
-	{
-		{
-			ImguiStyleVar checkboxBorder(ImGuiStyleVar_FrameBorderSize, 1.0f);
-			ImguiStyleColor checkboxBorderColor(ImGuiCol_Border, ImGui::GetStyleColorVec4(ImGuiCol_Text));
-			ImguiStyleColor checkboxCheckColor(ImGuiCol_CheckMark, ImGui::GetStyleColorVec4(ImGuiCol_Text));
-			if (ImGui::Checkbox(T("Sequential"), &(combo.sequential)))
-				input_mapping->set_button(g_gamepad_port_for_mapping, key, combo);
-		}
-		ImGui::SameLine();
-		ShowFooterHelpMarker(T(
-			"When checked, this combo will only activate when all keys are pressed in the given sequence.\n"
-			"When not checked, the combo will activate when all keys are pressed in any order."));
-	}
-}
-
-static float getAxisValue(const std::shared_ptr<GamepadDevice>& gamepad, DreamcastKey axis)
-{
-	int port = gamepad->maple_port();
-	if (port == -1)
-		return 0.f;
-	if (port == MAPLE_PORTS)
-		port = static_cast<int>(g_gamepad_port_for_mapping);
-
-	float v;
-	switch (axis)
-	{
-	case DC_AXIS_UP: v = -joyy[port] / 32768.f; break;
-	case DC_AXIS_DOWN: v = joyy[port] / 32767.f; break;
-	case DC_AXIS_LEFT: v = -joyx[port] / 32768.f; break;
-	case DC_AXIS_RIGHT: v = joyx[port] / 32767.f; break;
-	case DC_AXIS2_UP: v = -joyry[port] / 32768.f; break;
-	case DC_AXIS2_DOWN: v = joyry[port] / 32767.f; break;
-	case DC_AXIS2_LEFT: v = -joyrx[port] / 32768.f; break;
-	case DC_AXIS2_RIGHT: v = joyrx[port] / 32767.f; break;
-	case DC_AXIS3_UP: v = -joy3y[port] / 32768.f; break;
-	case DC_AXIS3_DOWN: v = joy3y[port] / 32767.f; break;
-	case DC_AXIS3_LEFT: v = -joy3x[port] / 32768.f; break;
-	case DC_AXIS3_RIGHT: v = joy3x[port] / 32767.f; break;
-	case DC_AXIS_LT: v = lt[port] / 65535.f; break;
-	case DC_AXIS_RT: v = rt[port] / 65535.f; break;
-	case DC_AXIS_LT2: v = lt2[port] / 65535.f; break;
-	case DC_AXIS_RT2: v = rt2[port] / 65535.f; break;
-	default: v = 0.f; break;
-	}
-	return std::clamp(v, 0.f, 1.f);
-}
-
-static void buttonListener(int port, DreamcastKey key, bool pressed)
-{
-	if (g_currentGamepadForMapping == nullptr || port == -1)
-		return;
-	if (g_currentGamepadForMapping->maple_port() == MAPLE_PORTS && port != static_cast<int>(g_gamepad_port_for_mapping))
-		return;
-
-	if (pressed)
-		g_buttonState.insert(key);
-	else
-		g_buttonState.erase(key);
-}
-
-static bool getButtonState(const std::shared_ptr<GamepadDevice>& gamepad, DreamcastKey btn)
-{
-	(void)gamepad;
-	return g_buttonState.count(btn) != 0;
-}
-
-static void controller_mapping_popup(const std::shared_ptr<GamepadDevice>& gamepad)
-{
-	fullScreenWindow(true);
-	ImguiStyleVar _(ImGuiStyleVar_WindowRounding, 0);
-	const std::string controllerMappingTitle = std::string(T("Controller Mapping")) + "###Controller Mapping";
-	if (!ImGui::BeginPopupModal(controllerMappingTitle.c_str(), nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove))
-		return;
-
-	const ImGuiStyle& style = ImGui::GetStyle();
-	const float winWidth = ImGui::GetIO().DisplaySize.x - insetLeft - insetRight
-		- (style.WindowBorderSize + style.WindowPadding.x) * 2;
-	const float col_width = (winWidth - style.GrabMinSize - style.ItemSpacing.x
-		- (ImGui::CalcTextSize(T("Map")).x + style.FramePadding.x * 2.0f + style.ItemSpacing.x)
-		- (ImGui::CalcTextSize(T("Unmap")).x + style.FramePadding.x * 2.0f + style.ItemSpacing.x)) / 3;
-
-	static int map_system = DC_PLATFORM_DREAMCAST;
-	static int item_current_map_idx = 0;
-	static int last_item_current_map_idx = 2;
-	if (g_currentGamepadForMapping == nullptr)
-	{
-		g_currentGamepadForMapping = gamepad;
-		g_currentGamepadForMapping->listenButtons(buttonListener);
-	}
-
-	std::shared_ptr<InputMapping> input_mapping = gamepad->get_input_mapping();
-	if (input_mapping == nullptr || ImGui::Button(T("Done"), ScaledVec2(100, 30)))
-	{
-		ImGui::CloseCurrentPopup();
-		gamepad->save_mapping(map_system);
-		last_item_current_map_idx = 2;
-		ImGui::EndPopup();
-		ResetControllerMappingRuntime();
-		return;
-	}
-	ImGui::SetItemDefaultFocus();
-
-	float portWidth = 0.0f;
-	if (gamepad->maple_port() == MAPLE_PORTS)
-	{
-		ImGui::SameLine();
-		ImguiStyleVar framePadding(ImGuiStyleVar_FramePadding,
-			ImVec2(ImGui::GetStyle().FramePadding.x, (uiScaled(30) - ImGui::GetFontSize()) / 2));
-		portWidth = ImGui::CalcTextSize("AA").x + ImGui::GetStyle().ItemSpacing.x * 2.0f + ImGui::GetFontSize();
-		ImGui::SetNextItemWidth(portWidth);
-		if (ImGui::BeginCombo(T("Port"), kMaplePorts[g_gamepad_port_for_mapping + 1]))
-		{
-			for (u32 j = 0; j < MAPLE_PORTS; j++)
-			{
-				bool is_selected = g_gamepad_port_for_mapping == j;
-				if (ImGui::Selectable(kMaplePorts[j + 1], &is_selected))
-					g_gamepad_port_for_mapping = j;
-				if (is_selected)
-					ImGui::SetItemDefaultFocus();
-			}
-			ImGui::EndCombo();
-		}
-		portWidth += ImGui::CalcTextSize(T("Port")).x + ImGui::GetStyle().ItemSpacing.x + ImGui::GetStyle().FramePadding.x;
-	}
-
-	const float comboWidth = ImGui::CalcTextSize(T("Dreamcast Controls")).x + ImGui::GetStyle().ItemSpacing.x
-		+ ImGui::GetFontSize() + ImGui::GetStyle().FramePadding.x * 4;
-	float gameConfigWidth = 0.0f;
-	if (!settings.content.gameId.empty())
-	{
-		gameConfigWidth = ImGui::CalcTextSize(gamepad->isPerGameMapping() ? T("Delete Game Config") : T("Make Game Config")).x
-			+ ImGui::GetStyle().ItemSpacing.x + ImGui::GetStyle().FramePadding.x * 2;
-	}
-
-	ImGui::SameLine(0, ImGui::GetContentRegionAvail().x - comboWidth - gameConfigWidth
-		- ImGui::GetStyle().ItemSpacing.x - uiScaled(100) * 2 - portWidth);
-	ImGui::AlignTextToFramePadding();
-
-	if (!settings.content.gameId.empty())
-	{
-		if (gamepad->isPerGameMapping())
-		{
-			if (ImGui::Button(T("Delete Game Config"), ScaledVec2(0, 30)))
-			{
-				gamepad->setPerGameMapping(false);
-				if (!gamepad->find_mapping(map_system))
-				{
-					if (map_system == DC_PLATFORM_DREAMCAST || !gamepad->find_mapping(DC_PLATFORM_DREAMCAST))
-						gamepad->resetMappingToDefault(g_arcade_button_mode, true);
-				}
-			}
-		}
-		else
-		{
-			if (ImGui::Button(T("Make Game Config"), ScaledVec2(0, 30)))
-				gamepad->setPerGameMapping(true);
-		}
-		ImGui::SameLine();
-	}
-
-	if (ImGui::Button(T("Reset..."), ScaledVec2(100, 30)))
-		ImGui::OpenPopup(Tnop("Confirm Reset"));
-
-	{
-		ImguiStyleVar windowPadding(ImGuiStyleVar_WindowPadding, ScaledVec2(20, 20));
-		const std::string confirmResetTitle = std::string(T("Confirm Reset")) + "###Confirm Reset";
-		if (ImGui::BeginPopupModal(confirmResetTitle.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove))
-		{
-			ImGui::Text("%s", T("Are you sure you want to reset the mappings to default?"));
-			static bool hitbox = false;
-			if (g_arcade_button_mode)
-			{
-				ImGui::Text("%s", T("Controller Type:"));
-				if (ImGui::RadioButton(T("Gamepad"), !hitbox))
-					hitbox = false;
-				ImGui::SameLine();
-				if (ImGui::RadioButton(T("Arcade / Hit Box"), hitbox))
-					hitbox = true;
-			}
-			ImGui::NewLine();
-			{
-				ImguiStyleVar itemSpacing(ImGuiStyleVar_ItemSpacing, ImVec2(uiScaled(20), ImGui::GetStyle().ItemSpacing.y));
-				ImguiStyleVar framePadding(ImGuiStyleVar_FramePadding, ScaledVec2(10, 10));
-				if (ImGui::Button(T("Yes")))
-				{
-					gamepad->resetMappingToDefault(g_arcade_button_mode, !hitbox);
-					gamepad->save_mapping(map_system);
-					ImGui::CloseCurrentPopup();
-				}
-				ImGui::SameLine();
-				if (ImGui::Button(T("No")))
-					ImGui::CloseCurrentPopup();
-			}
-			ImGui::EndPopup();
-		}
-	}
-
-	ImGui::SameLine();
-	const char* items[] = { T("Dreamcast Controls"), T("Arcade Controls") };
-	if (last_item_current_map_idx == 2 && game_started)
-		item_current_map_idx = settings.platform.isArcade() ? 1 : 0;
-
-	ImGui::SetNextItemWidth(comboWidth);
-	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-		ImVec2(ImGui::GetStyle().FramePadding.x, (uiScaled(30) - ImGui::GetFontSize()) / 2));
-	ImGui::Combo("##arcadeMode", &item_current_map_idx, items, IM_ARRAYSIZE(items));
-	ImGui::PopStyleVar();
-	if (last_item_current_map_idx != 2 && item_current_map_idx != last_item_current_map_idx)
-		gamepad->save_mapping(map_system);
-
-	const MappingEntry* systemMapping = dcButtons;
-	if (item_current_map_idx == 0)
-	{
-		g_arcade_button_mode = false;
-		map_system = DC_PLATFORM_DREAMCAST;
-		systemMapping = dcButtons;
-	}
-	else
-	{
-		g_arcade_button_mode = true;
-		map_system = DC_PLATFORM_NAOMI;
-		systemMapping = arcadeButtons;
-	}
-
-	if (item_current_map_idx != last_item_current_map_idx)
-	{
-		if (!gamepad->find_mapping(map_system))
-		{
-			if (map_system == DC_PLATFORM_DREAMCAST || !gamepad->find_mapping(DC_PLATFORM_DREAMCAST))
-				gamepad->resetMappingToDefault(g_arcade_button_mode, true);
-		}
-		input_mapping = gamepad->get_input_mapping();
-		last_item_current_map_idx = item_current_map_idx;
-	}
-
-	char key_id[32];
-	ImGui::BeginChild(ImGui::GetID("buttons"), ImVec2(0, 0),
-		ImGuiChildFlags_FrameStyle, ImGuiWindowFlags_DragScrolling);
-	for (; systemMapping->name != nullptr; systemMapping++)
-	{
-		if (systemMapping->key == EMU_BTN_NONE)
-		{
-			ImGui::Columns(1, nullptr, false);
-			header(systemMapping->name);
-			ImGui::Columns(4, T("bindings"), false);
-			ImGui::SetColumnWidth(0, col_width);
-			ImGui::SetColumnWidth(1, col_width);
-			ImGui::SetColumnWidth(2, col_width);
-			continue;
-		}
-
-		snprintf(key_id, sizeof(key_id), "key_id%d", systemMapping->key);
-		ImguiID mappingId(key_id);
-		(void)mappingId;
-
-		const char* game_btn_name = nullptr;
-		if (g_arcade_button_mode)
-		{
-			game_btn_name = GetCurrentGameButtonName(systemMapping->key);
-			if (game_btn_name == nullptr)
-				game_btn_name = GetCurrentGameAxisName(systemMapping->key);
-		}
-		if (game_btn_name != nullptr && game_btn_name[0] != '\0')
-			ImGui::Text("%s - %s", systemMapping->name, game_btn_name);
-		else
-			ImGui::Text("%s", systemMapping->name);
-
-		ImGui::NextColumn();
-		displayMappedControl(gamepad, systemMapping->key);
-
-		ImGui::NextColumn();
-		if (dynamic_cast<KeyboardDevice*>(gamepad.get()) == nullptr && dynamic_cast<Mouse*>(gamepad.get()) == nullptr)
-		{
-			if ((systemMapping->key & DC_BTN_GROUP_MASK) == DC_AXIS_STICKS
-				|| (systemMapping->key & DC_BTN_GROUP_MASK) == DC_AXIS_TRIGGERS)
-			{
-				ImguiStyleColor plotColor(ImGuiCol_PlotHistogram, ImVec4(0.557f, 0.268f, 0.965f, 1.f));
-				const float v = getAxisValue(gamepad, systemMapping->key);
-				char s[32];
-				snprintf(s, sizeof(s), "%.0f%%", v * 100.f);
-				ImGui::ProgressBar(v, ImVec2(-1, 0), s);
-			}
-			else if (getButtonState(gamepad, systemMapping->key))
-			{
-				ImGui::PushFont(settingsIconFont);
-				ImGui::Text(ICON_FA_CIRCLE_DOT);
-				ImGui::PopFont();
-			}
-		}
-
-		ImGui::NextColumn();
-		if (ImGui::Button(T("Map")))
-		{
-			g_map_start_time = getTimeMs() + 300;
-			ImGui::OpenPopup(Tnop("Map Control"));
-			g_mapped_codes.clear();
-			g_buttonState.erase(systemMapping->key);
-
-			const bool detectCombo = (systemMapping->key & DC_BTN_GROUP_MASK) == EMU_BUTTONS;
-			gamepad->detectInput(detectCombo, [](u32 code, bool analog, bool positive) {
-				if (analog)
-					g_mapped_codes.insert_back(InputMapping::InputDef::from_axis(code, positive));
-				else
-					g_mapped_codes.insert_back(InputMapping::InputDef::from_button(code));
-			});
-		}
-		detect_input_popup(systemMapping);
-		ImGui::SameLine();
-		if (ImGui::Button(T("Unmap")))
-		{
-			input_mapping = gamepad->get_input_mapping();
-			unmapControl(input_mapping, g_gamepad_port_for_mapping, systemMapping->key);
-		}
-		ImGui::NextColumn();
-	}
-	ImGui::Columns(1, nullptr, false);
-	scrollWhenDraggingOnVoid();
-	windowDragScroll();
-	ImGui::EndChild();
-	error_popup();
-	ImGui::EndPopup();
-}
-
+// Physical gamepad settings popup (ported from settings_controls.cpp)
+// Handles rumble, deadzone, and saturation.
 static void RenderGeneralRightValue(const std::string& value, float valueWidthPx, float extraRightOffsetPx = 0.0f, bool disabled = false)
 {
 	const float valueWidth = SettingsLayoutScaled(valueWidthPx);
 	const float extraRight = SettingsLayoutScaled(extraRightOffsetPx);
-	const float verticalOffset = (TwoLineSettingContentHeight() - ImGui::GetTextLineHeight()) * 0.5f;
-	std::string clipped = middleEllipsis(value, valueWidth);
 	ImFont* valueFont = settingsRightValueFont != nullptr ? settingsRightValueFont : largeFont;
+	// Measure and center values with the same font used to draw them.
+	ImGui::PushFont(valueFont);
+	const float verticalOffset = (TwoLineSettingContentHeight() - ImGui::GetTextLineHeight()) * 0.5f;
+	const std::string clipped = middleEllipsis(value, valueWidth);
 
 	ImGui::SameLine(RightColumnX(valueWidth + extraRight));
 	const ImVec2 valuePos = ImGui::GetCursorPos();
 	ImGui::SetCursorPos(ImVec2(valuePos.x, valuePos.y + verticalOffset));
-	ImGui::PushFont(valueFont);
 	if (disabled)
 		ImGui::TextDisabled("%s", clipped.c_str());
 	else
@@ -1843,6 +1160,9 @@ static void RenderGeneralInfoRow(const char* id, const char* icon, const char* l
 	ImGui::PushID(id);
 	const char* rowTooltip = tooltip != nullptr ? tooltip : description;
 	BeginTwoLineSettingRow("##row", rowTooltip, true);
+#ifdef HOLLYCAST_TEST_HARNESS
+	const std::uint32_t rowItemId = test_harness::ui::collectingInspection() ? test_harness::ui::lastItemId() : 0;
+#endif
 	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
 
 	SettingIcon(icon, SettingsLayoutSize(20.0f, 20.0f));
@@ -1853,14 +1173,23 @@ static void RenderGeneralInfoRow(const char* id, const char* icon, const char* l
 	RenderGeneralRightValue(value, 280.0f, 0.0f, disabledValue);
 	RenderTwoLineSettingDescription(line1Start, description);
 	EndTwoLineSettingRow();
+#ifdef HOLLYCAST_TEST_HARNESS
+	if (rowItemId != 0)
+		test_harness::ui::annotateItem(rowItemId, {{"semantic_id", id ? id : ""},
+			{"semantic_label", label ? label : ""}, {"kind", "info"}, {"value", value}});
+#endif
 
 	ImGui::PopID();
 }
 
-static void manageSinglePath(const char* label, config::Option<std::string, false>& pathOption, const char* helpText)
+static void manageSinglePath(const char* label, config::Option<std::string, false>& pathOption, const char* helpText,
+		bool selectFile = false, const std::string& extension = "")
 {
 	ImGui::PushID(label);
 	const bool rowActivated = BeginTwoLineSettingRow("##row", helpText);
+#ifdef HOLLYCAST_TEST_HARNESS
+	const std::uint32_t rowItemId = test_harness::ui::collectingInspection() ? test_harness::ui::lastItemId() : 0;
+#endif
 	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
 
 	SettingIcon(ICON_FA_FOLDER_OPEN, SettingsLayoutSize(20.0f, 20.0f));
@@ -1885,7 +1214,13 @@ static void manageSinglePath(const char* label, config::Option<std::string, fals
 		ImGui::SameLine(RightColumnX(buttonWidth));
 		ImVec2 buttonPos = ImGui::GetCursorPos();
 		ImGui::SetCursorPos(ImVec2(buttonPos.x, buttonPos.y + verticalOffset));
-		if (SettingsIconButton("##ClearPath", ICON_FA_TRASH_CAN, ImVec2(buttonWidth, buttonHeight)))
+		const bool clearPath = SettingsIconButton("##ClearPath", ICON_FA_TRASH_CAN, ImVec2(buttonWidth, buttonHeight));
+#ifdef HOLLYCAST_TEST_HARNESS
+		if (test_harness::ui::collectingInspection())
+			test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", std::string(label) + ".clear"},
+				{"semantic_label", std::string("Clear ") + label}, {"kind", "button"}});
+#endif
+		if (clearPath)
 		{
 			pathOption.get().clear();
 			openPopup = false;
@@ -1898,6 +1233,11 @@ static void manageSinglePath(const char* label, config::Option<std::string, fals
 
 	RenderTwoLineSettingDescription(line1Start, helpText);
 	EndTwoLineSettingRow();
+#ifdef HOLLYCAST_TEST_HARNESS
+	if (rowItemId != 0)
+		test_harness::ui::annotateItem(rowItemId, {{"semantic_id", label ? label : ""},
+			{"semantic_label", label ? label : ""}, {"kind", "path"}, {"value", pathOption.get()}});
+#endif
 	ImGui::PopID();
 
 	const std::string popupName = std::string(T("Select ")) + label;
@@ -1905,9 +1245,26 @@ static void manageSinglePath(const char* label, config::Option<std::string, fals
 		if (!cancelled)
 			pathOption.get() = selection;
 		return true;
-	});
+	}, selectFile, extension);
+#ifdef __ANDROID__
+	if (openPopup)
+	{
+		const char *mimeType = extension == ".xml" ? "application/xml" : "*/*";
+		const StoragePopupResult storageResult = select_storage_popup(!selectFile, false, popupName, [&pathOption](bool cancelled, const std::string& selection) {
+			if (!cancelled)
+			{
+				pathOption.get() = selection;
+				SaveSettings();
+			}
+			return true;
+		}, selectFile ? mimeType : "");
+		if (storageResult == StoragePopupResult::Unsupported)
+			ImGui::OpenPopup(popupName.c_str());
+	}
+#else
 	if (openPopup)
 		ImGui::OpenPopup(popupName.c_str());
+#endif
 }
 
 static void managePathList(const char* label, const std::string& singularLabel, std::vector<std::string>& paths, const char* helpText)
@@ -2024,65 +1381,278 @@ static void managePathList(const char* label, const std::string& singularLabel, 
 // Global state instance
 SettingsUIState g_state;
 
+// Input polling and Android touch dispatch read this flag from other threads.
+std::atomic<bool> g_textureFilterLiveTune{false};
+
+void applyPendingSettings()
+{
+	dreampotato::update();
+	if (g_mapleDevicesChangedInSettings)
+	{
+		g_mapleDevicesChangedInSettings = false;
+		if (game_started && settings.platform.isConsole())
+		{
+#if defined(USE_DREAMLINK_DEVICES)
+			reconnectDreamLinks();
+#endif
+			maple_ReconnectDevices();
+			reset_vmus();
+		}
+	}
+	SaveSettings();
+}
+
+// Preserve the stored renderer IDs so old settings files cannot silently select a different filter.
+// ID 14 was Spline36 and is intentionally no longer exposed.
+
+
+
+
+
+
+
+
+std::array<const char*, 19> getSampleTextureFilterLabels()
+{
+	return {
+		T("Disabled"), T("Nearest-Neighbor"), T("Bilinear"), T("Bilinear / No Edge Blending"), T("Jinc2"),
+		T("Jinc2 / No Edge Blending"), T("MMPX"), T("MMPX Enhanced"), T("MMPX Advanced"),
+		T("Jinc2 Anti-Ring"), T("Jinc2 Sharp Anti-Ring"), T("Jinc2 Mild Anti-Ring"),
+		T("Jinc2 Extra Sharp Anti-Ring"), T("Lanczos2 Anti-Ring"), T("Lanczos3 Anti-Ring"),
+		T("Robidoux"), T("Robidoux Sharp"), T("Bicubic Catmull-Rom"),
+		T("Bicubic Mitchell")
+	};
+}
+
+int getSampleTextureFilterOptionIndex(int value)
+{
+	for (size_t index = 0; index < sampleTextureFilterValues.size(); ++index)
+		if (sampleTextureFilterValues[index] == value)
+			return static_cast<int>(index);
+	return 0;
+}
+
+std::array<const char*, 8> getMaxFilteredTextureSizeLabels()
+{
+	return { T("8x8"), T("16x16"), T("32x32"), T("64x64"), T("128x128"), T("256x256"), T("512x512"), T("1024x1024+") };
+}
+
+bool textureFilterLiveTuneActive()
+{
+	return g_textureFilterLiveTune.load(std::memory_order_relaxed);
+}
+
+void stopTextureFilterLiveTune()
+{
+	g_textureFilterLiveTune.store(false, std::memory_order_relaxed);
+}
+
+void renderTextureFilterLiveTuneOverlay()
+{
+	if (!textureFilterLiveTuneActive())
+		return;
+	// Recheck the session, but reserve the stateful canPause() check for a pause request.
+	if (!game_started || ggpo::active())
+	{
+		stopTextureFilterLiveTune();
+		return;
+	}
+
+	const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+	ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse;
+#ifdef __ANDROID__
+	const float panelHeight = std::max(displaySize.y * .42f, uiScaled(250.f));
+	ImGui::SetNextWindowPos(ImVec2(0.f, displaySize.y - panelHeight), ImGuiCond_Always);
+	ImGui::SetNextWindowSize(ImVec2(displaySize.x, panelHeight), ImGuiCond_Always);
+	flags |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings;
+#else
+	const float margin = uiScaled(18.f);
+	const ImVec2 panelSize(std::min(uiScaled(620.f), std::max(1.f, displaySize.x - margin * 2.f)),
+			std::min(uiScaled(330.f), std::max(1.f, displaySize.y - uiScaled(96.f))));
+	ImGui::SetNextWindowPos(ImVec2(displaySize.x - panelSize.x - margin, uiScaled(48.f)), ImGuiCond_Once);
+	ImGui::SetNextWindowSize(panelSize, ImGuiCond_Once);
+#endif
+	ImGui::SetNextWindowBgAlpha(.94f);
+
+	bool open = true;
+	bool returnToSettings = false;
+	if (ImGui::Begin(T("Texture Filtering Live Tune###TextureFilteringLiveTune"), &open, flags))
+	{
+		if (ImGui::Button(T("Back to Video Settings")))
+			returnToSettings = true;
+		ImGui::SameLine();
+		ImGui::TextDisabled("%s", T("live game preview"));
+		ImGui::Separator();
+		ImGui::TextWrapped("%s", T("Try the filter and its texture-size limit while the game continues behind this panel."));
+		ImGui::Spacing();
+
+		const auto filterLabels = getSampleTextureFilterLabels();
+		if (config::SampleTextureFilter.get() == 14)
+		{
+			config::SampleTextureFilter.set(0);
+			SaveSettings();
+		}
+		int filterSelection = getSampleTextureFilterOptionIndex(config::SampleTextureFilter.get());
+		if (ImGui::BeginCombo(T("Sample Texture Filter"), filterLabels[filterSelection]))
+		{
+#if defined(__ANDROID__)
+			// Combo popups need the same drag-scroll opt-in as Settings lists,
+			// before their selectable rows can hand a finger swipe to the popup.
+			ImGui::GetCurrentWindow()->Flags |= ImGuiWindowFlags_DragScrolling;
+#endif
+			for (int index = 0; index < static_cast<int>(filterLabels.size()); ++index)
+			{
+				const bool selected = index == filterSelection;
+				if (ImGui::Selectable(filterLabels[index], selected))
+				{
+					config::SampleTextureFilter.set(sampleTextureFilterValues[index]);
+					SaveSettings();
+				}
+				if (selected)
+					ImGui::SetItemDefaultFocus();
+			}
+#if defined(__ANDROID__)
+			scrollWhenDraggingOnVoid();
+			windowDragScroll(false);
+#endif
+			ImGui::EndCombo();
+		}
+
+		int sizeSelection = 0;
+		for (size_t index = 0; index < maxFilteredTextureSizeValues.size(); ++index)
+			if (maxFilteredTextureSizeValues[index] == config::MaxFilteredTextureSize.get())
+			{
+				sizeSelection = static_cast<int>(index);
+				break;
+			}
+		const auto sizeLabels = getMaxFilteredTextureSizeLabels();
+		if (ImGui::BeginCombo(T("Filter Resolution Limit"), sizeLabels[sizeSelection]))
+		{
+#if defined(__ANDROID__)
+			ImGui::GetCurrentWindow()->Flags |= ImGuiWindowFlags_DragScrolling;
+#endif
+			for (int index = 0; index < static_cast<int>(sizeLabels.size()); ++index)
+			{
+				const bool selected = index == sizeSelection;
+				if (ImGui::Selectable(sizeLabels[index], selected))
+				{
+					config::MaxFilteredTextureSize.set(maxFilteredTextureSizeValues[index]);
+					SaveSettings();
+				}
+				if (selected)
+					ImGui::SetItemDefaultFocus();
+			}
+#if defined(__ANDROID__)
+			scrollWhenDraggingOnVoid();
+			windowDragScroll(false);
+#endif
+			ImGui::EndCombo();
+		}
+		ImGui::TextDisabled("%s", T("Filter resolution limit uses the texture width bucket. Larger textures are left on the normal sampler path."));
+	}
+	ImGui::End();
+
+	if (returnToSettings)
+	{
+		stopTextureFilterLiveTune();
+		gui_open_texture_filter_settings();
+	}
+	else if (!open)
+	{
+		stopTextureFilterLiveTune();
+	}
+}
+
 // Reset state when entering settings screen
 void resetState()
 {
-	g_state.currentTab = SettingsTab::General;
-	ResetSettingsFooter();
+	SelectSettingsTab(SettingsTab::General);
+	g_focusSettingsNavigation = true;
+	g_focusSettingsContent = g_focusSettingsBack = false;
+	g_tabSlideStart = -1.0;
 }
 
 void openTab(SettingsTab tab)
 {
-	g_state.currentTab = tab;
+	SelectSettingsTab(tab);
+	g_tabSlideStart = -1.0;
 	g_scrollToBoxArtSection = false;
-	ResetSettingsFooter();
 }
 
 void focusBoxArtSection()
 {
-	openTab(SettingsTab::General);
+	openTab(SettingsTab::Library);
 	g_scrollToBoxArtSection = true;
+}
+
+// One descriptor per tab: rail label, rail icon, and page subtitle.
+// Order must match the SettingsTab enum.
+struct SettingsTabInfo
+{
+	const char* name;
+	const char* icon;
+	const char* subtitle;
+};
+static const SettingsTabInfo kSettingsTabs[] = {
+	{ "General", ICON_FA_GEAR, "Make Hollycast feel right for you." },
+	{ "Game library", ICON_FA_FOLDER, "Your games, artwork and library layout." },
+	{ "Video", ICON_FA_DISPLAY, "Graphics quality, scaling and performance." },
+	{ "Shader", ICON_FA_WAND_MAGIC, "Shader Configuration" },
+	{ "On-screen display", ICON_FA_RECTANGLE_LIST, "Overlays, VMU screens and in-game information." },
+	{ "Audio", ICON_FA_VOLUME_HIGH, "Sound output, mixing and latency." },
+	{ "Controls", ICON_FA_GAMEPAD, "Controllers, mappings and input behavior." },
+	{ "Network", ICON_FA_SHARE_NODES, "Online play, servers and link features." },
+	{ "Advanced", ICON_FA_SLIDERS, "Power-user and developer options." },
+	{ "About", ICON_FA_CIRCLE_INFO, "Version, credits and project information." },
+};
+static const SettingsTabInfo& GetTabInfo(SettingsTab tab)
+{
+	static const SettingsTabInfo unknown{ "Unknown", ICON_FA_GEAR, "" };
+	const int index = static_cast<int>(tab);
+	if (index < 0 || index >= static_cast<int>(std::size(kSettingsTabs)))
+		return unknown;
+	return kSettingsTabs[index];
 }
 
 // Get display name for each tab
 const char* getTabName(SettingsTab tab)
 {
-	switch (tab)
-	{
-	case SettingsTab::General:
-		return T("General");
-	case SettingsTab::Video:
-		return T("Video");
-	case SettingsTab::Audio:
-		return T("Audio");
-	case SettingsTab::Controls:
-		return T("Controls");
-	case SettingsTab::Network:
-		return T("Network");
-	case SettingsTab::Advanced:
-		return T("Advanced");
-	case SettingsTab::About:
-		return T("About");
-	default:
-		return T("Unknown");
-	}
+	return T(GetTabInfo(tab).name);
 }
+
+static const char* SettingsTabIcon(SettingsTab tab);
 
 static float SettingsNavigationWidth(const char* exitLabel)
 {
 	const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+	const auto& themeLayout = CustomTheme::activeLayout();
 #if defined(__ANDROID__)
-	// On phones the navigation rail must remain a stable frame. Larger UI text is
-	// clipped inside the existing rail instead of making the content column shrink.
-	(void)exitLabel;
-	const float minWidth = SettingsFixedNavigationScaled(136.0f);
-	const float maxWidth = std::clamp(displaySize.x * 0.20f, minWidth, SettingsFixedNavigationScaled(310.0f));
-	const float desiredWidth = UseCompactSettingsLayout() ? displaySize.x * 0.16f : SettingsFixedNavigationScaled(225.0f);
+	const bool compactLayout = UseCompactSettingsLayout();
+	const float maxWidth = displaySize.x * (compactLayout ? 0.24f : 0.20f);
+	const float minWidth = std::min(maxWidth,
+		std::max(displaySize.x * 0.10f, SettingsFixedNavigationScaled(72.0f)));
+	const float layoutWidth = displaySize.x * (compactLayout ? 0.14f : 0.16f);
+
+	ImFont* navFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
+	ImFont* iconFont = settingsIconFont != nullptr ? settingsIconFont : navFont;
+	const float fontSize = SettingsPreviewFontSize(navFont);
+	float labelWidth = navFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, exitLabel).x
+			+ iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, ICON_FA_ARROW_LEFT).x
+			+ SettingsLayoutScaled(8.0f);
+	for (int i = 0; i < (int)SettingsTab::Count; i++)
+	{
+		const char* tabName = getTabName((SettingsTab)i);
+		labelWidth = std::max(labelWidth, navFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, tabName).x);
+	}
+
+	const float themedWidth = themeLayout.settingsSidebarWidth > 0.0f
+			? SettingsLayoutScaled(themeLayout.settingsSidebarWidth) : layoutWidth;
+	const float desiredWidth = std::max(themedWidth, labelWidth + SettingsLayoutScaled(24.0f));
 	return std::clamp(desiredWidth, minWidth, maxWidth);
 #else
-	const float minWidth = 136.0f;
-	const float maxWidth = std::clamp(displaySize.x * 0.20f, minWidth, 310.0f);
-	const float layoutWidth = UseCompactSettingsLayout() ? displaySize.x * 0.16f : uiScaled(225.0f);
+	const float minWidth = uiScaled(208.0f);
+	const float maxWidth = std::clamp(displaySize.x * 0.22f, minWidth, uiScaled(330.0f));
+	const float layoutWidth = UseCompactSettingsLayout() ? displaySize.x * 0.16f : uiScaled(245.0f);
 
 	ImFont* navFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
 	ImFont* iconFont = settingsIconFont != nullptr ? settingsIconFont : navFont;
@@ -2093,10 +1663,15 @@ static float SettingsNavigationWidth(const char* exitLabel)
 	for (int i = 0; i < (int)SettingsTab::Count; i++)
 	{
 		const char* tabName = getTabName((SettingsTab)i);
-		labelWidth = std::max(labelWidth, navFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, tabName).x);
+		// Rows carry an icon and gap before the label.
+		labelWidth = std::max(labelWidth, navFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, tabName).x
+			+ iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, SettingsTabIcon((SettingsTab)i)).x
+			+ uiScaled(14.0f));
 	}
 
-	const float desiredWidth = std::max(layoutWidth, labelWidth + ImGui::GetStyle().WindowPadding.x * 2.0f);
+	const float themedWidth = themeLayout.settingsSidebarWidth > 0.0f
+			? uiScaled(themeLayout.settingsSidebarWidth) : layoutWidth;
+	const float desiredWidth = std::max(themedWidth, labelWidth + ImGui::GetStyle().WindowPadding.x * 2.0f);
 	return std::clamp(desiredWidth, minWidth, maxWidth);
 #endif
 }
@@ -2129,27 +1704,324 @@ static bool SettingsBackButton(const char* icon, const char* label)
 	return pressed;
 }
 
+static const char* SettingsTabIcon(SettingsTab tab)
+{
+	return GetTabInfo(tab).icon;
+}
+
+static const char* GetTabSubtitle(SettingsTab tab)
+{
+	return T(GetTabInfo(tab).subtitle);
+}
+
+// Shared card surface: bordered, auto-sized to its rows.
+static bool BeginSettingsCardSurface(const char* id)
+{
+	ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, SettingsLayoutScaled(10.0f));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+		ImVec2(SettingsLayoutScaled(18.0f), SettingsLayoutScaled(14.0f)));
+	return ImGui::BeginChild(id, ImVec2(0.0f, 0.0f),
+		ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize | ImGuiChildFlags_NavFlattened);
+}
+
+static void EndSettingsCardSurface()
+{
+	ImGui::EndChild();
+	ImGui::PopStyleVar(2);
+}
+
+// Card with an icon, title, and optional subtitle header.
+static bool BeginSettingsCard(const char* id, const char* icon, const char* title, const char* subtitle = nullptr)
+{
+	const bool open = BeginSettingsCardSurface(id);
+	if (open)
+	{
+		const float headerX = ImGui::GetCursorPosX();
+		float titleX = headerX;
+		if (icon != nullptr && settingsIconFont != nullptr)
+		{
+			const float iconFontSize = SettingsPreviewFontSize(settingsIconFont) * 1.15f;
+			const float iconWidth = settingsIconFont->CalcTextSizeA(iconFontSize, FLT_MAX, -1.0f, icon).x;
+			ImGui::PushFont(settingsIconFont, iconFontSize);
+			ImGui::TextUnformatted(icon);
+			ImGui::PopFont();
+			ImGui::SameLine(0, SettingsLayoutScaled(10.0f));
+			titleX = headerX + iconWidth + SettingsLayoutScaled(10.0f);
+		}
+		if (largeFont != nullptr)
+			ImGui::PushFont(largeFont);
+		ImGui::TextUnformatted(title);
+		if (largeFont != nullptr)
+			ImGui::PopFont();
+		if (subtitle != nullptr && subtitle[0] != '\0')
+		{
+			ImGui::SetCursorPosX(titleX);
+			ImGui::TextDisabled("%s", subtitle);
+		}
+		ImGui::Spacing();
+		ImGui::Separator();
+		ImGui::Spacing();
+	}
+	return open;
+}
+
+static void EndSettingsCard()
+{
+	EndSettingsCardSurface();
+	ImGui::Spacing();
+}
+
+// Small filled note shown at the bottom of a card.
+static void RenderSettingsInfoBanner(const char* id, const char* text)
+{
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+	ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, SettingsLayoutScaled(8.0f));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+		ImVec2(SettingsLayoutScaled(12.0f), SettingsLayoutScaled(9.0f)));
+	if (ImGui::BeginChild(id, ImVec2(0.0f, 0.0f),
+			ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize))
+	{
+		if (settingsIconFont != nullptr)
+		{
+			ImGui::PushFont(settingsIconFont);
+			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+			ImGui::TextUnformatted(ICON_FA_CIRCLE_INFO);
+			ImGui::PopStyleColor();
+			ImGui::PopFont();
+			ImGui::SameLine(0, SettingsLayoutScaled(10.0f));
+		}
+		ImGui::TextWrapped("%s", text);
+	}
+	ImGui::EndChild();
+	ImGui::PopStyleVar(2);
+	ImGui::PopStyleColor();
+}
+
+// Button whose icon and label are drawn centered over the button rect.
+static bool SettingsLabelButton(const char* id, const char* icon, const char* label, const ImVec2& size,
+	bool iconAfter = false)
+{
+	const bool pressed = ImGui::Button(id, size);
+	const ImVec2 min = ImGui::GetItemRectMin();
+	const ImVec2 max = ImGui::GetItemRectMax();
+	ImFont* textFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
+	ImFont* iconFont = settingsIconFont;
+	const float fontSize = ImGui::GetFontSize();
+	const ImVec2 textSize = textFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, label);
+	const ImVec2 iconSize = iconFont != nullptr
+		? iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, icon) : ImVec2();
+	const float gap = iconFont != nullptr ? SettingsLayoutScaled(8.0f) : 0.0f;
+	float x = min.x + (max.x - min.x - (iconSize.x + gap + textSize.x)) * 0.5f;
+	const float y = min.y + (max.y - min.y - textSize.y) * 0.5f;
+	ImDrawList* drawList = ImGui::GetWindowDrawList();
+	const ImU32 color = ImGui::GetColorU32(ImGuiCol_Text);
+	const ImVec4 clipRect(min.x, min.y, max.x, max.y);
+	if (iconFont != nullptr && !iconAfter)
+	{
+		drawList->AddText(iconFont, fontSize, ImVec2(x, y), color, icon, nullptr, 0.0f, &clipRect);
+		x += iconSize.x + gap;
+	}
+	drawList->AddText(textFont, fontSize, ImVec2(x, y), color, label, nullptr, 0.0f, &clipRect);
+	if (iconFont != nullptr && iconAfter)
+		drawList->AddText(iconFont, fontSize, ImVec2(x + textSize.x + gap, y), color, icon, nullptr, 0.0f, &clipRect);
+	return pressed;
+}
+
+static char g_settingsSearchBuffer[128] = "";
+static bool g_focusSettingsSearch = false;
+
+static std::string SettingsLowercase(const std::string& text)
+{
+	std::string lowered = text;
+	std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+		[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return lowered;
+}
+
+// Extra search terms per tab, indexed like kSettingsTabs.
+static const char* kSettingsTabKeywords[] = {
+	"language region broadcast cable interface theme content folder data home ui system tv",
+	"library games boxart artwork cover metadata scan vmu folders scrape",
+	"video graphics resolution render texture quality preset scaling fps display",
+	"shader post processing effects filter layers preview parameters",
+	"osd overlay vmu screen notification display performance connect phone wifi remote",
+	"audio sound volume latency mixing output speakers",
+	"controls controller gamepad mapping keyboard buttons sensitivity input",
+	"network online server netplay match link dcnet",
+	"advanced debug underclock developer experimental power rewind",
+	"about version credits license links",
+};
+
+static bool SettingsTabMatchesQuery(SettingsTab tab, const std::string& loweredQuery)
+{
+	if (loweredQuery.empty())
+		return false;
+	if (SettingsLowercase(getTabName(tab)).find(loweredQuery) != std::string::npos)
+		return true;
+	const int index = static_cast<int>(tab);
+	return index >= 0 && index < static_cast<int>(std::size(kSettingsTabKeywords))
+		&& std::string(kSettingsTabKeywords[index]).find(loweredQuery) != std::string::npos;
+}
+
+static std::string NormalizedSettingsQuery(const char* rawQuery)
+{
+	std::string query = SettingsLowercase(rawQuery != nullptr ? rawQuery : "");
+	const size_t first = query.find_first_not_of(" \t");
+	if (first == std::string::npos)
+		return {};
+	return query.substr(first, query.find_last_not_of(" \t") - first + 1);
+}
+
+static SettingsTab FindSettingsTabForQuery(const char* rawQuery)
+{
+	const std::string query = NormalizedSettingsQuery(rawQuery);
+	if (query.empty())
+		return SettingsTab::Count;
+	for (int i = 0; i < (int)SettingsTab::Count; i++)
+		if (SettingsTabMatchesQuery((SettingsTab)i, query))
+			return (SettingsTab)i;
+	return SettingsTab::Count;
+}
+
+static void RenderSettingsContentHeader()
+{
+	const SettingsTab tab = g_state.currentTab;
+	if ((ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeySuper)
+			&& ImGui::IsKeyPressed(ImGuiKey_K, false))
+		g_focusSettingsSearch = true;
+
+	const float startX = ImGui::GetCursorPosX();
+	const float availWidth = ImGui::GetContentRegionAvail().x;
+	const ImVec2 headerTop = ImGui::GetCursorPos();
+
+	if (largeFont != nullptr)
+		ImGui::PushFont(largeFont, SettingsLayoutScaled(30.0f));
+	ImGui::TextUnformatted(getTabName(tab));
+	if (largeFont != nullptr)
+		ImGui::PopFont();
+	const float titleBottomY = ImGui::GetCursorPosY();
+
+	// Search box on the title row. Enter jumps to the matching page.
+	const float searchWidth = std::clamp(SettingsLayoutScaled(320.0f),
+		SettingsLayoutScaled(170.0f), availWidth * 0.45f);
+	ImGui::SetCursorPos(ImVec2(startX + availWidth - searchWidth, headerTop.y + SettingsLayoutScaled(2.0f)));
+	if (g_focusSettingsSearch)
+	{
+		ImGui::SetKeyboardFocusHere();
+		g_focusSettingsSearch = false;
+	}
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, SettingsLayoutScaled(8.0f));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+		ImVec2(SettingsLayoutScaled(32.0f), SettingsLayoutScaled(8.0f)));
+	ImGui::SetNextItemWidth(searchWidth);
+	if (ImGui::InputTextWithHint("##SettingsSearch", T("Search settings"), g_settingsSearchBuffer,
+			sizeof(g_settingsSearchBuffer), ImGuiInputTextFlags_EnterReturnsTrue))
+	{
+		const SettingsTab match = FindSettingsTabForQuery(g_settingsSearchBuffer);
+		if (match != SettingsTab::Count)
+			openTab(match);
+		else
+			SetSettingsFooterText(T("No settings page matches that search."));
+	}
+	ImGui::PopStyleVar(2);
+	{
+		const ImVec2 boxMin = ImGui::GetItemRectMin();
+		const ImVec2 boxMax = ImGui::GetItemRectMax();
+		ImDrawList* drawList = ImGui::GetWindowDrawList();
+		const ImU32 dimColor = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+		if (settingsIconFont != nullptr)
+		{
+			const float iconSize = ImGui::GetFontSize();
+			const ImVec2 glyph = settingsIconFont->CalcTextSizeA(iconSize, FLT_MAX, -1.0f, ICON_FA_MAGNIFYING_GLASS);
+			drawList->AddText(settingsIconFont, iconSize,
+				ImVec2(boxMin.x + SettingsLayoutScaled(10.0f), boxMin.y + (boxMax.y - boxMin.y - glyph.y) * 0.5f),
+				dimColor, ICON_FA_MAGNIFYING_GLASS);
+		}
+#if defined(__APPLE__)
+		const char* shortcutLabel = "Cmd K";
+#else
+		const char* shortcutLabel = "Ctrl K";
+#endif
+		ImFont* badgeFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
+		const float badgeFontSize = ImGui::GetFontSize() * 0.85f;
+		const ImVec2 badgeText = badgeFont->CalcTextSizeA(badgeFontSize, FLT_MAX, -1.0f, shortcutLabel);
+		const ImVec2 badgeMin(boxMax.x - badgeText.x - SettingsLayoutScaled(18.0f),
+			boxMin.y + SettingsLayoutScaled(5.0f));
+		const ImVec2 badgeMax(boxMax.x - SettingsLayoutScaled(6.0f), boxMax.y - SettingsLayoutScaled(5.0f));
+		drawList->AddRectFilled(badgeMin, badgeMax, ImGui::GetColorU32(ImGuiCol_FrameBgHovered),
+			SettingsLayoutScaled(5.0f));
+		drawList->AddText(badgeFont, badgeFontSize,
+			ImVec2(badgeMin.x + SettingsLayoutScaled(6.0f), badgeMin.y + (badgeMax.y - badgeMin.y - badgeText.y) * 0.5f),
+			dimColor, shortcutLabel);
+		if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
+			SetSettingsFooterText(T("Search settings: type a setting name and press Enter to open its page."));
+	}
+
+	ImGui::SetCursorPos(ImVec2(startX, titleBottomY + SettingsLayoutScaled(4.0f)));
+	ImGui::TextDisabled("%s", GetTabSubtitle(tab));
+	ImGui::Spacing();
+
+	// While typing, offer the matching pages directly; Enter opens the first.
+	const std::string query = NormalizedSettingsQuery(g_settingsSearchBuffer);
+	if (!query.empty())
+	{
+		bool anyMatch = false;
+		for (int i = 0; i < (int)SettingsTab::Count; i++)
+		{
+			const SettingsTab candidate = (SettingsTab)i;
+			if (!SettingsTabMatchesQuery(candidate, query))
+				continue;
+			if (anyMatch)
+				ImGui::SameLine();
+			anyMatch = true;
+			if (ImGui::SmallButton(getTabName(candidate)))
+			{
+				g_settingsSearchBuffer[0] = '\0';
+				openTab(candidate);
+			}
+		}
+		if (anyMatch)
+			ImGui::Spacing();
+	}
+	ImGui::Spacing();
+}
+
 // Render left navigation rail with tab buttons (225px wide)
 // This creates the vertical strip on the left side with navigation items
 static void renderNavigationRail(const std::function<void()>& exitSettings, const char* exitLabel)
 {
 	const float navWidth = SettingsNavigationWidth(exitLabel);
+	const float density = CustomTheme::activeLayout().density;
 	const float footerGap = SettingsFooterGap();
 	const float footerHeight = SettingsFooterHeight();
 	const bool focusSelectedTab = g_focusSettingsNavigation;
 
 	// Left navigation rail: 225px wide child window
 	// Match the main content column height so the shared footer sits flush below both panels.
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, ImGui::GetStyle().ItemSpacing.y * density));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y * density));
 	ImGui::BeginChild("NavigationRail", ImVec2(navWidth, -(footerHeight + footerGap)),
-	                  ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened);
+	                  ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened,
+	                  ImGuiWindowFlags_DragScrolling);
 	ImGui::SetWindowFontScale(SettingsTextPreviewScale());
 	g_focusSettingsNavigation = false;
 
 	ImGui::PushFont(settingsTitleFont);
+	g_navigationWindow = ImGui::GetCurrentWindow();
+
 	if (SettingsBackButton(ICON_FA_ARROW_LEFT, exitLabel))
 		exitSettings();
+	g_backButtonId = ImGui::GetItemID();
+	if (g_focusSettingsBack)
+	{
+		FocusCurrentSettingsItem();
+		g_focusSettingsBack = false;
+	}
 	ImGui::Spacing();
-	ImGui::Separator();
+	ImGui::Spacing();
+	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+	ImGui::TextUnformatted(T("SETTINGS"));
+	ImGui::PopStyleColor();
 	ImGui::Spacing();
 
 	// Iterate through all tabs and create navigation buttons
@@ -2165,12 +2037,57 @@ static void renderNavigationRail(const std::function<void()>& exitSettings, cons
 		bool isSelected = (g_state.currentTab == tab);
 
 		// Create selectable item that fills the navigation rail width
-		// Clicking changes the current tab
-		if (ImGui::Selectable(tabName, isSelected, ImGuiSelectableFlags_None, ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+		// Clicking changes the current tab. The active page gets the accent
+		// tint and edge bar from the design; other rows keep theme colors.
+		const char* tabIcon = SettingsTabIcon(tab);
+		std::string tabLabel;
+		if (settingsIconFont != nullptr && settingsTitleFont != nullptr)
 		{
-			g_state.currentTab = tab;
-			ResetSettingsFooter();
+			const float fontSize = ImGui::GetFontSize();
+			const float iconWidth = settingsIconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, tabIcon).x;
+			const float spaceWidth = std::max(1.0f, settingsTitleFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, " ").x);
+			const int spacerCount = std::max(2, static_cast<int>(std::ceil((iconWidth + SettingsLayoutScaled(10.0f)) / spaceWidth)));
+			tabLabel.append(spacerCount, ' ');
 		}
+		tabLabel += tabName;
+		if (isSelected)
+		{
+			const ImVec4 accent = SettingsAccentColor();
+			ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(accent.x, accent.y, accent.z, 0.35f));
+			ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(accent.x, accent.y, accent.z, 0.45f));
+			ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(accent.x, accent.y, accent.z, 0.55f));
+		}
+		const bool tabClicked = ImGui::Selectable(tabLabel.c_str(), isSelected, ImGuiSelectableFlags_None, ImVec2(ImGui::GetContentRegionAvail().x, 0));
+#ifdef HOLLYCAST_TEST_HARNESS
+		const std::uint32_t tabItemId = test_harness::ui::collectingInspection() ? test_harness::ui::lastItemId() : 0;
+#endif
+		if (isSelected)
+			ImGui::PopStyleColor(3);
+		if (settingsIconFont != nullptr)
+		{
+			const ImVec2 itemMin = ImGui::GetItemRectMin();
+			const ImVec2 itemMax = ImGui::GetItemRectMax();
+			const float fontSize = ImGui::GetFontSize();
+			const ImVec2 iconTextSize = settingsIconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, tabIcon);
+			ImGui::GetWindowDrawList()->AddText(settingsIconFont, fontSize,
+				ImVec2(itemMin.x + ImGui::GetStyle().FramePadding.x,
+					itemMin.y + (itemMax.y - itemMin.y - iconTextSize.y) * 0.5f),
+				ImGui::GetColorU32(isSelected ? ImGuiCol_Text : ImGuiCol_TextDisabled), tabIcon);
+			if (isSelected)
+			{
+				ImGui::GetWindowDrawList()->AddRectFilled(
+					ImVec2(itemMin.x, itemMin.y + SettingsLayoutScaled(4.0f)),
+					ImVec2(itemMin.x + SettingsLayoutScaled(3.0f), itemMax.y - SettingsLayoutScaled(4.0f)),
+					ImGui::ColorConvertFloat4ToU32(SettingsAccentColor()), SettingsLayoutScaled(2.0f));
+			}
+		}
+		if (tabClicked)
+			openTab(tab);
+#ifdef HOLLYCAST_TEST_HARNESS
+		if (tabItemId != 0)
+			test_harness::ui::annotateItem(tabItemId, {{"semantic_id", "settings.tab." + std::to_string(i)},
+				{"semantic_label", tabName ? tabName : ""}, {"kind", "tab"}, {"value", g_state.currentTab == tab}});
+#endif
 		if (focusSelectedTab && isSelected)
 			FocusCurrentSettingsItem();
 		if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
@@ -2182,20 +2099,36 @@ static void renderNavigationRail(const std::function<void()>& exitSettings, cons
 				|| ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)
 				|| ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)))
 		{
-			g_state.currentTab = tab;
+			openTab(tab);
 			g_focusSettingsContent = true;
-			ResetSettingsFooter();
 		}
 	}
+
+	// Product line pinned to the bottom of the rail.
+	{
+		const float railHeight = ImGui::GetWindowSize().y;
+		const float labelHeight = ImGui::GetTextLineHeight();
+		const float bottomY = railHeight - labelHeight - ImGui::GetStyle().WindowPadding.y;
+		if (bottomY > ImGui::GetCursorPosY() + SettingsLayoutScaled(16.0f))
+		{
+			ImGui::SetCursorPosY(bottomY);
+			ImGui::TextDisabled("%s", T("Dreamcast emulator"));
+		}
+	}
+
+	scrollWhenDraggingOnVoid();
+	windowDragScroll();
 	ImGui::PopFont();
 
 	ImGui::EndChild();
+	ImGui::PopStyleVar(2);
 }
 
 // Render right content area (remaining width for settings content)
 // This displays the actual settings for the currently selected tab
 static void renderContentArea()
 {
+	const float density = CustomTheme::activeLayout().density;
 	const float footerGap = SettingsFooterGap();
 	const float footerHeight = SettingsFooterHeight();
 	const bool focusContent = g_focusSettingsContent;
@@ -2205,6 +2138,13 @@ static void renderContentArea()
 	// No width specified means it takes all remaining space
 	if (focusContent)
 		ImGui::SetNextWindowFocus();
+	if (g_resetSettingsContentScroll)
+	{
+		ImGui::SetNextWindowScroll(ImVec2(-1.f, 0.f));
+		g_resetSettingsContentScroll = false;
+	}
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, ImGui::GetStyle().ItemSpacing.y * density));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y * density));
 	ImGui::BeginChild("ContentArea", ImVec2(0, -(footerHeight + footerGap)),
 	                  ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened,
 	                  ImGuiWindowFlags_DragScrolling);
@@ -2213,6 +2153,13 @@ static void renderContentArea()
 
 	if (focusContent)
 		ImGui::SetKeyboardFocusHere();
+	g_contentWindow = ImGui::GetCurrentWindow();
+	RenderSettingsContentHeader();
+	const bool sliding = g_tabSlideStart >= 0.0;
+	const int firstVertex = g_contentWindow->DrawList->VtxBuffer.Size;
+	// Animation changes presentation only. Input is disabled until the visual
+	// position agrees with the regular, stationary hit targets again.
+	ImGui::BeginDisabled(sliding);
 
 	// Call the appropriate tab renderer based on current selection
 	switch (g_state.currentTab)
@@ -2220,8 +2167,17 @@ static void renderContentArea()
 	case SettingsTab::General:
 		renderGeneralTab();
 		break;
+	case SettingsTab::Library:
+		renderLibraryTab();
+		break;
 	case SettingsTab::Video:
 		renderVideoTab();
+		break;
+	case SettingsTab::Shader:
+		renderShaderTab();
+		break;
+	case SettingsTab::OnScreenDisplay:
+		renderOnScreenDisplayTab();
 		break;
 	case SettingsTab::Audio:
 		renderAudioTab();
@@ -2242,31 +2198,65 @@ static void renderContentArea()
 		break;
 	}
 
-	// The content pane uses drag scrolling, but Android swipes often begin on
-	// selectable rows. Keep this after rendering rows so the helper can turn
-	// those finger drags into scrolling instead of row activation.
+	ImGui::EndDisabled();
+	if (sliding)
+	{
+		const float progress = std::clamp(float((ImGui::GetTime() - g_tabSlideStart) / kTabSlideSeconds), 0.0f, 1.0f);
+		const float phase = progress < 0.5f ? progress * 2.0f : (1.0f - progress) * 2.0f;
+		const float eased = phase * phase * (3.0f - 2.0f * phase);
+		const float offset = (progress < 0.5f ? -1.0f : 1.0f) * g_tabSlideDirection
+				* g_contentWindow->InnerRect.GetWidth() * eased;
+		for (ImGuiWindow* window : GImGui->Windows)
+		{
+			if (
+				!window->Active ||
+				(window != g_contentWindow && !ImGui::IsWindowChildOf(window, g_contentWindow, false))
+			) {
+				continue;
+			}
+
+			ImDrawList* draw = window->DrawList;
+			for (int i = window == g_contentWindow ? firstVertex : 0; i < draw->VtxBuffer.Size; ++i) {
+				draw->VtxBuffer[i].pos.x += offset;
+			}
+			// Nested lists move too, clipped to the stationary content pane.
+			if (window != g_contentWindow) {
+				for (ImDrawCmd& command : draw->CmdBuffer)
+				{
+					command.ClipRect.x = std::clamp(command.ClipRect.x + offset, g_contentWindow->InnerClipRect.Min.x, g_contentWindow->InnerClipRect.Max.x);
+					command.ClipRect.z = std::clamp(command.ClipRect.z + offset, command.ClipRect.x, g_contentWindow->InnerClipRect.Max.x);
+				}
+			}
+		}
+	}
+
 	scrollWhenDraggingOnVoid();
+#if defined(__ANDROID__)
+	windowDragScroll(false);
+#else
 	windowDragScroll();
+#endif
 
 	if (!IsAnySettingsPopupOpen()
+		&& !g_controllerPopupWasOpen
 		&& ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows)
-		&& (ImGui::IsKeyPressed(ImGuiKey_Escape, false)
-			|| ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
+		&& ImGui::IsKeyPressed(ImGuiKey_Escape, false))
 	{
 		g_focusSettingsNavigation = true;
 	}
 
 	ImGui::EndChild();
+	ImGui::PopStyleVar(2);
 	ImGui::Dummy(ImVec2(0.0f, footerGap));
 	RenderSettingsFooterBar();
 }
 
 // This is similar to ImGui::CollapsingHeader, but it has a separate id field plus label parts
-static bool RenderCollapsingHeader(
+bool RenderCollapsingHeader(
 	const char* id,
 	const char* labelIcon,
 	const char* labelText,
-	ImGuiTreeNodeFlags flags = 0
+	ImGuiTreeNodeFlags flags
 )
 {
 	// Use a static thread-local buffer to avoid heap allocations every frame
@@ -2281,7 +2271,7 @@ static bool RenderCollapsingHeader(
 		const float fontSize = ImGui::GetFontSize();
 		const float iconWidth = iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, labelIcon).x;
 		const float spaceWidth = std::max(1.0f, titleFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, " ").x);
-		const int spacerCount = std::max(2, static_cast<int>(std::ceil((iconWidth + uiScaled(2.0f)) / spaceWidth)));
+		const int spacerCount = std::max(2, static_cast<int>(std::ceil((iconWidth + SettingsLayoutScaled(2.0f)) / spaceWidth)));
 		labelStr.append(spacerCount, ' ');
 	}
 
@@ -2293,8 +2283,13 @@ static bool RenderCollapsingHeader(
 		labelStr += id;
 	}
 
-	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(uiScaled(8.0f), uiScaled(10.0f)));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(SettingsLayoutScaled(8.0f), SettingsLayoutScaled(10.0f)));
 	bool open = ImGui::CollapsingHeader(labelStr.c_str(), flags);
+#ifdef HOLLYCAST_TEST_HARNESS
+	if (test_harness::ui::collectingInspection())
+		test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", id ? id : labelText},
+			{"semantic_label", labelText ? labelText : ""}, {"kind", "section"}, {"value", open}});
+#endif
 	if (labelIcon && *labelIcon != '\0')
 	{
 		ImFont* iconFont = settingsIconFont != nullptr ? settingsIconFont : ImGui::GetFont();
@@ -2318,19 +2313,161 @@ static bool RenderCollapsingHeader(
 	return open;
 }
 
+// Status strip at the top of the General page, mirroring the setup checklist.
+static void RenderReadyToPlayBanner()
+{
+	static bool biosChecked = false;
+	static bool biosFound = false;
+	static std::vector<std::string> checkedContentPaths, checkedBiosPaths;
+	if (!biosChecked || checkedContentPaths != config::ContentPath.get()
+			|| checkedBiosPaths != config::BiosPath.get())
+	{
+		checkedContentPaths = config::ContentPath.get();
+		checkedBiosPaths = config::BiosPath.get();
+		biosFound = !hostfs::findFlash("dc_", "%bios.bin;%boot.bin").empty();
+		biosChecked = true;
+	}
+	bool hasGamepad = false, hasKeyboard = false;
+	for (int i = 0; i < GamepadDevice::GetGamepadCount(); ++i)
+	{
+		auto device = GamepadDevice::GetGamepad(i);
+		if (!device) continue;
+		if (dynamic_cast<KeyboardDevice*>(device.get())) hasKeyboard = true;
+		else if (!dynamic_cast<Mouse*>(device.get()) && !device->is_virtual_gamepad()) hasGamepad = true;
+	}
+	const bool hasFolders = !config::ContentPath.get().empty();
+
+	if (BeginSettingsCardSurface("ReadyToPlayBanner"))
+	{
+		if (largeFont != nullptr)
+			ImGui::PushFont(largeFont);
+		ImGui::TextUnformatted(hasFolders ? T("Ready to play") : T("Set up your library"));
+		if (largeFont != nullptr)
+			ImGui::PopFont();
+
+		// Divider between the headline and the status chips.
+		ImGui::SameLine(0, SettingsLayoutScaled(22.0f));
+		{
+			const ImVec2 divPos = ImGui::GetCursorScreenPos();
+			const float divHeight = ImGui::GetTextLineHeight();
+			ImGui::Dummy(ImVec2(1.0f, divHeight));
+			ImGui::GetWindowDrawList()->AddLine(
+				ImVec2(divPos.x, divPos.y + SettingsLayoutScaled(2.0f)),
+				ImVec2(divPos.x, divPos.y + divHeight - SettingsLayoutScaled(2.0f)),
+				ImGui::GetColorU32(ImGuiCol_Border), 1.0f);
+		}
+
+		auto statusChip = [](bool ready, const char* label) {
+			ImGui::SameLine(0, SettingsLayoutScaled(22.0f));
+			if (settingsIconFont != nullptr)
+			{
+				ImGui::PushFont(settingsIconFont);
+				ImGui::PushStyleColor(ImGuiCol_Text, ready ? SettingsSuccessColor() : SettingsWarningColor());
+				ImGui::TextUnformatted(ready ? ICON_FA_CIRCLE_CHECK : ICON_FA_CIRCLE);
+				ImGui::PopStyleColor();
+				ImGui::PopFont();
+				ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
+			}
+			ImGui::TextUnformatted(label);
+		};
+		statusChip(hasFolders, T("Game folders"));
+		statusChip(biosFound, biosFound ? T("Firmware") : T("Firmware: optional"));
+		statusChip(hasGamepad, hasGamepad ? T("Controls")
+			: (hasKeyboard ? T("Controls: review") : T("Controls: set up")));
+
+		const char* reviewLabel = T("Review setup");
+		ImFont* textFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
+		ImFont* iconFont = settingsIconFont != nullptr ? settingsIconFont : textFont;
+		const float fontSize = ImGui::GetFontSize();
+		const float buttonWidth = textFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, reviewLabel).x
+			+ iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, ICON_FA_ARROW_RIGHT).x
+			+ SettingsLayoutScaled(36.0f);
+		const float buttonHeight = SettingsLayoutScaled(36.0f);
+		ImGui::SameLine(RightColumnX(buttonWidth, 18.0f));
+		const ImVec2 buttonPos = ImGui::GetCursorPos();
+		ImGui::SetCursorPos(ImVec2(buttonPos.x, buttonPos.y - SettingsLayoutScaled(6.0f)));
+		const ImVec4 accent = SettingsAccentColor();
+		ImGui::PushStyleColor(ImGuiCol_Button, accent);
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+			ImVec4(std::min(accent.x * 1.12f, 1.0f), std::min(accent.y * 1.12f, 1.0f), std::min(accent.z * 1.12f, 1.0f), 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+			ImVec4(accent.x * 0.88f, accent.y * 0.88f, accent.z * 0.88f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.13f, 0.09f, 0.08f, 1.0f));
+		const bool reviewPressed = SettingsLabelButton("##ReviewSetup", ICON_FA_ARROW_RIGHT,
+			reviewLabel, ImVec2(buttonWidth, buttonHeight), true);
+		ImGui::PopStyleColor(4);
+		if (reviewPressed)
+			gui_open_setup_checklist();
+	}
+	EndSettingsCardSurface();
+	ImGui::Spacing();
+}
+
+// Shortcut card that jumps to the Game library page, where folders are managed.
+static void RenderGameFoldersCard()
+{
+	if (BeginSettingsCardSurface("GameFoldersCard"))
+	{
+		const float headerX = ImGui::GetCursorPosX();
+		float titleX = headerX;
+		if (settingsIconFont != nullptr)
+		{
+			const float iconFontSize = SettingsPreviewFontSize(settingsIconFont) * 1.15f;
+			const float iconWidth = settingsIconFont->CalcTextSizeA(iconFontSize, FLT_MAX, -1.0f, ICON_FA_FOLDER).x;
+			ImGui::PushFont(settingsIconFont, iconFontSize);
+			ImGui::TextUnformatted(ICON_FA_FOLDER);
+			ImGui::PopFont();
+			ImGui::SameLine(0, SettingsLayoutScaled(10.0f));
+			titleX = headerX + iconWidth + SettingsLayoutScaled(10.0f);
+		}
+		if (largeFont != nullptr)
+			ImGui::PushFont(largeFont);
+		ImGui::TextUnformatted(T("Game folders"));
+		if (largeFont != nullptr)
+			ImGui::PopFont();
+		ImGui::SetCursorPosX(titleX);
+		ImGui::TextDisabled("%s", T("Add and manage folders in Game library."));
+
+		const char* manageLabel = T("Manage folders");
+		ImFont* textFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
+		ImFont* iconFont = settingsIconFont != nullptr ? settingsIconFont : textFont;
+		const float fontSize = ImGui::GetFontSize();
+		const float buttonWidth = textFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, manageLabel).x
+			+ iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, ICON_FA_ARROW_RIGHT).x
+			+ SettingsLayoutScaled(36.0f);
+		ImGui::SameLine(RightColumnX(buttonWidth, 18.0f));
+		const ImVec2 buttonPos = ImGui::GetCursorPos();
+		ImGui::SetCursorPos(ImVec2(buttonPos.x, buttonPos.y - SettingsLayoutScaled(26.0f)));
+		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+		ImGui::PushStyleColor(ImGuiCol_Border, SettingsAccentColor());
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, SettingsLayoutScaled(8.0f));
+		const bool managePressed = SettingsLabelButton("##ManageFolders", ICON_FA_ARROW_RIGHT,
+			manageLabel, ImVec2(buttonWidth, SettingsLayoutScaled(36.0f)), true);
+		ImGui::PopStyleVar(2);
+		ImGui::PopStyleColor(3);
+		if (managePressed)
+			openTab(SettingsTab::Library);
+	}
+	EndSettingsCardSurface();
+	ImGui::Spacing();
+}
+
 // Render General tab with all settings from settings_general.cpp
-void renderGeneralTab()
+static void renderSettingsContentTab(SettingsTab tab)
 {
 	using namespace SettingsUI;
 	ScopedTwoLineRowStyle generalRowStyle(12.0f, true, 0.5f);
+	if (tab == SettingsTab::General)
+	{
 
-	ImGui::TextDisabled("%s", T("General Configuration"));
-	ImGui::Separator();
+	RenderReadyToPlayBanner();
 
 	// ========================================
-	// Language & Region Section
+	// App Language Section
 	// ========================================
-	if (RenderCollapsingHeader("Language&RegionSection", ICON_FA_GLOBE, T("Language & Region"), ImGuiTreeNodeFlags_DefaultOpen))
+	if (BeginSettingsCard("AppLanguageCard", ICON_FA_GLOBE, T("App language")))
 	{
 		{
 			struct UILanguageOption
@@ -2340,13 +2477,21 @@ void renderGeneralTab()
 			};
 
 			const UILanguageOption uiLanguageOptions[] = {
-				{ T("System Default"), "" },
+				{ T("System default"), "" },
 				{ Tnop("English"), "en" },
+				{ Tnop("Deutsch"), "de" },
+				{ Tnop("Español"), "es" },
 				{ Tnop("Français"), "fr" },
 				{ Tnop("Magyar"), "hu" },
+				{ Tnop("हिन्दी"), "hi" },
+				{ Tnop("Italiano"), "it" },
 				{ Tnop("日本語"), "ja" },
+				{ Tnop("한국어"), "ko" },
 				{ Tnop("Português (Brasil)"), "pt_BR" },
 				{ Tnop("Svenska"), "sv" },
+				{ Tnop("Türkçe"), "tr" },
+				{ Tnop("简体中文"), "zh_CN" },
+				{ Tnop("正體中文"), "zh_TW" },
 			};
 
 			const char* uiLanguageLabels[IM_ARRAYSIZE(uiLanguageOptions)];
@@ -2366,7 +2511,7 @@ void renderGeneralTab()
 
 			SettingsUI::PopupConfig uiLanguageCfg {};
 			uiLanguageCfg.type = SettingsUI::PopupType::Options;
-			uiLanguageCfg.options.label = T("UI Language");
+			uiLanguageCfg.options.label = T("Interface language");
 			uiLanguageCfg.options.icon = ICON_FA_LANGUAGE;
 			uiLanguageCfg.options.popupID = Tnop("UILanguagePopup");
 			uiLanguageCfg.options.options = uiLanguageLabels;
@@ -2394,12 +2539,21 @@ void renderGeneralTab()
 				)
 			);
 		}
+	}
+	EndSettingsCard();
+
+	// ========================================
+	// Dreamcast Defaults Section
+	// ========================================
+	if (BeginSettingsCard("DreamcastDefaultsCard", ICON_FA_GAMEPAD, T("Dreamcast defaults"),
+			T("Language, region and video settings for the emulated console.")))
+	{
 
 		// 0 -> JP, 1 -> EN, 2 -> DE, 3 -> FR, 4 -> SP, 5 -> IT, 6 -> default
 		const char* languages[] = { T("Japanese"), T("English"), T("German"), T("French"), T("Spanish"), T("Italian"), T("Default") };
 		SettingsUI::PopupConfig languageCfg {};
 		languageCfg.type = SettingsUI::PopupType::Options;
-		languageCfg.options.label = T("Dreamcast Language");
+		languageCfg.options.label = T("Game language");
 		languageCfg.options.icon = ICON_FA_LANGUAGE;
 		languageCfg.options.popupID = Tnop("LanguagePopup");
 		languageCfg.options.options = languages;
@@ -2410,7 +2564,7 @@ void renderGeneralTab()
 		languageCfg.options.valueWidth = 220.0f;
 			RenderGeneralPopupSettingRow(
 				Tnop("LanguageSetting"),
-				T("Dreamcast BIOS language (affects game text/menus)."),
+				T("Preferred language for supported games."),
 				languageCfg,
 				T(
 					"Language\n"
@@ -2420,10 +2574,35 @@ void renderGeneralTab()
 				)
 			);
 
+		const char* consoleRegion[] = { T("Japan"), T("USA"), T("Europe"), T("Default") };
+		const char* arcadeRegion[] = { T("Japan"), T("USA"), i18n::translateCtx("Arcade region", "Export"), T("Korea") };
+		const char* const* region = settings.platform.isArcade() ? arcadeRegion : consoleRegion;
+
+		SettingsUI::PopupConfig regionCfg {};
+		regionCfg.type = SettingsUI::PopupType::Options;
+		regionCfg.options.label = T("Console region");
+		regionCfg.options.icon = ICON_FA_EARTH_AMERICAS;
+		regionCfg.options.popupID = Tnop("RegionPopup");
+		regionCfg.options.options = region;
+		regionCfg.options.optionCount = 4;
+		regionCfg.options.currentValue = &config::Region.get();
+		regionCfg.options.valueWidth = 220.0f;
+			RenderGeneralPopupSettingRow(
+				Tnop("RegionSetting"),
+				T("Region reported by the Dreamcast BIOS."),
+				regionCfg,
+				T(
+					"Region\n"
+					"Sets the emulated BIOS region.\n"
+					"This can affect game compatibility, default language choices, and region-locked behavior in some titles.\n\n"
+					"If a game refuses to boot or behaves like the wrong region, try changing this."
+				)
+			);
+
 		const char* broadcast[] = { Tnop("NTSC"), Tnop("PAL"), Tnop("PAL/M"), Tnop("PAL/N"), T("Default") };
 		SettingsUI::PopupConfig broadcastCfg {};
 		broadcastCfg.type = SettingsUI::PopupType::Options;
-		broadcastCfg.options.label = T("Broadcast");
+		broadcastCfg.options.label = T("TV standard");
 		broadcastCfg.options.icon = ICON_FA_TV;
 		broadcastCfg.options.popupID = Tnop("BroadcastPopup");
 		broadcastCfg.options.options = broadcast;
@@ -2434,46 +2613,21 @@ void renderGeneralTab()
 		broadcastCfg.options.valueWidth = 220.0f;
 			RenderGeneralPopupSettingRow(
 				Tnop("BroadcastSetting"),
-				T("TV broadcast standard for non-VGA output modes."),
+				T("Broadcast format for non-VGA output."),
 				broadcastCfg,
 				T(
 					"Broadcast\n"
 					"Controls the TV broadcast standard used for non-VGA video modes.\n"
 					"NTSC is typically 60 Hz; PAL is typically 50 Hz.\n\n"
 					"If you see timing issues or a game expects a specific region video mode, try changing this."
-				));
-
-		const char* consoleRegion[] = { T("Japan"), T("USA"), T("Europe"), T("Default") };
-		const char* arcadeRegion[] = { T("Japan"), T("USA"), T("Export"), T("Korea") };
-		const char* const* region = settings.platform.isArcade() ? arcadeRegion : consoleRegion;
-
-		SettingsUI::PopupConfig regionCfg {};
-		regionCfg.type = SettingsUI::PopupType::Options;
-		regionCfg.options.label = T("Region");
-		regionCfg.options.icon = ICON_FA_EARTH_AMERICAS;
-		regionCfg.options.popupID = Tnop("RegionPopup");
-		regionCfg.options.options = region;
-		regionCfg.options.optionCount = 4;
-		regionCfg.options.currentValue = &config::Region.get();
-		regionCfg.options.valueWidth = 220.0f;
-			RenderGeneralPopupSettingRow(
-				Tnop("RegionSetting"),
-				T("BIOS region (can affect compatibility and defaults)."),
-				regionCfg,
-				T(
-					"Region\n"
-					"Sets the emulated BIOS region.\n"
-					"This can affect game compatibility, default language choices, and region-locked behavior in some titles.\n\n"
-					"If a game refuses to boot or behaves like the wrong region, try changing this."
-				)
-			);
+				), false, true);
 
 		const char* cable[] = { T("VGA"), T("RGB Component"), T("TV Composite") };
 		const bool disabled = config::Cable.isReadOnly() || settings.platform.isArcade();
 
 		SettingsUI::PopupConfig cableCfg {};
 		cableCfg.type = SettingsUI::PopupType::Options;
-		cableCfg.options.label = T("Cable");
+		cableCfg.options.label = T("Video cable");
 		cableCfg.options.icon = ICON_FA_PLUG;
 		cableCfg.options.popupID = Tnop("CablePopup");
 		cableCfg.options.options = cable;
@@ -2501,7 +2655,7 @@ void renderGeneralTab()
 		};
 			RenderGeneralPopupSettingRow(
 				Tnop("CableSetting"),
-				T("Emulated video cable type (affects game video modes)."),
+				T("Emulated connection used by the console."),
 				cableCfg,
 				T(
 					"Cable\n"
@@ -2509,9 +2663,14 @@ void renderGeneralTab()
 					"Games can change behavior depending on whether they detect VGA vs. TV output.\n\n"
 					"If a game has missing effects, wrong colors, or odd mode selection, this is worth trying."
 				),
-				disabled
+				disabled, true
 			);
+		RenderSettingsInfoBanner("DreamcastDefaultsNote",
+			T("Game language is separate from the Hollycast interface language."));
 	}
+	EndSettingsCard();
+
+	RenderGameFoldersCard();
 
 	// ========================================
 	// Content Paths Section
@@ -2592,8 +2751,8 @@ void renderGeneralTab()
 			const float extraOffsetPx = refreshBtnWidthPx + 8.0f;
 			RenderGeneralRightValue(T("Select Path"), 280.0f, extraOffsetPx, true);
 
-			const float refreshButtonWidth = uiScaled(refreshBtnWidthPx);
-			const float refreshButtonHeight = uiScaled(refreshBtnHeightPx);
+			const float refreshButtonWidth = SettingsLayoutScaled(refreshBtnWidthPx);
+			const float refreshButtonHeight = SettingsLayoutScaled(refreshBtnHeightPx);
 			const float refreshVerticalOffset = (TwoLineSettingContentHeight() - refreshButtonHeight) * 0.5f;
 			ImGui::SameLine(RightColumnX(refreshButtonWidth));
 			ImVec2 refreshButtonPos = ImGui::GetCursorPos();
@@ -2606,7 +2765,7 @@ void renderGeneralTab()
 			EndTwoLineSettingRow();
 			addContentRequested = addRowActivated;
 			if (refreshPressed)
-				scanner.refresh();
+				gui_refresh_files();
 			ImGui::PopID();
 		}
 
@@ -2617,7 +2776,7 @@ void renderGeneralTab()
 		{
 			scanner.stop();
 			config::ContentPath.get().erase(config::ContentPath.get().begin() + to_delete);
-			scanner.refresh();
+			gui_refresh_files();
 		}
 	}
 
@@ -2635,9 +2794,9 @@ void renderGeneralTab()
 					"Data Folder\n"
 					"This is Hollycast's writable data directory on this platform.\n\n"
 					"It typically contains:\n"
-					"- BIOS/Flash files (for example: `dc_boot.bin`, `dc_flash.bin`)\n"
+					"- Dreamcast BIOS setup files (`dc_boot.bin` and `dc_flash.bin`)\n"
 					"- Save data (VMU files) and save states\n\n"
-						"If Hollycast cannot find a BIOS, double-check that your BIOS files are placed in the expected location and that their filenames match what Flycast looks for.\n"
+						"If Hollycast cannot find a BIOS, double-check that your BIOS files are placed in the expected location and that their filenames match what Hollycast expects.\n"
 						"Custom Paths below can also override where some of these files are stored."
 				)
 			);
@@ -2677,9 +2836,29 @@ void renderGeneralTab()
 	#ifdef TARGET_MAC
 			if (ImGui::Button(T("Reveal in Finder")))
 			{
-				char temp[512];
-				snprintf(temp, sizeof(temp), T("open \"%s\""), get_writable_config_path("").c_str());
-				system(temp);
+				const std::string path = get_writable_config_path("");
+				std::error_code pathError;
+				const auto directory = path.empty()
+						? std::filesystem::path{} : std::filesystem::absolute(path, pathError);
+				if (pathError || directory.empty() || !std::filesystem::is_directory(directory, pathError))
+				{
+					WARN_LOG(COMMON, "Cannot reveal config folder '%s' (%s)", path.c_str(),
+							pathError ? pathError.message().c_str() : "not a directory");
+				}
+				else
+				{
+					char command[] = "open";
+					std::string operand = directory.string();
+					char *argv[] = { command, operand.data(), nullptr };
+					pid_t pid;
+					const int spawnError = posix_spawn(&pid, "/usr/bin/open", nullptr, nullptr, argv, environ);
+					if (spawnError != 0)
+						WARN_LOG(COMMON, "Cannot launch Finder for config folder '%s' (error %d)", path.c_str(), spawnError);
+					else
+						std::thread([pid] {
+							while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR) {}
+						}).detach();
+				}
 			}
 	#endif
 		}
@@ -2720,7 +2899,7 @@ void renderGeneralTab()
 		RenderTwoLineSettingDescription(line1Start, T("Rescan all content folders"));
 		EndTwoLineSettingRow();
 		if (rescanRowActivated || refreshPressed)
-			scanner.refresh();
+			gui_refresh_files();
 		ImGui::PopID();
 	}
 #endif
@@ -2731,22 +2910,83 @@ void renderGeneralTab()
 	// ========================================
 	if (RenderCollapsingHeader("UISettingsSection", ICON_FA_GEAR, T("UI Settings"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
-		const char* themes[] = { T("Dark"), T("Light"), T("Dreamcast"), T("High Contrast"), T("Nintendo"), T("Aqua Chill") };
+		const auto& builtins = CustomTheme::builtins();
+		const int builtinCount = static_cast<int>(builtins.size());
+		static std::vector<std::string> customFiles;
+		static std::string themeError;
+		static std::string themeNotice;
+		static double nextThemeScan = 0;
+		ImGui::PushID("UIThemeSetting");
+		const bool themePopupOpen = ImGui::IsPopupOpen("UIThemePopup");
+		ImGui::PopID();
+		if (!themePopupOpen && ImGui::GetTime() >= nextThemeScan) {
+			customFiles = CustomTheme::list();
+			nextThemeScan = ImGui::GetTime() + 2.0;
+		}
+		std::vector<std::string> labels;
+		std::vector<const char*> themes;
+		for (const auto& builtin : builtins) themes.push_back(T(builtin.name));
+		for (const auto& file : customFiles)
+			labels.push_back(strprintf(T("%s (Custom)"), file.substr(0, file.size() - 5).c_str()));
+		int selection = config::UITheme.get();
+		if (selection == CustomTheme::CustomThemeId) {
+			auto selected = std::find(customFiles.begin(), customFiles.end(), config::UICustomTheme.get());
+			if (selected != customFiles.end())
+				selection = builtinCount + static_cast<int>(selected - customFiles.begin());
+			else {
+				selection = builtinCount + static_cast<int>(labels.size());
+				labels.push_back(strprintf(T("%s (Missing)"), config::UICustomTheme.get().c_str()));
+			}
+		} else if (selection < 0 || selection >= builtinCount) {
+			selection = 0;
+		}
+		for (const auto& label : labels) themes.push_back(label.c_str());
 		bool applyThemeAfterPopup = false;
 		SettingsUI::PopupConfig themeCfg {};
 		themeCfg.type = SettingsUI::PopupType::Options;
 		themeCfg.options.label = T("UI Theme");
 		themeCfg.options.icon = ICON_FA_PALETTE;
 		themeCfg.options.popupID = Tnop("UIThemePopup");
-		themeCfg.options.options = themes;
-		themeCfg.options.optionCount = IM_ARRAYSIZE(themes);
-		themeCfg.options.currentValue = &config::UITheme.get();
+		themeCfg.options.options = themes.data();
+		themeCfg.options.optionCount = static_cast<int>(themes.size());
+		themeCfg.options.currentValue = &selection;
 		themeCfg.options.valueWidth = 220.0f;
-		themeCfg.options.onChange = [&applyThemeAfterPopup](int) {
-			// The option popup pushes temporary popup text/header colors. Applying
-			// a full theme inside that style scope lets the later pop restore stale
-			// colors over the new theme, leaving light backgrounds with dark-theme text.
+		themeCfg.options.onChange = [&](int selected) {
+			themeError.clear();
+			themeNotice.clear();
+			const bool selectingBuiltin = selected >= 0 && selected < builtinCount;
+			const bool selectingCustom = selected >= builtinCount && selected - builtinCount < static_cast<int>(customFiles.size());
+			if (!selectingBuiltin && !selectingCustom)
+				return true;
+			CustomTheme::Theme candidate;
+			if (selectingBuiltin) {
+				CustomTheme::loadBuiltinFromDirectory(CustomTheme::directory(), builtins[selected].id, candidate, themeError);
+			} else {
+				const auto& filename = customFiles[selected - builtinCount];
+				if (!CustomTheme::load(filename, candidate, themeError)) {
+					themeError = filename + ": " + themeError;
+					return true;
+				}
+			}
+			std::string migrationError;
+			if (!completePendingThemeMigration(migrationError)) {
+				themeError = migrationError;
+				return true;
+			}
+			if (selectingBuiltin) {
+				config::UITheme = builtins[selected].id;
+			} else {
+				const auto& filename = customFiles[selected - builtinCount];
+				config::UITheme = CustomTheme::CustomThemeId;
+				config::UICustomTheme = filename;
+			}
+			// The UI palette/editor and library package palette are separate choices.
+			// Selecting a UI theme clears a package so its palette cannot mask it.
+			config::CustomTheme.get().clear();
+			config::ThemeLayout.get().clear();
+			SaveSettings();
 			applyThemeAfterPopup = true;
+			g_reloadThemeFontsAfterSettings = true;
 			return true;
 		};
 
@@ -2754,14 +2994,526 @@ void renderGeneralTab()
 			Tnop("UIThemeSetting"),
 			T("Choose the UI theme colors."),
 			themeCfg,
-			T(
-				"UI Theme\n"
-				"Changes the overall look and contrast of the UI.\n"
-				"If readability is an issue, try High Contrast."
-			)
+			T("UI Theme\nChanges the overall look and contrast of the UI. Built-in themes are bundled presets.\n"
+			  "Use Create Theme to copy the selected preset or custom theme and customize your own version.\n"
+			  "Custom themes are saved in the themes folder in the configuration directory.")
 		);
 		if (applyThemeAfterPopup)
-			applyCurrentTheme();
+			g_applyThemeAfterSettings = true;
+		const std::string themeDirectory = CustomTheme::directory();
+		RenderGeneralInfoRow("CustomThemeFolder", ICON_FA_FOLDER_OPEN, T("Custom Theme Folder"),
+			T("Add JSON theme files here, then select them above."), themeDirectory, false, themeDirectory.c_str());
+		if (!themeError.empty())
+			RenderGeneralInfoRow("CustomThemeError", ICON_FA_TRIANGLE_EXCLAMATION, T("Theme Error"),
+				T("The theme file could not be loaded. Built-in themes use their bundled defaults."), themeError, false, themeError.c_str());
+		if (!themeNotice.empty())
+			RenderGeneralInfoRow("CustomThemeNotice", ICON_FA_CHECK, T("Theme Import"),
+				T("The theme and its referenced assets are ready to use."), themeNotice, false, themeNotice.c_str());
+
+		// Theme authoring stays in settings so users can create a custom theme
+		// without editing JSON. The draft is previewed in the normal pre-frame
+		// theme reload path; the selected theme/config is untouched until Save.
+		auto startThemeEditor = [&](bool editSelected) {
+			g_themeEditor = ThemeEditorState{};
+			g_themeEditor.open = true;
+			g_themeEditor.editing = editSelected;
+			g_themeEditor.exportFolder = CustomTheme::directory();
+			g_themeEditor.newFilename = editSelected ? config::UICustomTheme.get() : "My Theme.json";
+			if (config::UITheme == CustomTheme::CustomThemeId) {
+				const std::string selectedFilename = config::UICustomTheme.get();
+				if (!CustomTheme::load(selectedFilename, g_themeEditor.draft, g_themeEditor.error)) {
+					themeError = g_themeEditor.error;
+					g_themeEditor.open = false;
+					return;
+				}
+				if (editSelected)
+					g_themeEditor.filename = selectedFilename;
+			} else {
+				g_themeEditor.draft.base = config::UITheme.get() >= 0 && config::UITheme.get() < builtinCount
+						? config::UITheme.get() : 0;
+				g_themeEditor.filename.clear();
+				g_themeEditor.editing = false;
+				g_themeEditor.error.clear();
+			}
+			g_themeEditor.draft.assets.directory = CustomTheme::directory();
+			ImGui::OpenPopup("ThemeEditorPopup");
+		};
+		if (ImGui::Button(T("Create Theme"))) startThemeEditor(false);
+		ImGui::SameLine();
+		const bool canEditCustom = config::UITheme == CustomTheme::CustomThemeId
+				&& std::find(customFiles.begin(), customFiles.end(), config::UICustomTheme.get()) != customFiles.end();
+		if (!canEditCustom) ImGui::BeginDisabled();
+		if (ImGui::Button(T("Edit Selected Theme")) && canEditCustom) startThemeEditor(true);
+		if (!canEditCustom) ImGui::EndDisabled();
+		ImGui::SameLine();
+		// Keep the popup ID stable while translating its title.
+		const std::string importTitle = std::string(T("Import Theme JSON")) + "###ImportThemeJSON";
+		if (ImGui::Button(T("Import Theme…")))
+			ImGui::OpenPopup(importTitle.c_str());
+		select_file_popup(importTitle.c_str(), [&](bool cancelled, const std::string& source) {
+			if (!cancelled) {
+				themeNotice.clear();
+				std::string imported;
+				if (CustomTheme::importFile(source, imported, themeError)) {
+					customFiles = CustomTheme::list();
+					themeNotice = strprintf(T("Imported %s"), imported.c_str());
+				}
+			}
+			return true;
+		}, true, "json");
+
+		if (g_themeEditor.open) {
+			const ImVec2 display = ImGui::GetIO().DisplaySize;
+			ImGui::SetNextWindowSize(ImVec2(std::max(1.0f, std::min(uiScaled(760.0f), display.x - uiScaled(24.0f))),
+					std::max(1.0f, std::min(uiScaled(650.0f), display.y - uiScaled(24.0f)))));
+		}
+		const std::string editorTitle = std::string(g_themeEditor.editing ? T("Edit theme") : T("Create theme")) + "###ThemeEditorPopup";
+		if (g_themeEditor.open && ImGui::BeginPopupModal(editorTitle.c_str(), nullptr,
+				ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
+			ImGui::TextDisabled("%s", T("Changes preview as you edit. Cancel restores the previous theme."));
+			ImGui::Spacing();
+			const auto& builtinList = CustomTheme::builtins();
+			int baseIndex = g_themeEditor.draft.base;
+			std::vector<const char*> baseNames;
+			for (const auto& item : builtinList) baseNames.push_back(T(item.name));
+			if (g_themeEditor.editing) {
+				ImGui::Text("%s: %s", T("Theme"), g_themeEditor.filename.c_str());
+			} else {
+				ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x * 0.56f));
+				ImGui::InputText(T("Theme name"), &g_themeEditor.newFilename);
+#ifdef HOLLYCAST_TEST_HARNESS
+				annotateTestText("theme.editor", "new_name", T("Theme name"));
+#endif
+			}
+			ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x * 0.56f));
+			const char* baseThemeLabel = T("Base theme");
+			const bool baseThemeChanged = ImGui::Combo(baseThemeLabel, &baseIndex, baseNames.data(), static_cast<int>(baseNames.size()));
+#ifdef HOLLYCAST_TEST_HARNESS
+			if (test_harness::ui::collectingInspection())
+			{
+				test_harness::Json options = test_harness::Json::array();
+				for (int i = 0; i < static_cast<int>(baseNames.size()); ++i)
+					options.push_back({{"value", i}, {"label", baseNames[i]}, {"selected", baseIndex == i}});
+				test_harness::Json metadata = {{"semantic_id", "theme.editor.base"}, {"semantic_label", baseThemeLabel},
+					{"kind", "options"}, {"value", baseIndex}, {"options", std::move(options)}, {"requires_apply", true}};
+				if (baseIndex >= 0 && baseIndex < static_cast<int>(baseNames.size()))
+					metadata["value_label"] = baseNames[baseIndex];
+				test_harness::ui::annotateItem(test_harness::ui::lastItemId(), metadata);
+			}
+#endif
+			if (baseThemeChanged) {
+				g_themeEditor.draft.base = baseIndex;
+				g_themeEditor.previewing = true;
+			}
+			ImGui::Spacing();
+			const ImGuiStyle& editorStyle = ImGui::GetStyle();
+			const float editorActionHeight = ImGui::GetTextLineHeight() + editorStyle.FramePadding.y * 2.0f;
+			const bool stackThemeActions = ImGui::GetContentRegionAvail().x < uiScaled(220.0f);
+			const float editorActionsHeight = editorActionHeight * (stackThemeActions ? 2.0f : 1.0f)
+					+ (stackThemeActions ? editorStyle.ItemSpacing.y : 0.0f);
+			// Keep enough space for the bounded error panel, separator and all action
+			// rows before sizing the tab child. This also covers errors created during
+			// the current frame (for example, by Export).
+			const float editorFooterReserve = editorActionsHeight + uiScaled(72.0f) + editorStyle.ItemSpacing.y * 2.0f + 1.0f;
+			ImGuiStyle previewStyle{};
+			CustomTheme::Theme baseTheme;
+			std::string baseError;
+			if (CustomTheme::loadBundled(g_themeEditor.draft.base, baseTheme, baseError))
+				CustomTheme::applyStyle(baseTheme, previewStyle);
+			CustomTheme::applyStyle(g_themeEditor.draft, previewStyle);
+			ImGui::TextDisabled("%s", T("Preview"));
+			ImGui::SameLine();
+			const int previewColors[] = {ImGuiCol_WindowBg, ImGuiCol_ChildBg, ImGuiCol_FrameBg, ImGuiCol_ButtonActive, ImGuiCol_Text};
+			for (int i = 0; i < IM_ARRAYSIZE(previewColors); ++i) {
+				if (i != 0) ImGui::SameLine(0, uiScaled(4.0f));
+				ImGui::PushID(i);
+				ImGui::ColorButton("##preview", previewStyle.Colors[previewColors[i]],
+						ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop | ImGuiColorEditFlags_NoPicker,
+						ImVec2(uiScaled(30.0f), uiScaled(18.0f)));
+				ImGui::PopID();
+			}
+			ImGui::Spacing();
+			if (ImGui::BeginTabBar("ThemeEditorTabs")) {
+				if (ImGui::BeginTabItem(T("Colors"))) {
+					const float editorHeight = std::max(1.0f, ImGui::GetContentRegionAvail().y - editorFooterReserve);
+					if (ImGui::BeginChild("ThemeColorsList", ImVec2(0, editorHeight), ImGuiChildFlags_Borders)) {
+						const auto editColor = [](const char* label, ImVec4& value) {
+							const ImGuiStyle& style = ImGui::GetStyle();
+							const float height = ImGui::GetFrameHeight();
+							const float swatchWidth = height + style.ItemInnerSpacing.x;
+							const float inputWidth = std::max(1.f, ImGui::CalcItemWidth() - swatchWidth);
+							ImVec2 inputPos = ImGui::GetCursorScreenPos();
+							if (style.ColorButtonPosition == ImGuiDir_Left)
+								inputPos.x += swatchWidth;
+							const ImRect inputs(inputPos, inputPos + ImVec2(inputWidth, height));
+							return allowSettingsTouchDrag(ImGui::ColorEdit4(label, &value.x, ImGuiColorEditFlags_AlphaBar), &inputs);
+						};
+						if (ImGui::CollapsingHeader(T("Key colors"), ImGuiTreeNodeFlags_DefaultOpen)) {
+							ImGui::TextWrapped("%s", T("Choose which colors to override. Unchecked colors use the theme defaults."));
+							const char* roles[] = {"accent", "success", "warning", "error"};
+							const char* labels[] = {T("Accent"), T("Success"), T("Warning"), T("Error")};
+							const ImVec4 suggestions[] = {previewStyle.Colors[ImGuiCol_ButtonActive], ImVec4(0.20f, 0.76f, 0.38f, 1.f),
+									ImVec4(0.94f, 0.71f, 0.25f, 1.f), ImVec4(0.88f, 0.26f, 0.24f, 1.f)};
+							for (int i = 0; i < IM_ARRAYSIZE(roles); ++i) {
+								const char* role = roles[i];
+								ImGui::PushID(role);
+								auto found = g_themeEditor.draft.roles.find(role);
+								bool enabled = found != g_themeEditor.draft.roles.end();
+								const bool enabledChanged = ImGui::Checkbox(labels[i], &enabled);
+#ifdef HOLLYCAST_TEST_HARNESS
+								annotateTestToggle("theme.role", role, labels[i], enabled);
+#endif
+								if (enabledChanged) {
+									if (enabled) {
+										auto inherited = baseTheme.roles.find(role);
+										g_themeEditor.draft.roles[role] = inherited != baseTheme.roles.end() ? inherited->second : suggestions[i];
+									} else g_themeEditor.draft.roles.erase(role);
+									g_themeEditor.previewing = true;
+								}
+								found = g_themeEditor.draft.roles.find(role);
+								if (found != g_themeEditor.draft.roles.end()) {
+									ImVec4 value = found->second;
+									const bool colorChanged = editColor("##color", value);
+#ifdef HOLLYCAST_TEST_HARNESS
+									annotateTestColor("theme.role.color", role, labels[i], "##color", &value.x);
+#endif
+									if (colorChanged) {
+										found->second = value;
+										g_themeEditor.previewing = true;
+									}
+								} else {
+									ImGui::SameLine();
+									ImGui::TextDisabled("%s", T("Using theme default"));
+								}
+								ImGui::PopID();
+							}
+						}
+						if (ImGui::CollapsingHeader(T("Advanced interface colors"))) {
+							ImGui::SetNextItemWidth(-FLT_MIN);
+							ImGui::InputTextWithHint("##colorSearch", T("Search colors"), &g_themeEditor.colorSearch);
+#ifdef HOLLYCAST_TEST_HARNESS
+							annotateTestText("theme.colors", "search", T("Search colors"));
+#endif
+							std::string query = g_themeEditor.colorSearch;
+							std::transform(query.begin(), query.end(), query.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+							for (int i = 0; i < ImGuiCol_COUNT; ++i) {
+								const char* name = ImGui::GetStyleColorName(i);
+								std::string searchable = name;
+								std::transform(searchable.begin(), searchable.end(), searchable.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+								if (!query.empty() && searchable.find(query) == std::string::npos) continue;
+								ImVec4 value = previewStyle.Colors[i];
+								const bool colorChanged = editColor(name, value);
+#ifdef HOLLYCAST_TEST_HARNESS
+								annotateTestColor("theme.interface_color", name, name, name, &value.x);
+#endif
+								if (colorChanged) {
+									auto found = std::find_if(g_themeEditor.draft.colors.begin(), g_themeEditor.draft.colors.end(), [i](const auto& c) { return c.first == i; });
+									if (found == g_themeEditor.draft.colors.end()) g_themeEditor.draft.colors.emplace_back(i, value); else found->second = value;
+									g_themeEditor.previewing = true;
+								}
+							}
+						}
+						if (ImGui::CollapsingHeader(T("Widget-specific colors"))) {
+							const char* widgetKeys[] = {"media.status", "settings.feedback"};
+							const char* roleNames[] = {"accent", "success", "warning", "error"};
+							for (const char* widget : widgetKeys) {
+								ImGui::TextUnformatted(widget);
+								for (const char* role : roleNames) {
+									auto& roles = g_themeEditor.draft.widgetRoles[widget];
+									auto found = roles.find(role);
+									bool enabled = found != roles.end();
+									ImGui::PushID(widget);
+									ImGui::PushID(role);
+#ifdef HOLLYCAST_TEST_HARNESS
+					const bool collectThemeMetadata = test_harness::ui::collectingInspection();
+					const std::string widgetRoleId = collectThemeMetadata ? std::string(widget) + "." + role : std::string();
+#endif
+									const bool enabledChanged = ImGui::Checkbox(role, &enabled);
+#ifdef HOLLYCAST_TEST_HARNESS
+					if (collectThemeMetadata)
+						annotateTestToggle("theme.widget_role", widgetRoleId.c_str(), role, enabled);
+#endif
+									if (enabledChanged) {
+										if (enabled) {
+											auto global = g_themeEditor.draft.roles.find(role);
+											auto inherited = baseTheme.roles.find(role);
+											roles[role] = global != g_themeEditor.draft.roles.end() ? global->second
+												: inherited != baseTheme.roles.end() ? inherited->second : ImGui::GetStyle().Colors[ImGuiCol_Text];
+										} else roles.erase(role);
+										g_themeEditor.previewing = true;
+									}
+									found = roles.find(role);
+									if (found != roles.end()) {
+										ImVec4 value = found->second;
+										const bool colorChanged = editColor("##color", value);
+#ifdef HOLLYCAST_TEST_HARNESS
+									if (collectThemeMetadata)
+										annotateTestColor("theme.widget_role.color", widgetRoleId.c_str(), role, "##color", &value.x);
+#endif
+										if (colorChanged) { found->second = value; g_themeEditor.previewing = true; }
+									}
+									ImGui::PopID();
+									ImGui::PopID();
+								}
+							}
+						}
+					}
+					ImGui::EndChild();
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem(T("Style & layout"))) {
+					const float editorHeight = std::max(1.0f, ImGui::GetContentRegionAvail().y - editorFooterReserve);
+					if (ImGui::BeginChild("ThemeStyleList", ImVec2(0, editorHeight), ImGuiChildFlags_Borders)) {
+					auto scalar = [&](const char* name, float ImGuiStyle::*member, float max) {
+						float value = previewStyle.*member;
+						const float upper = std::strstr(name, "BorderSize") != nullptr ? 20.f : max;
+						const bool changed = allowSettingsTouchDrag(ImGui::SliderFloat(name, &value, 0.f, upper, "%.3f", ImGuiSliderFlags_AlwaysClamp));
+#ifdef HOLLYCAST_TEST_HARNESS
+						annotateTestFloat("theme.style", name, name, value, 0.f, upper);
+#endif
+						if (changed) {
+							auto it = std::find_if(g_themeEditor.draft.scalars.begin(), g_themeEditor.draft.scalars.end(), [&](const auto& v) { return v.first == member; });
+							if (it == g_themeEditor.draft.scalars.end()) g_themeEditor.draft.scalars.emplace_back(member, value); else it->second = value;
+							g_themeEditor.previewing = true;
+						}
+					};
+					auto vector = [&](const char* name, ImVec2 ImGuiStyle::*member, float max) {
+						ImVec2 value = previewStyle.*member;
+						const bool changed = allowSettingsTouchDrag(ImGui::DragFloat2(name, &value.x, 0.25f, 0.f, max, "%.3f", ImGuiSliderFlags_AlwaysClamp));
+#ifdef HOLLYCAST_TEST_HARNESS
+							annotateTestVector2("theme.style", name, name, name, value, 0.f, max);
+#endif
+						if (changed) {
+							auto it = std::find_if(g_themeEditor.draft.vectors.begin(), g_themeEditor.draft.vectors.end(), [&](const auto& v) { return v.first == member; });
+							if (it == g_themeEditor.draft.vectors.end()) g_themeEditor.draft.vectors.emplace_back(member, value); else it->second = value;
+							g_themeEditor.previewing = true;
+						}
+					};
+						ImGui::TextDisabled("%s", T("Spacing, rounding, padding and control proportions"));
+					const std::pair<const char*, float ImGuiStyle::*> scalars[] = {
+						{"Alpha", &ImGuiStyle::Alpha}, {"DisabledAlpha", &ImGuiStyle::DisabledAlpha},
+						{"WindowRounding", &ImGuiStyle::WindowRounding}, {"WindowBorderSize", &ImGuiStyle::WindowBorderSize},
+						{"ChildRounding", &ImGuiStyle::ChildRounding}, {"PopupRounding", &ImGuiStyle::PopupRounding},
+						{"FrameRounding", &ImGuiStyle::FrameRounding}, {"FrameBorderSize", &ImGuiStyle::FrameBorderSize},
+						{"ScrollbarSize", &ImGuiStyle::ScrollbarSize}, {"ScrollbarRounding", &ImGuiStyle::ScrollbarRounding},
+						{"GrabMinSize", &ImGuiStyle::GrabMinSize}, {"GrabRounding", &ImGuiStyle::GrabRounding}, {"TabRounding", &ImGuiStyle::TabRounding}
+					};
+					for (const auto& item : scalars) {
+						if (item.second == &ImGuiStyle::Alpha) {
+							float value = previewStyle.*item.second;
+							const bool changed = allowSettingsTouchDrag(ImGui::SliderFloat(item.first, &value, 0.2f, 1.f, "%.3f", ImGuiSliderFlags_AlwaysClamp));
+#ifdef HOLLYCAST_TEST_HARNESS
+							annotateTestFloat("theme.style", item.first, item.first, value, 0.2f, 1.f);
+#endif
+							if (changed) {
+								auto it = std::find_if(g_themeEditor.draft.scalars.begin(), g_themeEditor.draft.scalars.end(), [&](const auto& v) { return v.first == item.second; });
+								if (it == g_themeEditor.draft.scalars.end()) g_themeEditor.draft.scalars.emplace_back(item.second, value); else it->second = value;
+								g_themeEditor.previewing = true;
+							}
+						} else {
+							scalar(item.first, item.second, item.second == &ImGuiStyle::DisabledAlpha ? 1.f : 40.f);
+						}
+					}
+					vector("WindowPadding", &ImGuiStyle::WindowPadding, 50.f);
+					vector("FramePadding", &ImGuiStyle::FramePadding, 40.f);
+					vector("ItemSpacing", &ImGuiStyle::ItemSpacing, 50.f);
+					vector("ItemInnerSpacing", &ImGuiStyle::ItemInnerSpacing, 50.f);
+					vector("CellPadding", &ImGuiStyle::CellPadding, 50.f);
+					vector("ButtonTextAlign", &ImGuiStyle::ButtonTextAlign, 1.f);
+					ImGui::Separator();
+						ImGui::TextDisabled("%s", T("Hollycast layout"));
+					auto layoutSlider = [&](const char* name, float& value, float minimum, float maximum, float fallback, bool& present) {
+						float shown = present ? value : fallback;
+							const bool changed = allowSettingsTouchDrag(ImGui::SliderFloat(name, &shown, minimum, maximum, "%.3f", ImGuiSliderFlags_AlwaysClamp));
+#ifdef HOLLYCAST_TEST_HARNESS
+						annotateTestFloat("theme.layout", name, name, shown, minimum, maximum);
+#endif
+						if (changed) { value = shown; present = true; g_themeEditor.previewing = true; }
+					};
+					layoutSlider("Density", g_themeEditor.draft.layout.density, 0.75f, 1.5f, 1.f, g_themeEditor.draft.layout.hasDensity);
+					layoutSlider("Settings sidebar width", g_themeEditor.draft.layout.settingsSidebarWidth, 136.f, 310.f, 225.f, g_themeEditor.draft.layout.hasSettingsSidebarWidth);
+					layoutSlider("Library cover spacing", g_themeEditor.draft.layout.libraryCoverSpacing, 0.f, 48.f, 8.f, g_themeEditor.draft.layout.hasLibraryCoverSpacing);
+					layoutSlider("Artwork corner radius", g_themeEditor.draft.layout.artworkCornerRadius, 0.f, 32.f, 0.f, g_themeEditor.draft.layout.hasArtworkCornerRadius);
+					}
+					ImGui::EndChild();
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem(T("Fonts & assets"))) {
+					const float editorHeight = std::max(1.0f, ImGui::GetContentRegionAvail().y - editorFooterReserve);
+					if (ImGui::BeginChild("ThemeAssetsList", ImVec2(0, editorHeight), ImGuiChildFlags_Borders)) {
+					ImGui::TextWrapped("%s", T("Use paths relative to the custom theme folder. Copy files there first; import and export copy referenced files automatically."));
+					ImGui::Spacing();
+					auto assetInput = [&](const char* id, const char* label, std::string& value, bool font = false) {
+						const bool changed = ImGui::InputText(label, &value);
+						const bool editCommitted = font && ImGui::IsItemDeactivatedAfterEdit();
+#ifdef HOLLYCAST_TEST_HARNESS
+						annotateTestText("theme.asset", id, label);
+#endif
+						if (changed) { g_themeEditor.previewing = true; g_themeEditor.fontChanged |= font; }
+						if (editCommitted) { g_themeEditor.previewing = true; g_themeEditor.fontReloadPending = true; }
+					};
+					assetInput("body_font", T("Body font path"), g_themeEditor.draft.assets.bodyFont, true);
+					assetInput("bold_font", T("Bold font path"), g_themeEditor.draft.assets.boldFont, true);
+					assetInput("background_image", T("Background image path"), g_themeEditor.draft.assets.background);
+					std::string settingsIconPath;
+					auto settingsIcon = g_themeEditor.draft.assets.icons.find("settings");
+					if (settingsIcon != g_themeEditor.draft.assets.icons.end()) settingsIconPath = settingsIcon->second;
+					const bool settingsIconChanged = ImGui::InputText(T("Settings icon path"), &settingsIconPath);
+#ifdef HOLLYCAST_TEST_HARNESS
+					annotateTestText("theme.asset", "settings_icon", T("Settings icon path"));
+#endif
+					if (settingsIconChanged) {
+						if (settingsIconPath.empty()) g_themeEditor.draft.assets.icons.erase("settings");
+						else g_themeEditor.draft.assets.icons["settings"] = settingsIconPath;
+						g_themeEditor.previewing = true;
+					}
+					float opacity = g_themeEditor.draft.assets.backgroundOpacity;
+					const char* opacityLabel = T("Background opacity");
+						const bool opacityChanged = allowSettingsTouchDrag(ImGui::SliderFloat(opacityLabel, &opacity, 0.f, 1.f, "%.3f", ImGuiSliderFlags_AlwaysClamp));
+#ifdef HOLLYCAST_TEST_HARNESS
+					annotateTestFloat("theme.asset", "background_opacity", opacityLabel, opacity, 0.f, 1.f);
+#endif
+					if (opacityChanged) { g_themeEditor.draft.assets.backgroundOpacity = opacity; g_themeEditor.previewing = true; }
+					const char* fits[] = {"cover", "contain", "stretch"};
+					// Keep the JSON values independent of the translated option labels.
+					const char* fitLabels[] = {i18n::translateCtx("Background fit", "Cover"),
+						i18n::translateCtx("Background fit", "Contain"), i18n::translateCtx("Background fit", "Stretch")};
+					int fit = g_themeEditor.draft.assets.backgroundFit == "contain" ? 1 : g_themeEditor.draft.assets.backgroundFit == "stretch" ? 2 : 0;
+					const char* fitLabel = T("Background fit");
+					const bool fitChanged = ImGui::Combo(fitLabel, &fit, fitLabels, IM_ARRAYSIZE(fitLabels));
+#ifdef HOLLYCAST_TEST_HARNESS
+					if (test_harness::ui::collectingInspection())
+					{
+						test_harness::Json options = test_harness::Json::array();
+						for (int i = 0; i < IM_ARRAYSIZE(fitLabels); ++i)
+							options.push_back({{"value", fits[i]}, {"label", fitLabels[i]}, {"selected", fit == i}});
+						test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "theme.asset.background_fit"},
+							{"semantic_label", fitLabel}, {"kind", "options"}, {"value", fits[fit]},
+							{"value_label", fitLabels[fit]}, {"options", std::move(options)}});
+					}
+#endif
+					if (fitChanged) { g_themeEditor.draft.assets.backgroundFit = fits[fit]; g_themeEditor.previewing = true; }
+					ImGui::InputText(T("Export folder"), &g_themeEditor.exportFolder);
+#ifdef HOLLYCAST_TEST_HARNESS
+					annotateTestText("theme.asset", "export_folder", T("Export folder"));
+#endif
+					const bool exportClicked = ImGui::Button(T("Export theme and assets"));
+#ifdef HOLLYCAST_TEST_HARNESS
+					if (test_harness::ui::collectingInspection())
+						test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "theme.asset.export"},
+							{"semantic_label", T("Export theme and assets")}, {"kind", "button"}});
+#endif
+					if (exportClicked) {
+						const std::string exportName = themeFilenameWithExtension(g_themeEditor.editing ? g_themeEditor.filename : g_themeEditor.newFilename);
+						if (CustomTheme::exportToDirectory(g_themeEditor.draft, exportName, g_themeEditor.exportFolder, g_themeEditor.error))
+							g_themeEditor.error = strprintf(T("Exported %s and its referenced assets."), exportName.c_str());
+					}
+					}
+					ImGui::EndChild();
+					ImGui::EndTabItem();
+				}
+				ImGui::EndTabBar();
+			}
+			if (g_themeEditor.previewing) {
+				g_themeEditor.previewing = false;
+				// A zero ImGuiStyle::Alpha makes the whole application invisible. Clamp
+				// only the preview copy so existing themes retain their saved values.
+				CustomTheme::Theme previewTheme = g_themeEditor.draft;
+				for (auto& scalar : previewTheme.scalars) {
+					if (scalar.first == &ImGuiStyle::Alpha)
+						scalar.second = std::isfinite(scalar.second) ? std::max(0.2f, scalar.second) : 1.f;
+				}
+				setThemePreview(&previewTheme);
+				g_applyThemeAfterSettings = true;
+				g_reloadThemeFontsAfterSettings |= g_themeEditor.fontReloadPending;
+				g_themeEditor.fontReloadPending = false;
+			}
+			ImGui::Separator();
+			if (!g_themeEditor.error.empty()) {
+				const float availableHeight = std::max(0.0f, ImGui::GetContentRegionAvail().y - editorActionsHeight
+						- editorStyle.ItemSpacing.y * 2.0f - 1.0f);
+				const float errorHeight = std::min(uiScaled(72.0f), availableHeight);
+				if (errorHeight > 0.0f) {
+					if (ImGui::BeginChild("ThemeEditorError", ImVec2(0, errorHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar))
+						ImGui::TextWrapped("%s", g_themeEditor.error.c_str());
+					ImGui::EndChild();
+				}
+			}
+			const float availableWidth = ImGui::GetContentRegionAvail().x;
+			const float desiredButtonWidth = std::max(uiScaled(96.0f), std::max(ImGui::CalcTextSize(T("Save theme")).x,
+					ImGui::CalcTextSize(T("Cancel")).x) + ImGui::GetStyle().FramePadding.x * 2.0f);
+			const bool stackButtons = stackThemeActions;
+			const float buttonWidth = stackButtons ? availableWidth
+					: std::min(desiredButtonWidth, (availableWidth - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+			if (!stackButtons)
+				ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - (buttonWidth * 2.0f + ImGui::GetStyle().ItemSpacing.x)));
+			const bool cancelTheme = ImGui::Button(T("Cancel"), ImVec2(buttonWidth, 0)) || ControllerPopupCancelPressed();
+			if (!stackButtons) ImGui::SameLine();
+			const bool saveTheme = ImGui::Button(T("Save theme"), ImVec2(buttonWidth, 0));
+			if (saveTheme && !cancelTheme) {
+				const std::string filename = themeFilenameWithExtension(g_themeEditor.editing ? g_themeEditor.filename : g_themeEditor.newFilename);
+				g_themeEditor.draft.assets.directory = CustomTheme::directory();
+				std::string validationError;
+				CustomTheme::serialize(g_themeEditor.draft, validationError);
+				std::string migrationError;
+				if (!validationError.empty()) {
+					g_themeEditor.error = validationError;
+				} else if (CustomTheme::save(filename, g_themeEditor.draft, g_themeEditor.editing, g_themeEditor.error)) {
+					customFiles = CustomTheme::list();
+					if (!completePendingThemeMigration(migrationError)) {
+						g_themeEditor.error = strprintf(T("Saved %s, but could not select it. %s. Close this editor, resolve the migration error, then select this theme from UI Theme."),
+								filename.c_str(), migrationError.c_str());
+					} else {
+						config::CustomTheme.get().clear();
+						config::ThemeLayout.get().clear();
+						config::UITheme = CustomTheme::CustomThemeId;
+						config::UICustomTheme = filename;
+						SaveSettings();
+						setThemePreview(nullptr);
+						g_applyThemeAfterSettings = true;
+						g_reloadThemeFontsAfterSettings = true;
+						g_themeEditor.open = false;
+						ImGui::CloseCurrentPopup();
+					}
+				}
+			}
+			if (cancelTheme) {
+				setThemePreview(nullptr);
+				g_applyThemeAfterSettings = true;
+				g_reloadThemeFontsAfterSettings |= g_themeEditor.fontChanged;
+				g_themeEditor.open = false;
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::EndPopup();
+		}
+		if (g_themeEditor.open && !ImGui::IsPopupOpen("ThemeEditorPopup")) {
+			setThemePreview(nullptr);
+			g_applyThemeAfterSettings = true;
+			g_reloadThemeFontsAfterSettings |= g_themeEditor.fontChanged;
+			g_themeEditor.open = false;
+		}
+
+
+#if !defined(TARGET_MAC)
+		const char* menuBarModes[] = { T("Auto"), T("On"), T("Off") };
+		SettingsUI::PopupConfig menuBarCfg {};
+		menuBarCfg.type = SettingsUI::PopupType::Options;
+		menuBarCfg.options.label = T("Top Menu Bar");
+		menuBarCfg.options.icon = ICON_FA_BARS;
+		menuBarCfg.options.popupID = Tnop("MenuBarVisibilityPopup");
+		menuBarCfg.options.options = menuBarModes;
+		menuBarCfg.options.optionCount = IM_ARRAYSIZE(menuBarModes);
+		menuBarCfg.options.currentValue = &config::MenuBarVisibility.get();
+		menuBarCfg.options.valueWidth = 220.0f;
+		RenderGeneralPopupSettingRow(
+			Tnop("MenuBarVisibilitySetting"),
+			T("Choose when the top menu bar is shown."),
+			menuBarCfg,
+			T("Top Menu Bar\n"
+				"On keeps the bar visible. Off keeps it hidden.\n"
+				"Auto follows the normal mouse and touch reveal behavior.")
+		);
+#endif
 
 		static bool showApplyButtonForUIScaling = false;
 		if (uiUserScaleUpdated && !showApplyButtonForUIScaling)
@@ -2780,6 +3532,13 @@ void renderGeneralTab()
 		uiScalingCfg.slider.valueWidth = 220.0f;
 		uiScalingCfg.slider.showApplyFlag = &showApplyButtonForUIScaling;
 		uiScalingCfg.slider.onApply = [&]() {
+			mainui_reinit();
+			uiUserScaleUpdated = false;
+			showApplyButtonForUIScaling = false;
+		};
+		uiScalingCfg.slider.onCancel = [&]() {
+			// The stored scale is restored before this runs. Rebuild any preview
+			// state too, so reopening the popup uses the original scale throughout.
 			mainui_reinit();
 			uiUserScaleUpdated = false;
 			showApplyButtonForUIScaling = false;
@@ -2805,7 +3564,7 @@ void renderGeneralTab()
 			static_cast<bool>(config::HideLegacyNaomiRoms),
 			[](bool enabled) {
 				config::HideLegacyNaomiRoms = enabled;
-				scanner.refresh();
+				gui_refresh_files();
 			},
 			T(
 				"Hide Legacy Naomi ROMs\n"
@@ -2814,7 +3573,6 @@ void renderGeneralTab()
 			)
 		);
 	}
-
 #ifdef __ANDROID__
 	RenderGeneralToggleSettingRow(
 		"UseSafFilePicker",
@@ -2831,9 +3589,318 @@ void renderGeneralTab()
 	);
 #endif
 
+	}
+
+	if (tab == SettingsTab::Library)
+	{
 	// ========================================
-	// Box Art Section
+	// Library Section
 	// ========================================
+	if (RenderCollapsingHeader("LibraryThemeSection", ICON_FA_SWATCHBOOK, T("Library Themes"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		// Installed library themes package a palette and a library layout. These controls affect
+		// the library rather than the app-wide UI theme.
+		std::vector<std::string> libraryThemeLabelStorage;
+		std::vector<std::string> libraryThemeIds;
+		libraryThemeLabelStorage.emplace_back(T("App UI Theme"));
+		libraryThemeIds.emplace_back();
+		for (const themes::CatalogEntry& entry : themes::catalog())
+		{
+			if (!entry.error.empty())
+				continue;
+			libraryThemeLabelStorage.push_back(entry.name.empty() ? entry.id : entry.name);
+			libraryThemeIds.push_back(entry.id);
+		}
+		std::vector<const char*> libraryThemeLabels;
+		for (const std::string& label : libraryThemeLabelStorage)
+			libraryThemeLabels.push_back(label.c_str());
+
+		int selectedLibraryThemeIndex = 0;
+		if (!config::CustomTheme.get().empty())
+		{
+			auto selected = std::find(libraryThemeIds.begin(), libraryThemeIds.end(), config::CustomTheme.get());
+			if (selected != libraryThemeIds.end())
+				selectedLibraryThemeIndex = static_cast<int>(selected - libraryThemeIds.begin());
+		}
+		SettingsUI::PopupConfig libraryThemeCfg {};
+		libraryThemeCfg.type = SettingsUI::PopupType::Options;
+		libraryThemeCfg.options.label = T("Library Theme");
+		libraryThemeCfg.options.icon = ICON_FA_SWATCHBOOK;
+		libraryThemeCfg.options.popupID = Tnop("LibraryThemePopup");
+		libraryThemeCfg.options.options = libraryThemeLabels.data();
+		libraryThemeCfg.options.optionCount = static_cast<int>(libraryThemeLabels.size());
+		libraryThemeCfg.options.currentValue = &selectedLibraryThemeIndex;
+		libraryThemeCfg.options.valueWidth = 220.0f;
+		libraryThemeCfg.options.onChange = [&](int index) {
+			if (index < 0 || index >= static_cast<int>(libraryThemeIds.size()))
+				return false;
+			config::CustomTheme.get() = libraryThemeIds[index];
+			config::ThemeLayout.get().clear();
+			SaveSettings();
+			g_applyThemeAfterSettings = true;
+			return true;
+		};
+		RenderGeneralPopupSettingRow(
+			Tnop("LibraryThemeSetting"),
+			T("Choose a library theme package, or use the selected UI theme and default library layout."),
+			libraryThemeCfg,
+			T("Library Theme\nThemes are loaded from the library themes folder shown below."));
+		gui_display_library_download_progress();
+		ImGui::PushID("ThemeDownloadRow");
+		const bool downloadThemes = BeginTwoLineSettingRow("##row",
+			T("Download Themes\nBrowse theme previews and descriptions, then download and install one for your library."));
+		const ImVec2 downloadThemesLine1Start = BeginTwoLineSettingRowContent();
+		SettingIcon(ICON_FA_DOWNLOAD, SettingsLayoutSize(20.0f, 20.0f));
+		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
+		ImGui::PushFont(largeFont);
+		ImGui::TextUnformatted(T("Download Themes"));
+		ImGui::PopFont();
+		ImGui::PushFont(settingsRightValueFont != nullptr ? settingsRightValueFont : largeFont);
+		ImGui::SameLine(RightColumnX(ImGui::CalcTextSize(T("Download")).x));
+		ImGui::SetCursorPosY(ImGui::GetCursorPosY()
+				+ (TwoLineSettingContentHeight() - ImGui::GetTextLineHeight()) * 0.5f);
+		ImGui::TextUnformatted(T("Download"));
+		ImGui::PopFont();
+		RenderTwoLineSettingDescription(downloadThemesLine1Start, T("Browse and install library themes from the online catalogue."));
+		EndTwoLineSettingRow();
+		ImGui::PopID();
+		if (downloadThemes) themes::openBrowser();
+
+		if (const themes::Theme* activeTheme = themes::current())
+		{
+			ImGui::Indent(SettingsLayoutScaled(28.0f));
+			ImGui::TextWrapped(T("%s%s%s"), activeTheme->name.c_str(),
+				activeTheme->author.empty() ? "" : " — ", activeTheme->author.c_str());
+			if (!activeTheme->description.empty())
+				ImGui::TextWrapped("%s", activeTheme->description.c_str());
+			ImGui::Unindent(SettingsLayoutScaled(28.0f));
+
+			if (!activeTheme->layouts.empty())
+			{
+				std::vector<std::string> layoutLabelStorage;
+				std::vector<std::string> selectableLayoutIds;
+				std::vector<const char*> layoutLabels;
+				int selectedLayoutIndex = 0;
+				for (size_t i = 0; i < activeTheme->layouts.size(); ++i)
+				{
+					const themes::Layout& layout = activeTheme->layouts[i];
+					if (layout.screen != "library") continue;
+					if (layout.id == config::ThemeLayout.get())
+						selectedLayoutIndex = static_cast<int>(selectableLayoutIds.size());
+					selectableLayoutIds.push_back(layout.id);
+					layoutLabelStorage.push_back(layout.name.empty() ? layout.id : layout.name);
+				}
+				for (const std::string& label : layoutLabelStorage)
+					layoutLabels.push_back(label.c_str());
+				SettingsUI::PopupConfig layoutCfg {};
+				layoutCfg.type = SettingsUI::PopupType::Options;
+				layoutCfg.options.label = T("Library Layout");
+				layoutCfg.options.icon = ICON_FA_TABLE_CELLS_LARGE;
+				layoutCfg.options.popupID = Tnop("LibraryLayoutPopup");
+				layoutCfg.options.options = layoutLabels.data();
+				layoutCfg.options.optionCount = static_cast<int>(layoutLabels.size());
+				layoutCfg.options.currentValue = &selectedLayoutIndex;
+				layoutCfg.options.valueWidth = 220.0f;
+				layoutCfg.options.onChange = [&](int index) {
+					if (index >= 0 && index < static_cast<int>(selectableLayoutIds.size()))
+					{
+						config::ThemeLayout.get() = selectableLayoutIds[index];
+						SaveSettings();
+					}
+					return true;
+				};
+				RenderGeneralPopupSettingRow(
+					Tnop("LibraryLayoutSetting"),
+					T("Choose the library layout supplied by this theme."),
+					layoutCfg);
+			}
+
+			const char* iconMediaLabels[] = {
+				T("Theme Default"), T("Default Artwork"), T("Mix Image"), T("Scraped Cover"),
+				T("Case / 3D Box"), T("Screenshot"), T("Wheel / Marquee"), T("Physical Media"), T("Fan Art"), T("Title Screen"),
+				T("Banner"), T("Back Cover"), T("Spine"), T("Box Texture")
+			};
+			const int iconMedia = config::ThemeIconMedia.get();
+			const int manual = static_cast<int>(config::LibraryCoverMediaMode::Manual);
+			int selectedIconMedia = iconMedia == manual ? 0 : iconMedia > manual ? iconMedia : iconMedia + 1;
+			if (selectedIconMedia < 0 || selectedIconMedia >= IM_ARRAYSIZE(iconMediaLabels))
+				selectedIconMedia = 0;
+			SettingsUI::PopupConfig iconMediaCfg {};
+			iconMediaCfg.type = SettingsUI::PopupType::Options;
+			iconMediaCfg.options.label = T("Theme Icon Media");
+			iconMediaCfg.options.icon = ICON_FA_IMAGE;
+			iconMediaCfg.options.popupID = Tnop("ThemeIconMediaPopup");
+			iconMediaCfg.options.options = iconMediaLabels;
+			iconMediaCfg.options.optionCount = IM_ARRAYSIZE(iconMediaLabels);
+			iconMediaCfg.options.currentValue = &selectedIconMedia;
+			iconMediaCfg.options.valueWidth = 220.0f;
+			iconMediaCfg.options.onChange = [](int index) {
+				config::ThemeIconMedia = index > static_cast<int>(config::LibraryCoverMediaMode::Manual) ? index : index - 1;
+				gui_refresh_custom_boxart(true);
+				SaveSettings();
+				return true;
+			};
+			RenderGeneralPopupSettingRow(Tnop("ThemeIconMediaSetting"),
+				T("Choose the artwork used by theme grid icons and list thumbnails. Theme Default restores the layout's choice."), iconMediaCfg);
+			SettingsUI::PopupConfig iconSizeCfg {};
+			iconSizeCfg.type = SettingsUI::PopupType::Slider;
+			iconSizeCfg.slider.label = T("Library Scale");
+			iconSizeCfg.slider.icon = ICON_FA_IMAGE;
+			iconSizeCfg.slider.popupID = "ThemeIconSizePopup";
+			iconSizeCfg.slider.description = T("Resize library icons, shelves, covers and game information. The library toolbar has the same Icon Size control. General UI Scaling does not change library sizes.");
+			iconSizeCfg.slider.currentValue = &config::LibraryIconScale.get();
+			iconSizeCfg.slider.minValue = 50;
+			iconSizeCfg.slider.maxValue = 200;
+			iconSizeCfg.slider.defaultValue = 100;
+			iconSizeCfg.slider.onApply = [] { config::LibraryIconScale.save(); };
+			RenderGeneralPopupSettingRow("ThemeIconSizeSetting", T("Set the library scale, including cover art and game information."), iconSizeCfg);
+		}
+
+		if (const std::string& error = themes::error(); !error.empty())
+			ImGui::TextWrapped(T("Library theme error: %s"), error.c_str());
+		for (const themes::CatalogEntry& entry : themes::catalog())
+		{
+			if (!entry.error.empty())
+				ImGui::TextWrapped(T("%s: %s"), entry.name.empty() ? entry.id.c_str() : entry.name.c_str(), entry.error.c_str());
+		}
+
+	}
+
+	if (RenderCollapsingHeader("ArtworkScraperSection", ICON_FA_DOWNLOAD, T("Artwork Downloads"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		const char *providers[] = {T("TheGamesDB"), T("ScreenScraper"), T("LaunchBox")};
+		SettingsUI::PopupConfig providerCfg {};
+		providerCfg.type = SettingsUI::PopupType::Options;
+		providerCfg.options.label = T("Artwork Provider");
+		providerCfg.options.icon = ICON_FA_IMAGE;
+		providerCfg.options.popupID = "ArtworkProviderPopup";
+		providerCfg.options.options = providers;
+		providerCfg.options.optionCount = IM_ARRAYSIZE(providers);
+		providerCfg.options.currentValue = &config::ArtworkProvider.get();
+		providerCfg.options.valueWidth = 220.0f;
+		providerCfg.options.onChange = [](int provider) {
+			if (provider != 1) screenscraper::disconnect();
+			SaveSettings();
+			return true;
+		};
+		RenderGeneralPopupSettingRow("ArtworkProviderSetting",
+			T("Choose the preferred online artwork source. ScreenScraper finishes first, then LaunchBox and TheGamesDB fill missing requested media. Existing local media remains available."), providerCfg);
+		if (config::ArtworkProvider.get() == 1)
+		{
+			ImGui::TextWrapped("%s", T("Basic views download covers, hover miximages, title logos and game information. Selecting a theme automatically downloads only its additional required media. Physical disc labels are read locally."));
+			static char password[256] = {};
+			const auto account = screenscraper::status();
+			const bool configured = screenscraper::developerConfigured();
+			ImGui::BeginDisabled(account.connecting);
+			RenderGeneralTextInputSettingRow("ScreenScraperUsername", ICON_FA_USER, T("ScreenScraper Username"),
+				T("Use your ScreenScraper screen name, not your email address, for your account's download and thread allowances."), [] {
+					InputText("##SSUsername", &config::ScreenScraperUser.get(), ImGuiInputTextFlags_None);
+				});
+			RenderGeneralTextInputSettingRow("ScreenScraperPassword", ICON_FA_LOCK, T("Password"),
+				T("Kept for this session; sign in again after restarting Hollycast."), [&] {
+					InputText("##SSPassword", password, sizeof(password), ImGuiInputTextFlags_Password);
+				});
+			ImGui::BeginDisabled(!configured || config::ScreenScraperUser.get().empty() || !password[0]);
+			if (ImGui::Button(T("Sign In / Refresh Account")))
+			{
+				screenscraper::connect(trim_ws(config::ScreenScraperUser.get()), password);
+				std::fill(std::begin(password), std::end(password), '\0');
+				SaveSettings();
+			}
+			ImGui::EndDisabled();
+			ImGui::SameLine();
+			ImGui::BeginDisabled(!configured);
+			if (ImGui::Button(account.personalAccount ? T("Sign Out / Use Guest Access") : T("Reconnect Guest Access")))
+			{
+				screenscraper::connect("", "");
+				std::fill(std::begin(password), std::end(password), '\0');
+			}
+			ImGui::EndDisabled();
+			ImGui::EndDisabled();
+			if (!configured)
+				ImGui::TextWrapped("%s", T("ScreenScraper application access is not configured in this build. Use a provisioned Hollycast build to download media. Your media choices and existing local artwork remain available."));
+			if (!account.message.empty())
+				ImGui::TextWrapped("%s", account.message.c_str());
+			if (account.connected)
+			{
+				ImGui::TextUnformatted(account.personalAccount ? T("Personal account") : T("Guest access; sign in for your account's allowances."));
+				ImGui::Text(T("Account threads: %d | Active requests: %d"), account.maxThreads, account.activeRequests);
+				gui_display_library_download_progress();
+				ImGui::Text(T("Requests today: %llu / %llu | Unmatched: %llu / %llu"),
+					static_cast<unsigned long long>(account.requestsToday), static_cast<unsigned long long>(account.requestsPerDay),
+					static_cast<unsigned long long>(account.missesToday), static_cast<unsigned long long>(account.missesPerDay));
+				ImGui::Text(T("Requests/minute: %llu | Download allowance: %llu KB/s (0 = unspecified)"),
+					static_cast<unsigned long long>(account.requestsPerMinute), static_cast<unsigned long long>(account.downloadKBPerSecond));
+			}
+		}
+		if (config::ArtworkProvider.get() == 0)
+		{
+			ImGui::TextWrapped("%s", T("TheGamesDB downloads original-resolution covers, screenshots, fanart, logos, banners, title screens and back covers. Disc scans, miximages, 3D boxes and spines are not supplied by this provider. Existing local images remain available."));
+			gui_display_library_download_progress();
+		}
+		if (config::ArtworkProvider.get() == 2)
+  {
+   ImGui::TextWrapped("%s", T("LaunchBox supplies original covers, disc scans, 3D boxes, back covers, spines, screenshots, title screens, logos, banners and fanart. The first lookup downloads its public catalog. TheGamesDB fills unavailable supported types."));
+   gui_display_library_download_progress();
+  }
+  const u32 supported = ArtworkAdapter::supportedMedia(config::ArtworkProvider.get());
+		std::vector<const char*> mediaLabels;
+		std::vector<int> mediaBits;
+		const u32 selection = static_cast<u32>(config::ScreenScraperMedia.get()) & supported;
+		unsigned selectedCount = 0;
+		for (size_t i = 0; i < artwork::mediaTypes.size(); ++i)
+		{
+			if (!(supported & (1u << i))) continue;
+			mediaLabels.push_back(T(artwork::mediaTypes[i].label));
+			mediaBits.push_back(static_cast<int>(i));
+			if (selection & (1u << i)) ++selectedCount;
+		}
+		const std::string selectionSummary = std::to_string(selectedCount) + " / "
+			+ std::to_string(mediaLabels.size()) + " " + T("selected");
+		SettingsUI::PopupConfig mediaCfg {};
+		mediaCfg.type = SettingsUI::PopupType::Options;
+		mediaCfg.options.label = T("Images to Download");
+		mediaCfg.options.icon = ICON_FA_IMAGES;
+		mediaCfg.options.popupID = "ArtworkMediaPopup";
+		mediaCfg.options.description = T("Choose types for the manual Download Selected Media action. Automatic downloads follow the selected theme. Download All Media for All Themes prepares the installed themes. Existing images are kept.");
+		mediaCfg.options.options = mediaLabels.data();
+		mediaCfg.options.optionCount = static_cast<int>(mediaLabels.size());
+		mediaCfg.options.currentValue = &config::ScreenScraperMedia.get();
+		mediaCfg.options.multiSelect = true;
+		mediaCfg.options.storageIndexMap = [mediaBits](int index) { return mediaBits[index]; };
+		mediaCfg.options.selectionPresets = {
+			{T("Covers + Banners"), 1 | (1 << 3)},
+			{T("Select All"), static_cast<int>(supported)},
+			{T("Clear Selection"), 0}
+		};
+		mediaCfg.options.valueWidth = 220.0f;
+		mediaCfg.options.valueToString = [&selectionSummary](int) { return selectionSummary.c_str(); };
+		mediaCfg.options.onChange = [](int) {
+			SaveSettings();
+			return true;
+		};
+		RenderGeneralPopupSettingRow("ArtworkMediaSetting",
+			T("Choose image types for the manual Download Selected Media action."), mediaCfg);
+		const bool canDownload = (config::ArtworkProvider.get() != 1 || screenscraper::status().connected) && config::FetchBoxart
+			&& config::BoxartSourceMode.get() != static_cast<int>(BoxartSourceMode::PhysicalMediaOnly);
+		ImGui::BeginDisabled(!canDownload);
+		if (ImGui::Button(T("Download All Media for All Themes"), ImVec2(-FLT_MIN, 0)))
+			gui_download_all_theme_media();
+		ImGui::BeginDisabled(!(config::ScreenScraperMedia.get() & supported));
+		if (ImGui::Button(T("Download Selected Media")))
+			gui_download_library_media(static_cast<u32>(config::ScreenScraperMedia.get()) & supported);
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		if (ImGui::Button(T("Retry Unmatched / Unavailable Media")))
+			gui_download_library_media(static_cast<u32>(config::ScreenScraperMedia.get()) & supported, true);
+		ImGui::EndDisabled();
+		if (!config::FetchBoxart)
+			ImGui::TextWrapped("%s", T("Enable Fetch Box Art below to allow downloads."));
+		if (config::BoxartSourceMode.get() == static_cast<int>(BoxartSourceMode::PhysicalMediaOnly))
+			ImGui::TextWrapped("%s", T("Choose Original Box Art or Custom Boxart below to use downloaded media."));
+		ImGui::TextWrapped("%s", T("Only unambiguous Dreamcast title matches are downloaded. Games without a match keep their existing artwork."));
+	}
+
 	if (RenderCollapsingHeader("BoxArtSection", ICON_FA_IMAGE, T("Box Art"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		if (g_scrollToBoxArtSection)
@@ -2859,91 +3926,196 @@ void renderGeneralTab()
 
 		RenderGeneralPopupSettingRow(
 			Tnop("BoxartSourceSetting"),
-			T("Choose which box art source to display."),
+			T("Choose the base artwork source for each game."),
 			boxartSourceCfg,
 			T(
 				"Box Art Source\n"
-				"Selects which artwork source is shown in the game list.\n"
-				"Use Custom Boxart if you maintain your own images, or Original/Physical depending on your preference."
+				"Choose whether to use the default scraped artwork, physical-disc artwork pulled from the current ROM, or custom box art files you provide.\n\n"
+				"If you have a custom Scraper folder for ES-DE, you can use its `media` folder and subfolders for the full custom-artwork experience."
 			)
 		);
 
-		ImGui::PushID("CustomBoxartFolderRow");
+		const bool usingCustomBoxart = config::BoxartSourceMode.get() == static_cast<int>(BoxartSourceMode::CustomThenScraped);
+		ImGui::Indent();
+
+		const char* libraryImageSources[] = {
+			T("Current Artwork"),
+			T("VMU Save Icon"),
+			T("VMU Save Icon, then Current Artwork"),
+			T("Current Artwork, then VMU Save Icon"),
+		};
+		SettingsUI::PopupConfig libraryImageSourceCfg {};
+		libraryImageSourceCfg.type = SettingsUI::PopupType::Options;
+		libraryImageSourceCfg.options.label = T("VMU Icon Options");
+		libraryImageSourceCfg.options.icon = ICON_FA_IMAGE;
+		libraryImageSourceCfg.options.popupID = Tnop("LibraryImageSourcePopup");
+		libraryImageSourceCfg.options.options = libraryImageSources;
+		libraryImageSourceCfg.options.optionCount = IM_ARRAYSIZE(libraryImageSources);
+		libraryImageSourceCfg.options.currentValue = &config::LibraryImageSource.get();
+		libraryImageSourceCfg.options.valueWidth = 240.0f;
+		libraryImageSourceCfg.options.onChange = [](int) { return true; };
+		RenderGeneralPopupSettingRow(
+			Tnop("LibraryImageSource"),
+			T("Choose whether cached VMU icons appear in the library."),
+			libraryImageSourceCfg,
+			T("VMU Icon Options\n"
+			"Choose whether to exclude or use VMU save icons as cover art. When enabled, Hollycast captures the icon after you create a VMU save for a game, then makes it available for the library.\n"
+			"Choose how those icons are prioritized alongside your other artwork options."));
+
+		if (usingCustomBoxart)
+		{
+			ImGui::PushID("CustomBoxartFolderRow");
 			const bool rowActivated = BeginTwoLineSettingRow(
 				"##row",
 				T(
 					"Custom Boxart Folder\n"
-					"Folder containing custom box art images (png/jpg).\n"
-					"File names should match game names.\n"
-					"Use Refresh to rescan artwork sources."
+					"Choose the folder that contains your already-scraped game media.\n\n"
+					"For regular custom media, add an image to the custom folder using the same name as the ROM. For example, if the ROM is `Sonic Adventure.chd`, the image file should be `Sonic Adventure.png` or `Sonic Adventure.jpg`.\n\n"
+					"For existing ES-DE media folders, or for the full custom-artwork experience, choose the system media folder, such as `downloaded_media/dreamcast`. Hollycast reads supported subfolders within it, including `covers`, `miximages`, `physicalmedia`, `marquees`, `titlescreens`, `screenshots`, `fanart`, and `manuals`. This lets you reuse ES-DE scraped media without copying or renaming files.\n\n"
+					"Image/manual file names should match your ROM names. Use Refresh after adding or changing media files."
 				)
 			);
-		const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
 
-		SettingIcon(ICON_FA_FOLDER_OPEN, SettingsLayoutSize(20.0f, 20.0f));
-		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-		ImGui::PushFont(largeFont);
-		ImGui::TextUnformatted(T("Custom Boxart Folder"));
-		ImGui::PopFont();
+			SettingIcon(ICON_FA_FOLDER_OPEN, SettingsLayoutSize(20.0f, 20.0f));
+			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
+			ImGui::PushFont(largeFont);
+			ImGui::TextUnformatted(T("Custom Boxart Folder"));
+			ImGui::PopFont();
 
-		bool openPopup = rowActivated;
-		bool refreshPressed = false;
-		const bool hasPath = !config::BoxartPath.get().empty();
-		if (hasPath)
-		{
-			const float buttonWidthPx = 26.0f;
-			const float buttonHeightPx = 22.0f;
-			const float buttonSpacingPx = 8.0f;
-			const float extraOffsetPx = buttonWidthPx * 2.0f + buttonSpacingPx;
-			RenderGeneralRightValue(config::BoxartPath.get(), 280.0f, extraOffsetPx);
-
-			const float buttonWidth = uiScaled(buttonWidthPx);
-			const float buttonHeight = uiScaled(buttonHeightPx);
-			const float buttonSpacing = uiScaled(buttonSpacingPx);
-			const float verticalOffset = (TwoLineSettingContentHeight() - buttonHeight) * 0.5f;
-
-			ImGui::SameLine(RightColumnX(buttonWidth * 2.0f + buttonSpacing));
-			ImVec2 buttonPos = ImGui::GetCursorPos();
-			ImGui::SetCursorPos(ImVec2(buttonPos.x, buttonPos.y + verticalOffset));
-			refreshPressed = SettingsIconButton("##BoxartRefreshBtn", ICON_FA_ARROWS_ROTATE, ImVec2(buttonWidth, buttonHeight));
-			if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
-				SetSettingsFooterText(T("Refresh downloaded box art and rescan artwork sources."));
-
-			ImGui::SameLine(0, buttonSpacing);
-			ImVec2 deletePos = ImGui::GetCursorPos();
-			ImGui::SetCursorPos(ImVec2(deletePos.x, buttonPos.y + verticalOffset));
-			if (SettingsIconButton("##ClearBoxartPath", ICON_FA_TRASH_CAN, ImVec2(buttonWidth, buttonHeight)))
+			bool openPopup = rowActivated;
+			bool refreshPressed = false;
+			const bool hasPath = !config::BoxartPath.get().empty();
+			if (hasPath)
 			{
-				config::BoxartPath.get().clear();
-				openPopup = false;
+				const float buttonWidthPx = 26.0f;
+				const float buttonHeightPx = 22.0f;
+				const float buttonSpacingPx = 8.0f;
+				const float extraOffsetPx = buttonWidthPx * 2.0f + buttonSpacingPx;
+				RenderGeneralRightValue(config::BoxartPath.get(), 280.0f, extraOffsetPx);
+
+				const float buttonWidth = SettingsLayoutScaled(buttonWidthPx);
+				const float buttonHeight = SettingsLayoutScaled(buttonHeightPx);
+				const float buttonSpacing = SettingsLayoutScaled(buttonSpacingPx);
+				const float verticalOffset = (TwoLineSettingContentHeight() - buttonHeight) * 0.5f;
+
+				ImGui::SameLine(RightColumnX(buttonWidth * 2.0f + buttonSpacing));
+				ImVec2 buttonPos = ImGui::GetCursorPos();
+				ImGui::SetCursorPos(ImVec2(buttonPos.x, buttonPos.y + verticalOffset));
+				refreshPressed = SettingsIconButton("##BoxartRefreshBtn", ICON_FA_ARROWS_ROTATE, ImVec2(buttonWidth, buttonHeight));
+				if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
+					SetSettingsFooterText(T("Refresh custom media after adding, removing, or renaming files in the selected Custom Boxart Folder."));
+
+				ImGui::SameLine(0, buttonSpacing);
+				ImVec2 deletePos = ImGui::GetCursorPos();
+				ImGui::SetCursorPos(ImVec2(deletePos.x, buttonPos.y + verticalOffset));
+				if (SettingsIconButton("##ClearBoxartPath", ICON_FA_TRASH_CAN, ImVec2(buttonWidth, buttonHeight)))
+				{
+					config::BoxartPath.get().clear();
+					openPopup = false;
+				}
 			}
-		}
-		else
-		{
-			RenderGeneralRightValue(T("Set Path"), 280.0f, 0.0f, true);
+			else
+			{
+				RenderGeneralRightValue(T("Set Path"), 280.0f, 0.0f, true);
+			}
+
+			RenderTwoLineSettingDescription(line1Start, T("Folder containing custom box art images (png/jpg). File names should match game names"));
+			EndTwoLineSettingRow();
+			ImGui::PopID();
+
+			const std::string popupName = T("Select Custom Boxart Folder");
+#ifdef __ANDROID__
+			const auto isRawAndroidStoragePath = [](const std::string& path) {
+				return path.find("/storage/") == 0 || path.find("/sdcard/") == 0;
+			};
+			if (refreshPressed && isRawAndroidStoragePath(config::BoxartPath.get()))
+			{
+				openPopup = true;
+				refreshPressed = false;
+			}
+#else
+			select_file_popup(popupName.c_str(), [](bool cancelled, const std::string& selection) {
+				if (!cancelled)
+					config::BoxartPath.get() = selection;
+				return true;
+			}, false, "");
+#endif
+#ifdef __ANDROID__
+			if (openPopup)
+			{
+				const StoragePopupResult storageResult = select_storage_popup(true, false, popupName, [](bool cancelled, const std::string& selection) {
+					if (!cancelled)
+					{
+						config::BoxartPath.get() = selection;
+						SaveSettings();
+					}
+					return true;
+				});
+				if (storageResult == StoragePopupResult::Unsupported)
+					ImGui::OpenPopup(popupName.c_str());
+			}
+#else
+			if (openPopup)
+				ImGui::OpenPopup(popupName.c_str());
+#endif
+
+			static std::string lastBoxartPath = config::BoxartPath.get();
+			if (lastBoxartPath != config::BoxartPath.get())
+			{
+				gui_refresh_custom_boxart(true);
+				lastBoxartPath = config::BoxartPath.get();
+			}
+			if (refreshPressed)
+				gui_refresh_custom_boxart(true);
+
+			const char* libraryCoverMediaSources[] = {
+				T("Current Artwork"),
+				T("Mix Image"),
+				T("Cover"),
+				T("Case / 3D Box"),
+				T("Screenshot"),
+				T("Wheel / Marquee"),
+				T("Physical Media"),
+				T("Fan Art"),
+				T("Title Screen"),
+				T("Banner"),
+				T("Back Cover"),
+				T("Spine"),
+				T("Box Texture"),
+			};
+			constexpr int manual = static_cast<int>(config::LibraryCoverMediaMode::Manual);
+			int selectedCoverMedia = config::LibraryCoverMedia.get();
+			if (selectedCoverMedia < 0 || selectedCoverMedia >= static_cast<int>(config::LibraryCoverMediaMode::Count))
+				selectedCoverMedia = 0;
+			SettingsUI::PopupConfig libraryCoverMediaCfg {};
+			libraryCoverMediaCfg.type = SettingsUI::PopupType::Options;
+			libraryCoverMediaCfg.options.label = T("Custom Boxart Source");
+			libraryCoverMediaCfg.options.icon = ICON_FA_IMAGE;
+			libraryCoverMediaCfg.options.popupID = Tnop("LibraryCoverMediaPopup");
+			libraryCoverMediaCfg.options.options = libraryCoverMediaSources;
+			libraryCoverMediaCfg.options.optionCount = IM_ARRAYSIZE(libraryCoverMediaSources);
+			libraryCoverMediaCfg.options.currentValue = &selectedCoverMedia;
+			libraryCoverMediaCfg.options.valueWidth = 240.0f;
+			libraryCoverMediaCfg.options.storageIndexMap = [manual](int index) { return index >= manual ? index + 1 : index; };
+			libraryCoverMediaCfg.options.valueToString = [&](int value) {
+				return value == manual ? T("Manual") : libraryCoverMediaSources[value > manual ? value - 1 : value];
+			};
+			libraryCoverMediaCfg.options.onChange = [](int value) {
+				config::LibraryCoverMedia = value;
+				return true;
+			};
+			RenderGeneralPopupSettingRow(
+				Tnop("LibraryCoverMedia"),
+				T("Choose which custom media category becomes the main library image."),
+				libraryCoverMediaCfg,
+				T("Custom Boxart Source\n"
+				"Choose Current Artwork when your Custom Boxart Folder contains one properly named image for each game.\n\n"
+				"The other options are for the full media-folder setup. They let you choose which of the multiple images available for each title becomes its visible library cover art.\n\n"
+				"Other media can still appear in the game hover-information panel when the matching folders and files are present."));
 		}
 
-		RenderTwoLineSettingDescription(line1Start, T("Folder containing custom box art images (png/jpg). File names should match game names"));
-		EndTwoLineSettingRow();
-		ImGui::PopID();
-
-		const std::string popupName = T("Select Custom Boxart Folder");
-		select_file_popup(popupName.c_str(), [](bool cancelled, const std::string& selection) {
-			if (!cancelled)
-				config::BoxartPath.get() = selection;
-			return true;
-		}, false, "");
-		if (openPopup)
-			ImGui::OpenPopup(popupName.c_str());
-
-		static std::string lastBoxartPath;
-		if (lastBoxartPath != config::BoxartPath.get())
-		{
-			gui_refresh_custom_boxart(true);
-			lastBoxartPath = config::BoxartPath.get();
-		}
-		if (refreshPressed)
-			gui_refresh_custom_boxart(true);
+		ImGui::Unindent();
 
 		ImGui::PushID("BoxartDatabaseReviewRow");
 		const bool refreshCacheRowActivated = BeginTwoLineSettingRow(
@@ -2968,6 +4140,67 @@ void renderGeneralTab()
 		if (refreshCacheRowActivated)
 			gui_refresh_boxart_cache();
 
+		const char* libraryDisplayStyles[] = { T("Classic"), T("List") };
+		SettingsUI::PopupConfig libraryDisplayStyleCfg {};
+		libraryDisplayStyleCfg.type = SettingsUI::PopupType::Options;
+		libraryDisplayStyleCfg.options.label = T("Library Display Style");
+		libraryDisplayStyleCfg.options.icon = ICON_FA_LIST;
+		libraryDisplayStyleCfg.options.popupID = Tnop("LibraryDisplayStylePopup");
+		libraryDisplayStyleCfg.options.options = libraryDisplayStyles;
+		libraryDisplayStyleCfg.options.optionCount = IM_ARRAYSIZE(libraryDisplayStyles);
+		libraryDisplayStyleCfg.options.currentValue = &config::LibraryDisplayStyle.get();
+		libraryDisplayStyleCfg.options.valueWidth = 220.0f;
+		libraryDisplayStyleCfg.options.onChange = [](int) { return true; };
+		RenderGeneralPopupSettingRow(
+			Tnop("LibraryDisplayStyle"),
+			T("Choose how the game library is displayed."),
+			libraryDisplayStyleCfg,
+			T("Library Display Style\n"
+			"Selects the visual layout for the game library.\n"
+			"Classic keeps the existing gallery/list behavior.\n"
+			"List uses a compact row/table layout with title and metadata columns."));
+
+		SettingsUI::PopupConfig hoverDelayCfg {};
+		hoverDelayCfg.type = SettingsUI::PopupType::Slider;
+		hoverDelayCfg.slider.label = T("Game Info Hover Delay");
+		hoverDelayCfg.slider.icon = ICON_FA_CLOCK;
+		hoverDelayCfg.slider.popupID = "LibraryGameInfoHoverDelayPopup";
+		hoverDelayCfg.slider.description = T("Wait 1-10 seconds before showing game information when hovering over a game in Original or List views. The last position (11) turns hover panels off.");
+		hoverDelayCfg.slider.currentValue = &config::LibraryGameInfoHoverDelay.get();
+		hoverDelayCfg.slider.minValue = 1;
+		hoverDelayCfg.slider.maxValue = 11;
+		hoverDelayCfg.slider.defaultValue = 4;
+		hoverDelayCfg.slider.format = "%d s";
+		hoverDelayCfg.slider.valueWidth = 220.0f;
+		hoverDelayCfg.slider.sliderWidth = 320.0f;
+		hoverDelayCfg.slider.valueFormatter = [](int value) {
+			return value >= 11 ? std::string(T("Off")) : std::to_string(value) + " s";
+		};
+		hoverDelayCfg.slider.onValueChange = [] { config::LibraryGameInfoHoverDelay.save(); };
+		RenderGeneralPopupSettingRow(
+			"LibraryGameInfoHoverDelaySetting",
+			T("Set the game info hover delay, or turn hover panels off."),
+			hoverDelayCfg);
+
+		const char* vmuIconModes[] = { T("Static"), T("Active / Animated") };
+		SettingsUI::PopupConfig vmuIconModeCfg {};
+		vmuIconModeCfg.type = SettingsUI::PopupType::Options;
+		vmuIconModeCfg.options.label = T("VMU Icon Mode");
+		vmuIconModeCfg.options.icon = ICON_FA_BATTERY_FULL;
+		vmuIconModeCfg.options.popupID = Tnop("VMUIconModePopup");
+		vmuIconModeCfg.options.options = vmuIconModes;
+		vmuIconModeCfg.options.optionCount = IM_ARRAYSIZE(vmuIconModes);
+		vmuIconModeCfg.options.currentValue = &config::VmuIconMode.get();
+		vmuIconModeCfg.options.valueWidth = 220.0f;
+		vmuIconModeCfg.options.onChange = [](int) { return true; };
+		RenderGeneralPopupSettingRow(
+			Tnop("VMUIconMode"),
+			T("Set VMU icon playback behavior."),
+			vmuIconModeCfg,
+			T("VMU Icon Mode\n"
+			"Controls how cached VMU icons play after they have been captured from saves.\n"
+			"Static shows one frame; Active / Animated plays the BIOS-style icon frames."));
+
 		RenderGeneralToggleSettingRow(
 			"BoxartDisplayMode",
 			ICON_FA_IMAGE,
@@ -2983,22 +4216,42 @@ void renderGeneralTab()
 		);
 
 		const bool physicalOnly = config::BoxartSourceMode.get() == static_cast<int>(BoxartSourceMode::PhysicalMediaOnly);
+
 		RenderGeneralToggleSettingRow(
 			"FetchBoxart",
 			ICON_FA_DOWNLOAD,
 			T("Fetch Box Art"),
-			T("Fetch cover images from TheGamesDB.net."),
+			T("Automatically download missing covers for the basic library views."),
 			static_cast<bool>(config::FetchBoxart),
 			[](bool enabled) { config::FetchBoxart = enabled; },
 			T(
 				"Fetch Box Art\n"
-				"Downloads cover images from TheGamesDB.net.\n"
+				"Automatically downloads covers, hover miximages, title logos and game information from the selected provider.\n"
+				"Selecting a library theme automatically downloads the additional media it requires.\n"
 				"Disable if you only want physical media images, custom artwork, or to avoid network fetching."
 			),
 			physicalOnly
 		);
+
+#if !defined(TARGET_IPHONE)
+		manageSinglePath(T("Gamelist XML"), config::GameListPath,
+			T(
+				"Gamelist XML\n"
+				"Choose the exact `gamelist.xml` file that belongs to your Dreamcast ROM set.\n\n"
+				"This file provides the game info used by the library hover/profile screen: description, developer, genre, players, release date, and manual path.\n\n"
+				"For ES-DE, this is usually in a separate folder from the images, for example `gamelists/dreamcast/gamelist.xml`.\n"
+				"Hollycast will not guess this path. Set it here if you want game descriptions and details."
+			),
+			true,
+			"xml"
+		);
+		ImGui::Spacing();
+#endif
+	}
 	}
 
+	if (tab == SettingsTab::General)
+	{
 	// ========================================
 	// Automatic Save States Section
 	// ========================================
@@ -3013,8 +4266,7 @@ void renderGeneralTab()
 			[](bool enabled) { config::AutoLoadState = enabled; },
 			T(
 				"Auto-Load on Start\n"
-				"When enabled, on game boot, if the hidden Auto-Save slot has an Auto-Save, "
-				"it will automatically load this slot on game boot."
+				"When enabled, the hidden Auto-Save slot loads automatically when a game starts, if a save is available."
 			)
 		);
 
@@ -3035,13 +4287,13 @@ void renderGeneralTab()
 			"SaveProtection",
 			ICON_FA_SHIELD_HALVED,
 			T("Save Protection"),
-			T("Disabling this will remove the safeguards that help prevent lost game progress from not saving."),
+			T("Ask to save before leaving a game when automatic saving is off."),
 			static_cast<bool>(config::SaveProtection),
 			[](bool enabled) { config::SaveProtection = enabled; },
 			T(
 				"Save Protection\n"
-				"This is the assurance that you will never be able to leave a game without being prompted "
-				"to save right then, ensuring you do not accidentally leave without saving your data."
+				"When enabled, Hollycast asks you to save before leaving a game if Auto-Save on Exit is off and save states "
+				"are allowed."
 			)
 		);
 
@@ -3064,12 +4316,13 @@ void renderGeneralTab()
 			"discord_presence",
 			ICON_FA_COMMENT,
 			T("Discord Presence"),
-			T("Show which game you are playing on Discord"),
+			T("Basic info for everyone; richer status with RetroAchievements"),
 			static_cast<bool>(config::DiscordPresence),
 			[](bool enabled) { config::DiscordPresence = enabled; },
 			T(
 				"Discord Presence\n"
-				"Shows which game you are playing on Discord.\n"
+				"Everyone gets basic game info on Discord.\n"
+				"Sign in to RetroAchievements for richer status details in most games.\n"
 				"Disable if you prefer not to share activity status."
 			)
 		);
@@ -3101,6 +4354,21 @@ void renderGeneralTab()
 		if (config::EnableAchievements)
 		{
 			ImGui::Indent();
+
+			RenderGeneralToggleSettingRow(
+				"ShowAchievementPopups",
+				ICON_FA_BELL,
+				T("Show Achievement Popups"),
+				T("Show on-screen RetroAchievements notifications while playing."),
+				static_cast<bool>(config::ShowAchievementPopups),
+				[](bool enabled) { config::ShowAchievementPopups = enabled; },
+				T(
+					"Show Achievement Popups\n"
+					"Controls achievement, progress, challenge, and leaderboard notifications shown over gameplay."
+				)
+			);
+
+			ImGui::Spacing();
 
 			RenderGeneralToggleSettingRow(
 				"AchievementsHardcoreMode",
@@ -3229,8 +4497,8 @@ void renderGeneralTab()
 		managePathList(T("BIOS Folders"), T("BIOS Folder"), config::BiosPath.get(),
 			T(
 				"BIOS Folders\n"
-				"Folders that Hollycast searches for BIOS/Flash files (Dreamcast BIOS/Flash and arcade BIOS).\n\n"
-				"Typical Dreamcast files include `dc_boot.bin` and `dc_flash.bin`.\n"
+				"Folders that Hollycast searches for Dreamcast and arcade BIOS files.\n\n"
+				"Place `dc_boot.bin` and `dc_flash.bin` in Hollycast's data folder, unless you have specified a custom BIOS folder here.\n"
 				"If you keep multiple BIOS sets, you can add multiple folders and Hollycast will search all of them.\n"
 				"For troubleshooting, keep your BIOS files in a single known-good folder to avoid confusion."
 			)
@@ -3320,2835 +4588,140 @@ void renderGeneralTab()
 #endif  // !ANDROID
 	}
 #endif  // !IPHONE
+	}
 }
 
-
-void renderVideoTab()
+void renderGeneralTab()
 {
-	ScopedTwoLineRowStyle videoRowStyle(12.0f, true, 0.5f);
-
-	ImGui::TextDisabled("%s", T("Video Configuration"));
-	ImGui::Separator();
-
-	// ============================================================
-	// PRESET SELECTOR
-	// ============================================================
-	if (RenderCollapsingHeader("QualityPresetsSection", ICON_FA_BOOKMARK, T("Quality Presets"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		static int currentPresetIndex = 0;
-		static bool presetJustApplied = false;
-
-		// Auto-detect current preset
-		if (!presetJustApplied)
-		{
-			VideoPresetLevel detected = detectCurrentPreset();
-			if (detected != VideoPresetLevel::Custom)
-				currentPresetIndex = static_cast<int>(detected);
-		}
-
-		// Build preset labels
-		const char* presetLabels[] = {
-			T("Potato (Max Performance)"),
-			T("Low"),
-			T("Medium (Balanced)"),
-			T("High"),
-			T("God Mode (Max Quality)"),
-			T("Custom")
-		};
-
-		// Preset dropdown (custom so we can drive footer text per option)
-		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-		const char* currentLabel = (currentPresetIndex >= 0 && currentPresetIndex < 6)
-			? presetLabels[currentPresetIndex]
-			: T("Custom");
-		if (ImGui::BeginCombo("##VideoPreset", currentLabel))
-		{
-			for (int i = 0; i < 6; ++i)
-			{
-				const bool isSelected = (currentPresetIndex == i);
-				if (ImGui::Selectable(presetLabels[i], isSelected))
-				{
-					currentPresetIndex = i;
-					if (currentPresetIndex < 5)
-					{
-						const VideoPreset* preset = getPresetByLevel(
-							static_cast<VideoPresetLevel>(currentPresetIndex)
-						);
-						if (preset)
-						{
-							applyVideoPreset(*preset);
-							presetJustApplied = true;
-						}
-					}
-				}
-				if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
-				{
-					if (i < 5)
-					{
-						const VideoPreset* preset = getPresetByLevel(
-							static_cast<VideoPresetLevel>(i)
-						);
-						if (preset && preset->description)
-							SetSettingsFooterText(preset->description);
-					}
-					else
-					{
-						SetSettingsFooterText(T("Custom\nSettings have been manually modified from the last preset."));
-					}
-				}
-				if (isSelected)
-					ImGui::SetItemDefaultFocus();
-			}
-			ImGui::EndCombo();
-		}
-
-		// Show preset guidance and the selected preset description in the footer bar
-		if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
-		{
-			std::string help =
-				T(
-					"Quality Presets\n"
-					"If you are having issues, try our presets. Unless you are on a very low-end device, starting at the Medium preset should be safe. "
-					"Adjust the resolution for the fastest performance adjustment from within a preset, then tweak the preset as you like for your perfect experience. "
-					"Turn on the FPS Counter setting to ensure you get a stable 30/60 FPS during gameplay while finding the best settings for your device. "
-					"Note: Fog and Shadows are enabled on all preset tiers."
-				);
-			SetSettingsFooterText(help.c_str());
-		}
-
-		// Show "Custom" indicator if settings were manually changed
-		VideoPresetLevel currentLevel = detectCurrentPreset();
-		if (currentLevel == VideoPresetLevel::Custom && !presetJustApplied)
-		{
-			ImGui::SameLine();
-			ImGui::TextDisabled("%s", T("(Modified)"));
-			if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
-				SetSettingsFooterText(T("Settings have been manually modified from the last preset."));
-		}
-
-		ImGui::Separator();
-		presetJustApplied = false;
-	}
-
-	// Graphics API Selection section
-	int renderApi;
-	bool perPixel;
-	switch (config::RendererType)
-	{
-	default:
-	case RenderType::OpenGL:
-		renderApi = 0;
-		perPixel = false;
-		break;
-	case RenderType::OpenGL_OIT:
-		renderApi = 0;
-		perPixel = true;
-		break;
-	case RenderType::Vulkan:
-		renderApi = 1;
-		perPixel = false;
-		break;
-	case RenderType::Vulkan_OIT:
-		renderApi = 1;
-		perPixel = true;
-		break;
-	case RenderType::DirectX9:
-		renderApi = 2;
-		perPixel = false;
-		break;
-	case RenderType::DirectX11:
-		renderApi = 3;
-		perPixel = false;
-		break;
-	case RenderType::DirectX11_OIT:
-		renderApi = 3;
-		perPixel = true;
-		break;
-	}
-
-	constexpr int apiCount = 0
-#ifdef USE_VULKAN
-		+ 1
-#endif
-#ifdef USE_DX9
-		+ 1
-#endif
-#ifdef USE_OPENGL
-		+ 1
-#endif
-#ifdef USE_DX11
-		+ 1
-#endif
-		;
-
-	if (RenderCollapsingHeader("GraphicsAPISection", ICON_FA_GEAR, T("Graphics API"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		if (apiCount > 1)
-		{
-			std::array<const char*, 4> apiLabels {};
-			std::array<int, 4> apiValues {};
-			int apiOptionCount = 0;
-#ifdef USE_OPENGL
-			apiLabels[apiOptionCount] = "OpenGL";
-			apiValues[apiOptionCount++] = 0;
-#endif
-#ifdef USE_VULKAN
-#ifdef __APPLE
-			apiLabels[apiOptionCount] = "Vulkan (Metal)";
-#else
-			apiLabels[apiOptionCount] = "Vulkan";
-#endif
-			apiValues[apiOptionCount++] = 1;
-#endif
-#ifdef USE_DX9
-			apiLabels[apiOptionCount] = "DirectX 9";
-			apiValues[apiOptionCount++] = 2;
-#endif
-#ifdef USE_DX11
-			apiLabels[apiOptionCount] = "DirectX 11";
-			apiValues[apiOptionCount++] = 3;
-#endif
-
-			int currentApiIndex = 0;
-			for (int i = 0; i < apiOptionCount; i++)
-			{
-				if (apiValues[i] == renderApi)
-				{
-					currentApiIndex = i;
-					break;
-				}
-			}
-
-			SettingsUI::PopupConfig apiCfg {};
-			apiCfg.type = SettingsUI::PopupType::Options;
-			apiCfg.options.label = T("Graphics API");
-			apiCfg.options.icon = ICON_FA_GEAR;
-			apiCfg.options.popupID = Tnop("GraphicsApiPopup");
-			apiCfg.options.options = apiLabels.data();
-			apiCfg.options.optionCount = apiOptionCount;
-			apiCfg.options.currentValue = &currentApiIndex;
-			apiCfg.options.valueWidth = 220.0f;
-			apiCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-				if (selectedIndex < 0 || selectedIndex >= apiOptionCount)
-					return;
-				switch (apiValues[selectedIndex])
-				{
-				case 0:
-					SetSettingsFooterText(
-						T(
-							"OpenGL\n"
-							"This is the API that will randomly work best depending on the game and hardware, sometimes for no obvious reason.\n"
-							"Always worth a try on any hardware if a game likes it."
-						)
-					);
-					break;
-				case 1:
-					SetSettingsFooterText(
-						T(
-							"Vulkan\n"
-							"Tends to work best with NVIDIA GPUs, but remember this is just a recommendation, not a fact.\n"
-							"Per-game and per-hardware mileage may vary."
-						)
-					);
-					break;
-				case 3:
-					SetSettingsFooterText(
-						T(
-							"DirectX 11\n"
-							"Tends to give higher frame rates on AMD devices.\n"
-							"Older and integrated graphics can benefit from this option as well."
-						)
-					);
-					break;
-				case 2:
-					SetSettingsFooterText(
-						T(
-							"DirectX 9\n"
-							"Like DirectX 11, this tends to be best on AMD hardware.\n"
-							"Lower-end and older devices often work even better with DX9, but again, this is just a thought, not a hard rule."
-						)
-					);
-					break;
-				default:
-					break;
-				}
-			};
-			apiCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= apiOptionCount)
-					return false;
-				renderApi = apiValues[selectedIndex];
-				if (renderApi == 2)
-					perPixel = false;
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("GraphicsApiSetting"),
-				T(
-					"Graphics API\n"
-					"One of the most important settings when you're not getting a good experience.\n"
-					"You will find that, per game and hardware, you can get different performance depending on the API selected.\n"
-					"The best way to figure it out: if you are having FPS issues or glitchy gameplay, change this per your hardware recommendations and see what gives you the smoothest frame rate.\n"
-					"(Enable the FPS Counter and test in actual gameplay.)"
-				),
-				apiCfg
-			);
-		}
-	}
-
-	// Transparent Sorting section
-	if (RenderCollapsingHeader("TransparentSortingSection", ICON_FA_WAND_SPARKLES, T("Transparent Sorting"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		{
-			const bool has_per_pixel = GraphicsContext::Instance()->hasPerPixel();
-			int renderer = perPixel ? 2 : config::PerStripSorting ? 1 : 0;
-
-			std::array<const char*, 3> sortingLabels {};
-			std::array<int, 3> sortingValues {};
-			int sortingOptionCount = 0;
-			if (has_per_pixel)
-			{
-				sortingLabels[sortingOptionCount] = T("Per Pixel");
-				sortingValues[sortingOptionCount++] = 2;
-			}
-			sortingLabels[sortingOptionCount] = T("Per Triangle");
-			sortingValues[sortingOptionCount++] = 0;
-			sortingLabels[sortingOptionCount] = T("Per Strip");
-			sortingValues[sortingOptionCount++] = 1;
-
-			int sortingSelection = 0;
-			for (int i = 0; i < sortingOptionCount; i++)
-			{
-				if (sortingValues[i] == renderer)
-				{
-					sortingSelection = i;
-					break;
-				}
-			}
-
-			SettingsUI::PopupConfig sortingCfg {};
-			sortingCfg.type = SettingsUI::PopupType::Options;
-			sortingCfg.options.label = T("Sorting Method");
-			sortingCfg.options.icon = ICON_FA_WAND_SPARKLES;
-			sortingCfg.options.popupID = Tnop("TransparentSortingPopup");
-			sortingCfg.options.options = sortingLabels.data();
-			sortingCfg.options.optionCount = sortingOptionCount;
-			sortingCfg.options.currentValue = &sortingSelection;
-			sortingCfg.options.valueWidth = 220.0f;
-			sortingCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-				if (selectedIndex < 0 || selectedIndex >= sortingOptionCount)
-					return;
-				switch (sortingValues[selectedIndex])
-				{
-				case 2:
-					SetSettingsFooterText(
-						T(
-							"Per Pixel\n"
-							"Highest performance requirements. This matches the Dreamcast's sorting quality, but only about 15% of games need it and show a meaningful difference versus the middle sorting option.\n"
-							"Use only when needed (or if you have the resource overhead). It can almost double resource requirements.\n"
-							"If you need full speed at a target resolution, you may have to lower resolution when using Per Pixel sorting."
-						)
-					);
-					break;
-				case 0:
-					SetSettingsFooterText(
-						T(
-							"Per Triangle\n"
-							"Good enough for about 85% of games to play with no or only very brief flashes of incorrect sorting.\n"
-							"For most mid-range devices trying to reach 4K resolutions, you will likely spend your time here unless you must use Per Pixel.\n"
-							"This is the recommended option for most people, most of the time."
-						)
-					);
-					break;
-				case 1:
-					SetSettingsFooterText(
-						T(
-							"Per Strip\n"
-							"Introduces more graphics glitching than Per Triangle, but can sometimes reduce resource requirements further.\n"
-							"Not recommended unless you have to use it. Performance gains range from none to minimal, and may not be worth the quality tradeoff."
-						)
-					);
-					break;
-				default:
-					break;
-				}
-			};
-			sortingCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= sortingOptionCount)
-					return false;
-				const int selectedRenderer = sortingValues[selectedIndex];
-				switch (selectedRenderer)
-				{
-				case 0:
-					perPixel = false;
-					config::PerStripSorting.set(false);
-					break;
-				case 1:
-					perPixel = false;
-					config::PerStripSorting.set(true);
-					break;
-				case 2:
-					perPixel = true;
-					config::PerStripSorting.set(false);
-					break;
-				default:
-					return false;
-				}
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("TransparentSortingSetting"),
-				T(
-					"Sorting Option\n"
-					"This controls how we sort transparent layers in games.\n"
-					"A handful of games will not render certain images correctly at all (example: Shenmue journal), or might have layering issues (example: the white of Sonic's eyes in Sonic Adventure), and a handful of others can show clipping or incorrect texture layering in some spots.\n\n"
-					"There are three options with very different resource usage. While the highest setting matches Dreamcast sorting quality, it is only needed in about 15% of games and carries a large speed penalty.\n"
-					"The middle tier allows just about all games to be played with a small amount of slight issues, but uses about half the resources of the top tier.\n"
-					"It is \"good enough\" almost all the time."
-				),
-				sortingCfg);
-		}
-	}
-
-	// Rendering Options section
-	if (RenderCollapsingHeader("RenderingOptionsSection", ICON_FA_SLIDERS, T("Rendering Options"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		// Internal Resolution
-		{
-			constexpr std::array<float, 20> scalings {
-				0.5f, 0.75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f, 2.75f,
-				3.f, 3.5f, 4.f, 4.5f, 5.f, 5.5f, 6.f, 7.f, 8.f, 9.f
-			};
-			const std::array<const char*, 20> scalingNames {
-				T("Half"), "x0.75", T("Native"), "x1.25", "x1.5", "x1.75", "x2", "x2.25", "x2.5", "x2.75",
-				"x3", "x3.5", "x4", "x4.5", "x5", "x5.5", "x6", "x7", "x8", "x9"
-			};
-
-			std::array<int, scalings.size()> horizontalRes {};
-			std::array<std::string, scalings.size()> resolutionLabels {};
-			std::array<const char*, scalings.size()> resolutionLabelPtrs {};
-			int internalResSelection = 0;
-
-			for (size_t i = 0; i < scalings.size(); i++)
-			{
-				const int verticalRes = static_cast<int>(scalings[i] * 480.0f);
-				horizontalRes[i] = !config::Widescreen
-					? static_cast<int>(scalings[i] * 640.0f)
-					: static_cast<int>(scalings[i] * 480.0f * 16.0f / 9.0f);
-
-				if (horizontalRes[i] == config::RenderResolution.get())
-					internalResSelection = static_cast<int>(i);
-
-				resolutionLabels[i] = std::to_string(horizontalRes[i]) + "x" + std::to_string(verticalRes) + " (" + scalingNames[i] + ")";
-				resolutionLabelPtrs[i] = resolutionLabels[i].c_str();
-			}
-
-			SettingsUI::PopupConfig internalResCfg {};
-			internalResCfg.type = SettingsUI::PopupType::Options;
-			internalResCfg.options.label = T("Internal Resolution");
-			internalResCfg.options.icon = ICON_FA_DISPLAY;
-			internalResCfg.options.popupID = Tnop("InternalResPopup");
-			internalResCfg.options.options = resolutionLabelPtrs.data();
-			internalResCfg.options.optionCount = static_cast<int>(resolutionLabelPtrs.size());
-			internalResCfg.options.currentValue = &internalResSelection;
-			internalResCfg.options.valueWidth = 220.0f;
-			internalResCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= static_cast<int>(horizontalRes.size()))
-					return false;
-				config::RenderResolution.set(horizontalRes[selectedIndex]);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("InternalResolutionSetting"),
-				T("Internal render resolution (the biggest performance lever)."),
-				internalResCfg,
-				T(
-					"Internal Resolution\n"
-					"This is the single biggest graphics performance setting.\n"
-					"Lower values reduce GPU load (faster). Higher values improve clarity, reduce shimmer/aliasing, and act as a form of supersampling.\n\n"
-					"If you are not holding a stable 30/60 FPS, reduce Internal Resolution first before turning off visual features."
-				)
-			);
-		}
-
-		RenderGeneralToggleSettingRow(
-			"IntegerScaling",
-			ICON_FA_COMPRESS,
-			T("Integer Scaling"),
-			T("Pixel-perfect scaling using whole-number multiples."),
-			static_cast<bool>(config::IntegerScale),
-			[](bool enabled) { config::IntegerScale.set(enabled); },
-			T(
-				"Integer Scaling\n"
-				"Scales the output by the maximum whole-number multiple allowed by your display (1x, 2x, 3x, ...).\n"
-				"Best for pixel-art/2D content because it avoids uneven scaling artifacts.\n\n"
-				"Tip: for the crispest result, pair Integer Scaling with nearest-neighbor (disable Linear Interpolation)."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"LinearInterpolation",
-			ICON_FA_WAND_MAGIC,
-			T("Linear Interpolation"),
-			T("Smoother scaling (linear) vs. sharper pixels (nearest-neighbor)."),
-			static_cast<bool>(config::LinearInterpolation),
-			[](bool enabled) { config::LinearInterpolation.set(enabled); },
-			T(
-				"Linear Interpolation\n"
-				"Enabled: smoother scaling (can look blurrier).\n"
-				"Disabled: nearest-neighbor scaling (sharper, more pixelated).\n\n"
-				"If you enable Integer Scaling, many users prefer disabling Linear Interpolation for a pixel-perfect look."
-			));
-
-#ifndef TARGET_IPHONE
-		RenderGeneralToggleSettingRow(
-			"VSync",
-			ICON_FA_ARROWS_ROTATE,
-			T("VSync"),
-			T("Sync presentation to your display to reduce tearing."),
-			static_cast<bool>(config::VSync),
-			[](bool enabled) { config::VSync.set(enabled); },
-			T(
-				"VSync\n"
-				"Synchronizes frame presentation to your display refresh to reduce tearing and improve pacing.\n"
-				"On some setups it can add input latency, and if you cannot maintain full speed it can contribute to stutter.\n\n"
-				"Recommended for most users. If you notice unusual stutter or latency, try toggling it."
-			));
-
-		ImGui::Indent();
-
-#ifdef __ANDROID__
-		RenderGeneralToggleSettingRow(
-			"FramePacing",
-			ICON_FA_TIMELINE,
-			T("Frame Pacing (Experimental)"),
-			T("Provide the GPU with presentation timing for each frame to replicate original frame pacing."),
-			static_cast<bool>(config::FramePacing),
-			[](bool enabled) { config::FramePacing.set(enabled); },
-			T("Provide the GPU with presentation timing for each frame to replicate original frame pacing.")
-		);
-#else
-		if (isVulkan(config::RendererType))
-		{
-			RenderGeneralToggleSettingRow(
-				"DuplicateFrames",
-				ICON_FA_CLONE,
-				T("Duplicate Frames"),
-				T("Improve pacing on high refresh-rate displays."),
-				static_cast<bool>(config::DupeFrames),
-				[](bool enabled) { config::DupeFrames.set(enabled); },
-				T(
-					"Duplicate Frames\n"
-					"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-					"Only available for Vulkan, and only when VSync is disabled."
-				),
-				!config::VSync
-			);
-		}
-#endif
-
-		ImGui::Unindent();
-#endif
-
-		RenderGeneralToggleSettingRow(
-			"ShowVMU",
-			ICON_FA_GAMEPAD,
-			T("Show VMU In-Game"),
-			T("Show VMU LCD screens during gameplay."),
-			static_cast<bool>(config::FloatVMUs),
-			[](bool enabled) { config::FloatVMUs.set(enabled); },
-			T(
-				"Show VMU In-Game\n"
-				"Displays the VMU LCD screens while in-game.\n"
-				"Useful for games that rely on VMU info (status, menus, minigames)."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"Framebuffer",
-			ICON_FA_FILE,
-			T("Full Framebuffer Emulation"),
-			T("Accurate effects, but extremely expensive."),
-			static_cast<bool>(config::EmulateFramebuffer),
-			[](bool enabled) { config::EmulateFramebuffer.set(enabled); },
-			T(
-				"Full Framebuffer Emulation\n"
-				"Enables accurate VRAM framebuffer emulation. Required for some games' effects.\n"
-				"Very slow, and generally incompatible with upscaling and widescreen.\n\n"
-				"Only enable if a game needs it, and be prepared to lower Internal Resolution."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"CustomTextures",
-			ICON_FA_IMAGE,
-			T("Load Custom Textures"),
-			T("Enable texture replacement packs."),
-			static_cast<bool>(config::CustomTextures),
-			[](bool enabled) { config::CustomTextures.set(enabled); },
-			T(
-				"Load Custom Textures\n"
-				"Loads custom/high-res textures from `data/textures/<game id>`.\n"
-				"Great for community texture packs, but can increase load time and memory usage.\n\n"
-				"If you see stutter from texture streaming, consider enabling Preload Custom Textures."
-			),
-			game_started);
-
-		ImGui::Indent();
-		RenderGeneralToggleSettingRow(
-			"PreloadTextures",
-			ICON_FA_DOWNLOAD,
-			T("Preload Custom Textures"),
-			T("Trade memory for fewer texture hitches."),
-			static_cast<bool>(config::PreloadCustomTextures),
-			[](bool enabled) { config::PreloadCustomTextures.set(enabled); },
-			T(
-				"Preload Custom Textures\n"
-				"Preloads custom textures at game start.\n"
-				"Can reduce runtime stutter at the cost of increased memory usage and longer initial load times."
-			),
-			!config::CustomTextures);
-		ImGui::Unindent();
-	}
-
-	// Aspect Ratio section
-	if (RenderCollapsingHeader("AspectRatioSection", ICON_FA_TV, T("Aspect Ratio"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		RenderGeneralToggleSettingRow(
-			"Widescreen",
-			ICON_FA_TV,
-			T("Widescreen"),
-			T("Renders a wider view (may reveal glitches)."),
-			static_cast<bool>(config::Widescreen),
-			[](bool enabled) { config::Widescreen.set(enabled); },
-			T(
-				"Widescreen\n"
-				"Draws geometry outside the normal 4:3 view to render a wider scene.\n"
-				"Some games were not authored for widescreen, so newly revealed areas can show visual glitches, missing geometry, or incorrect culling.\n\n"
-				"If a game looks broken in widescreen, disable this (or try Widescreen Game Cheats if supported)."
-			));
-
-		ImGui::Indent();
-		RenderGeneralToggleSettingRow(
-			"SuperWidescreen",
-			ICON_FA_EXPAND,
-			T("Super Widescreen"),
-			T("Fills ultra-wide displays (more likely to reveal issues)."),
-			static_cast<bool>(config::SuperWidescreen),
-			[](bool enabled) { config::SuperWidescreen.set(enabled); },
-			T(
-				"Super Widescreen\n"
-				"Uses the full width of the screen/window when the aspect ratio is wider than 16:9.\n"
-				"More likely to reveal out-of-bounds glitches than standard widescreen.\n\n"
-				"Not compatible with Integer Scaling."
-			),
-			!config::Widescreen || config::IntegerScale);
-		ImGui::Unindent();
-
-		RenderGeneralToggleSettingRow(
-			"WidescreenGameCheats",
-			ICON_FA_CODE,
-			T("Widescreen Game Cheats"),
-			T("Game-specific widescreen patches (when available)."),
-			static_cast<bool>(config::WidescreenGameHacks),
-			[](bool enabled) { config::WidescreenGameHacks.set(enabled); },
-			T(
-				"Widescreen Game Cheats\n"
-				"Modifies supported games to display in a 16:9 anamorphic format (game-specific patches).\n"
-				"Only some games are supported, but when it works it can be cleaner than geometry widescreen."
-			));
-
-		{
-			SettingsUI::PopupSliderConfig stretchCfg {};
-			stretchCfg.label = T("Horizontal Stretching");
-			stretchCfg.icon = ICON_FA_EXPAND;
-			stretchCfg.popupID = Tnop("HorizontalStretchPopup");
-			stretchCfg.description = T("Stretches the image sideways to fill your display. Use 132% for 16:9 correction.");
-			stretchCfg.currentValue = &config::ScreenStretching.get();
-			stretchCfg.minValue = 100;
-			stretchCfg.maxValue = 250;
-			stretchCfg.format = "%d%%";
-			stretchCfg.valueWidth = 220.0f;
-			stretchCfg.sliderWidth = 320.0f;
-
-			SettingsUI::PopupConfig stretchPopupCfg {};
-			stretchPopupCfg.type = SettingsUI::PopupType::Slider;
-			stretchPopupCfg.slider = stretchCfg;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("HorizontalStretchingSetting"),
-				T("Fine-tune horizontal scaling (often 132% for 16:9 correction)."),
-				stretchPopupCfg,
-				T(
-					"Horizontal Stretching\n"
-					"Stretches the image sideways.\n"
-					"132% is a common value for 16:9 correction, but the best value depends on your display and personal preference."
-				)
-			);
-		}
-
-		RenderGeneralToggleSettingRow(
-			"RotateScreen",
-			ICON_FA_ROTATE_RIGHT,
-			T("Rotate Screen 90°"),
-			T("Rotate the entire output for rotated games."),
-			static_cast<bool>(config::Rotate90),
-			[](bool enabled) { config::Rotate90.set(enabled); },
-			T(
-				"Rotate Screen 90°\n"
-				"Rotates the screen 90 degrees counterclockwise.\n"
-				"Useful for games designed for rotated/vertical displays."
-			));
-	}
-
-	// Per Pixel Settings (only shown when Per Pixel sorting is enabled)
-	if (perPixel && RenderCollapsingHeader("PerPixelSettingsSection", ICON_FA_IMAGE, T("Per Pixel Settings"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		const std::array<int64_t, 4> bufSizes{ 512_MB, 1_GB, 2_GB, 4_GB };
-		const std::array<const char*, 4> bufSizesText{ "512 MB", "1 GB", "2 GB", "4 GB" };
-		int pixelBufferSelection = 0;
-		for (int i = 0; i < static_cast<int>(bufSizes.size()); ++i)
-		{
-			if (bufSizes[i] == config::PixelBufferSize)
-			{
-				pixelBufferSelection = i;
-				break;
-			}
-		}
-
-		SettingsUI::PopupConfig pixelBufferCfg {};
-		pixelBufferCfg.type = SettingsUI::PopupType::Options;
-		pixelBufferCfg.options.label = T("Pixel Buffer Size");
-		pixelBufferCfg.options.icon = ICON_FA_MEMORY;
-		pixelBufferCfg.options.popupID = Tnop("PixelBufferSizePopup");
-		pixelBufferCfg.options.options = bufSizesText.data();
-		pixelBufferCfg.options.optionCount = static_cast<int>(bufSizesText.size());
-		pixelBufferCfg.options.currentValue = &pixelBufferSelection;
-		pixelBufferCfg.options.valueWidth = 220.0f;
-		pixelBufferCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(bufSizes.size()))
-				return;
-			SetSettingsFooterText(
-				(selectedIndex == 0)
-					? T("Pixel Buffer Size\n512 MB reserves the least memory and is the fastest place to start. Use this if you want to minimize VRAM/RAM usage, but increase it if you see missing or incorrect transparency in heavier scenes.")
-					: (selectedIndex == 1)
-						? T("Pixel Buffer Size\n1 GB is a good middle ground if 512 MB is not enough. It gives Per-Pixel sorting more room for complex scenes without jumping straight to the larger memory costs.")
-						: (selectedIndex == 2)
-							? T("Pixel Buffer Size\n2 GB is useful for heavier scenes, higher internal resolutions, or games with lots of overlapping transparent effects. Use this if you still see transparency issues at 1 GB.")
-							: T("Pixel Buffer Size\n4 GB is the largest buffer and is mainly for very demanding setups. It gives the most headroom for Per-Pixel sorting, but uses the most memory and is usually unnecessary unless you are pushing quality hard."));
-		};
-		pixelBufferCfg.options.onChange = [&](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(bufSizes.size()))
-				return false;
-			config::PixelBufferSize.set(bufSizes[selectedIndex]);
-			return true;
-		};
-
-		RenderGeneralPopupSettingRow(
-			Tnop("PixelBufferSizeSetting"),
-			T("Reserved memory for Per-Pixel transparency rendering."),
-			pixelBufferCfg,
-			T(
-				"Pixel Buffer Size\n"
-				"Controls how much memory is reserved for Per-Pixel (OIT) transparency rendering.\n"
-				"If you increase Internal Resolution a lot or see missing or incorrect transparency in complex scenes, you may need a larger buffer.\n"
-				"Lower values reduce memory usage, but can limit transparency accuracy in heavier scenes."
-			)
-		);
-
-		static int perPixelLayersTemp = config::PerPixelLayers.get();
-		if (!ImGui::IsPopupOpen("PerPixelMaximumLayersPopup"))
-			perPixelLayersTemp = config::PerPixelLayers.get();
-
-		SettingsUI::PopupSliderConfig perPixelLayersCfg {};
-		perPixelLayersCfg.label = T("Maximum Layers");
-		perPixelLayersCfg.icon = ICON_FA_LAYER_GROUP;
-		perPixelLayersCfg.popupID = Tnop("PerPixelMaximumLayersPopup");
-		perPixelLayersCfg.description =
-			T(
-				"Controls how many transparent layers can be resolved per pixel in complex scenes.\n"
-				"Increase this if you see missing transparency or incorrect layering.\n"
-				"Lower values reduce memory pressure and can improve performance."
-			);
-		perPixelLayersCfg.currentValue = &perPixelLayersTemp;
-		perPixelLayersCfg.minValue = 8;
-		perPixelLayersCfg.maxValue = 128;
-		perPixelLayersCfg.format = "%d";
-		perPixelLayersCfg.valueWidth = 220.0f;
-		perPixelLayersCfg.sliderWidth = 320.0f;
-		perPixelLayersCfg.onValueChange = [&]() {
-			config::PerPixelLayers.set(perPixelLayersTemp);
-		};
-
-		SettingsUI::PopupConfig perPixelLayersPopupCfg {};
-		perPixelLayersPopupCfg.type = SettingsUI::PopupType::Slider;
-		perPixelLayersPopupCfg.slider = perPixelLayersCfg;
-
-		RenderGeneralPopupSettingRow(
-			Tnop("PerPixelMaximumLayersSetting"),
-			T("Maximum transparent layers resolved per pixel."),
-			perPixelLayersPopupCfg,
-			T(
-				"Per-Pixel Maximum Layers\n"
-				"Limits how many transparent layers can be resolved per pixel in complex scenes.\n"
-				"Increase this if you see missing transparency or incorrect layering.\n"
-				"Decrease it to improve performance and reduce memory pressure."
-			)
-		);
-	}
-
-	// Performance section
-	if (RenderCollapsingHeader("PerformanceSection", ICON_FA_GAUGE_HIGH, T("Performance"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::Spacing();
-
-		{
-			const std::array<const char*, 3> autoSkipLabels { T("Disabled"), T("Normal"), T("Maximum") };
-			int autoSkipSelection = config::AutoSkipFrame.get();
-			if (autoSkipSelection < 0 || autoSkipSelection >= static_cast<int>(autoSkipLabels.size()))
-				autoSkipSelection = 0;
-
-			SettingsUI::PopupConfig autoSkipCfg {};
-			autoSkipCfg.type = SettingsUI::PopupType::Options;
-			autoSkipCfg.options.label = T("Automatic Frame Skipping");
-			autoSkipCfg.options.icon = ICON_FA_FORWARD;
-			autoSkipCfg.options.popupID = Tnop("AutoFrameSkipPopup");
-			autoSkipCfg.options.options = autoSkipLabels.data();
-			autoSkipCfg.options.optionCount = static_cast<int>(autoSkipLabels.size());
-			autoSkipCfg.options.currentValue = &autoSkipSelection;
-			autoSkipCfg.options.valueWidth = 220.0f;
-			autoSkipCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= static_cast<int>(autoSkipLabels.size()))
-					return false;
-				config::AutoSkipFrame.set(selectedIndex);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("AutoFrameSkippingSetting"),
-				T("Auto-skip frames to maintain full-speed gameplay."),
-				autoSkipCfg,
-				T(
-					"Automatic Frame Skipping\n"
-					"Skips rendering frames when the emulator cannot keep up, to help maintain full-speed gameplay.\n\n"
-					"Disabled: never auto-skip.\n"
-					"Normal: skip when CPU and GPU are both slow.\n"
-					"Maximum: skip when the GPU is slow.\n\n"
-					"For best image quality, prefer lowering Internal Resolution before relying on heavy frame skipping."
-				)
-			);
-		}
-
-		{
-			SettingsUI::PopupSliderConfig frameSkipCfg {};
-			frameSkipCfg.label = T("Frame Skipping");
-			frameSkipCfg.icon = ICON_FA_FORWARD;
-			frameSkipCfg.popupID = Tnop("FrameSkipPopup");
-			frameSkipCfg.description = T("Set how many frames to skip between rendered frames.");
-			frameSkipCfg.currentValue = &config::SkipFrame.get();
-			frameSkipCfg.minValue = 0;
-			frameSkipCfg.maxValue = 6;
-			frameSkipCfg.format = "%d";
-			frameSkipCfg.valueWidth = 220.0f;
-			frameSkipCfg.sliderWidth = 320.0f;
-
-			SettingsUI::PopupConfig frameSkipPopupCfg {};
-			frameSkipPopupCfg.type = SettingsUI::PopupType::Slider;
-			frameSkipPopupCfg.slider = frameSkipCfg;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("FrameSkippingSetting"),
-				T("Force a fixed number of skipped frames."),
-				frameSkipPopupCfg,
-				T(
-					"Frame Skipping\n"
-					"Forces a fixed number of frames to be skipped between rendered frames.\n"
-					"This is more aggressive and less adaptive than Automatic Frame Skipping.\n\n"
-					"Use only if you know a title benefits from it, or as a last resort when tuning for speed."
-				)
-			);
-		}
-
-		// 2x height toggle rows for Performance settings
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(uiScaled(8.0f), uiScaled(12.0f)));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, uiScaled(8.0f)));
-
-		// Shadows toggle
-		RenderGeneralToggleSettingRow(
-			"Shadows",
-			ICON_FA_MOON,
-			T("Shadows"),
-			T("Modifier volumes (often used for shadows)."),
-			static_cast<bool>(config::ModifierVolumes),
-			[](bool enabled) { config::ModifierVolumes.set(enabled); },
-			T(
-				"Shadows (Modifier Volumes)\n"
-				"Enables modifier volumes, which are usually used for shadowing and related effects.\n"
-				"Disable if a game shows shadow-related artifacts, or if you need a little extra performance."
-			));
-
-		// Fog toggle
-		RenderGeneralToggleSettingRow(
-			"Fog",
-			ICON_FA_CLOUD,
-			T("Fog"),
-			T("Atmospheric fog effects."),
-			static_cast<bool>(config::Fog),
-			[](bool enabled) { config::Fog.set(enabled); },
-			T(
-				"Fog\n"
-				"Enables atmospheric fog effects.\n"
-				"Disable if you see fog artifacts, or if you need extra performance in heavy scenes."
-			));
-
-		ImGui::PopStyleVar(2);
-	}
-
-	// Advanced section
-	if (RenderCollapsingHeader("AdvancedSection", ICON_FA_WAND_MAGIC, T("Advanced"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::Spacing();
-
-		// 2x height toggle rows for Advanced settings
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(uiScaled(8.0f), uiScaled(12.0f)));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, uiScaled(8.0f)));
-
-		// Delay Frame Swapping
-		RenderGeneralToggleSettingRow(
-			"DelayFrameSwapping",
-			ICON_FA_CLOCK,
-			T("Delay Frame Swapping"),
-			T("Delay the frame swap to reduce flashing or unstable video playback."),
-			static_cast<bool>(config::DelayFrameSwapping),
-			[](bool enabled) { config::DelayFrameSwapping = enabled; },
-			T(
-				"Delay Frame Swapping\n"
-				"Waits for the Dreamcast read/write frame buffers to line up before presenting the next frame.\n\n"
-				"This can reduce flashing screens, unstable video playback, or pacing issues in titles that swap buffers in unusual ways.\n"
-				"Leave it off if it causes slowdown or extra latency on slower devices."
-			));
-
-		// Fix Upscale Bleeding Edge
-		RenderGeneralToggleSettingRow(
-			"FixUpscaleBleedingEdge",
-			ICON_FA_PLUG,
-			T("Fix Upscale Bleeding Edge"),
-			T("Reduce texture bleeding when upscaling."),
-			static_cast<bool>(config::FixUpscaleBleedingEdge),
-			[](bool enabled) { config::FixUpscaleBleedingEdge = enabled; },
-			T(
-				"Fix Upscale Bleeding Edge\n"
-				"Helps with texture bleeding when upscaling.\n"
-				"Disable if pixels warp in 2D games (MVC2, CVS, KOF, etc.)."
-			));
-
-		// Native Depth Interpolation
-		RenderGeneralToggleSettingRow(
-			"NativeDepthInterpolation",
-			ICON_FA_MICROCHIP,
-			T("Native Depth Interpolation"),
-			T("Fix depth/texture issues on some GPUs."),
-			static_cast<bool>(config::NativeDepthInterpolation),
-			[](bool enabled) { config::NativeDepthInterpolation = enabled; },
-			T(
-				"Native Depth Interpolation\n"
-				"Helps with texture corruption and depth issues on some GPUs (often AMD, sometimes Intel).\n"
-				"If you see depth-related flicker or corruption, try enabling this."
-			));
-
-		// Copy Rendered Textures to VRAM
-		RenderGeneralToggleSettingRow(
-			"RenderToTextureBuffer",
-			ICON_FA_COPY,
-			T("Copy Rendered Textures"),
-			T("Accuracy option for render-to-texture effects."),
-			static_cast<bool>(config::RenderToTextureBuffer),
-			[](bool enabled) { config::RenderToTextureBuffer = enabled; },
-			T(
-				"Copy Rendered Textures\n"
-				"Copies render-to-texture results back into VRAM.\n"
-				"Slower, but more accurate. Enable if a game has missing or incorrect render-to-texture effects."
-			));
-
-		ImGui::PopStyleVar(2);
-
-		// Anisotropic Filtering
-		{
-			const std::array<int, 5> anisoValues { 1, 2, 4, 8, 16 };
-			const std::array<const char*, 5> anisoLabels { T("Disabled"), "2x", "4x", "8x", "16x" };
-			int anisoSelection = 0;
-			for (size_t i = 0; i < anisoValues.size(); i++)
-			{
-				if (anisoValues[i] == config::AnisotropicFiltering.get())
-				{
-					anisoSelection = static_cast<int>(i);
-					break;
-				}
-			}
-
-			SettingsUI::PopupConfig anisoCfg {};
-			anisoCfg.type = SettingsUI::PopupType::Options;
-			anisoCfg.options.label = T("Anisotropic Filtering");
-			anisoCfg.options.icon = ICON_FA_GEM;
-			anisoCfg.options.popupID = Tnop("AnisotropicPopup");
-			anisoCfg.options.options = anisoLabels.data();
-			anisoCfg.options.optionCount = static_cast<int>(anisoLabels.size());
-			anisoCfg.options.currentValue = &anisoSelection;
-			anisoCfg.options.valueWidth = 220.0f;
-			anisoCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= static_cast<int>(anisoValues.size()))
-					return false;
-				config::AnisotropicFiltering.set(anisoValues[selectedIndex]);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("AnisotropicFilteringSetting"),
-				T("Sharper textures at steep angles (mipmapped textures only)."),
-				anisoCfg,
-				T(
-					"Anisotropic Filtering\n"
-					"Makes mipmapped textures viewed at sharp angles look cleaner (less shimmer).\n"
-					"Increases GPU cost.\n\n"
-					"Only affects mipmapped textures. If you want this to do anything, keep mipmaps enabled."
-				));
-		}
-
-		// Texture Filtering
-		const std::array<const char*, 3> textureFilterLabels {
-			T("Default"),
-			T("Force Nearest-Neighbor"),
-			T("Force Linear")
-		};
-		int textureFilteringSelection = config::TextureFiltering.get();
-		if (textureFilteringSelection < 0 || textureFilteringSelection >= static_cast<int>(textureFilterLabels.size()))
-			textureFilteringSelection = 0;
-
-		SettingsUI::PopupConfig textureFilterCfg {};
-		textureFilterCfg.type = SettingsUI::PopupType::Options;
-		textureFilterCfg.options.label = T("Filtering Mode");
-		textureFilterCfg.options.icon = ICON_FA_FILTER;
-		textureFilterCfg.options.popupID = Tnop("TextureFilteringPopup");
-		textureFilterCfg.options.options = textureFilterLabels.data();
-		textureFilterCfg.options.optionCount = static_cast<int>(textureFilterLabels.size());
-		textureFilterCfg.options.currentValue = &textureFilteringSelection;
-		textureFilterCfg.options.valueWidth = 220.0f;
-		textureFilterCfg.options.onChange = [&](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(textureFilterLabels.size()))
-				return false;
-			config::TextureFiltering.set(selectedIndex);
-			return true;
-		};
-
-		RenderGeneralPopupSettingRow(
-			Tnop("TextureFilteringSetting"),
-			T("Override how textures are filtered (sampled)."),
-			textureFilterCfg,
-			T(
-				"Texture Filtering\n"
-				"Default: uses game behavior.\n"
-				"Force Nearest-Neighbor: crisp/pixelated look.\n"
-				"Force Linear: smoother/blurrier look.\n\n"
-				"For 2D/pixel-art, many users prefer Nearest-Neighbor. For 3D, Linear can look nicer."
-			));
-
-		// Show FPS Counter
-		RenderGeneralToggleSettingRow(
-			"ShowFPS",
-			ICON_FA_GAUGE_HIGH,
-			T("Show FPS Counter"),
-			T("Show FPS so you can tune for stable 30/60."),
-			static_cast<bool>(config::ShowFPS),
-			[](bool enabled) { config::ShowFPS.set(enabled); },
-			T(
-				"Show FPS Counter\n"
-				"Displays an on-screen frame rate counter.\n"
-				"Strongly recommended while tuning settings: aim for stable 30/60 FPS in real gameplay."
-			));
-	}
-
-#ifdef VIDEO_ROUTING
-	// Video Routing section (platform-specific)
-#ifdef __APPLE__
-	if (RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing (Syphon)"), ImGuiTreeNodeFlags_DefaultOpen))
-#elif defined(_WIN32)
-	if (((renderApi == 0) || (renderApi == 3))
-		? RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing (Spout)"), ImGuiTreeNodeFlags_DefaultOpen)
-		: RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing (Only available with OpenGL or DirectX 11)"), ImGuiTreeNodeFlags_DefaultOpen))
-#else
-	if (RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing"), ImGuiTreeNodeFlags_DefaultOpen))
-#endif
-	{
-#ifdef _WIN32
-		DisabledScope routingScope(!((renderApi == 0) || (renderApi == 3)));
-#endif
-
-		// Send Video to Another Program
-		RenderGeneralToggleSettingRow(
-			"VideoRouting",
-			ICON_FA_SHARE_NODES,
-			T("Send Video to Another Program"),
-			T("Stream GPU texture directly to OBS Studio"),
-			static_cast<bool>(config::VideoRouting),
-			[](bool enabled) { config::VideoRouting.set(enabled); },
-			T(
-				"Video Routing\n"
-				"Routes a GPU texture directly to OBS Studio (or a compatible capture tool), avoiding CPU-intensive Display/Window Capture.\n"
-				"This can improve capture quality and reduce overhead compared to capturing the emulator window."
-			));
-
-		{
-			DisabledScope scope(!config::VideoRouting);
-
-			// Scale Down Before Sending (Indented)
-			ImGui::Indent();
-			{
-				RenderGeneralToggleSettingRow(
-					"VideoRoutingScale",
-					ICON_FA_COMPRESS,
-					T("Scale Down Before Sending"),
-					T("Share smaller texture for better performance"),
-					static_cast<bool>(config::VideoRoutingScale),
-					[](bool enabled) { config::VideoRoutingScale.set(enabled); },
-					T(
-						"Scale Down Before Sending\n"
-						"Shares a smaller texture to reduce capture bandwidth and GPU/CPU overhead.\n"
-						"Can improve performance on some systems, but results vary."
-					));
-			}
-
-			ImGui::Unindent();
-
-
-			{
-				static int vres = config::VideoRoutingVRes;
-				if (vres != config::VideoRoutingVRes)
-					vres = config::VideoRoutingVRes;
-
-				SettingsUI::PopupSliderConfig vresCfg {};
-				vresCfg.label = T("Output Vertical Resolution");
-				vresCfg.icon = ICON_FA_SLIDERS;
-				vresCfg.popupID = Tnop("VideoRoutingVResPopup");
-				vresCfg.description = T("Set the vertical resolution used for the shared OBS texture output.");
-				vresCfg.currentValue = &vres;
-				vresCfg.minValue = 120;
-				vresCfg.maxValue = 2160;
-				vresCfg.defaultValue = 720;
-				vresCfg.format = "%d px";
-				vresCfg.valueWidth = 220.0f;
-				vresCfg.sliderWidth = 320.0f;
-				vresCfg.onValueChange = [&]() {
-					config::VideoRoutingVRes = vres;
-				};
-
-				SettingsUI::PopupConfig vresPopupCfg {};
-				vresPopupCfg.type = SettingsUI::PopupType::Slider;
-				vresPopupCfg.slider = vresCfg;
-
-				RenderGeneralPopupSettingRow(
-					Tnop("VideoRoutingVResSetting"),
-					T("Set vertical resolution for the shared output texture."),
-					vresPopupCfg,
-					T(
-						"Output Vertical Resolution\n"
-						"Sets the vertical resolution used for the shared texture routing output.\n"
-						"Lower values reduce bandwidth and overhead. Higher values improve capture clarity."
-					),
-					!config::VideoRoutingScale);
-
-				config::VideoRoutingVRes = vres;
-			}
-
-			const int outputWidth = config::VideoRoutingScale
-				? config::VideoRoutingVRes * settings.display.width / settings.display.height
-				: settings.display.width;
-			const int outputHeight = config::VideoRoutingScale
-				? config::VideoRoutingVRes
-				: settings.display.height;
-			const std::string outputSizeText = std::to_string(outputWidth) + " x " + std::to_string(outputHeight);
-
-			ImGui::PushID("VideoRoutingOutputTextureSize");
-				BeginTwoLineSettingRow(
-					"##row",
-					T(
-						"Output Texture Size\n"
-						"Shows the calculated size of the shared output texture based on your routing settings."
-					),
-					true);
-			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-			SettingIcon(ICON_FA_EXPAND, SettingsLayoutSize(20.0f, 20.0f));
-			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-			ImGui::PushFont(largeFont);
-			ImGui::TextUnformatted(T("Output Texture Size"));
-			ImGui::PopFont();
-
-			const float valueWidth = SettingsLayoutScaled(220.0f);
-			ImGui::SameLine(RightColumnX(valueWidth));
-			const float valueStartX = ImGui::GetCursorPosX();
-			const float valueTextWidth = ImGui::CalcTextSize(outputSizeText.c_str()).x;
-			ImGui::SetCursorPosX(valueStartX + std::max(0.0f, (valueWidth - valueTextWidth) * 0.5f));
-			ImGui::PushFont(largeFont);
-			ImGui::TextUnformatted(outputSizeText.c_str());
-			ImGui::PopFont();
-
-			RenderTwoLineSettingDescription(line1Start, T("Calculated size of the shared output texture."));
-			EndTwoLineSettingRow();
-			ImGui::PopID();
-		}
-	}
-#endif
-
-	// Update renderer type based on selections
-	switch (renderApi)
-	{
-	case 0:
-		config::RendererType = perPixel ? RenderType::OpenGL_OIT : RenderType::OpenGL;
-		break;
-	case 1:
-		config::RendererType = perPixel ? RenderType::Vulkan_OIT : RenderType::Vulkan;
-		break;
-	case 2:
-		config::RendererType = RenderType::DirectX9;
-		break;
-		case 3:
-			config::RendererType = perPixel ? RenderType::DirectX11_OIT : RenderType::DirectX11;
-			break;
-	}
+	renderSettingsContentTab(SettingsTab::General);
 }
 
-void renderAudioTab()
+void renderLibraryTab()
 {
-	ScopedTwoLineRowStyle audioRowStyle(12.0f, true, 0.5f);
-
-	ImGui::TextDisabled("%s", T("Audio Configuration"));
-	ImGui::Separator();
-
-	// Audio Playback Section
-	if (RenderCollapsingHeader("PlaybackSection", ICON_FA_VOLUME_HIGH, T("Playback"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-
-		RenderGeneralToggleSettingRow(
-			"EnableDSP",
-			ICON_FA_SLIDERS,
-			T("Enable DSP"),
-			T("Dreamcast Digital Sound Processor"),
-			static_cast<bool>(config::DSPEnabled),
-			[](bool enabled) { config::DSPEnabled.set(enabled); },
-			T(
-				"Enable DSP\n"
-				"Enables the Dreamcast Digital Sound Processor.\n"
-				"Only recommended on fast platforms. If you experience audio stutter or performance drops, try disabling this."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"EnableVmuSounds",
-			ICON_FA_BELL,
-			T("VMU Sounds"),
-			T("Play VMU beeps when enabled"),
-			static_cast<bool>(config::VmuSound),
-			[](bool enabled) { config::VmuSound.set(enabled); },
-			T(
-				"VMU Sounds\n"
-				"Plays VMU beep sounds when enabled.\n"
-				"Purely cosmetic; disable if you prefer silence or want to avoid extra audio events."
-			));
-
-	// Volume Level
-	{
-		static int volumeTemp = config::AudioVolume.get();
-
-		SettingsUI::PopupSliderConfig volumeConfig {};
-		volumeConfig.label = T("Volume Level");
-		volumeConfig.icon = ICON_FA_VOLUME_HIGH;
-		volumeConfig.tooltip = T("Adjust the emulator's audio level");
-		volumeConfig.popupID = Tnop("VolumeLevelPopup");
-		volumeConfig.description = T("Adjust the emulator's audio level");
-		volumeConfig.currentValue = &volumeTemp;
-		volumeConfig.minValue = 0;
-		volumeConfig.maxValue = 100;
-		volumeConfig.defaultValue = 100;
-		volumeConfig.format = "%d%%";
-		volumeConfig.applyButtonText = T("Apply");
-		volumeConfig.onApply = nullptr;
-		volumeConfig.onValueChange = []() {
-			config::AudioVolume.set(volumeTemp);
-			config::AudioVolume.calcDbPower();
-		};
-		volumeConfig.iconSize = 20.0f;
-		volumeConfig.iconSpacing = 8.0f;
-		volumeConfig.valueWidth = 220.0f;
-		volumeConfig.sliderWidth = 320.0f;
-		volumeConfig.showApplyFlag = nullptr;
-		volumeConfig.hasPendingChanges = false;
-
-		SettingsUI::PopupConfig volumePopupCfg {};
-		volumePopupCfg.type = SettingsUI::PopupType::Slider;
-		volumePopupCfg.slider = volumeConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("VolumeLevelSetting"),
-				T("Master audio volume."),
-				volumePopupCfg,
-				T(
-					"Volume Level\n"
-					"Adjusts the emulator's master audio volume.\n"
-					"If audio clips or is too quiet, tune this before changing latency settings."
-				));
-	}
-
-	}
-
-	const bool showAudioLatency = RenderCollapsingHeader("AudioLatencySection", ICON_FA_CLOCK, T("Audio Latency"), ImGuiTreeNodeFlags_DefaultOpen);
-	if (showAudioLatency)
-	{
-		// Audio Latency Section
-#ifdef __ANDROID__
-		// Automatic Latency (Android only)
-		if (config::AudioBackend.get() == "auto" || config::AudioBackend.get() == "android")
-	{
-			RenderGeneralToggleSettingRow(
-				"AutoLatency",
-				ICON_FA_WAND_MAGIC,
-				T("Automatic Latency"),
-				T("Automatically set audio latency"),
-				static_cast<bool>(config::AutoLatency),
-				[](bool enabled) { config::AutoLatency.set(enabled); },
-				T(
-					"Automatic Latency\n"
-					"Automatically chooses an audio buffer size.\n"
-					"Recommended for most users. Disable only if you need to manually tune latency vs stability."
-				));
-	}
-#endif
-
-	// Manual Latency Control
-	if (!config::AutoLatency
-		|| (config::AudioBackend.get() != "auto" && config::AudioBackend.get() != "android"))
-	{
-		static int latencyTemp = (int)roundf(config::AudioBufferSize.get() * 1000.f / 44100.f);
-
-		SettingsUI::PopupSliderConfig latencyConfig {};
-		latencyConfig.label = T("Audio Latency");
-		latencyConfig.icon = ICON_FA_STOPWATCH;
-		latencyConfig.tooltip = T("Buffer size in milliseconds");
-		latencyConfig.popupID = Tnop("AudioLatencyPopup");
-		latencyConfig.description = T("Lower values reduce audio lag but may cause audio issues. "
-		                            "Higher values are more stable but increase latency.");
-		latencyConfig.currentValue = &latencyTemp;
-		latencyConfig.minValue = 12;
-		latencyConfig.maxValue = 512;
-		latencyConfig.defaultValue = 64;
-		latencyConfig.format = "%d ms";
-		latencyConfig.applyButtonText = T("Apply");
-		latencyConfig.onApply = nullptr;
-		latencyConfig.onValueChange = []() {
-			config::AudioBufferSize.set((int)roundf(latencyTemp * 44100.f / 1000.f));
-		};
-		latencyConfig.iconSize = 20.0f;
-		latencyConfig.iconSpacing = 8.0f;
-		latencyConfig.valueWidth = 220.0f;
-		latencyConfig.sliderWidth = 320.0f;
-		latencyConfig.showApplyFlag = nullptr;
-		latencyConfig.hasPendingChanges = false;
-
-		SettingsUI::PopupConfig latencyPopupCfg {};
-		latencyPopupCfg.type = SettingsUI::PopupType::Slider;
-		latencyPopupCfg.slider = latencyConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("AudioLatencySetting"),
-				T("Audio buffer size in milliseconds."),
-				latencyPopupCfg,
-				T(
-					"Audio Latency\n"
-					"Lower values reduce audio lag but can cause crackling/stutter if your system cannot keep up.\n"
-					"Higher values are more stable but add latency.\n\n"
-					"If you hear pops, increase latency. If audio feels delayed, decrease it carefully."
-				));
-		}
-	}
-
-		// Audio Driver Selection
-	if (RenderCollapsingHeader("AudioDriverSection", ICON_FA_HEADPHONES, T("Audio Driver"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-
-		// Get current backend name for display
-		AudioBackend *currentBackend = AudioBackend::getBackend(config::AudioBackend.get());
-		std::string currentBackendName = currentBackend ? currentBackend->getName() : T("Unknown");
-
-		// Build dynamic options list
-		int backendCount = (int)AudioBackend::getCount();
-		std::vector<std::string> backendLabels(backendCount);
-		for (int i = 0; i < backendCount; i++)
-		{
-			const AudioBackend* backend = AudioBackend::getBackend(i);
-			backendLabels[i] = backend->slug + " - " + backend->getName();
-		}
-
-		std::vector<const char*> backendOptions(backendCount);
-		for (int i = 0; i < backendCount; i++)
-			backendOptions[i] = backendLabels[i].c_str();
-
-		// Find current index
-		int currentBackendIndex = 0;
-		for (int i = 0; i < backendCount; i++)
-		{
-			if (config::AudioBackend.get() == AudioBackend::getBackend(i)->slug)
-				{
-				currentBackendIndex = (int)i;
-				break;
-			}
-		}
-
-		// Static storage for selected index
-		static int selectedBackendIndex = currentBackendIndex;
-
-		SettingsUI::PopupOptionsConfig driverConfig {};
-		driverConfig.label = T("Audio Driver");
-		driverConfig.icon = ICON_FA_HEADPHONES;
-		driverConfig.popupID = Tnop("AudioDriverPopup");
-		driverConfig.options = backendOptions.data();
-		driverConfig.optionCount = backendCount;
-		driverConfig.currentValue = &selectedBackendIndex;
-		driverConfig.valueToString = nullptr;  // Use options array directly
-		driverConfig.storageIndexMap = nullptr;
-		driverConfig.onChange = [](int selectedIndex) {
-			const AudioBackend* backend = AudioBackend::getBackend(selectedIndex);
-			if (backend)
-			{
-				config::AudioBackend.set(backend->slug);
-				selectedBackendIndex = selectedIndex;
-			}
-			return true;
-		};
-		driverConfig.disabled = false;
-		driverConfig.iconSize = 20.0f;
-		driverConfig.iconSpacing = 8.0f;
-		driverConfig.valueWidth = 220.0f;
-
-		SettingsUI::PopupConfig driverPopupCfg {};
-		driverPopupCfg.type = SettingsUI::PopupType::Options;
-		driverPopupCfg.options = driverConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("AudioDriverSetting"),
-				T("Select the host audio backend/driver."),
-				driverPopupCfg,
-				T(
-					"Audio Driver\n"
-					"Selects the audio backend used to submit sound to your OS.\n"
-					"If you have crackling, missing audio, or unusually high latency, try changing the driver.\n\n"
-					"After changing drivers, re-check Audio Latency settings."
-				));
-
-		AudioBackend *current_backend = currentBackend;
-
-		// Backend-specific options
-		if (current_backend != nullptr)
-		{
-			// Get backend specific options
-			int option_count;
-			const AudioBackend::Option *options = current_backend->getOptions(&option_count);
-
-			if (option_count > 0 && RenderCollapsingHeader("DriverOptionsSection", ICON_FA_SLIDERS, T("Driver Options"), ImGuiTreeNodeFlags_DefaultOpen))
-			{
-				for (int o = 0; o < option_count; o++)
-				{
-					std::string value = cfgLoadStr(current_backend->slug, options->name, "");
-
-					if (options->type == AudioBackend::Option::integer)
-					{
-						static std::unordered_map<std::string, int> g_audioBackendIntValues;
-						const std::string optionKey = current_backend->slug + "." + options->name;
-						const std::string popupId = Tnop("AudioBackendInt_") + optionKey;
-						const int cfgVal = stoi(value);
-
-						if (!ImGui::IsPopupOpen(popupId.c_str()))
-							g_audioBackendIntValues[optionKey] = cfgVal;
-
-						int& tempVal = g_audioBackendIntValues[optionKey];
-
-						SettingsUI::PopupSliderConfig backendIntCfg {};
-						backendIntCfg.label = options->caption.c_str();
-						backendIntCfg.icon = ICON_FA_SLIDERS;
-						backendIntCfg.popupID = popupId.c_str();
-						backendIntCfg.description = options->caption.c_str();
-						backendIntCfg.currentValue = &tempVal;
-						backendIntCfg.minValue = options->minValue;
-						backendIntCfg.maxValue = options->maxValue;
-						backendIntCfg.defaultValue = options->minValue;
-						backendIntCfg.format = "%d";
-						backendIntCfg.valueWidth = 220.0f;
-						backendIntCfg.sliderWidth = 320.0f;
-						backendIntCfg.onValueChange = [&]() {
-							cfgSaveStr(current_backend->slug, options->name, std::to_string(tempVal));
-						};
-
-						SettingsUI::PopupConfig backendIntPopupCfg {};
-						backendIntPopupCfg.type = SettingsUI::PopupType::Slider;
-						backendIntPopupCfg.slider = backendIntCfg;
-
-						RenderGeneralPopupSettingRow(
-							popupId.c_str(),
-							options->caption.c_str(),
-							backendIntPopupCfg);
-					}
-					else if (options->type == AudioBackend::Option::checkbox)
-					{
-						bool check = value == "1";
-						const std::string optionName = options->name;
-						const std::string rowId = "AudioBackendOption_" + optionName;
-						RenderGeneralToggleSettingRow(
-							rowId.c_str(),
-							ICON_FA_CHECK,
-							options->caption.c_str(),
-							"",
-							check,
-							[&, optionName](bool enabled) {
-								cfgSaveStr(current_backend->slug, optionName, enabled ? "1" : "0");
-							},
-							options->caption.c_str());
-					}
-					else if (options->type == AudioBackend::Option::list)
-					{
-						std::vector<const char*> listOptions;
-						std::vector<std::string> listLabels;
-						listLabels.reserve(options->values.size());
-						listOptions.reserve(options->values.size());
-						for (const auto& cur : options->values)
-						{
-							listLabels.push_back(cur);
-							listOptions.push_back(listLabels.back().c_str());
-						}
-
-						int currentIndex = 0;
-						for (size_t idx = 0; idx < options->values.size(); idx++)
-						{
-							if (options->values[idx] == value)
-							{
-								currentIndex = static_cast<int>(idx);
-								break;
-							}
-						}
-
-						static std::unordered_map<std::string, int> g_audioBackendListIndex;
-						const std::string optionKey = current_backend->slug + "." + options->name;
-						const std::string popupId = Tnop("AudioBackendList_") + optionKey;
-						if (!ImGui::IsPopupOpen(popupId.c_str()))
-							g_audioBackendListIndex[optionKey] = currentIndex;
-						int& tempIndex = g_audioBackendListIndex[optionKey];
-
-						SettingsUI::PopupOptionsConfig listCfg {};
-						listCfg.label = options->caption.c_str();
-						listCfg.icon = ICON_FA_LIST;
-						listCfg.popupID = popupId.c_str();
-						listCfg.options = listOptions.data();
-						listCfg.optionCount = static_cast<int>(listOptions.size());
-						listCfg.currentValue = &tempIndex;
-						listCfg.valueWidth = 220.0f;
-						listCfg.onChange = [&](int selectedIndex) {
-							if (selectedIndex < 0 || selectedIndex >= static_cast<int>(options->values.size()))
-								return false;
-							cfgSaveStr(current_backend->slug, options->name, options->values[selectedIndex]);
-							return true;
-						};
-
-						SettingsUI::PopupConfig listPopupCfg {};
-						listPopupCfg.type = SettingsUI::PopupType::Options;
-						listPopupCfg.options = listCfg;
-
-						RenderGeneralPopupSettingRow(
-							popupId.c_str(),
-							options->caption.c_str(),
-							listPopupCfg);
-					}
-					else
-					{
-						WARN_LOG(RENDERER, "Unknown audio backend option type");
-					}
-
-					options++;
-				}
-			}
-		}
-	}
+	renderSettingsContentTab(SettingsTab::Library);
 }
 
-void renderControlsTab()
-{
-	uiLanguageHandler.init();
 
-	ScopedTwoLineRowStyle controlsRowStyle(12.0f, true, 0.5f);
 
-	ImGui::TextDisabled("%s", T("Controls Configuration"));
-	ImGui::Separator();
-
-	if (RenderCollapsingHeader("PhysicalDevicesSection", ICON_FA_GAMEPAD, T("Physical Devices"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::PushFont(settingsTitleFont);
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ScaledVec2(4, 3));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ScaledVec2(8, 4));
-		ImVec4 deviceTableBorderColor = ImGui::GetStyleColorVec4(ImGuiCol_Border);
-		deviceTableBorderColor.w *= 0.35f;
-		ImGui::PushStyleColor(ImGuiCol_TableBorderLight, deviceTableBorderColor);
-		if (ImGui::BeginTable("physicalDevices", 5,
-				ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings
-				| ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV))
-		{
-			ImGui::TableSetupColumn(T("System"), ImGuiTableColumnFlags_WidthFixed);
-			ImGui::TableSetupColumn(T("Name"), ImGuiTableColumnFlags_WidthStretch);
-			ImGui::TableSetupColumn(T("Status"), ImGuiTableColumnFlags_WidthFixed);
-			ImGui::TableSetupColumn(T("Actions"), ImGuiTableColumnFlags_WidthFixed);
-			ImGui::TableSetupColumn(T("Port"), ImGuiTableColumnFlags_WidthFixed);
-
-			const float portComboWidth = ImGui::CalcTextSize("None").x + ImGui::GetStyle().FramePadding.x * 2.0f + ImGui::GetFrameHeight();
-			const ImVec2 deviceButtonSize(0.0f, uiScaled(24.0f));
-			const ImVec4 gray(0.5f, 0.5f, 0.5f, 1.f);
-
-			ImGui::TableNextRow(ImGuiTableRowFlags_None, uiScaled(24.0f));
-			ImGui::TableSetColumnIndex(0);
-			ImGui::TextColored(gray, "%s", T("System"));
-
-			ImGui::TableSetColumnIndex(1);
-			ImGui::TextColored(gray, "%s", T("Name"));
-
-			ImGui::TableSetColumnIndex(2);
-			ImGui::TextColored(gray, "%s", T("Status"));
-
-			ImGui::TableSetColumnIndex(3);
-			ImGui::TextColored(gray, "%s", T("Actions"));
-
-			ImGui::TableSetColumnIndex(4);
-			ImGui::TextColored(gray, "%s", T("Port"));
-
-			// Iterate through all detected gamepads
-			for (int i = 0; i < GamepadDevice::GetGamepadCount(); i++)
-			{
-				std::shared_ptr<GamepadDevice> gamepad = GamepadDevice::GetGamepad(i);
-				if (!gamepad)
-					continue;
-				char gamepad_row_id[32];
-				snprintf(gamepad_row_id, sizeof(gamepad_row_id), "gamepad_row_%d", i);
-				ImguiID gamepadRowId(gamepad_row_id);
-				(void)gamepadRowId;
-
-				ImGui::TableNextRow(ImGuiTableRowFlags_None, uiScaled(24.0f));
-				ImGui::TableSetColumnIndex(0);
-				ImGui::Text("%s", gamepad->api_name().c_str());
-
-				ImGui::TableSetColumnIndex(1);
-				ImGui::Text("%s", gamepad->name().c_str());
-
-				ImGui::TableSetColumnIndex(2);
-#if defined(USE_DREAMLINK_DEVICES)
-				DreamLinkGamepad* dreamLinkGamepad = dynamic_cast<DreamLinkGamepad*>(gamepad.get());
-				if (dreamLinkGamepad != nullptr) {
-					ImGui::Text("%s", dreamLinkGamepad->dreamLinkStatus());
-				}
-#endif
-
-				ImGui::TableSetColumnIndex(4);
-				char port_name[32];
-				snprintf(port_name, sizeof(port_name), "##mapleport%d", i);
-				ImguiID _(port_name);
-				ImGui::SetNextItemWidth(portComboWidth);
-
-				// Port selection combo (None, A, B, C, D, All)
-				const char* current_port = kMaplePorts[gamepad->maple_port() + 1];
-				if (ImGui::BeginCombo(port_name, current_port))
-				{
-					for (int j = -1; j < IM_ARRAYSIZE(kMaplePorts) - 1; j++)
-					{
-						bool is_selected = gamepad->maple_port() == j;
-						if (ImGui::Selectable(kMaplePorts[j + 1], &is_selected))
-						{
-							gamepad->set_maple_port(j);
-							g_mapleDevicesChangedInSettings = true;
-						}
-						if (is_selected)
-							ImGui::SetItemDefaultFocus();
-					}
-					ImGui::EndCombo();
-				}
-
-				ImGui::TableSetColumnIndex(3);
-				ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-
-				// Map button for controller mapping
-				if (gamepad->remappable() && ImGui::Button(T("Map"), deviceButtonSize))
-				{
-					ResetControllerMappingRuntime();
-					g_currentGamepadForMapping = gamepad;
-					g_currentGamepadForMapping->listenButtons(buttonListener);
-					g_gamepad_port_for_mapping = 0;
-					ImGui::OpenPopup(T("Controller Mapping"));
-				}
-
-				// Settings button for rumble/deadzone/saturation
-				if (gamepad->is_rumble_enabled() || gamepad->has_analog_stick() || gamepad->is_virtual_gamepad())
-				{
-					ImGui::SameLine(0, uiScaled(16.0f));
-					if (ImGui::Button(T("Settings"), deviceButtonSize))
-					{
-						g_currentGamepadForSettings = gamepad;
-						ImGui::OpenPopup(T("Gamepad Settings"));
-					}
-				}
-
-				// Render the gamepad settings popup for this gamepad
-				if (g_currentGamepadForSettings == gamepad)
-				{
-					gamepadSettingsPopup(gamepad);
-					if (!ImGui::IsPopupOpen(T("Gamepad Settings")))
-						g_currentGamepadForSettings.reset();
-				}
-
-				// Render controller mapping popup for the selected gamepad
-				if (g_currentGamepadForMapping == gamepad)
-				{
-					controller_mapping_popup(gamepad);
-					if (!ImGui::IsPopupOpen(T("Controller Mapping")))
-						ResetControllerMappingRuntime();
-				}
-			}
-			ImGui::EndTable();
-		}
-		ImGui::PopStyleColor();
-		ImGui::PopStyleVar(2);
-		ImGui::PopFont();
-	}
-
-	ImGui::Spacing();
-
-	if (RenderCollapsingHeader("Mouse&RawInputSection", ICON_FA_CROSSHAIRS, T("Mouse & Raw Input"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-
-		{
-			// Temp storage for popup slider
-			static int sensitivityTemp = config::MouseSensitivity.get();
-
-			SettingsUI::PopupSliderConfig sensitivityConfig {};
-			sensitivityConfig.label = T("Sensitivity");
-			sensitivityConfig.icon = ICON_FA_BULLSEYE;
-			sensitivityConfig.tooltip = T("Mouse sensitivity for light gun and mouse emulation");
-			sensitivityConfig.popupID = Tnop("SensitivityPopup");
-			sensitivityConfig.description = T("Adjust the mouse sensitivity for light gun and mouse emulation. "
-			                               "Higher values make the cursor move faster.");
-			sensitivityConfig.currentValue = &sensitivityTemp;
-			sensitivityConfig.minValue = 1;
-			sensitivityConfig.maxValue = 500;
-			sensitivityConfig.defaultValue = 100;
-			sensitivityConfig.format = "%d";
-			sensitivityConfig.applyButtonText = T("Apply");
-			sensitivityConfig.onApply = nullptr;
-			sensitivityConfig.onValueChange = []() {
-				config::MouseSensitivity.set(sensitivityTemp);
-			};
-			sensitivityConfig.iconSize = 20.0f;
-			sensitivityConfig.iconSpacing = 8.0f;
-			sensitivityConfig.valueWidth = 220.0f;
-			sensitivityConfig.sliderWidth = 320.0f;
-			sensitivityConfig.showApplyFlag = nullptr;
-			sensitivityConfig.hasPendingChanges = false;
-
-			SettingsUI::PopupConfig sensitivityPopupCfg {};
-			sensitivityPopupCfg.type = SettingsUI::PopupType::Slider;
-			sensitivityPopupCfg.slider = sensitivityConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("SensitivitySetting"),
-				T("Mouse/light gun sensitivity."),
-				sensitivityPopupCfg,
-				T(
-					"Sensitivity\n"
-					"Adjusts mouse and light gun sensitivity.\n"
-					"Higher values make the cursor move faster.\n\n"
-					"Tip: tune this in actual gameplay (not just menus) and keep it consistent across devices when possible."
-				));
-		}
-
-#if defined(_WIN32) && !defined(TARGET_UWP)
-		RenderGeneralToggleSettingRow(
-			"UseRawInput",
-			ICON_FA_CROSSHAIRS,
-			T("Use Raw Input"),
-			T("Supports multiple pointing devices (mice, light guns) and keyboards"),
-			static_cast<bool>(config::UseRawInput),
-			[](bool enabled) { config::UseRawInput.set(enabled); },
-			T(
-				"Use Raw Input\n"
-				"Enables raw input so multiple pointing devices (mice, light guns) and keyboards can be handled more accurately.\n"
-				"Recommended if you use light guns or multiple input devices."
-			));
-#endif
-	}
-
-	ImGui::Spacing();
-
-	if (RenderCollapsingHeader("DreamcastDevicesSection", ICON_FA_PLUG, T("Dreamcast Devices"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-
-		// Helper lambda to get device name
-		auto maple_device_name = [](MapleDeviceType type) -> const char* {
-			switch (type)
-			{
-			case MDT_SegaController: return maple_device_types[1];
-			case MDT_LightGun: return maple_device_types[2];
-			case MDT_Keyboard: return maple_device_types[3];
-			case MDT_Mouse: return maple_device_types[4];
-			case MDT_TwinStick: return maple_device_types[5];
-			case MDT_AsciiStick: return maple_device_types[6];
-			case MDT_MaracasController: return maple_device_types[7];
-			case MDT_FishingController: return maple_device_types[8];
-			case MDT_PopnMusicController: return maple_device_types[9];
-			case MDT_RacingController: return maple_device_types[10];
-			case MDT_DenshaDeGoController: return maple_device_types[11];
-			case MDT_SegaControllerXL: return maple_device_types[12];
-			case MDT_None: default: return maple_device_types[0];
-			}
-		};
-
-		// Helper lambda for device type conversion
-		auto maple_device_type_from_index = [](int idx) -> MapleDeviceType {
-			switch (idx)
-			{
-			case 1: return MDT_SegaController;
-			case 2: return MDT_LightGun;
-			case 3: return MDT_Keyboard;
-			case 4: return MDT_Mouse;
-			case 5: return MDT_TwinStick;
-			case 6: return MDT_AsciiStick;
-			case 7: return MDT_MaracasController;
-			case 8: return MDT_FishingController;
-			case 9: return MDT_PopnMusicController;
-			case 10: return MDT_RacingController;
-			case 11: return MDT_DenshaDeGoController;
-			case 12: return MDT_SegaControllerXL;
-			case 0: default: return MDT_None;
-			}
-		};
-
-		bool is_there_any_xhair = false;
-
-		ImGui::PushFont(settingsTitleFont);
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ScaledVec2(4, 3));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ScaledVec2(8, 4));
-		ImVec4 deviceTableBorderColor = ImGui::GetStyleColorVec4(ImGuiCol_Border);
-		deviceTableBorderColor.w *= 0.35f;
-		ImGui::PushStyleColor(ImGuiCol_TableBorderLight, deviceTableBorderColor);
-		if (ImGui::BeginTable("dreamcastDevices", 4,
-				ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings
-				| ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV,
-				ImVec2(0, 0), uiScaled(8)))
-		{
-			const float comboWidthPadding = ImGui::GetStyle().FramePadding.x * 2.0f + ImGui::GetFrameHeight();
-			float mainComboWidth = comboWidthPadding;
-			for (int i = 0; i < IM_ARRAYSIZE(maple_device_types); i++)
-			{
-				mainComboWidth = std::max(
-					ImGui::CalcTextSize(maple_device_types[i]).x + comboWidthPadding,
-					mainComboWidth
-				);
-			}
-
-			// Externally managed expansion device types
-			static constexpr int MDT_DreamPotato = MDT_Count;
-			static constexpr int MDT_DreamLink = MDT_Count + 1;
-
-			struct MapleExpansionDeviceDesc
-			{
-				int deviceType;
-				const char* name;
-			};
-
-			const std::list<MapleExpansionDeviceDesc> static_maple_expansion_device_types = {
-				{MDT_None, T("None")},
-				{MDT_SegaVMU, T("Sega VMU")},
-				{MDT_PurupuruPack, T("Vibration Pack")},
-				{MDT_Microphone, T("Microphone")},
-				{MDT_DreamPotato, T("DreamPotato")},
-			};
-
-			float expComboWidth = comboWidthPadding;
-			for (const auto& devIter : static_maple_expansion_device_types)
-			{
-				expComboWidth = std::max(
-					ImGui::CalcTextSize(devIter.name).x + comboWidthPadding,
-					expComboWidth
-				);
-			}
-
-			// DreamLink device names for main device
-			const char* dream_link_names[MAPLE_PORTS]{};
-			const char* dream_link_ext_labels[MAPLE_PORTS]{};
-			for (int bus = 0; bus < MAPLE_PORTS; bus++)
-			{
-				auto link = MapleLinkRegistry::GetMapleLink(bus, MAPLE_MAIN_DEV_IDX); // Registered controller, if any
-				if (link && (link->dreamlink->getIssueDescription() == nullptr))
-				{
-					dream_link_names[bus] = link->dreamlink->getName();
-					mainComboWidth = std::max(
-						ImGui::CalcTextSize(dream_link_names[bus]).x + comboWidthPadding,
-						mainComboWidth
-					);
-
-					dream_link_ext_labels[bus] = link->dreamlink->getProductName();
-					expComboWidth = std::max(
-						ImGui::CalcTextSize(dream_link_ext_labels[bus]).x + comboWidthPadding,
-						expComboWidth
-					);
-				}
-				else
-				{
-					dream_link_names[bus] = "";
-					dream_link_ext_labels[bus] = "";
-				}
-			}
-
-			// Settings 3-22: Dreamcast Device Ports (4 ports x device + expansion)
-			for (int bus = 0; bus < MAPLE_PORTS; bus++)
-			{
-				const char* dream_link_name = dream_link_names[bus];
-				const bool has_dream_link = (*dream_link_name != '\0');
-				const char* selected_name = nullptr;
-
-				if (has_dream_link)
-					selected_name = dream_link_name;
-				else
-					selected_name = maple_device_name(config::MapleMainDevices[bus]);
-
-				ImGui::TableNextRow(ImGuiTableRowFlags_None, uiScaled(24.0f));
-				ImGui::TableSetColumnIndex(0);
-				ImGui::Text(T("Port %c"), bus + 'A');
-
-				ImGui::TableSetColumnIndex(1);
-				char device_name[32];
-				snprintf(device_name, sizeof(device_name), "##device%d", bus);
-				float w = ImGui::CalcItemWidth() / 3;
-				ImGui::PushItemWidth(w);
-				ImGui::SetNextItemWidth(mainComboWidth);
-
-				if (has_dream_link)
-				{
-					// Using real hardware for this - disable selection
-					ImGui::BeginDisabled();
-				}
-
-				if (ImGui::BeginCombo(device_name, selected_name, ImGuiComboFlags_None))
-				{
-					for (int i = 0; i < IM_ARRAYSIZE(maple_device_types); i++)
-					{
-						bool is_selected = config::MapleMainDevices[bus] == maple_device_type_from_index(i);
-						if (ImGui::Selectable(maple_device_types[i], &is_selected))
-						{
-							config::MapleMainDevices[bus] = maple_device_type_from_index(i);
-							g_mapleDevicesChangedInSettings = true;
-						}
-						if (is_selected)
-							ImGui::SetItemDefaultFocus();
-					}
-					ImGui::EndCombo();
-				}
-
-				std::list<MapleExpansionDeviceDesc> maple_expansion_device_types = static_maple_expansion_device_types;
-				int port_count = 0;
-				if (has_dream_link)
-				{
-					// Using real hardware for this - done with disable section
-					ImGui::EndDisabled();
-
-					port_count = 2;
-					maple_expansion_device_types.push_back({MDT_DreamLink, dream_link_ext_labels[bus]});
-				}
-				else
-				{
-					port_count = maple_getPortCount(config::MapleMainDevices[bus]);
-				}
-
-				for (int port = 0; port < port_count; port++)
-				{
-					const bool port_has_dream_link = has_dream_link && (MapleLinkRegistry::GetMapleLink(bus, port) != std::nullopt);
-
-					ImGui::TableSetColumnIndex(2 + port);
-					snprintf(device_name, sizeof(device_name), "##device%d.%d", bus, port + 1);
-					ImguiID _(device_name);
-					ImGui::SetNextItemWidth(expComboWidth);
-					int subtype = config::MapleExpansionDevices[bus][port];
-					if (subtype == MDT_SegaVMU && config::NetworkExpansionDevices[bus][port] == 1) {
-						subtype = MDT_DreamPotato;
-					}
-					else if (port_has_dream_link && (config::DreamLinkSelect[bus][port])) {
-						subtype = MDT_DreamLink;
-					}
-
-					auto selectedDevIter = std::find_if(
-						maple_expansion_device_types.begin(),
-						maple_expansion_device_types.end(),
-						[subtype](const MapleExpansionDeviceDesc& dev){return subtype == dev.deviceType;}
-					);
-					if (selectedDevIter == maple_expansion_device_types.end())
-						selectedDevIter = maple_expansion_device_types.begin(); // Use None as default
-
-					if (ImGui::BeginCombo(device_name, selectedDevIter->name, ImGuiComboFlags_None))
-					{
-						for (const auto& devIter : maple_expansion_device_types)
-						{
-							bool is_selected = (selectedDevIter->deviceType == devIter.deviceType);
-							if (ImGui::Selectable(devIter.name, &is_selected))
-							{
-								subtype = devIter.deviceType;
-								if (subtype == MDT_DreamLink) {
-									config::DreamLinkSelect[bus][port] = true;
-								}
-								else if (port_has_dream_link) {
-									config::DreamLinkSelect[bus][port] = false;
-								}
-
-								if (subtype == MDT_DreamPotato) {
-									config::MapleExpansionDevices[bus][port] = MDT_SegaVMU;
-									config::NetworkExpansionDevices[bus][port] = 1;
-								}
-								else {
-									if (subtype != MDT_DreamLink) {
-										config::MapleExpansionDevices[bus][port] = (MapleDeviceType)subtype;
-									}
-									config::NetworkExpansionDevices[bus][port] = 0;
-								}
-
-								g_mapleDevicesChangedInSettings = true;
-							}
-							if (is_selected)
-								ImGui::SetItemDefaultFocus();
-						}
-						ImGui::EndCombo();
-					}
-				}
-
-				// Light gun crosshair color
-				if (config::MapleMainDevices[bus] == MDT_LightGun)
-				{
-					ImGui::TableSetColumnIndex(3);
-					snprintf(device_name, sizeof(device_name), "##device%d.xhair", bus);
-					ImguiID _(device_name);
-
-					u32 color = config::CrosshairColor[bus];
-					float xhairColor[4] {
-						(color & 0xff) / 255.f,
-						((color >> 8) & 0xff) / 255.f,
-						((color >> 16) & 0xff) / 255.f,
-						((color >> 24) & 0xff) / 255.f
-					};
-					bool enabled = color != 0;
-
-					// Toggle switch (clickable row)
-					float rowHeight = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
-					ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, uiScaled(8.0f));
-					bool rowClicked = ImGui::Selectable("##crosshair_row", false,
-						ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap,
-						ImVec2(0, rowHeight));
-					ImGui::PopStyleVar();
-
-					if (rowClicked)
-					{
-						enabled = !enabled;
-						if (enabled)
-						{
-							config::CrosshairColor[bus] = (u8)(std::round(xhairColor[0] * 255.f))
-									| ((u8)(std::round(xhairColor[1] * 255.f)) << 8)
-									| ((u8)(std::round(xhairColor[2] * 255.f)) << 16)
-									| ((u8)(std::round(xhairColor[3] * 255.f)) << 24);
-							if (config::CrosshairColor[bus] == 0)
-								config::CrosshairColor[bus] = 0xC0FFFFFF;
-						}
-						else
-						{
-							config::CrosshairColor[bus] = 0;
-						}
-					}
-
-					ImGui::SameLine(0, 0);
-
-					// Icon
-					SettingIcon(ICON_FA_CROSSHAIRS, SettingsLayoutSize(16.0f, 16.0f));
-					ImGui::SameLine(0, SettingsLayoutScaled(6.0f));
-
-					// Label
-					ImGui::Text("%s", T("Crosshair"));
-
-					// Toggle switch
-					ImGui::SameLine(ImGui::GetContentRegionAvail().x - uiScaled(40));
-					float toggleHeight = settings.display.uiScale * 20;
-					float verticalOffset = (rowHeight - toggleHeight) * 0.5f;
-					ImVec2 cursorPos = ImGui::GetCursorPos();
-					ImGui::SetCursorPos(ImVec2(cursorPos.x, cursorPos.y + verticalOffset));
-					RenderToggleSwitchVisual(enabled);
-
-					// Color picker on same line
-					ImGui::SameLine(0, uiScaled(16));
-					bool colorChanged = ImGui::ColorEdit4("##crosshair_color", xhairColor,
-						ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf
-						| ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoLabel);
-
-					if (colorChanged)
-					{
-						if (enabled)
-						{
-							config::CrosshairColor[bus] = (u8)(std::round(xhairColor[0] * 255.f))
-									| ((u8)(std::round(xhairColor[1] * 255.f)) << 8)
-									| ((u8)(std::round(xhairColor[2] * 255.f)) << 16)
-									| ((u8)(std::round(xhairColor[3] * 255.f)) << 24);
-							if (config::CrosshairColor[bus] == 0)
-								config::CrosshairColor[bus] = 0xC0FFFFFF;
-						}
-					}
-
-					is_there_any_xhair |= enabled;
-				}
-
-				ImGui::PopItemWidth();
-			}
-			ImGui::EndTable();
-		}
-		ImGui::PopStyleColor();
-		ImGui::PopStyleVar(2);
-		ImGui::PopFont();
-
-		// Setting 23: Crosshair Size (10-100)
-		{
-			DisabledScope scope(!is_there_any_xhair);
-
-			// Temp storage for popup slider
-			static int crosshairSizeTemp = config::CrosshairSize.get();
-
-			SettingsUI::PopupSliderConfig crosshairConfig {};
-			crosshairConfig.label = T("Crosshair Size");
-			crosshairConfig.icon = ICON_FA_CROSSHAIRS;
-			crosshairConfig.tooltip = T("Adjust the size of the on-screen crosshair");
-			crosshairConfig.popupID = Tnop("CrosshairSizePopup");
-			crosshairConfig.description = T("Adjust the size of the on-screen crosshair for light guns. "
-											"Only available when a light gun device is connected.");
-			crosshairConfig.currentValue = &crosshairSizeTemp;
-			crosshairConfig.minValue = 10;
-			crosshairConfig.maxValue = 100;
-			crosshairConfig.defaultValue = 50;
-			crosshairConfig.format = "%d";
-			crosshairConfig.applyButtonText = T("Apply");
-			crosshairConfig.onApply = nullptr;
-			crosshairConfig.onValueChange = []() {
-				config::CrosshairSize.set(crosshairSizeTemp);
-			};
-			crosshairConfig.iconSize = 20.0f;
-			crosshairConfig.iconSpacing = 8.0f;
-			crosshairConfig.valueWidth = 220.0f;
-			crosshairConfig.sliderWidth = 320.0f;
-			crosshairConfig.showApplyFlag = nullptr;
-			crosshairConfig.hasPendingChanges = false;
-
-			SettingsUI::PopupConfig crosshairPopupCfg {};
-			crosshairPopupCfg.type = SettingsUI::PopupType::Slider;
-			crosshairPopupCfg.slider = crosshairConfig;
-
-			RenderGeneralPopupSettingRow(
-				Tnop("CrosshairSizeSetting"),
-				T("Crosshair size for light guns."),
-				crosshairPopupCfg,
-				T(
-					"Crosshair Size\n"
-					"Adjusts the size of the on-screen crosshair for light guns.\n"
-					"Only available when a light gun device is connected.\n\n"
-					"Choose a size that is visible without covering targets."
-				),
-				!is_there_any_xhair);
-		}
-	}
-
-	ImGui::Spacing();
-	if (RenderCollapsingHeader("VMUSettingsSection", ICON_FA_MICROCHIP, T("VMU Settings"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		RenderGeneralToggleSettingRow(
-			"PerGameVmu",
-			ICON_FA_MICROCHIP,
-			T("Per Game VMU A1"),
-			T("When enabled, each game has its own VMU on port 1 of controller A"),
-			static_cast<bool>(config::PerGameVmu),
-			[](bool enabled) { config::PerGameVmu.set(enabled); },
-			T(
-				"Per Game VMU\n"
-				"When enabled, each game has its own VMU on port 1 of controller A.\n"
-				"Useful to prevent save-file conflicts between games."
-			));
-
-#ifdef USE_DREAMLINK_DEVICES
-		RenderGeneralToggleSettingRow(
-			"UsePhysicalVmuMemory",
-			ICON_FA_MEMORY,
-			T("Use External VMU Storage"),
-			T("Enables read and write access to physical/external VMU storage via DreamPicoPort or DreamPotato. "
-				"VMUs may appear to reconnect after loading state."),
-			static_cast<bool>(config::UsePhysicalVmuMemory),
-			[](bool enabled) { config::UsePhysicalVmuMemory.set(enabled); },
-			T("Use External VMU Storage\n"
-			"Enables read and write access to physical/external VMU storage via DreamPicoPort or DreamPotato. "
-				"VMUs may appear to reconnect after loading state."),
-			game_started);
-#endif
-
-#ifdef DREAMPOTATO_INTEGRATED_MODE
-		RenderGeneralToggleSettingRow(
-			"DreamPotatoIntegratedMode",
-			ICON_FA_PLUG,
-			T("DreamPotato Integrated Mode"),
-			T("Automatically launch DreamPotato (VMU emulator) using the standard VMU file for the given slot."),
-			static_cast<bool>(config::DreamPotatoIntegratedMode),
-			[](bool enabled) { config::DreamPotatoIntegratedMode.set(enabled); },
-			T("DreamPotato Integrated Mode\n"
-				"Automatically launch DreamPotato (VMU emulator) using the standard VMU file for the given slot.\n"
-				"Applies to all slots which use a DreamPotato device.\n"
-				"When this is disabled, DreamPotato devices will connect to a manually-launched standalone instance instead."),
-			game_started);
-
-		if (config::DreamPotatoIntegratedMode && hostfs::getDreamPotatoPath().empty())
-		{
-			ImVec4 warningColor = ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered];
-			ImGui::TextColored(warningColor, "%s", T("(!) DreamPotato executable not found. Please set DreamPotato Path in General > Custom Paths."));
-		}
-#endif
-	}
-}
-
-void renderNetworkTab()
-{
-	ScopedTwoLineRowStyle networkRowStyle(12.0f, true, 0.5f);
-
-	ImGui::TextDisabled("%s", T("Network Configuration"));
-	ImGui::Separator();
-
-	if (RenderCollapsingHeader("NetworkTypeSection", ICON_FA_GLOBE, T("Network Type"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		// Network Type Selection - Options Popup
-		{
-			static int netType = 0;
-			if (config::GGPOEnable)
-				netType = 1;
-			else if (config::NetworkEnable)
-				netType = 2;
-			else if (config::BattleCableEnable)
-				netType = 3;
-			else
-				netType = 0;
-
-			const char* const networkTypeOptions[] = {
-				T("Disabled"),
-				T("GGPO"),
-				T("Naomi"),
-				T("Battle Cable")
-			};
-
-			SettingsUI::PopupConfig networkTypeCfg {};
-			networkTypeCfg.type = SettingsUI::PopupType::Options;
-			networkTypeCfg.options.label = T("Network Type");
-			networkTypeCfg.options.icon = ICON_FA_GLOBE;
-			networkTypeCfg.options.popupID = Tnop("NetworkTypePopup");
-			networkTypeCfg.options.options = networkTypeOptions;
-			networkTypeCfg.options.optionCount = IM_ARRAYSIZE(networkTypeOptions);
-			networkTypeCfg.options.currentValue = &netType;
-			networkTypeCfg.options.valueWidth = 220.0f;
-			networkTypeCfg.options.onChange = [](int selectedType) {
-				config::GGPOEnable = (selectedType == 1);
-				config::NetworkEnable = (selectedType == 2);
-				config::BattleCableEnable = (selectedType == 3);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("NetworkTypeSetting"),
-				T("Choose which network feature is active."),
-				networkTypeCfg,
-				T(
-					"Network Type\n"
-					"Selects the active network mode:\n"
-					"GGPO for rollback netplay, Naomi for Naomi network games, or Battle Cable.\n\n"
-					"Only one network type should be enabled at a time."
-				));
-		}
-
-		// Show configuration section if any network type is enabled
-		if (config::GGPOEnable || config::NetworkEnable || config::BattleCableEnable)
-		{
-			ImGui::Spacing();
-
-			if (RenderCollapsingHeader("ConfigurationSection", ICON_FA_SLIDERS, T("Configuration"), ImGuiTreeNodeFlags_DefaultOpen))
-			{
-				// GGPO Settings
-				if (config::GGPOEnable)
-				{
-					config::NetworkEnable = false;
-
-					RenderGeneralToggleSettingRow(
-						"PlayAsPlayer1",
-						ICON_FA_USER,
-						T("Play as Player 1"),
-						T("Host the game session"),
-						static_cast<bool>(config::ActAsServer),
-						[](bool enabled) { config::ActAsServer = enabled; },
-						T(
-							"Play as Player 1\n"
-							"When enabled, you host the session (Player 1).\n"
-							"Deselect to connect as Player 2."
-						));
-
-					// Peer Address
-					RenderGeneralTextInputSettingRow(
-						"GGPONetPeerRow",
-						ICON_FA_NETWORK_WIRED,
-						T("Peer"),
-						T("Your peer IP address and optional port"),
-						[]() {
-							InputText("##PeerInput", &config::NetworkServer.get(),
-								ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-								dnsCharFilter);
-						},
-						T(
-							"GGPO Peer\n"
-							"Enter your peer's IP address (and optional port).\n"
-							"Use this when connecting directly without matchmaking."
-						));
-
-					// Frame Delay
-					{
-						static int ggpoDelayTemp = config::GGPODelay.get();
-
-						SettingsUI::PopupSliderConfig ggpoDelayCfg {};
-						ggpoDelayCfg.label = T("Frame Delay");
-						ggpoDelayCfg.icon = ICON_FA_CLOCK;
-						ggpoDelayCfg.popupID = Tnop("GGPOFrameDelayPopup");
-						ggpoDelayCfg.description = T("Sets Frame Delay, advisable for sessions with ping >100 ms.");
-						ggpoDelayCfg.currentValue = &ggpoDelayTemp;
-						ggpoDelayCfg.minValue = 0;
-						ggpoDelayCfg.maxValue = 20;
-						ggpoDelayCfg.defaultValue = 0;
-						ggpoDelayCfg.format = "%d";
-						ggpoDelayCfg.valueWidth = 220.0f;
-						ggpoDelayCfg.sliderWidth = 320.0f;
-						ggpoDelayCfg.onValueChange = []() {
-							config::GGPODelay.set(ggpoDelayTemp);
-						};
-
-						SettingsUI::PopupConfig ggpoDelayPopupCfg {};
-						ggpoDelayPopupCfg.type = SettingsUI::PopupType::Slider;
-						ggpoDelayPopupCfg.slider = ggpoDelayCfg;
-
-						RenderGeneralPopupSettingRow(
-							Tnop("GGPOFrameDelaySetting"),
-							T("Extra buffering for higher ping sessions."),
-							ggpoDelayPopupCfg,
-							T(
-								"Frame Delay\n"
-								"Adds a fixed frame delay to help stabilize gameplay for higher-latency connections.\n"
-								"Often advisable when ping is > 100 ms.\n\n"
-								"Too much delay increases input lag; use the lowest value that feels stable."
-							));
-					}
-
-					// Analog Axes Configuration
-					if (RenderCollapsingHeader("AnalogAxesSection", ICON_FA_GAMEPAD, T("Analog Axes"), ImGuiTreeNodeFlags_DefaultOpen))
-					{
-						{
-							const char* axesOptions[] = { T("Disabled"), T("Horizontal"), T("Full") };
-							int axesSelection = config::GGPOAnalogAxes.get();
-							if (axesSelection < 0 || axesSelection > 2)
-								axesSelection = 0;
-
-							SettingsUI::PopupConfig axesCfg {};
-							axesCfg.type = SettingsUI::PopupType::Options;
-							axesCfg.options.label = T("Left Thumbstick");
-							axesCfg.options.icon = ICON_FA_GAMEPAD;
-							axesCfg.options.popupID = Tnop("GGPOAnalogAxesPopup");
-							axesCfg.options.options = axesOptions;
-							axesCfg.options.optionCount = IM_ARRAYSIZE(axesOptions);
-							axesCfg.options.currentValue = &axesSelection;
-							axesCfg.options.valueWidth = 220.0f;
-							axesCfg.options.onChange = [&](int selectedIndex) {
-								config::GGPOAnalogAxes.set(selectedIndex);
-								return true;
-							};
-
-							RenderGeneralPopupSettingRow(
-								Tnop("GGPOAnalogAxesSetting"),
-								T("Control how the left thumbstick is used in GGPO."),
-								axesCfg,
-								T(
-									"Left Thumbstick (GGPO)\n"
-									"Configures how the left thumbstick is mapped during GGPO sessions:\n"
-									"Disabled, Horizontal only, or Full analog axes.\n\n"
-									"Choose the option that matches the game and your preferred control style."
-								));
-						}
-
-						RenderGeneralToggleSettingRow(
-							"EnableChat",
-							ICON_FA_COMMENTS,
-							T("Enable Chat"),
-							T("Open chat on message received"),
-							static_cast<bool>(config::GGPOChat),
-							[](bool enabled) { config::GGPOChat.set(enabled); },
-							T(
-								"Enable Chat\n"
-								"Opens the chat window when a message is received during GGPO sessions."
-							));
-
-						if (config::GGPOChat)
-						{
-							RenderGeneralToggleSettingRow(
-								"GGPOChatTimeoutToggle",
-								ICON_FA_HOURGLASS,
-								T("Chat Auto-Close"),
-								T("Automatically close chat window"),
-								static_cast<bool>(config::GGPOChatTimeoutToggle),
-								[](bool enabled) { config::GGPOChatTimeoutToggle = enabled; },
-								T(
-									"Chat Auto-Close\n"
-									"Automatically closes the chat window after a timeout.\n"
-									"Useful if you want chat notifications without leaving the overlay open."
-								));
-
-							if (config::GGPOChatTimeoutToggle)
-							{
-								ImGui::PushID("GGPOChatTimeoutRow");
-								const bool rowActivated = BeginTwoLineSettingRow(
-									"##row",
-									T(
-										"Chat Window Timeout\n"
-										"Controls how long the chat window stays open after receiving a new message.\n\n"
-										"Increase this if you want more time to read messages.\n"
-										"Decrease it if you only want brief notifications without the overlay staying on screen."
-									));
-								const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-								SettingIcon(ICON_FA_HOURGLASS, SettingsLayoutSize(20.0f, 20.0f));
-								ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-								ImGui::PushFont(largeFont);
-								ImGui::TextUnformatted(T("Chat Window Timeout (s)"));
-								ImGui::PopFont();
-
-								const float inputWidth = SettingsLayoutScaled(220.0f);
-								ImGui::SameLine(RightColumnX(inputWidth));
-								if (rowActivated)
-									ImGui::SetKeyboardFocusHere();
-								ImGui::SetNextItemWidth(inputWidth);
-								char chatTimeout[256];
-								snprintf(chatTimeout, sizeof(chatTimeout), "%d", (int)config::GGPOChatTimeout);
-								if (InputText("##ChatTimeoutInput", chatTimeout, sizeof(chatTimeout), ImGuiInputTextFlags_CharsDecimal))
-									config::GGPOChatTimeout.set(atoi(chatTimeout));
-
-								RenderTwoLineSettingDescription(line1Start, T("Sets duration that chat window stays open after new message is received"));
-								EndTwoLineSettingRow();
-								ImGui::PopID();
-							}
-						}
-					}
-
-					RenderGeneralToggleSettingRow(
-						"NetworkStats",
-						ICON_FA_CHART_BAR,
-						T("Network Statistics"),
-						T("Display netplay stats on screen"),
-						static_cast<bool>(config::NetworkStats),
-						[](bool enabled) { config::NetworkStats = enabled; },
-						T(
-							"Network Statistics\n"
-							"Shows a small on-screen overlay with live netplay information.\n"
-							"This is useful for diagnosing stutter, desyncs, or “why does this feel laggy?” situations.\n\n"
-							"If you are tuning settings for a stable experience, enable this along with the FPS counter and test during real gameplay.\n"
-							"Look for stable latency/jitter and minimal dropped or delayed packets."
-						));
-				}
-				// Naomi Network Settings
-				else if (config::NetworkEnable)
-				{
-					int role = 0;
-					if (!config::ActAsServer)
-						role = config::NaomiSatellite ? 2 : 1;
-
-					const char* const networkRoles[] = {
-						T("Server"),
-						T("Client"),
-						T("Satellite")
-					};
-
-					SettingsUI::PopupConfig networkRoleCfg {};
-					networkRoleCfg.type = SettingsUI::PopupType::Options;
-					networkRoleCfg.options.label = T("Network Role");
-					networkRoleCfg.options.icon = ICON_FA_GLOBE;
-					networkRoleCfg.options.popupID = Tnop("NetworkRolePopup");
-					networkRoleCfg.options.options = networkRoles;
-					networkRoleCfg.options.optionCount = IM_ARRAYSIZE(networkRoles);
-					networkRoleCfg.options.currentValue = &role;
-					networkRoleCfg.options.valueWidth = 220.0f;
-					networkRoleCfg.options.onChange = [](int selectedType) {
-						switch (selectedType) {
-						case 0:
-							config::ActAsServer = true;
-							config::NaomiSatellite = false;
-							break;
-						case 1:
-							config::ActAsServer = false;
-							config::NaomiSatellite = false;
-							break;
-						case 2:
-							config::ActAsServer = false;
-							config::NaomiSatellite = true;
-							break;
-						}
-						return true;
-					};
-					RenderGeneralPopupSettingRow(
-						Tnop("NetworkRoleSetting"),
-						T("Choose the network role."),
-						networkRoleCfg,
-						T(
-							"Network Role\n"
-							"Selects the active network role:\n"
-							"Server to create a local server for Naomi network games, client to connect to a server, "
-							"satellite to monitor games that support it (Virtual-On Oratorio Tangram and Club Kart)\n\n"
-							"If you cannot connect to each other, check firewalls/NAT rules and confirm both players are using the same game/version.\n"
-							"Use the Local Port setting if you need to match a specific port or avoid conflicts."
-						)
-					);
-
-					// Server Address (only when not acting as server)
-					if (!config::ActAsServer)
-					{
-						RenderGeneralTextInputSettingRow(
-							"NaomiServerRow",
-							ICON_FA_NETWORK_WIRED,
-							T("Server"),
-							T("The server to connect to. Leave blank to find a server automatically on the default port"),
-							[]() {
-								InputText("##ServerInput", &config::NetworkServer.get(),
-									ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-									dnsCharFilter);
-							},
-							T(
-								"Naomi Netplay: Server Address\n"
-								"Enter the host to connect to (for example: a hostname or an IP address).\n"
-								"If a port is supported by your setup, it is typically written as `host:port`.\n\n"
-								"Leave this field blank to use automatic discovery (when available) on the default port.\n"
-								"If you have connection issues, try entering the host explicitly and verify your Local Port and firewall/NAT rules."
-							));
-					}
-
-					// Local Port
-					{
-						ImGui::PushID("NaomiLocalPortRow");
-						const bool rowActivated = BeginTwoLineSettingRow(
-							"##row",
-							T(
-								"Local Port\n"
-								"Sets the local UDP port used for Naomi netplay / Battle Cable connections.\n\n"
-								"If you cannot connect, make sure both players are using compatible settings and that your firewall/router is not blocking this port.\n"
-								"Only change this if you have a port conflict or you need to match a specific setup."
-							));
-						const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-						SettingIcon(ICON_FA_KEY, SettingsLayoutSize(20.0f, 20.0f));
-						ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-						ImGui::PushFont(largeFont);
-						ImGui::TextUnformatted(T("Local Port"));
-						ImGui::PopFont();
-
-						const float inputWidth = SettingsLayoutScaled(220.0f);
-						ImGui::SameLine(RightColumnX(inputWidth));
-						if (rowActivated)
-							ImGui::SetKeyboardFocusHere();
-						ImGui::SetNextItemWidth(inputWidth);
-						char localPort[256];
-						snprintf(localPort, sizeof(localPort), "%d", (int)config::LocalPort);
-						if (InputText("##LocalPortInput", localPort, sizeof(localPort), ImGuiInputTextFlags_CharsDecimal))
-							config::LocalPort.set(atoi(localPort));
-
-						RenderTwoLineSettingDescription(line1Start, T("The local UDP port to use"));
-						EndTwoLineSettingRow();
-						ImGui::PopID();
-					}
-				}
-			}
-		}
-		// Battle Cable Settings
-		else if (config::BattleCableEnable)
-		{
-#ifdef USE_ICE
-			if (ImGui::BeginTabBar("battleMode", ImGuiTabBarFlags_NoTooltip))
-			{
-				// Match Code Tab
-				const std::string matchCodeTabLabel = std::string(T("Match Code")) + "###Match Code";
-				if (ImGui::BeginTabItem(matchCodeTabLabel.c_str()))
-				{
-					ice::State state = ice::getState();
-					ImGuiInputTextFlags textFlags = state == ice::Offline ?
-						ImGuiInputTextFlags_CharsNoBlank : ImGuiInputTextFlags_ReadOnly;
-					static std::string matchCode;
-					const std::string matchCodeLabel = std::string(T("Code")) + "###Match Code";
-					InputText(matchCodeLabel.c_str(), &matchCode, textFlags);
-					ImGui::SameLine();
-					ShowFooterHelpMarker(T("Choose a unique word or number and share it with your opponent"));
-
-					if (state == ice::Offline)
-					{
-						if (ImGui::Button(T("Connect")) && !matchCode.empty())
-							ice::init(matchCode, true);
-					}
-					else
-					{
-						if (ImGui::Button(T("Disconnect")))
-							try { ice::term(); } catch (...) {}
-					}
-
-					// Display connection status
-					std::string status;
-					switch (state)
-					{
-					case ice::Offline:
-						status = ice::getStatusText();
-						break;
-					case ice::Online:
-						status = T("Waiting at meeting point...");
-						break;
-					case ice::ChalAccepted:
-						status = T("Preparing game...");
-						break;
-					case ice::Playing:
-						status = T("Playing ") + matchCode + " (" + ice::getStatusText() + ")";
-						break;
-					default:
-						break;
-					}
-					ImGui::TextDisabled("%s", status.c_str());
-
-						RenderGeneralToggleSettingRow(
-							"NetworkStatsBattleCable",
-							ICON_FA_CHART_BAR,
-							T("Network Stats"),
-							T("Display network statistics"),
-							static_cast<bool>(config::NetworkStats),
-							[](bool enabled) { config::NetworkStats = enabled; },
-							T(
-								"Network Statistics\n"
-								"Shows a small on-screen overlay with live connection information.\n\n"
-								"Use this to diagnose lag spikes, unstable connections, or dropped packets during Battle Cable sessions.\n"
-								"For best results, enable the FPS counter too and test during actual gameplay."
-							));
-
-					ImGui::EndTabItem();
-				}
-
-				// Manual Tab
-				const std::string manualTabLabel = std::string(T("Manual")) + "###Manual";
-				if (ImGui::BeginTabItem(manualTabLabel.c_str()))
-				{
-#endif
-					RenderGeneralTextInputSettingRow(
-						"BattlePeerRow",
-						ICON_FA_NETWORK_WIRED,
-						T("Peer"),
-						T("The peer to connect to. Leave blank to find a player automatically on the default port"),
-						[]() {
-							InputText("##BattlePeerInput", &config::NetworkServer.get(),
-								ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-								dnsCharFilter);
-						},
-						T(
-							"Battle Cable: Peer Address\n"
-							"Enter the opponent to connect to (hostname or IP address).\n"
-							"If your setup supports specifying a port, it is typically written as `host:port`.\n\n"
-							"Leave this field blank to use automatic discovery (when available) on the default port.\n"
-							"If matchmaking fails, try entering the peer explicitly and verify your Local Port and firewall/NAT rules."
-						));
-
-					{
-						ImGui::PushID("BattleLocalPortRow");
-						const bool rowActivated = BeginTwoLineSettingRow(
-							"##row",
-							T(
-								"Local Port\n"
-								"Sets the local UDP port used for Battle Cable sessions.\n\n"
-								"If you cannot connect, verify firewall/router rules and ensure both peers are using the same port.\n"
-								"Leave this at the default unless you have a reason to change it."
-							));
-						const ImVec2 line1Start = BeginTwoLineSettingRowContent();
-
-						SettingIcon(ICON_FA_KEY, SettingsLayoutSize(20.0f, 20.0f));
-						ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-						ImGui::PushFont(largeFont);
-						ImGui::TextUnformatted(T("Local Port"));
-						ImGui::PopFont();
-
-						const float inputWidth = SettingsLayoutScaled(220.0f);
-						ImGui::SameLine(RightColumnX(inputWidth));
-						if (rowActivated)
-							ImGui::SetKeyboardFocusHere();
-						ImGui::SetNextItemWidth(inputWidth);
-						char localPort[256];
-						snprintf(localPort, sizeof(localPort), "%d", (int)config::LocalPort);
-						if (InputText("##BattleLocalPortInput", localPort, sizeof(localPort), ImGuiInputTextFlags_CharsDecimal))
-							config::LocalPort.set(atoi(localPort));
-
-						RenderTwoLineSettingDescription(line1Start, T("The local UDP port to use"));
-						EndTwoLineSettingRow();
-						ImGui::PopID();
-					}
-#ifdef USE_ICE
-					ImGui::EndTabItem();
-				}
-				ImGui::EndTabBar();
-			}
-#endif
-
-			RenderGeneralToggleSettingRow(
-				"ActAsMaster",
-				ICON_FA_CROWN,
-				T("Act as Master"),
-				T("Host for Maximum Speed mode"),
-				static_cast<bool>(config::ActAsServer),
-				[](bool enabled) { config::ActAsServer = enabled; },
-				T(
-					"Maximum Speed: Master Peer\n"
-					"Only used by Maximum Speed mode.\n"
-					"Exactly one peer must be the master for the session to work correctly.\n\n"
-					"If you run into connection problems, try switching which player is master.\n"
-					"In general, the player with the more stable connection and lower latency is a good choice."
-				));
-		}
-	}
-
-	ImGui::Spacing();
-
-	if (RenderCollapsingHeader("NetworkOptionsSection", ICON_FA_GEAR, T("Network Options"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		RenderGeneralToggleSettingRow(
-			"EnableUPnP",
-			ICON_FA_NETWORK_WIRED,
-			T("Enable UPnP"),
-			T("Automatically configure your network router for netplay"),
-			static_cast<bool>(config::EnableUPnP),
-			[](bool enabled) { config::EnableUPnP.set(enabled); },
-			T(
-				"Enable UPnP\n"
-				"Attempts to automatically create the required port mappings on your router.\n\n"
-				"This can make hosting/connecting easier on home networks, but it depends on your router supporting UPnP and allowing it.\n"
-				"If it does not work (or if you prefer not to use UPnP), disable this and use manual port forwarding instead."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"BroadcastOutputs",
-			ICON_FA_TOWER_BROADCAST,
-			T("Broadcast Digital Outputs"),
-			T("Broadcast audio/video"),
-			static_cast<bool>(config::NetworkOutput),
-			[](bool enabled) { config::NetworkOutput.set(enabled); },
-			T(
-				"Broadcast Digital Outputs\n"
-				"Exports certain arcade I/O “outputs” over the network (for example, values used by some Naomi driving/force-feedback setups).\n\n"
-				"This is not a general gameplay video/audio streaming feature.\n"
-				"Enable it only if you are using external tooling or hardware that expects network output data."
-			));
-
-		RenderGeneralToggleSettingRow(
-			"BroadbandAdapter",
-			ICON_FA_SERVER,
-			T("Broadband Adapter"),
-			T("Emulate the Ethernet Broadband Adapter (BBA) instead of the Modem"),
-			static_cast<bool>(config::EmulateBBA),
-			[](bool enabled) { config::EmulateBBA.set(enabled); },
-			T(
-				"Broadband Adapter (BBA)\n"
-				"Emulates the Dreamcast Ethernet Broadband Adapter (BBA) instead of the modem.\n\n"
-				"Use this for games and features that expect Ethernet networking.\n"
-				"If a title expects the modem path (or you are troubleshooting connectivity), try toggling this and re-testing."
-			),
-			game_started);
-
-		RenderGeneralToggleSettingRow(
-			"DCNet",
-			ICON_FA_CLOUD,
-			T("DCNet Cloud"),
-			T("Dreamcast Internet via cloud"),
-			static_cast<bool>(config::UseDCNet),
-			[](bool enabled) { config::UseDCNet.set(enabled); },
-			T(
-				"DCNet Cloud\n"
-				"Routes Dreamcast networking through a cloud-backed service instead of relying entirely on your local network configuration.\n\n"
-				"This can simplify getting “online” in certain scenarios, but it also changes the networking path.\n"
-				"If you have trouble connecting, try toggling this setting and re-testing with the same game and the same network options."
-			));
-
-		// ISP Username
-		std::string& ispUsername = config::ISPUsername.get();
-		RenderGeneralTextInputSettingRow(
-			"ISPUsernameRow",
-			ICON_FA_USER,
-			T("ISP Username"),
-			T("The ISP user name stored in the console Flash RAM. Used by some online games as the player name. Leave blank to keep the current Flash RAM value"),
-			[&]() {
-				InputText("##ISPUsernameInput", &ispUsername,
-					ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-					[](ImGuiInputTextCallbackData* data) {
-						return static_cast<int>(data->EventChar <= ' ' || data->EventChar > '~');
-					});
-				auto it = std::remove_if(ispUsername.begin(), ispUsername.end(),
-					[](char c) { return c <= ' ' || c > '~'; });
-				ispUsername.erase(it, ispUsername.end());
-			});
-
-#if !defined(NDEBUG) || defined(DEBUGFAST)
-		// DNS Server (debug builds only)
-		RenderGeneralTextInputSettingRow(
-			"DNSServerRow",
-			ICON_FA_ADDRESS_BOOK,
-			T("DNS Server"),
-			T("DNS server name or IP address"),
-			[]() {
-				InputText("##DNSInput", &config::DNS.get(),
-					ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-					dnsCharFilter);
-			},
-			T(
-				"DNS Server\n"
-				"Overrides the DNS server used by the emulated network stack.\n\n"
-				"Only change this if you know you need a specific DNS provider or you are debugging connectivity.\n"
-				"Note: When DCNet Cloud is enabled, DNS behavior may be handled differently and this field may not apply."
-			),
-			config::UseDCNet);
-#endif
-	}
-
-#ifdef NAOMI_MULTIBOARD
-	// Multiboard Screens
-	ImGui::Spacing();
-
-	if (RenderCollapsingHeader("MultiboardSection", ICON_FA_TABLE, T("Multiboard"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		OptionRadioButton<int>(T("1 (Twin, Satellite)"), config::MultiboardSlaves, 1,
-			T("One screen configuration (F355 Twin, Derby Owners Club satellite)"));
-		ImGui::SameLine();
-		OptionRadioButton<int>(T("2+ (Deluxe, Main screen)"), config::MultiboardSlaves, 2,
-			T("Two or three screens configuration (Airline Pilot, Derby Owners Club main screen, F355 Deluxe, Sega Strike Fighter)"));
-	}
-#endif
-}
 
 void renderAdvancedTab()
 {
 	ScopedTwoLineRowStyle advancedRowStyle(12.0f, true, 0.5f);
 
-	ImGui::TextDisabled("%s", T("Advanced Configuration"));
-	ImGui::Separator();
+	// Updates Section
+	ImGui::Spacing();
+	if (RenderCollapsingHeader("UpdatesSection", ICON_FA_DOWNLOAD, T("Updates"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		RenderGeneralToggleSettingRow(
+			"CheckForUpdatesOnStartup",
+			ICON_FA_DOWNLOAD,
+			T("Check for updates on startup"),
+			T("Automatically check after the startup animation"),
+			cfgLoadBool("updates", "startup", true),
+			[](bool enabled) {
+				cfgSaveBool("updates", "startup", enabled);
+				SaveSettings();
+			},
+			T(
+				"Check for updates on startup\n"
+				"Checks Hollycast's selected update track after the startup intro.\n\n"
+				"If an update is available, Hollycast shows its details. Download and installation start only after you confirm."
+			));
+	}
+
+	if (RenderCollapsingHeader("RewindSection", ICON_FA_BACKWARD, T("Rewind"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		RenderGeneralToggleSettingRow(
+			"RewindEnable",
+			ICON_FA_BACKWARD,
+			T("Enable Rewind"),
+			T("Keep recent gameplay in memory. Hold your mapped Rewind button to rewind (Backspace on a new keyboard mapping; assign it under Controls if your saved mapping has none)."),
+			static_cast<bool>(config::RewindEnable),
+			[](bool enabled) { config::RewindEnable.set(enabled); },
+			T("Rewind\n"
+				"This setting takes effect the next time a game starts and can only be changed while no game is running.\n\n"
+				"When available, Rewind uses the shared emulation/rendering thread and may reduce performance. It is unavailable for Hikaru, System SP, "
+				"Hardcore mode, online or multiboard play, NetDIMM cartridges, arcade card readers or medal hoppers, "
+				"host serial output, passthrough hardware, and phone sharing."),
+			game_started);
+
+		static constexpr int rewindIntervals[] = { 100, 250, 500, 1000 };
+		const char* rewindIntervalLabels[] = { T("0.1 s"), T("0.25 s"), T("0.5 s"), T("1 s") };
+		char customIntervalLabel[16];
+		SettingsUI::PopupConfig rewindIntervalCfg {};
+		rewindIntervalCfg.type = SettingsUI::PopupType::Options;
+		rewindIntervalCfg.options.label = T("Snapshot Interval");
+		rewindIntervalCfg.options.icon = ICON_FA_CLOCK;
+		rewindIntervalCfg.options.popupID = Tnop("RewindIntervalPopup");
+		rewindIntervalCfg.options.options = rewindIntervalLabels;
+		rewindIntervalCfg.options.optionCount = IM_ARRAYSIZE(rewindIntervalLabels);
+		rewindIntervalCfg.options.currentValue = &config::RewindInterval.get();
+		rewindIntervalCfg.options.storageIndexMap = [](int index) {
+			return index >= 0 && index < IM_ARRAYSIZE(rewindIntervals) ? rewindIntervals[index] : 250;
+		};
+		rewindIntervalCfg.options.valueToString = [&rewindIntervalLabels, &customIntervalLabel](int milliseconds) -> const char* {
+			// Match the effective interval used by rewind for hand-edited configurations.
+			milliseconds = std::clamp(milliseconds, rewindIntervals[0], rewindIntervals[IM_ARRAYSIZE(rewindIntervals) - 1]);
+			for (int i = 0; i < IM_ARRAYSIZE(rewindIntervals); ++i)
+				if (rewindIntervals[i] == milliseconds)
+					return rewindIntervalLabels[i];
+			std::snprintf(customIntervalLabel, sizeof(customIntervalLabel), "%d.%03d s",
+				milliseconds / 1000, milliseconds % 1000);
+			return customIntervalLabel;
+		};
+		rewindIntervalCfg.options.valueWidth = 170.0f;
+		RenderGeneralPopupSettingRow(
+			Tnop("RewindIntervalSetting"),
+			T("Time between snapshots in guest time."),
+			rewindIntervalCfg,
+			T("Choose the guest-time interval between rewind snapshots. Changes clear recorded history, so this can only be changed while no game is running."),
+			game_started);
+
+		const char* rewindCompressionLabels[] = { T("Fast"), T("Balanced"), T("Maximum") };
+		SettingsUI::PopupConfig rewindCompressionCfg {};
+		rewindCompressionCfg.type = SettingsUI::PopupType::Options;
+		rewindCompressionCfg.options.label = T("Compression");
+		rewindCompressionCfg.options.icon = ICON_FA_MEMORY;
+		rewindCompressionCfg.options.popupID = Tnop("RewindCompressionPopup");
+		rewindCompressionCfg.options.options = rewindCompressionLabels;
+		rewindCompressionCfg.options.optionCount = IM_ARRAYSIZE(rewindCompressionLabels);
+		rewindCompressionCfg.options.currentValue = &config::RewindCompression.get();
+		rewindCompressionCfg.options.valueWidth = 170.0f;
+		RenderGeneralPopupSettingRow(
+			Tnop("RewindCompressionSetting"),
+			T("Trade capture speed for memory. Higher compression can reduce memory use for the target history window, but costs more CPU per snapshot."),
+			rewindCompressionCfg,
+			T("Fast favors smooth gameplay. Balanced and Maximum reduce memory use and can cost performance. Changes clear recorded history, so this can only be changed while no game is running."),
+			game_started);
+
+		SettingsUI::PopupConfig rewindDurationCfg {};
+		rewindDurationCfg.type = SettingsUI::PopupType::Slider;
+		rewindDurationCfg.slider.label = T("History Duration");
+		rewindDurationCfg.slider.icon = ICON_FA_HOURGLASS_HALF;
+		rewindDurationCfg.slider.popupID = Tnop("RewindDurationPopup");
+		rewindDurationCfg.slider.description = T("Target length of recorded gameplay.");
+		rewindDurationCfg.slider.currentValue = &config::RewindDuration.get();
+		rewindDurationCfg.slider.minValue = 5;
+		rewindDurationCfg.slider.maxValue = 120;
+		rewindDurationCfg.slider.defaultValue = 30;
+		rewindDurationCfg.slider.format = "%d s";
+		rewindDurationCfg.slider.valueWidth = 170.0f;
+		RenderGeneralPopupSettingRow(
+			Tnop("RewindDurationSetting"),
+			T("How much gameplay to keep. Memory limits and skipped captures can shorten the recorded history."),
+			rewindDurationCfg, nullptr, game_started);
+	}
 
 	// CPU & Emulation Section
 	if (RenderCollapsingHeader("CPU&EmulationSection", ICON_FA_MICROCHIP, T("CPU & Emulation"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
+		if (settings.platform.isHikaru()) {
+			RenderGeneralInfoRow("CpuModeSetting", ICON_FA_MICROCHIP, T("CPU Mode"),
+				T("Hikaru uses the interpreter; CPU mode applies to Dreamcast."), T("Interpreter"));
+		}
 #if FEAT_SHREC != DYNAREC_NONE
 		// CPU Mode
+		if (!settings.platform.isHikaru())
 		{
 			const char* cpuModeLabels[] = { T("Dynarec"), T("Interpreter") };
 			int cpuModeSelection = config::DynarecEnabled.get() ? 0 : 1;
@@ -6199,15 +4772,27 @@ void renderAdvancedTab()
 				));
 		}
 
+#endif
+#if FEAT_SHREC == DYNAREC_NONE
+		if (settings.platform.isHikaru())
+#endif
 		// SH4 Clock
 		{
+			const bool hikaru = settings.platform.isHikaru();
 			static int sh4ClockTemp = config::Sh4Clock.get();
+			if (hikaru) {
+				sh4ClockTemp = std::clamp(config::Sh4Clock.get(), 100, 300);
+				if (sh4ClockTemp != config::Sh4Clock.get())
+					config::Sh4Clock.set(sh4ClockTemp);
+			}
 
 			SettingsUI::PopupSliderConfig sh4ClockCfg {};
 			sh4ClockCfg.label = T("SH4 Clock");
 			sh4ClockCfg.icon = ICON_FA_GAUGE_HIGH;
 			sh4ClockCfg.popupID = Tnop("Sh4ClockPopup");
-			sh4ClockCfg.description = T(
+			sh4ClockCfg.description = hikaru ? T(
+				"Adjust both Hikaru SH4 CPU clocks. Video and audio clocks stay unchanged.\n"
+				"Higher settings require more CPU work and can change game timing.") : T(
 				"Adjusts the emulated SH4 CPU clock. Default is 200 MHz.\n"
 				"Higher values may reduce CPU-side frame drops in some games, but can also break timing.\n"
 				"Lower values can reduce CPU load, but may cause slowdowns or audio/video instability.");
@@ -6228,9 +4813,13 @@ void renderAdvancedTab()
 
 			RenderGeneralPopupSettingRow(
 				Tnop("Sh4ClockSetting"),
-				T("Over/Underclock the main SH4 CPU."),
+				hikaru ? T("Adjust both Hikaru SH4 CPU clocks; audio and video clocks stay unchanged.")
+				       : T("Over/Underclock the main SH4 CPU."),
 				sh4ClockPopupCfg,
-				T(
+				hikaru ? T(
+					"SH4 Clock\n"
+					"Adjust both Hikaru SH4 CPU clocks. Video and audio clocks stay unchanged.\n\n"
+					"The default is 200 MHz. Higher settings require more CPU work and can change game timing.") : T(
 					"SH4 Clock\n"
 					"Overclocks/underclocks the emulated Dreamcast CPU.\n\n"
 					"Default is 200 MHz.\n"
@@ -6240,6 +4829,7 @@ void renderAdvancedTab()
 				));
 		}
 
+#if FEAT_SHREC != DYNAREC_NONE
 		// Fast-Forward Speed Limit
 		{
 			static int fastForwardLimitTemp = config::FastForwardSpeedLimit.get();
@@ -6320,7 +4910,8 @@ void renderAdvancedTab()
 				"If you encounter game-specific boot issues or unusual behavior, try disabling HLE BIOS (and using a real BIOS if available) for maximum compatibility."
 			));
 
-		// Multi-threaded emulation
+		const bool rewindForcingShared = game_started && rewind_state::requiresSharedThread()
+			&& !config::ThreadedRendering;
 		RenderGeneralToggleSettingRow(
 			"MultiThreaded",
 			ICON_FA_GEAR,
@@ -6332,9 +4923,11 @@ void renderAdvancedTab()
 				"Multi-threading\n"
 				"Allows Hollycast to use more than one CPU thread for certain emulation/rendering work.\n\n"
 				"On modern multi-core devices this can improve performance or reduce stutter.\n"
-				"On some drivers/devices it can introduce instability or odd timing issues.\n\n"
+				"On some drivers/devices it can introduce instability or odd timing issues.\n"
+				"When Rewind is available and enabled, it uses the shared emulation/rendering thread, so multi-threading is disabled.\n\n"
 				"If you see new crashes, visual glitches, or inconsistent frame pacing after enabling it, try turning it off and re-testing."
-			));
+			),
+			rewindForcingShared || gui_has_held_netplay_session());
 
 		ImGui::Spacing();
 
@@ -6357,10 +4950,9 @@ void renderAdvancedTab()
 	}
 
 	// Debugging Section
-#if defined(GDB_SERVER) || !defined(__ANDROID__)
 	if (RenderCollapsingHeader("DebuggingSection", ICON_FA_BUG, T("Debugging"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
-#if !defined(__ANDROID) && !defined(GDB_SERVER)
+#if !defined(__ANDROID__) && !defined(GDB_SERVER)
 		// Serial Console - 2x Row Pattern
 		RenderGeneralToggleSettingRow(
 			"SerialConsole",
@@ -6384,19 +4976,33 @@ void renderAdvancedTab()
 			ICON_FA_BUG,
 			T("GDB Server"),
 			T("GDB debug server"),
-			static_cast<bool>(config::GDBWait),
-			[](bool enabled) { config::GDBWait.set(enabled); },
+			static_cast<bool>(config::GDB),
+			[](bool enabled) { config::GDB.set(enabled); },
 			T(
 				"GDB Server\n"
 				"Starts a GDB debug server for developers.\n\n"
+				"By default, it accepts connections from this machine only.\n"
 				"When enabled, Hollycast can pause startup and wait for a debugger to attach.\n"
 				"Leave this disabled unless you are actively debugging."
 			));
 
 		// GDB Server options (shown when enabled)
-		if (config::GDBWait.get())
+		if (config::GDB.get())
 		{
 			ImGui::Indent();
+			RenderGeneralToggleSettingRow(
+				"GDBRemote",
+				ICON_FA_LINK,
+				T("Allow Remote Connections"),
+				T("Allow GDB connections from other devices"),
+				static_cast<bool>(config::GDBRemote),
+				[](bool enabled) { config::GDBRemote.set(enabled); },
+				T(
+					"Allow Remote GDB Connections\n"
+					"Allows GDB clients on other devices to connect over the network.\n\n"
+					"The GDB server has no authentication. Enable this only on a trusted network.\n"
+					"This setting takes effect the next time the GDB server starts."
+				));
 
 			// Wait for connection - 2x Row Pattern
 			RenderGeneralToggleSettingRow(
@@ -6437,7 +5043,14 @@ void renderAdvancedTab()
 					ImGui::SetKeyboardFocusHere();
 				ImGui::SetNextItemWidth(inputWidth);
 				static int gdbport = config::GDBPort;
-				if (ImGui::InputInt("##GDBPortInput", &gdbport))
+				const bool gdbPortChanged = ImGui::InputInt("##GDBPortInput", &gdbport);
+#ifdef HOLLYCAST_TEST_HARNESS
+				if (test_harness::ui::collectingInspection())
+					test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "settings.debug.gdb_port"},
+						{"semantic_label", T("GDB Port")}, {"kind", "number"}, {"value", gdbport},
+						{"read_only", false}});
+#endif
+				if (gdbPortChanged)
 					config::GDBPort = gdbport;
 
 				RenderTwoLineSettingDescription(line1Start, T("Default port is 3263"));
@@ -6449,6 +5062,7 @@ void renderAdvancedTab()
 	#endif
 
 		// Log to File - 2x Row Pattern
+		// Android writes this log to its app-writable data directory.
 		const bool logToFileValue = cfgLoadBool("log", "LogToFile", false);
 		RenderGeneralToggleSettingRow(
 			"LogToFile",
@@ -6464,7 +5078,6 @@ void renderAdvancedTab()
 				"If you enable this, try to reproduce the issue, then disable it again to avoid unnecessary disk usage."
 			));
 	}
-#endif
 
 	// Logging Section (Debug builds only)
 #if !defined(NDEBUG) || defined(DEBUGFAST) || FC_PROFILER
@@ -6558,7 +5171,7 @@ void renderAdvancedTab()
 				ImGui::PushID(shortName.c_str());
 				float rowHeight = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
 
-				ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, uiScaled(8.0f));
+				ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, SettingsLayoutScaled(8.0f));
 				bool rowClicked = ImGui::Selectable(("##" + shortName + "_row").c_str(), false,
 					ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap,
 					ImVec2(0, rowHeight));
@@ -6683,7 +5296,7 @@ void renderAdvancedTab()
 	if (ImGui::CollapsingHeader(experimentalFeaturesHeader.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		// Texture Dumping (with warning)
-		ImVec4 warningColor = ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered];
+		ImVec4 warningColor = CustomTheme::roleColor("warning", ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered], "settings.feedback");
 		ImGui::TextColored(warningColor, "%s", T("(!) Texture Dumping"));
 		ImGui::Indent();
 		RenderGeneralToggleSettingRow(
@@ -6700,6 +5313,19 @@ void renderAdvancedTab()
 				"It can create a large number of files quickly and may reduce performance due to disk I/O.\n\n"
 				"Enable it only when you specifically need a dump, then disable it again."
 			));
+		RenderGeneralToggleSettingRow(
+			"SplitTextureSheets",
+			ICON_FA_IMAGE,
+			T("Split Texture Sheets"),
+			T("Extract and rebuild pieces of texture sheets."),
+			static_cast<bool>(config::SplitTextureSheets),
+			[](bool enabled) { config::SplitTextureSheets.set(enabled); },
+			T("Enable for games that store several textures in one image.\n\n"
+				"With Texture Dumping enabled, saves rectangular pieces and texture-atlas.json beside the original sheets.\n"
+				"Copy the mapping, original sheets and edited pieces into the title's replacement folder.\n"
+				"Every piece from a sheet must use the same scale, such as 2x or 4x.\n"
+				"Sheets are rebuilt automatically when custom textures load. Uncertain regions remain in the original sheet."),
+			game_started);
 		if (config::DumpTextures)
 		{
 			ImGui::Indent();
@@ -6740,43 +5366,6 @@ void renderAdvancedTab()
 	const std::string developerToolsHeader = std::string(T("Developer Tools")) + "##Section";
 	if (ImGui::CollapsingHeader(developerToolsHeader.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
 	{
-		const std::array<const char*, 3> monitorModeLabels {
-			T("Off"),
-			T("Minimal"),
-			T("Full")
-		};
-		int monitorModeSelection = getResourceMonitorMode();
-		if (monitorModeSelection < 0 || monitorModeSelection >= static_cast<int>(monitorModeLabels.size()))
-			monitorModeSelection = 0;
-
-		SettingsUI::PopupConfig monitorModeCfg {};
-		monitorModeCfg.type = SettingsUI::PopupType::Options;
-		monitorModeCfg.options.label = T("Overlay Mode");
-		monitorModeCfg.options.icon = ICON_FA_CHART_LINE;
-		monitorModeCfg.options.popupID = Tnop("ResourceMonitorModePopup");
-		monitorModeCfg.options.options = monitorModeLabels.data();
-		monitorModeCfg.options.optionCount = static_cast<int>(monitorModeLabels.size());
-		monitorModeCfg.options.currentValue = &monitorModeSelection;
-		monitorModeCfg.options.valueWidth = 220.0f;
-		monitorModeCfg.options.onChange = [&](int selectedIndex) {
-			if (selectedIndex < 0 || selectedIndex >= 3)
-				return false;
-			setResourceMonitorMode(selectedIndex);
-			return true;
-		};
-
-		RenderGeneralPopupSettingRow(
-			Tnop("ResourceMonitorMode"),
-			T("Real-time performance overlay updated once per second. Minimal: CPU/GPU/FPS. Full: CPU/GPU/frame time/FPS/VRAM/RAM."),
-			monitorModeCfg,
-			T(
-				"Resource Monitor Overlay\n"
-				"Displays a real-time performance overlay updated once per second.\n\n"
-				"Minimal shows CPU, GPU, and FPS.\n"
-				"Full also shows average frame time plus memory usage (VRAM/RAM).\n\n"
-				"Use this when tuning settings like Internal Resolution, Sorting, and Frame Skipping to keep performance stable."
-			));
-
 #ifdef USE_LUA
 		// Lua Scripting
 		ImGui::Text("%s", T("Lua Scripting"));
@@ -6785,23 +5374,6 @@ void renderAdvancedTab()
 		ImGui::SameLine();
 		ShowFooterHelpMarker(T("Specify lua filename to use. Should be located in Hollycast config folder. Defaults to flycast.lua when empty."));
 #endif
-
-#ifdef SENTRY_UPLOAD
-		// Crash Reporting - 2x Row Pattern
-		RenderGeneralToggleSettingRow(
-			"CrashReporting",
-			ICON_FA_STETHOSCOPE,
-			T("Crash Reports"),
-			T("Auto-upload crash reports"),
-			static_cast<bool>(config::UploadCrashLogs),
-			[](bool enabled) { config::UploadCrashLogs.set(enabled); },
-			T(
-				"Crash Reports\n"
-				"Automatically uploads crash reports to help developers diagnose and fix issues.\n\n"
-				"Crash reports typically include technical details about the crash and environment.\n"
-				"Leave this enabled if you want to help improve stability; disable it if you prefer not to send crash data."
-			));
-	#endif
 
 #if defined(GDB_SERVER)
 		// Virtual Memory Addresses (debug builds)
@@ -6832,197 +5404,81 @@ void renderAdvancedTab()
 	}
 }
 
-void renderAboutTab()
-{
-	// Use TextDisabled for the title (theme-aware)
-	ImGui::TextDisabled("%s", T("About Hollycast"));
-	ImGui::Separator();
 
-	// Center content for better appearance
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ScaledVec2(20, 20));
 
-	// Logo/Title Section
-	ImGui::Spacing();
-	ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.5f));
-	const char* logoText = "  ____  __  __          _   _ ";
-	const char* logoText2 = " / ___||  \\/  | ___  __| | | |";
-	const char* logoText3 = " \\___ \\| |\\/| |/ _ \\/ _` | | |";
-	const char* logoText4 = "  ___) | |  | |  __/ (_| | |_|";
-	const char* logoText5 = " |____/|_|  |_|\\___|\\__,_|\\___/";
 
-	ImGui::TextUnformatted(logoText);
-	ImGui::TextUnformatted(logoText2);
-	ImGui::TextUnformatted(logoText3);
-	ImGui::TextUnformatted(logoText4);
-	ImGui::TextUnformatted(logoText5);
-	ImGui::PopStyleVar();
 
-	ImGui::Spacing();
-	ImGui::Spacing();
 
-	// Version Information
-	if (RenderCollapsingHeader("VersionInformationSection", ICON_FA_TAG, T("Version Information"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::Text(T("Version: %s"), GIT_VERSION);
-		ImGui::Text(T("Git Hash: %s"), GIT_HASH);
-		ImGui::Text(T("Build Date: %s"), BUILD_DATE);
-		ImGui::Spacing();
-	}
 
-	// Platform Information
-	if (RenderCollapsingHeader("PlatformSection", ICON_FA_COMPUTER, T("Platform"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::Text(T("CPU: %s"),
-	#if HOST_CPU == CPU_X86
-		T("x86")
-	#elif HOST_CPU == CPU_ARM
-		T("ARM")
-#elif HOST_CPU == CPU_X64
-		T("x86_64")
-#elif HOST_CPU == CPU_ARM64
-		T("ARM64")
-	#else
-		T("Unknown")
-	#endif
-		);
-		ImGui::Text(T("Operating System: %s"),
-	#ifdef __ANDROID__
-		T("Android")
-	#elif defined(__unix__)
-		T("Linux")
-#elif defined(__APPLE__)
-#ifdef TARGET_IPHONE
-		T("iOS")
-#else
-		T("macOS")
-#endif
-#elif defined(TARGET_UWP)
-		T("Windows Universal Platform")
-#elif defined(_WIN32)
-		T("Windows")
-#elif defined(__SWITCH__)
-		T("Nintendo Switch")
-	#else
-		T("Unknown")
-	#endif
-		);
-#ifdef TARGET_IPHONE
-		extern const char *getIosJitStatus();
-		ImGui::Text(T("JIT Status: %s"), getIosJitStatus());
-#endif
-		ImGui::Spacing();
-	}
-
-	// Graphics Information
-	{
-		std::string graphicsTitle = T("Graphics");
-		if (isOpenGL(config::RendererType))
-			graphicsTitle = T("Graphics - OpenGL");
-		else if (isVulkan(config::RendererType))
-			graphicsTitle = T("Graphics - Vulkan");
-		else if (isDirectX(config::RendererType))
-			graphicsTitle = T("Graphics - DirectX");
-
-		if (RenderCollapsingHeader("GraphicsSection", ICON_FA_DISPLAY, graphicsTitle.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
-		{
-			ImGui::Text(T("Driver: %s"), GraphicsContext::Instance()->getDriverName().c_str());
-			ImGui::Text(T("Version: %s"), GraphicsContext::Instance()->getDriverVersion().c_str());
-
-#if defined(__ANDROID__) && HOST_CPU == CPU_ARM64 && USE_VULKAN
-			if (isVulkan(config::RendererType))
-			{
-				ImGui::Spacing();
-				if (config::CustomGpuDriver)
-				{
-					std::string name, description, vendor, version;
-					if (getCustomGpuDriverInfo(name, description, vendor, version))
-					{
-						ImGui::Text("%s", T("Custom Driver:"));
-						ImGui::Indent();
-						ImGui::Text("%s - %s", name.c_str(), description.c_str());
-						ImGui::Text("%s - %s", vendor.c_str(), version.c_str());
-						ImGui::Unindent();
-					}
-				}
-			}
-#endif
-			ImGui::Spacing();
-		}
-	}
-
-	// Project Description
-	const std::string aboutHeader = std::string(T("About")) + "##Section";
-	if (ImGui::CollapsingHeader(aboutHeader.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::TextWrapped("%s", T(
-			"Hollycast is a multi-platform emulator for Sega Dreamcast, "
-			"Naomi, Naomi 2, and Atomiswave arcade systems."
-		));
-		ImGui::TextWrapped("%s", T(
-			"Based on Flycast, providing accurate emulation with enhancements "
-			"for modern systems."
-		));
-		ImGui::Spacing();
-	}
-
-	// Links Section
-	if (RenderCollapsingHeader("LinksSection", ICON_FA_LINK, T("Links"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		// Website (colored text to look like a link)
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered]);
-		ImGui::Text("%s", T("Website"));
-		ImGui::PopStyleColor();
-		ImGui::SameLine();
-		ImGui::TextDisabled("https://github.com/OrangeFox86/HollyCast#readme");
-
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered]);
-		ImGui::Text("%s", T("Source Code"));
-		ImGui::PopStyleColor();
-		ImGui::SameLine();
-		ImGui::TextDisabled("https://github.com/OrangeFox86/HollyCast");
-		ImGui::Spacing();
-	}
-
-	// License Information
-	if (RenderCollapsingHeader("LicenseSection", ICON_FA_FILE_CONTRACT, T("License"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::TextWrapped("%s", T(
-			"Copyright (C) 2019-2025 flyinghead and contributors. "
-			"Portions Copyright 2026 The Hollycast Authors"
-		));
-		ImGui::TextWrapped("%s", T(
-			"Hollycast is free software; you can redistribute it and/or modify "
-			"it under the terms of the GNU General Public License as published by "
-			"the Free Software Foundation; either version 2 of the License, or "
-			"(at your option) any later version."
-		));
-		ImGui::Spacing();
-	}
-
-	// Credits
-	if (RenderCollapsingHeader("CreditsSection", ICON_FA_USERS, T("Credits"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::TextWrapped("%s", T(
-			"This emulator is based on the work of many talented developers "
-			"who have contributed to the project and its dependencies."
-		));
-		ImGui::TextWrapped("%s", T(
-			"Special thanks to all contributors who make this project possible."
-		));
-	}
-
-	ImGui::PopStyleVar();
-}
 
 // Main entry point - renders the entire settings UI
 void renderSettingsNew()
 {
+	ScrollSettingsFromController();
+	if (!g_controllerPopupWasOpen && !IsAnySettingsPopupOpen()
+			&& g_controllerSection != ControllerSection::None)
+	{
+		if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+		{
+			ImGui::ClearActiveID();
+			ImGui::NavMoveRequestCancel();
+			if (g_tabSlideStart >= 0.0)
+				SelectSettingsTab(g_tabSlideTarget);
+			g_tabSlideStart = -1.0;
+			g_focusSettingsContent = false;
+			g_focusSettingsNavigation = g_controllerSection == ControllerSection::Content;
+			g_focusSettingsBack = !g_focusSettingsNavigation;
+		}
+		// The navigation rail is for choosing a specific tab with A. Left and
+		// right only change tabs after entering that tab's content pane.
+		else if (!g_controllerEditing && g_controllerSection == ControllerSection::Content)
+		{
+			// The stick scrolls wide child lists while the D-pad still changes tabs.
+			const ImGuiWindow* focused = GImGui->NavWindow;
+			const bool stickScrollsHorizontally = focused != nullptr && focused->ScrollMax.x > 0.f && focused->ScrollbarX;
+			const bool left = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true)
+					|| (!stickScrollsHorizontally && ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft, true));
+			const bool right = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true)
+					|| (!stickScrollsHorizontally && ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight, true));
+			if (left != right)
+			{
+				ImGui::NavMoveRequestCancel();
+				if (g_tabSlideStart >= 0.0)
+					SelectSettingsTab(g_tabSlideTarget);
+				g_tabSlideDirection = right ? 1 : -1;
+				g_tabSlideTarget = static_cast<SettingsTab>((static_cast<int>(g_state.currentTab)
+						+ g_tabSlideDirection + static_cast<int>(SettingsTab::Count)) % static_cast<int>(SettingsTab::Count));
+				g_tabSlideStart = ImGui::GetTime();
+				g_tabSlideFocusContent = g_controllerSection == ControllerSection::Content;
+				g_focusSettingsContent = false;
+			}
+		}
+	}
+	if (g_tabSlideStart >= 0.0)
+	{
+		const double elapsed = ImGui::GetTime() - g_tabSlideStart;
+		if (elapsed >= kTabSlideSeconds * 0.5 && g_state.currentTab != g_tabSlideTarget)
+			SelectSettingsTab(g_tabSlideTarget);
+		if (elapsed >= kTabSlideSeconds)
+		{
+			g_tabSlideStart = -1.0;
+			g_focusSettingsContent = g_tabSlideFocusContent;
+			g_focusSettingsNavigation = !g_focusSettingsContent;
+		}
+	}
 	if (g_settingsFooterText.empty())
 		ResetSettingsFooter();
 
+#if defined(__ANDROID__)
+	// Keep the Settings page internally consistent with its bounded scale without
+	// changing the global style used by the library, menus, or virtual controls.
+	const ImGuiStyle settingsStyleBackup = ImGui::GetStyle();
+	ImGui::GetStyle().ScaleAllSizes(SettingsTextPreviewScale());
+#endif
+
 	// Set up full-screen window
 	fullScreenWindow(false);
-	ImguiStyleVar _(ImGuiStyleVar_WindowRounding, 0);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
 
 	// Main settings window
 	const std::string settingsWindowTitle = std::string(T("Settings")) + "###Settings";
@@ -7034,40 +5490,47 @@ void renderSettingsNew()
 		if (pushedSettingsFont)
 			ImGui::PushFont(settingsTitleFont);
 
+		const bool fromGame = game_started && !gui_has_held_netplay_session();
 		const std::function<void()> exitSettings = [&]() {
-			dreampotato::update();
-			if (g_mapleDevicesChangedInSettings)
-			{
-				g_mapleDevicesChangedInSettings = false;
-				if (game_started && settings.platform.isConsole())
-				{
-#if defined(USE_DREAMLINK_DEVICES)
-					reconnectDreamLinks();
-#endif
-					maple_ReconnectDevices();
-					reset_vmus();
-				}
-			}
+			applyPendingSettings();
 
-			SaveSettings();
-
-			if (game_started)
+			if (fromGame)
 				gui_setState(GuiState::Commands);
 			else
 				gui_setState(GuiState::Main);
 		};
 
-		const char* backLabel = game_started ? T("Back to Game") : T("Back to Library");
+		const char* backLabel = fromGame ? T("Back to Game") : T("Back to library");
 
 		// Split into left navigation rail and right content area
 		renderNavigationRail(exitSettings, backLabel);
 		ImGui::SameLine();
 		renderContentArea();
+		if (const auto chosen = themes::renderBrowser())
+		{
+			config::CustomTheme = *chosen;
+			config::ThemeLayout = "";
+			SaveSettings();
+			g_applyThemeAfterSettings = true;
+		}
 
 		if (pushedSettingsFont)
 			ImGui::PopFont();
 	}
 	ImGui::End();
+	ImGui::PopStyleVar();
+
+#if defined(__ANDROID__)
+	ImGui::GetStyle() = settingsStyleBackup;
+#endif
+	if (g_applyThemeAfterSettings) {
+		g_applyThemeAfterSettings = false;
+		applyCurrentTheme();
+		if (g_reloadThemeFontsAfterSettings) {
+			g_reloadThemeFontsAfterSettings = false;
+			gui_requestStyleReload();
+		}
+	}
 }
 
 } // namespace SettingsNew

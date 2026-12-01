@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -41,69 +42,12 @@
 #endif
 #include "profiler/fc_profiler.h"
 #include "input/gamepad_device.h"
-#include "input/dreampotato.h"
+#include "input/dreamlink/dreampotato.h"
 #include "i18n.h"
+#include <algorithm>
 
 namespace hostfs
 {
-
-std::string getVmuPath(const std::string& port, bool save)
-{
-	std::string vmuName;
-	
-	if (port == "A1" && config::PerGameVmu)
-	{
-		if (settings.platform.isConsole() && !settings.content.gameId.empty())
-		{
-			constexpr std::string_view INVALID_CHARS { " /\\:*?|<>\"" };
-			vmuName = settings.content.gameId;
-			for (char &c: vmuName)
-				if (INVALID_CHARS.find(c) != INVALID_CHARS.npos)
-					c = '_';
-			vmuName += "_vmu_save_A1.bin";
-		}
-		else if (!settings.content.path.empty())
-		{
-			return get_game_save_prefix() + "_vmu_save_A1.bin";
-		}
-	}
-	
-	if (vmuName.empty())
-		vmuName = "vmu_save_" + port + ".bin";
-	
-	// Check user-defined VMU path first
-	if (!config::VMUPath.get().empty())
-	{
-		try {
-			std::string fullpath = hostfs::storage().getSubPath(config::VMUPath, vmuName);
-			if (save || hostfs::storage().exists(fullpath))
-				return fullpath;
-		} catch (const hostfs::StorageException& e) {
-		}
-	}
-	
-	// Fall back to default paths
-	std::string wpath = get_writable_data_path(vmuName);
-	if (save || file_exists(wpath))
-		return wpath;
-	std::string rpath = get_readonly_data_path(vmuName);
-	if (hostfs::storage().exists(rpath))
-		return rpath;
-		
-	if (port == "A1" && config::PerGameVmu && !settings.content.path.empty())
-	{
-		// Legacy path using the rom file name
-		rpath = get_game_save_prefix() + "_vmu_save_A1.bin";
-		if (file_exists(rpath))
-			return rpath;
-	}
-	
-	// VMU saves used to be stored in .reicast, not in .reicast/data
-	rpath = get_readonly_config_path(vmuName);
-	if (file_exists(rpath))
-		return rpath;
-	return wpath;
-}
 
 #ifdef DREAMPOTATO_INTEGRATED_MODE
 std::string getDreamPotatoPath()
@@ -230,22 +174,25 @@ std::string findNaomiBios(const std::string& name)
 	return "";
 }
 
+static std::string makeSavestateFileName(const std::string& fileName, int index)
+{
+	std::string stateFile = get_file_basename(fileName);
+	char indexStr[4] = "";
+	if (index > 0) // When index is 0, use same name before multiple states is added
+		snprintf(indexStr, sizeof(indexStr), "_%d", std::min(99, index));
+
+	stateFile += indexStr;
+	stateFile += ".state";
+	if (index == -1)
+		stateFile += ".net";
+	if (index == -2)
+		stateFile += ".tmp";
+	return stateFile;
+}
+
 std::string getSavestatePath(int index, bool writable)
 {
-	std::string state_file = get_file_basename(settings.content.fileName);
-
-	char index_str[4] = "";
-	if (index > 0) // When index is 0, use same name before multiple states is added
-		snprintf(index_str, sizeof(index_str), "_%d", std::min(99, index));
-
-	state_file = state_file + index_str + ".state";
-	if (index == -1)
-		state_file += ".net";
-	if (index == -2)
-		state_file += ".tmp";
-
-	static std::string lastFile;
-	static std::string lastPath;
+	const std::string state_file = makeSavestateFileName(settings.content.fileName, index);
 
 	// Check user-defined savestate paths first
 	for (const auto& userPath : config::SavestatePath.get())
@@ -254,39 +201,62 @@ std::string getSavestatePath(int index, bool writable)
 			continue;
 		try {
 			std::string fullpath = hostfs::storage().getSubPath(userPath, state_file);
-			if (writable) {
-				lastFile.clear();
+			if (writable)
 				return fullpath;
-			}
-			if (lastFile != state_file) {
-				if (hostfs::storage().exists(fullpath))
-				{
-					lastFile = state_file;
-					lastPath = fullpath;
-					return lastPath;
-				}
-			}
-			else if (lastPath.find(userPath) != std::string::npos)
-			{
-				return lastPath; // Return cached path if it's in this user path
-			}
+			if (hostfs::storage().exists(fullpath))
+				return fullpath;
 		} catch (const hostfs::StorageException&) {
 		}
 	}
 
 	// Fall back to default paths
-	if (writable) {
-		lastFile.clear();
+	if (writable)
 		return get_writable_data_path(state_file);
-	}
-	else
+	return get_readonly_data_path(state_file);
+}
+
+SavestateFolders getSavestateFolders()
+{
+	return {config::SavestatePath.get(), get_readonly_data_dirs()};
+}
+
+std::string getSavestatePathForGame(const std::string& contentPath, const std::string& fileName,
+		int index, const SavestateFolders& folders)
+{
+	if (contentPath.empty() || fileName.empty())
+		return "";
+	const std::string stateFile = makeSavestateFileName(fileName, index);
+
+	for (const auto& userPath : folders.custom)
 	{
-		if (lastFile != state_file) {
-			lastFile = state_file;
-			lastPath = get_readonly_data_path(state_file);
+		if (userPath.empty())
+			continue;
+		try {
+			std::string fullPath = hostfs::storage().getSubPath(userPath, stateFile);
+			if (hostfs::storage().exists(fullPath))
+				return fullPath;
+		} catch (const hostfs::StorageException&) {
 		}
-		return lastPath;
 	}
+	// Preserve the live loader's order: custom folders, default data folders,
+	// then the game's directory. Default data paths are native filesystem paths.
+	for (const auto& dataPath : folders.data)
+	{
+		const std::string fullPath = dataPath + stateFile;
+		if (file_exists(fullPath))
+			return fullPath;
+	}
+	try {
+		const std::string parent = hostfs::storage().getParentPath(contentPath);
+		std::string fullPath = hostfs::storage().getSubPath(parent, stateFile);
+		if (hostfs::storage().exists(fullPath))
+			return fullPath;
+	} catch (const hostfs::StorageException&) {
+	}
+
+	// Match the live resolver's fallback: return the writable location even if
+	// no state exists yet. The caller checks the file before offering Resume.
+	return folders.data.empty() ? "" : folders.data.front() + stateFile;
 }
 
 std::string getShaderCachePath(const std::string& filename)
@@ -534,35 +504,24 @@ void os_UpdateInputState()
 
 #ifdef USE_BREAKPAD
 
-#include "http_client.h"
 #include "version.h"
 #include "log/InMemoryListener.h"
 #include "wsi/context.h"
 
-#define FLYCAST_CRASH_LIST "flycast-crashes.txt"
-
-void registerCrash(const char *directory, const char *path)
+void registerCrash(const char *path)
 {
-	char list[256];
-	// Register .dmp in crash list
-	snprintf(list, sizeof(list), "%s/%s", directory, FLYCAST_CRASH_LIST);
-	FILE *f = nowide::fopen(list, "at");
-	if (f != nullptr)
-	{
-		fprintf(f, "%s\n", path);
-		fclose(f);
-	}
-	// Save last log lines
+	// Save the last log lines beside the minidump for local diagnosis.
 	InMemoryListener *listener = InMemoryListener::getInstance();
 	if (listener != nullptr)
 	{
-		strncpy(list, path, sizeof(list) - 1);
-		list[sizeof(list) - 1] = '\0';
-		char *p = strrchr(list, '.');
-		if (p != nullptr && (p - list) < (int)sizeof(list) - 4)
+		char logPath[256];
+		strncpy(logPath, path, sizeof(logPath) - 1);
+		logPath[sizeof(logPath) - 1] = '\0';
+		char *p = strrchr(logPath, '.');
+		if (p != nullptr && (p - logPath) < (int)sizeof(logPath) - 4)
 		{
 			strcpy(p + 1, "log");
-			FILE *f = nowide::fopen(list, "wt");
+			FILE *f = nowide::fopen(logPath, "wt");
 			if (f != nullptr)
 			{
 				std::vector<std::string> log = listener->getLog();
@@ -580,76 +539,8 @@ void registerCrash(const char *directory, const char *path)
 	}
 }
 
-void uploadCrashes(const std::string& directory)
-{
-	FILE *f = nowide::fopen((directory + "/" FLYCAST_CRASH_LIST).c_str(), "rt");
-	if (f == nullptr)
-		return;
-	http::init();
-	char line[256];
-	bool uploadFailure = false;
-	while (fgets(line, sizeof(line), f) != nullptr)
-	{
-		char *p = line + strlen(line) - 1;
-		if (*p == '\n')
-			*p = '\0';
-		if (file_exists(line))
-		{
-			std::string dmpfile(line);
-			std::string logfile = get_file_basename(dmpfile) + ".log";
-#ifdef SENTRY_UPLOAD
-			if (config::UploadCrashLogs)
-			{
-				NOTICE_LOG(COMMON, "Uploading minidump %s", line);
-				std::string version = std::string(GIT_VERSION);
-				if (file_exists(logfile))
-				{
-					nowide::ifstream ifs(logfile);
-					if (ifs.is_open())
-					{
-						std::string line;
-						while (std::getline(ifs, line))
-							if (line.substr(0, 9) == "Version: ")
-							{
-								version = line.substr(9);
-								break;
-							}
-					}
-				}
-				std::vector<http::PostField> fields;
-				fields.emplace_back("upload_file_minidump", dmpfile, "application/octet-stream");
-				fields.emplace_back("sentry[release]", version);
-				if (file_exists(logfile))
-					fields.emplace_back("flycast_log", logfile, "text/plain");
-				// TODO config, gpu/driver, ...
-				int rc = http::post(SENTRY_UPLOAD, fields);
-				if (rc >= 200 && rc < 300) {
-					nowide::remove(dmpfile.c_str());
-					nowide::remove(logfile.c_str());
-				}
-				else
-				{
-					WARN_LOG(COMMON, "Upload failed: HTTP error %d", rc);
-					uploadFailure = true;
-				}
-			}
-			else
-#endif
-			{
-				nowide::remove(dmpfile.c_str());
-				nowide::remove(logfile.c_str());
-			}
-		}
-	}
-	http::term();
-	fclose(f);
-	if (!uploadFailure)
-		nowide::remove((directory + "/" FLYCAST_CRASH_LIST).c_str());
-}
-
 #else
 
-void registerCrash(const char *directory, const char *path) {}
-void uploadCrashes(const std::string& directory) {}
+void registerCrash(const char *path) {}
 
 #endif

@@ -1,5 +1,7 @@
 /*
+    Portions Copyright 2026 The Hollycast Authors
     This file is part of Flycast.
+    Portions Copyright 2026 The Hollycast Authors
 
     Flycast is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -202,6 +204,39 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { NULL, NULL },
       },
       "enabled",
+   },
+   {
+      CORE_OPTION_NAME "_coin_limit",
+      "Coin Limit",
+      NULL,
+      "Disable coin insertion after defined limit.",
+      NULL,
+      "system",
+      {
+         { "0", "disabled" },
+         { "1", NULL },
+         { "2", NULL },
+         { "3", NULL },
+         { "4", NULL },
+         { "5", NULL },
+         { "6", NULL },
+         { "7", NULL },
+         { "8", NULL },
+         { "9", NULL },
+         { "10", NULL },
+         { "11", NULL },
+         { "12", NULL },
+         { "13", NULL },
+         { "14", NULL },
+         { "15", NULL },
+         { "16", NULL },
+         { "17", NULL },
+         { "18", NULL },
+         { "19", NULL },
+         { "20", NULL },
+         { NULL, NULL },
+      },
+      "0"
    },
    {
       CORE_OPTION_NAME "_emulate_bba",
@@ -557,13 +592,18 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       CORE_OPTION_NAME "_texupscale_max_filtered_texture_size",
       "Texture Upscaling Max. Filtered Size",
       NULL,
-      "Select a maximum size value for a texture to be upscaled, if the texture size is higher than the selected value then it will not be upscaled.",
+      "Select the largest filtered texture bucket. Buckets use texture width, so 8x8 also includes 8x16 and 8x32, while 16x16 includes 16x8. 1024x1024+ includes larger texture-pack assets.",
       NULL,
       "video",
       {
-         { "256",  NULL },
-         { "512",  NULL },
-         { "1024", NULL },
+         { "8",    "8x8" },
+         { "16",   "16x16" },
+         { "32",   "32x32" },
+         { "64",   "64x64" },
+         { "128",  "128x128" },
+         { "256",  "256x256" },
+         { "512",  "512x512" },
+         { "1024", "1024x1024+" },
          { NULL, NULL },
       },
       "256",
@@ -610,6 +650,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { NULL, NULL },
       },
       "enabled",
+   },
+   {
+      CORE_OPTION_NAME "_vblank_pacing",
+      "Vblank Pacing",
+      NULL,
+      "Each frame the frontend runs emulates exactly one vblank, whether or not the game drew. For frontends that pace the core by its frame rate rather than by blocking on audio; without it, loading screens that draw nothing run several vblanks per frame and their sound arrives in bursts. Needs Threaded Rendering disabled.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled",
    },
    {
       CORE_OPTION_NAME "_auto_skip_frame",
@@ -780,7 +834,22 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       CORE_OPTION_NAME "_preload_custom_textures",
       "Preload Custom Textures",
       NULL,
-      "Preload custom textures at game start. May improve performance but increases memory usage.",
+      "Choose where custom textures are preloaded at game start. System Memory reduces texture popping but uses more system memory. Video Memory preloads directly to the GPU and requires a supported renderer.",
+      NULL,
+      "hacks",
+      {
+         { "disabled",     "Off" },
+         { "enabled",      "System Memory" },
+         { "video_memory", "Video Memory" },
+         { NULL, NULL },
+      },
+      "disabled",
+   },
+   {
+      CORE_OPTION_NAME "_dump_textures",
+      "Dump Textures",
+      NULL,
+      "Every time a new texture is used by the game, it will be saved as a .png file in the 'system/dc/texdump/<game-id>/' folder.",
       NULL,
       "hacks",
       {
@@ -791,10 +860,10 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "disabled",
    },
    {
-      CORE_OPTION_NAME "_dump_textures",
-      "Dump Textures",
+      CORE_OPTION_NAME "_dump_unique_textures",
+      "Discard Video and Animated Textures",
       NULL,
-      "Every time a new texture is used by the game, it will be saved as a .png file in the 'system/dc/texdump/<game-id>/' folder.",
+      "Skip dumping video (YUV) and already updated textures.",
       NULL,
       "hacks",
       {

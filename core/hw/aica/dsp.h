@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #pragma once
 #include "types.h"
 #include "serialize.h"
@@ -41,16 +42,12 @@ struct DSPState
 
 	void deserialize(Deserializer& deser)
 	{
-		deser.skip(4096 * 8, Deserializer::V18);	// DynCode
 		deser >> TEMP;
 		deser >> MEMS;
 		deser >> MIXS;
 		deser >> RBP;
 		deser >> RBL;
-		deser.skip(44, Deserializer::V18);
 		deser >> MDEC_CT;
-		deser.skip(33596 - 4096 * 8 - sizeof(TEMP) - sizeof(MEMS) - sizeof(MIXS) - 4 * 3 - 44,
-				Deserializer::V18);	// other dsp stuff
 		if (!deser.rollback())
 			dirty = true;
 	}
@@ -61,11 +58,14 @@ extern DSPState state;
 void init();
 void term();
 void step();
+void stepInterpreter();
 void writeProg(u32 addr);
 
 void recInit();
 void recTerm();
 void runStep();
+// Available even when the Dreamcast DSP recompiler is enabled.
+void runInterpreterStep();
 void recompile();
 
 struct Instruction

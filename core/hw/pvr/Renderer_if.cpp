@@ -1,7 +1,12 @@
+/*
+	Portions Copyright 2026 The Hollycast Authors
+*/
 #include "Renderer_if.h"
 #include "spg.h"
+#include "rend/CustomTexture.h"
 #include "rend/texconv.h"
 #include "rend/transform_matrix.h"
+#include "pvr_mem.h"
 #include "cfg/option.h"
 #include "emulator.h"
 #include "serialize.h"
@@ -11,7 +16,12 @@
 #include "hw/sh4/sh4_sched.h"
 #include "profiler/fc_profiler.h"
 #include "network/ggpo.h"
+#ifndef LIBRETRO
+#include "ui/performance_overlay.h"
+#endif
 
+#include <cstdint>
+#include <cassert>
 #include <mutex>
 #include <deque>
 
@@ -30,9 +40,6 @@ static cResetEvent vramRollback;
 
 // direct framebuffer write detection
 static bool render_called = false;
-u32 fb_watch_addr_start;
-u32 fb_watch_addr_end;
-bool fb_dirty;
 
 static bool pend_rend;
 static bool rendererEnabled = true;
@@ -174,36 +181,69 @@ private:
 
 	bool execute(Message msg)
 	{
+	#ifndef LIBRETRO
+		const bool measurePvrWork = performance_overlay::isPvrWorkRequested()
+			&& (msg.type == Render || msg.type == RenderFramebuffer || msg.type == Present);
+		std::uint64_t performanceStart = 0;
+		// A failed thread-time read must not produce a sample: recording a 0
+		// delta would print 0.0% instead of unavailable.
+		const bool performanceStartValid = measurePvrWork
+			&& performance_overlay::currentThreadCpuTimeMicroseconds(performanceStart);
+	#endif
+		bool executed = true;
 		switch (msg.type)
 		{
 		case Render:
 			render();
-			return true;
+			break;
 		case RenderFramebuffer:
 			renderFramebuffer(msg.config);
-			return true;
+			break;
 		case Present:
 			present();
-			return true;
+			break;
 		case Stop:
 		case NoMessage:
 		default:
-			return false;
+			executed = false;
+			break;
 		}
+	#ifndef LIBRETRO
+		if (performanceStartValid)
+		{
+			std::uint64_t performanceEnd = 0;
+			if (performance_overlay::currentThreadCpuTimeMicroseconds(performanceEnd))
+				performance_overlay::recordPvrWork(performanceEnd >= performanceStart ? performanceEnd - performanceStart : 0);
+		}
+	#endif
+		return executed;
 	}
 
 	void render()
 	{
 		FC_PROFILE_SCOPE;
 
-		TA_context *taContext = DequeueRender();
+		TA_context *taContext = GetRender();
 		if (taContext == nullptr)
 			return;
+		renderer->processGpuCleanupOperations();
 
+		// tile clipping is used to calculate framebuffer size in RTT below
+		setTileClipping(taContext->rend);
 		int width, height;
 		getScaledFramebufferSize(taContext->rend, width, height);
 		taContext->rend.framebufferWidth = width;
 		taContext->rend.framebufferHeight = height;
+		#ifndef LIBRETRO
+		// Keep both values so the OSD can distinguish Dreamcast source timing
+		// from the actual scaled framebuffer allocated by the active renderer.
+		if (!taContext->rend.isRTT && performance_overlay::isResolutionRequested())
+		{
+			int rawWidth, rawHeight;
+			getPvrFramebufferSize(taContext->rend, rawWidth, rawHeight);
+			performance_overlay::recordRenderedResolution(rawWidth, rawHeight, width, height);
+		}
+		#endif
 		bool renderToScreen = !taContext->rend.isRTT && !config::EmulateFramebuffer;
 #ifdef LIBRETRO
 		if (renderToScreen)
@@ -217,10 +257,29 @@ private:
 			} catch (...) {
 				renderEnd.Set();
 				rend_allow_rollback();
-				FinishRender(taContext);
+				FinishRender(true);
 				throw;
 			}
 		}
+		#ifndef LIBRETRO
+		// These are Dreamcast PVR scene counters produced by ta_parse(), not
+		// host GPU-driver counters. Keep them separate from the backend draw
+		// count so the OSD does not imply that the two workloads are equivalent.
+		if (performance_overlay::isCollectionEnabled())
+		{
+			const rend_context& context = taContext->rend;
+			if (performance_overlay::isRendererStatsRequested())
+			{
+				const std::uint32_t primitiveCount = static_cast<std::uint32_t>(
+					context.global_param_op.size() + context.global_param_pt.size() + context.global_param_tr.size()
+					+ context.global_param_mvo.size() + context.global_param_mvo_tr.size());
+				performance_overlay::recordPvrScene(!context.isRTT, primitiveCount, static_cast<std::uint32_t>(context.verts.size()));
+				performance_overlay::recordRendererPass(static_cast<std::uint32_t>(context.render_passes.size()));
+			}
+			else
+				performance_overlay::recordPvrScene(!context.isRTT, 0, 0);
+		}
+		#endif
 
 		if (renderToScreen)
 			// If rendering to texture or in full framebuffer emulation, continue locking until the frame is rendered
@@ -233,7 +292,7 @@ private:
 			} catch (...) {
 				if (!renderToScreen)
 					renderEnd.Set();
-				FinishRender(taContext);
+				FinishRender(true);
 				throw;
 			}
 		}
@@ -244,12 +303,13 @@ private:
 			present();
 
 		//clear up & free data ..
-		FinishRender(taContext);
+		FinishRender(true);
 	}
 
 	void renderFramebuffer(const FramebufferInfo& config)
 	{
 		FC_PROFILE_SCOPE;
+		renderer->processGpuCleanupOperations();
 
 #ifdef LIBRETRO
 		int w, h;
@@ -266,7 +326,7 @@ private:
 		if (renderer->Present())
 		{
 			presented = true;
-			if (!config::ThreadedRendering && !ggpo::active())
+			if (!config::ThreadedRendering && !config::VblankPacing && !ggpo::active())
 				emu.getSh4Executor()->Stop();
 #ifdef LIBRETRO
 			retro_rend_present();
@@ -328,7 +388,7 @@ public:
 			{
 				// force 60/50 FPS now
 				lastInterval = 1;
-				stability = std::max(stability, 10);
+				currentInterval = 1;
 				return;
 			}
 		}
@@ -336,37 +396,46 @@ public:
 			rendersFullSpeed = 0;
 		}
 
-		const float refreshRate = SPG_CONTROL.isPAL() ? 20_sh4ms : 16667_sh4us;
-		int interval = std::round(avgRenderInterval / refreshRate);
-		float frac = std::abs(avgRenderInterval / refreshRate - interval);
+		const float vblankPerRender = avgRenderInterval / (SPG_CONTROL.isPAL() ? 20_sh4ms : 16667_sh4us);
+		int interval = std::round(vblankPerRender);
+		float frac = std::abs(vblankPerRender - interval);
 
-		if (frac <= .05f || (interval == 1 && frac <= .2f))
+		if ((interval == 2 && frac <= .05f)
+				|| (interval == 1 && frac <= .2f))
 		{
-			if (lastInterval == (int)interval) {
-				stability++;
+			if (lastInterval == (int)interval)
+			{
+				if (++stable >= 10)
+					currentInterval = std::min(lastInterval, 2);
+				unstable = 0;
 			}
-			else {
-				stability = 0;
+			else
+			{
+				stable = 0;
 				lastInterval = interval;
+				unstable++;
 			}
 		}
 		else {
-			stability = 0;
+			stable = 0;
+			unstable++;
 		}
+		if (unstable >= 30 && vblankPerRender < 2.f)
+			// Force swap interval to 1 if the frame rate is off over 30 frames
+			// Helps with games that render slightly above 30 FPS (ECCO 33 FPS, Armada ~40 FPS)
+			currentInterval = 1;
 	}
 
-	int swapInterval()
-	{
-		if (stability < 10)
-			return -1;
-		else
-			return std::min(lastInterval, 2);
+	int swapInterval() const {
+		return currentInterval;
 	}
 
 	void reset()
 	{
 		lastInterval = 1;
-		stability = 0;
+		stable = 0;
+		unstable = 0;
+		currentInterval = 1;
 
 		lastRender = 0;
 		renderInterval = 0;
@@ -383,7 +452,9 @@ private:
 	}
 
 	int lastInterval;
-	int stability;
+	int stable;
+	int unstable;
+	int currentInterval;
 
 	u64 lastRender;
 	u64 renderInterval;
@@ -394,6 +465,9 @@ private:
 static SwapIntervalDetector swapIntervalDetector;
 
 
+#ifdef USE_METAL
+#include "rend/metal/metal_api.h"
+#endif
 Renderer* rend_GLES2();
 Renderer* rend_GL4();
 Renderer* rend_norend();
@@ -408,7 +482,11 @@ static void rend_create_renderer()
 #ifdef NO_REND
 	renderer	 = rend_norend();
 #else
-	switch (config::RendererType)
+	auto hostRenderer = config::RendererType.get();
+#ifdef USE_HIKARU
+	hostRenderer = hostRendererType(hostRenderer, settings.platform.isHikaru());
+#endif
+	switch (hostRenderer)
 	{
 	default:
 #ifdef USE_OPENGL
@@ -427,6 +505,14 @@ static void rend_create_renderer()
 		break;
 	case RenderType::Vulkan_OIT:
 		renderer = rend_OITVulkan();
+		break;
+#endif
+#ifdef USE_METAL
+	case RenderType::Metal:
+		renderer = rend_Metal();
+		break;
+	case RenderType::Metal_OIT:
+		renderer = rend_Metal_OIT();
 		break;
 #endif
 #ifdef USE_DX9
@@ -474,15 +560,68 @@ void rend_term_renderer()
 
 	if (renderer != nullptr)
 	{
+		custom_texture.invalidateGpuPreloads();
 		renderer->Term();
 		delete renderer;
 		renderer = nullptr;
 	}
 }
 
+void rend_process_custom_texture_preloads()
+{
+	if (renderer != nullptr)
+	{
+		renderer->processGpuCleanupOperations();
+		renderer->processCustomTexturePreloads();
+	}
+}
+
+bool rend_supports_gpu_texture_preload()
+{
+	return renderer != nullptr && renderer->supportsGpuTexturePreload();
+}
+
+std::shared_ptr<GpuPreloadedTexture> Renderer::findGpuPreloadedTexture(
+		u32 currentHash, u32 oldVqHash, u32 oldHash) const
+{
+	const auto find = [this](u32 hash) -> std::shared_ptr<GpuPreloadedTexture> {
+		const auto found = gpuPreloadedTextures.find(hash);
+		return found == gpuPreloadedTextures.end() ? nullptr : found->second;
+	};
+	if (auto texture = find(currentHash))
+		return texture;
+	if (oldVqHash != 0)
+		if (auto texture = find(oldVqHash))
+			return texture;
+	if (oldHash != 0)
+		return find(oldHash);
+	return nullptr;
+}
+
+void Renderer::addGpuPreloadedTexture(u32 hash, std::shared_ptr<GpuPreloadedTexture> texture)
+{
+	assert(texture);
+	gpuPreloadedTextures.emplace(hash, std::move(texture));
+}
+
+void Renderer::clearGpuPreloadedTextures()
+{
+	gpuPreloadedTextures.clear();
+}
+
+void Renderer::processGpuCleanupOperations()
+{
+	if (custom_texture.consumeGpuCleanupOperations())
+	{
+		clearTextureCache();
+		clearGpuPreloadedTextures();
+		resetTextureCache = false;
+	}
+}
+
 void rend_reset()
 {
-	FinishRender(DequeueRender());
+	FinishRender(true);
 	render_called = false;
 	pend_rend = false;
 	FrameCount = 1;
@@ -558,6 +697,7 @@ void rend_start_render()
 			ctx->rend.clearFramebuffer = false;
 		}
 		ggpo::endOfFrame();
+		ctx->rend.palVideoMode = SPG_CONTROL.isPAL();
 		swapIntervalDetector.render();
 		if (!config::EmulateFramebuffer)
 			ctx->rend.swapInterval = swapIntervalDetector.swapInterval();
@@ -565,7 +705,7 @@ void rend_start_render()
 			ctx->rend.swapInterval = 1;
 	}
 
-	if (QueueRender(ctx))
+	if (SetRender(ctx))
 	{
 		palette_update();
 		pend_rend = true;
@@ -598,7 +738,7 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 void rend_vblank()
 {
 	if (config::EmulateFramebuffer
-			|| (!render_called && fb_dirty && FB_R_CTRL.fb_enable))
+			|| (!render_called && FB_R_CTRL.fb_enable && FramebufferWatcher::Instance().isDirty()))
 	{
 		if (rend_is_enabled())
 		{
@@ -609,26 +749,18 @@ void rend_vblank()
 			if (!config::EmulateFramebuffer)
 				DEBUG_LOG(PVR, "Direct framebuffer write detected");
 		}
-		fb_dirty = false;
 	}
+
 	render_called = false;
-	check_framebuffer_write();
 	emu.vblank();
 	swapIntervalDetector.vblank();
-}
-
-void check_framebuffer_write()
-{
-	u32 fb_size = (FB_R_SIZE.fb_y_size + 1) * (FB_R_SIZE.fb_x_size + FB_R_SIZE.fb_modulus) * 4;
-	fb_watch_addr_start = (SPG_CONTROL.interlace ? FB_R_SOF2 : FB_R_SOF1) & VRAM_MASK;
-	fb_watch_addr_end = fb_watch_addr_start + fb_size;
 }
 
 void rend_cancel_emu_wait()
 {
 	if (config::ThreadedRendering)
 	{
-		FinishRender(NULL);
+		FinishRender(false);
 		renderEnd.Set();
 		rend_allow_rollback();
 		pvrQueue.cancelEnqueue();
@@ -680,20 +812,13 @@ void rend_serialize(Serializer& ser)
 {
 	ser << fb_w_cur;
 	ser << render_called;
-	ser << fb_dirty;
-	ser << fb_watch_addr_start;
-	ser << fb_watch_addr_end;
+	FramebufferWatcher::Instance().serialize(ser);
 }
 void rend_deserialize(Deserializer& deser)
 {
 	deser >> fb_w_cur;
-	if (deser.version() >= Deserializer::V20)
-	{
-		deser >> render_called;
-		deser >> fb_dirty;
-		deser >> fb_watch_addr_start;
-		deser >> fb_watch_addr_end;
-	}
+	deser >> render_called;
+	FramebufferWatcher::Instance().deserialize(deser);
 	pend_rend = false;
 	fbAddrHistory[0] = 1;
 	fbAddrHistory[1] = 1;

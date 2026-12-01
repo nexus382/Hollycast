@@ -1,5 +1,6 @@
 /*
 	Copyright 2025 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -18,7 +19,8 @@
  */
 #include "types.h"
 #include <asio.hpp>
-#include "netservice.h"
+#include "dcnet.h"
+#include "dcnet_endpoint.h"
 #include "util/tsqueue.h"
 #include "oslib/oslib.h"
 #include "emulator.h"
@@ -34,27 +36,26 @@
 #include <memory>
 #include <array>
 #include <chrono>
+#include <vector>
 #ifndef __ANDROID__
 //#define WIRESHARK_DUMP 1
 #endif
+
+std::string dcnet::serverHostname(const char *fallback)
+{
+#ifndef LIBRETRO
+	return config::loadStr("network", "DCNetServer", fallback);
+#else
+	return fallback;
+#endif
+}
 
 namespace net::modbba
 {
 
 static TsQueue<u8> toModem;
-
-class DCNetService : public Service
-{
-public:
-	bool start() override;
-	void stop() override;
-
-	void writeModem(u8 b) override;
-	int readModem() override;
-	int modemAvailable() override;
-
-	void receiveEthFrame(const u8 *frame, u32 size) override;
-};
+static constexpr size_t MAX_ETH_FRAME_SIZE = 1514;
+static constexpr size_t MAX_BBA_QUEUE_SIZE = 256;
 
 class PPPSocket
 {
@@ -235,9 +236,9 @@ private:
 class EthSocket
 {
 public:
-	EthSocket(asio::io_context& io_context, const asio::ip::tcp::endpoint& endpoint,
+	EthSocket(asio::io_context& io_context, TsQueue<std::vector<u8>>& bbaQueue, const asio::ip::tcp::endpoint& endpoint,
 			const std::string& endpointName = "")
-		: socket(io_context)
+		: socket(io_context), bbaQueue(bbaQueue)
 	{
 		asio::error_code ec;
 		socket.connect(endpoint, ec);
@@ -280,6 +281,8 @@ private:
 		iterator i = begin;
 		uint16_t len = (uint8_t)*i++;
 		len |= uint8_t(*i++) << 8;
+		if (len > MAX_ETH_FRAME_SIZE)
+			return std::make_pair(begin + 2, true);
 		len += 2;
 		if (end - begin < len)
 			return std::make_pair(begin, false);
@@ -299,6 +302,14 @@ private:
 					socket.close(ignored);
 					return;
 				}
+				uint16_t frameLen = recvBuffer[0] | recvBuffer[1] << 8;
+				if (frameLen > MAX_ETH_FRAME_SIZE || len != (size_t)frameLen + 2)
+				{
+					ERROR_LOG(NETWORK, "Invalid Ethernet frame size: %d", frameLen);
+					std::error_code ignored;
+					socket.close(ignored);
+					return;
+				}
 				/*
 				verify(len - 2 == *(u16 *)&recvBuffer[0]);
 				printf("In frame: dest %02x:%02x:%02x:%02x:%02x:%02x "
@@ -308,7 +319,8 @@ private:
 					*(u16 *)&recvBuffer[14], (int)len - 2);
 				*/
 				ethdump(&recvBuffer[2], len - 2);
-				bba_recv_frame(&recvBuffer[2], len - 2);
+				if (bbaQueue.size() < MAX_BBA_QUEUE_SIZE)
+					bbaQueue.push(std::vector<u8>(&recvBuffer[2], &recvBuffer[len]));
 				if (len < recvBuffer.size())
 					recvBuffer.erase(recvBuffer.begin(), recvBuffer.begin() + len);
 				else
@@ -403,6 +415,7 @@ private:
 	std::array<u8, 1600> sendBuffer;
 	u32 sendBufferIdx = 0;
 	bool sending = false;
+	TsQueue<std::vector<u8>>& bbaQueue;
 
 	FILE *dumpfp = nullptr;
 };
@@ -422,7 +435,7 @@ public:
 		this->handler = std::function<void(const std::error_code&, const asio::ip::address&, const std::string&)>(handler);
 		try {
 			asio::ip::udp::resolver resolver(io_context);
-			auto it = resolver.resolve("dcnet.flyca.st", std::to_string(PORT));
+			auto it = resolver.resolve(asio::ip::udp::v4(), dcnet::PublicHost, std::to_string(PORT));
 			if (it.empty()) {
 				finish();
 				return;
@@ -619,12 +632,16 @@ public:
 	void stop()
 	{
 		if (!thread.joinable())
+		{
+			bbaQueue.clear();
 			return;
+		}
 		io_context->stop();
 		thread.join();
 		pppSocket.reset();
 		ethSocket.reset();
 		io_context.reset();
+		bbaQueue.clear();
 		os_notify(i18n::T("DCNet disconnected"), 3000);
 	}
 
@@ -650,6 +667,14 @@ public:
 			start();
 		}
 	}
+	u32 recvEthFrame(u8 *frame)
+	{
+		std::vector<u8> packet;
+		if (!bbaQueue.tryPop(packet) || packet.size() > MAX_ETH_FRAME_SIZE)
+			return 0;
+		memcpy(frame, packet.data(), packet.size());
+		return packet.size();
+	}
 
 private:
 	void run();
@@ -659,11 +684,10 @@ private:
 	std::unique_ptr<asio::io_context> io_context;
 	std::unique_ptr<PPPSocket> pppSocket;
 	std::unique_ptr<EthSocket> ethSocket;
+	TsQueue<std::vector<u8>> bbaQueue;
 
-	static constexpr uint16_t PPP_PORT = 7654;
 	static constexpr uint16_t TAP_PORT = 7655;
 	static constexpr uint16_t POWER_SMASH_PPP_PORT = 7656;
-	friend DCNetService;
 };
 static DCNetThread thread;
 
@@ -726,62 +750,45 @@ void DCNetService::receiveEthFrame(u8 const *frame, unsigned int len)
 	thread.sendEthFrame(frame, len);
 }
 
+u32 DCNetService::sendEthFrame(u8 *frame)
+{
+	return thread.recvEthFrame(frame);
+}
+
 void DCNetThread::connect(const asio::ip::address& address, const std::string& apname)
 {
 	const bool powerSmash = settings.content.gameId == "HDR-0113"	// Power Smash
 			|| settings.content.gameId == "HDR-0091"				// Pro Yakyuu Team de Asobou Net!
-			|| settings.content.gameId == "HDR-0040";				// Virtual-On Oratorio Tangram
-	asio::ip::tcp::endpoint endpoint;
-	if (address.is_unspecified())
-	{
-		std::string hostname = "dcnet.flyca.st";
-#ifndef LIBRETRO
-		hostname = config::loadStr("network", "DCNetServer", hostname);
-#endif
-		std::string port;
-		if (config::EmulateBBA)
-			port = std::to_string(TAP_PORT);
-		else if (powerSmash)
-			port = std::to_string(POWER_SMASH_PPP_PORT);
-		else
-			port = std::to_string(PPP_PORT);
+			|| settings.content.gameId == "HDR-0040"				// Virtual-On Oratorio Tangram
+			|| settings.content.gameId == "T34201M";				// Frame Gride
+	const auto endpoint = [&](uint16_t port) -> asio::ip::tcp::endpoint {
+		if (!address.is_unspecified())
+			return {address, port};
 		asio::ip::tcp::resolver resolver(*io_context);
 		asio::error_code ec;
-		auto it = resolver.resolve(hostname, port, ec);
+		auto it = resolver.resolve(dcnet::serverHostname(), std::to_string(port), ec);
 		if (ec)
 			throw FlycastException(ec.message());
 		if (it.empty())
 			throw FlycastException(i18n::Ts("Host not found"));
-		endpoint = *it.begin();
-	}
-	else
-	{
-		endpoint.address(address);
-		if (config::EmulateBBA)
-			endpoint.port(TAP_PORT);
-		else if (powerSmash)
-			endpoint.port(POWER_SMASH_PPP_PORT);
-		else
-			endpoint.port(PPP_PORT);
-	}
+		return it.begin()->endpoint();
+	};
 	if (config::EmulateBBA)
-		ethSocket = std::make_unique<EthSocket>(*io_context, endpoint, apname);
+		ethSocket = std::make_unique<EthSocket>(*io_context, bbaQueue, endpoint(TAP_PORT), apname);
 	else if (powerSmash)
-		pppSocket = std::make_unique<PowerSmashPPPSocket>(*io_context, endpoint, apname);
+		pppSocket = std::make_unique<PowerSmashPPPSocket>(*io_context, endpoint(POWER_SMASH_PPP_PORT), apname);
 	else
-		pppSocket = std::make_unique<PPPSocket>(*io_context, endpoint, apname);
+		pppSocket = std::make_unique<PPPSocket>(*io_context, endpoint(dcnet::PppPort), apname);
 }
 
 void DCNetThread::run()
 {
 	toModem.clear();
+	bbaQueue.clear();
 	try {
-		std::string hostname;
-#ifndef LIBRETRO
-		hostname = config::loadStr("network", "DCNetServer");
+		const std::string hostname = dcnet::serverHostname("");
 		if (!hostname.empty())
 			connect({}, hostname);
-#endif
 		AccessPointFinder finder(*io_context);
 		if (hostname.empty())
 			finder.find([this](const std::error_code& ec,

@@ -28,6 +28,7 @@
 #include "oslib/oslib.h"
 #include "oslib/i18n.h"
 #include "stdclass.h"
+#include "theme.h"
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +36,8 @@
 #include <functional>
 #include <string>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 using StringCallback = std::function<bool(bool cancelled, const std::string& selection)>;
 
@@ -52,6 +55,16 @@ StoragePopupResult select_storage_popup(bool isDirectory, bool writeAccess, cons
 		const StringCallback& callback, const std::string& mimeType = {});
 
 void scrollWhenDraggingOnVoid(ImGuiMouseButton mouse_button = ImGuiMouseButton_Left);
+// Call immediately after BeginChild/BeginTable for each scrollable library pane.
+// Capturing a finger swipe before widgets run cancels their pending tap.
+void scrollWindowFromTouch();
+void queueSettingsTouchSample(const ImVec2& position, bool pressed);
+bool handleSettingsTouchInput(const ImVec2& position, bool touchscreen);
+bool allowSettingsTouchDrag(bool changed, const ImRect* touchBounds = nullptr);
+// Shared empty state for classic, table and themed libraries; caller opens the folder picker.
+bool drawEmptyLibraryPrompt(bool hasContentPath = false, bool scanning = false);
+// First-run theme choice; caller persists changes and refreshes style after rendering.
+bool drawSetupThemePicker();
 
 // Helper to display a little (?) mark which shows a tooltip when hovered.
 void ShowHelpMarker(const char* desc);
@@ -81,7 +94,7 @@ static inline void centerNextWindow()
 }
 
 void fullScreenWindow(bool modal);
-void windowDragScroll();
+void windowDragScroll(bool allowHorizontal = true);
 
 class BackgroundGameLoader
 {
@@ -132,6 +145,21 @@ private:
 
 static inline float uiScaled(float f) {
 	return f * settings.display.uiScale;
+}
+
+static inline float uiPlatformScaleFactor() {
+#if defined(__ANDROID__)
+	return 0.65f;
+#elif defined(_WIN32) || (defined(__APPLE__) && !defined(TARGET_IPHONE)) || defined(__linux__)
+	return 1.20f;
+#else
+	return 1.0f;
+#endif
+}
+
+static inline float uiUserScale() {
+	return std::max(0.01f, static_cast<float>(config::UIScaling) / 100.0f)
+			* uiPlatformScaleFactor();
 }
 
 static inline float uiLargeFontSize()
@@ -219,6 +247,22 @@ public:
 	}
 };
 
+// Library metrics use the theme at General UI Scaling 100%, without rebuilding
+// the font atlas or leaking temporary styles into Settings and other screens.
+class LibraryUiScope
+{
+public:
+	explicit LibraryUiScope(float baselineScale);
+	~LibraryUiScope();
+	LibraryUiScope(const LibraryUiScope&) = delete;
+	LibraryUiScope& operator=(const LibraryUiScope&) = delete;
+	static void setBaseStyle(const ImGuiStyle& style);
+
+private:
+	ImGuiStyle previousStyle;
+	float previousScale;
+};
+
 class ImguiTexture
 {
 public:
@@ -228,7 +272,7 @@ public:
 	void draw(ImDrawList *drawList, const ImVec2& pos, const ImVec2& size,
 			const ImVec2& uv0 = ImVec2(0, 0), const ImVec2& uv1 = ImVec2(1, 1), const ImVec4& color = ImVec4(1, 1, 1, 1));
 	bool button(const char* str_id, const ImVec2& image_size, const std::string& title = {}, const ImVec4& bg_col = ImVec4(0, 0, 0, 0),
-			const ImVec4& tint_col = ImVec4(1, 1, 1, 1));
+			const ImVec4& tint_col = ImVec4(1, 1, 1, 1), float fallbackTitleSize = 0.0f, float rounding = 0.0f);
 
 	operator ImTextureID() {
 		return getId();
@@ -248,19 +292,28 @@ class ImguiFileTexture : public ImguiTexture
 {
 public:
 	ImguiFileTexture() = default;
-	ImguiFileTexture(const std::string& path) : ImguiTexture(), path(path) {}
+	ImguiFileTexture(const std::string& path, bool boundedImage = false, bool themeAsset = false)
+			: ImguiTexture(), path(path), boundedImage(boundedImage), themeAsset(themeAsset) {}
 
 	bool operator==(const ImguiFileTexture& other) const {
 		return other.path == path;
 	}
 	ImTextureID getId() override;
+	// Reads dimensions without decoding/uploading off-screen library artwork. Zero means unavailable.
+	float getAspectRatio() const;
+	void setPixelArt(const themes::PixelArt& style) { pixelArt = style; }
 
-	static void resetLoadCount() {
-		textureLoadCount = 0;
-	}
+	static void resetLoadCount();
+	// Defer GPU eviction until the current frame has been submitted.
+	static void invalidateFileImages();
+	static void stopImageLoader();
+	static void clearThemeImageFailures();
 
 private:
 	std::string path;
+	bool boundedImage = false;
+	bool themeAsset = false;
+	themes::PixelArt pixelArt;
 	static int textureLoadCount;
 };
 
@@ -417,6 +470,10 @@ struct PopupOptionsConfig {
     int optionCount = 0;
     int* currentValue = nullptr;
 
+    // Multiple selection edits a draft bitmask until Apply; storage indexes are bits 0..30.
+    bool multiSelect = false;
+    std::vector<std::pair<const char*, int>> selectionPresets;
+
     // Optional: Custom value-to-string conversion
     std::function<const char*(int)> valueToString = nullptr;
 
@@ -465,6 +522,10 @@ struct PopupSliderConfig {
     // Optional: Custom apply button
     const char* applyButtonText = "Apply";
     std::function<void()> onApply = nullptr;
+	// Capture any backing state not represented exactly by the displayed integer.
+	std::function<void()> onOpen = nullptr;
+	// Called after restoring the opening value on cancellation, for preview cleanup.
+	std::function<void()> onCancel = nullptr;
 
     // Optional: Callback for value change
     std::function<void()> onValueChange = nullptr;
@@ -493,6 +554,7 @@ struct PopupConfig {
 };
 
 // Main entry point function
+void PrepareSliderPopupNavigation();
 bool SettingPopup(PopupConfig& config);
 
 // Convenience overloads
@@ -518,5 +580,10 @@ bool SettingPopup(
     const char* format = "%d%%",
     std::function<void()> onApply = nullptr
 );
+
+struct TextFilter : public ImGuiTextFilter
+{
+	bool Draw(const char* label = "Filter (inc,-exc)", float width = 0.0f);
+};
 
 } // namespace SettingsUI

@@ -18,14 +18,8 @@
     along with reicast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "gui_util.h"
-#include <string>
-#include <vector>
-#include <algorithm>
-#include <cstdlib>
-#include <cstring>
-#include <cctype>
-#include <ctime>
-
+#include "imgread/disc_image.h"
+#include "theme_artwork.h"
 #include "types.h"
 #include "stdclass.h"
 #include "oslib/oslib.h"
@@ -37,14 +31,54 @@
 #include "imgui_driver.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#ifdef HOLLYCAST_TEST_HARNESS
+#include "test_harness_ui.h"
+#endif
+#include "misc/freetype/imgui_text_shaping.h"
 #include "imgui_stdlib.h"
 #include "gui_font.h"
 #include "IconsFontAwesome6.h"
-#include "stdclass.h"
 #include "rend/osd.h"
-#include <stb_image.h>
+#include "stbi.h"
+#include "util/worker_thread.h"
+#include <limits>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
 
 using namespace i18n;
+
+namespace {
+ImGuiStyle libraryBaseStyle;
+}
+
+void LibraryUiScope::setBaseStyle(const ImGuiStyle& style)
+{
+	libraryBaseStyle = style;
+}
+
+LibraryUiScope::LibraryUiScope(float baselineScale)
+	: previousStyle(ImGui::GetStyle()), previousScale(settings.display.uiScale)
+{
+	settings.display.uiScale = std::max(0.01f, baselineScale);
+	ImGui::GetStyle() = libraryBaseStyle;
+	ImGui::GetStyle().ScaleAllSizes(settings.display.uiScale);
+	ImGui::PushFont(nullptr, uiScaled(17.f));
+}
+
+LibraryUiScope::~LibraryUiScope()
+{
+	ImGui::PopFont();
+	ImGui::GetStyle() = previousStyle;
+	settings.display.uiScale = previousScale;
+}
 
 static std::string select_current_directory = "**home**";
 static std::vector<hostfs::FileInfo> subfolders;
@@ -188,7 +222,7 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 				success = callback && callback(false, path);
 			}
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(TARGET_UWP)
 			if (!success)
 				MessageBeep(MB_ICONERROR);
 #endif
@@ -206,8 +240,7 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 			error_message.clear();
 
 			auto isSupportedGameExtension = [](const std::string& extension) {
-				return extension == "zip" || extension == "7z" || extension == "chd"
-						|| extension == "gdi" || extension == "cdi" || extension == "cue"
+				return extension == "zip" || extension == "7z" || discimage::supportsExtension(extension)
 						|| (!config::HideLegacyNaomiRoms
 								&& (extension == "bin" || extension == "lst" || extension == "dat"));
 			};
@@ -224,8 +257,11 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 						std::string extension = get_file_extension(entry.name);
 						if (selectFile)
 						{
+							// Semicolon-delimited filters let package pickers expose several
+							// entry-point types without changing the single-extension API.
 							if ((selectExtension.empty() && isSupportedGameExtension(extension))
-									|| extension == selectExtension)
+									|| extension == selectExtension
+									|| selectExtension.find(";" + extension + ";") != std::string::npos)
 								folderFiles.push_back(entry);
 						}
 						else
@@ -371,6 +407,12 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 			{
 				const bool submitted = ImGui::InputTextEx("##pathbox", T("Path"), filePathText, sizeof(filePathText),
 						ImVec2(-uiScaled(220), navSize), ImGuiInputTextFlags_EnterReturnsTrue);
+#ifdef HOLLYCAST_TEST_HARNESS
+				if (test_harness::ui::collectingInspection())
+					test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "file_picker.path"},
+						{"semantic_label", "Current directory path"}, {"kind", "text"}, {"value", filePathText},
+						{"password", false}, {"read_only", false}});
+#endif
 				if (submitted)
 				{
 					navigateToDirectory(filePathText, true);
@@ -460,6 +502,11 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 				else if (!inContentPane)
 					navigateToDirectory(entry.path, true);
 			}
+#ifdef HOLLYCAST_TEST_HARNESS
+			if (test_harness::ui::collectingInspection())
+				test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "file_picker.folder:" + entry.path},
+					{"semantic_label", entry.name}, {"kind", "folder"}, {"value", entry.path}});
+#endif
 			drawBrowserItemLabel(icon, entry.name, rowPos, false,
 					inContentPane ? 0.0f : uiScaled(14.0f) * treeDepth);
 			ImGui::PopID();
@@ -489,6 +536,11 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 				if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
 					finalizeSelection(entry.name);
 			}
+#ifdef HOLLYCAST_TEST_HARNESS
+			if (test_harness::ui::collectingInspection())
+				test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "file_picker.file:" + entry.path},
+					{"semantic_label", entry.name}, {"kind", "file"}, {"value", entry.path}});
+#endif
 			drawBrowserItemLabel(ICON_FA_FILE, entry.name, rowPos, false, 0.0f);
 			ImGui::PopID();
 
@@ -544,6 +596,12 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 				ImVec2(-FLT_MIN, navSize), 0))
 		{
 		}
+#ifdef HOLLYCAST_TEST_HARNESS
+		if (test_harness::ui::collectingInspection())
+			test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "file_picker.search"},
+				{"semantic_label", "Search files"}, {"kind", "text"}, {"value", fileSearchText},
+				{"password", false}, {"read_only", false}});
+#endif
 		ImGui::Separator();
 
 		const ImGuiStyle& style = ImGui::GetStyle();
@@ -676,6 +734,12 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 		const bool inputSubmitted = ImGui::InputTextEx("##file_input", T("Filename"), fileInputText, sizeof(fileInputText),
 				ImVec2(-FLT_MIN, 0),
 				ImGuiInputTextFlags_EnterReturnsTrue);
+#ifdef HOLLYCAST_TEST_HARNESS
+		if (test_harness::ui::collectingInspection())
+			test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", "file_picker.selection"},
+				{"semantic_label", selectFile ? "File name" : "Folder"}, {"kind", "text"}, {"value", fileInputText},
+				{"password", false}, {"read_only", false}});
+#endif
 		if (ImGui::IsItemEdited())
 			fileInputIsDirectory = false;
 		if (inputSubmitted)
@@ -726,6 +790,8 @@ StoragePopupResult select_storage_popup(bool isDirectory, bool writeAccess, cons
 void scrollWhenDraggingOnVoid(ImGuiMouseButton mouse_button)
 {
 	ImGuiContext& g = *ImGui::GetCurrentContext();
+	if (gui_state == GuiState::Settings && g.IO.MouseSource == ImGuiMouseSource_TouchScreen)
+		return;
 	ImGuiWindow* window = g.CurrentWindow;
 	while (window != nullptr
 			&& (window->Flags & ImGuiWindowFlags_ChildWindow)
@@ -735,25 +801,60 @@ void scrollWhenDraggingOnVoid(ImGuiMouseButton mouse_button)
 		window = window->ParentWindow;
 	if (window == nullptr || !(window->Flags & ImGuiWindowFlags_DragScrolling))
 		return;
-#if defined(__ANDROID__)
 	const ImGuiIO& io = ImGui::GetIO();
-	const bool touchDragAnywhere = io.MouseSource == ImGuiMouseSource_TouchScreen
-			&& io.MouseDown[mouse_button]
-			&& window->Rect().Contains(io.MousePos)
-			&& ImGui::IsMouseDragging(mouse_button, io.MouseDragThreshold);
-	if (touchDragAnywhere)
+	if (io.MouseSource == ImGuiMouseSource_TouchScreen)
 	{
-		// Android finger scrolling often starts over a live Selectable row. Treat
-		// that as a scroll drag so settings rows do not eat the swipe as a tap.
-		const ImVec2& delta = io.MouseDelta;
-		if (delta != ImVec2())
+		const ImGuiID gestureId = ImHashStr("##touchScrollGesture", 0, window->ID);
+		const ImGuiID frameId = ImHashStr("##touchScrollFrame", 0, window->ID);
+		if (window->StateStorage.GetInt(frameId) == g.FrameCount) return;
+		int gesture = window->StateStorage.GetInt(gestureId);
+		if (window->StateStorage.GetInt(frameId) != g.FrameCount - 1)
 		{
-			window->DragScrolling = true;
-			window->ScrollSpeed = delta;
+			gesture = 0;
+			window->DragScrolling = false;
+			window->ScrollSpeed = ImVec2();
 		}
+		window->StateStorage.SetInt(frameId, g.FrameCount);
+		if (ImGui::IsMouseClicked(mouse_button))
+		{
+			// Capture the innermost scrollable pane where the finger went down,
+			// not whichever pane it crosses later. Popups keep their own input.
+			ImGuiWindow* hovered = g.HoveredWindow;
+			while (hovered != nullptr && hovered != window
+					&& (!(hovered->Flags & ImGuiWindowFlags_DragScrolling) || hovered->ScrollMax.y == 0.f))
+			{
+				if (hovered->Flags & ImGuiWindowFlags_Popup) break;
+				hovered = hovered->ParentWindow;
+			}
+			gesture = hovered == window && window->ScrollMax.y > 0.f ? 1 : 0;
+			window->DragScrolling = false;
+			window->ScrollSpeed = ImVec2();
+		}
+		if (gesture != 0 && ImGui::IsMouseDragging(mouse_button, io.MouseDragThreshold))
+		{
+			// Keep scrollbar dragging intact. Content drags instead take ownership
+			// before widgets run, so releasing a swipe cannot activate a game/button.
+			if (g.ActiveId == ImGui::GetWindowScrollbarID(window, ImGuiAxis_Y)
+					|| g.ActiveId == ImGui::GetWindowScrollbarID(window, ImGuiAxis_X))
+				gesture = 0;
+			else
+			{
+				gesture = 2;
+				window->DragScrolling = true;
+				ImGui::SetActiveID(gestureId, window);
+				g.ActiveIdMouseButton = mouse_button;
+			}
+		}
+		if (gesture == 2)
+			ImGui::KeepAliveID(gestureId);
+		if (!io.MouseDown[mouse_button])
+		{
+			if (g.ActiveId == gestureId) ImGui::ClearActiveID();
+			gesture = 0;
+		}
+		window->StateStorage.SetInt(gestureId, gesture);
 		return;
 	}
-#endif
     bool hovered = false;
     bool held = false;
     ImGuiButtonFlags button_flags = (mouse_button == ImGuiMouseButton_Left) ? ImGuiButtonFlags_MouseButtonLeft
@@ -1075,14 +1176,242 @@ static void computeScrollSpeed(float &v)
 	}
 }
 
-void windowDragScroll()
+namespace {
+
+struct SettingsTouchSample
+{
+	ImVec2 position;
+	bool pressed;
+};
+
+struct SettingsTouchDragItem
+{
+	ImGuiID window;
+	ImRect bounds;
+};
+
+std::mutex settingsTouchMutex;
+std::vector<SettingsTouchSample> settingsTouchQueue;
+std::vector<SettingsTouchDragItem> settingsTouchDragItems;
+int settingsTouchDragFrame = -1;
+
+} // namespace
+
+void queueSettingsTouchSample(const ImVec2& position, bool pressed)
+{
+	std::lock_guard lock(settingsTouchMutex);
+	settingsTouchQueue.push_back({position, pressed});
+}
+
+bool allowSettingsTouchDrag(bool changed, const ImRect* touchBounds)
+{
+	if (gui_state == GuiState::Settings && ImGui::IsItemVisible())
+	{
+		const ImGuiContext& context = *GImGui;
+		if (settingsTouchDragFrame != context.FrameCount)
+		{
+			settingsTouchDragItems.clear();
+			settingsTouchDragFrame = context.FrameCount;
+		}
+		ImRect bounds = touchBounds != nullptr ? *touchBounds : context.LastItemData.NavRect;
+		bounds.ClipWith(context.CurrentWindow->ClipRect);
+		settingsTouchDragItems.push_back({context.CurrentWindow->ID, bounds});
+	}
+	return changed;
+}
+
+bool handleSettingsTouchInput(const ImVec2& position, bool touchscreen)
+{
+	enum class Gesture { None, Pending, Scroll, Widget, Consumed };
+	static Gesture gesture = Gesture::None;
+	static ImGuiID scrollWindows[2] {};
+	static ImGuiAxis axis = ImGuiAxis_Y;
+	static bool draggable = false;
+	static ImVec2 origin, previous;
+	static float speed = 0.f;
+	static ImU32 pendingRelease = 0;
+	static std::vector<SettingsTouchSample> samples;
+	{
+		std::lock_guard lock(settingsTouchMutex);
+		if (samples.empty())
+			settingsTouchQueue.swap(samples);
+		else
+		{
+			samples.insert(samples.end(), settingsTouchQueue.begin(), settingsTouchQueue.end());
+			settingsTouchQueue.clear();
+		}
+	}
+	if (gui_state != GuiState::Settings || !touchscreen)
+	{
+		samples.clear();
+		gesture = Gesture::None;
+		speed = 0.f;
+		pendingRelease = 0;
+		return false;
+	}
+
+	ImGuiContext& context = *GImGui;
+	if (pendingRelease != 0)
+	{
+		// ImGui can spread a touch click across frames. Let its widget see
+		// the release before another gesture moves that widget's window.
+		if (std::any_of(context.InputEventsQueue.begin(), context.InputEventsQueue.end(),
+				[](const ImGuiInputEvent& event) { return event.EventId == pendingRelease; }))
+			return true;
+		pendingRelease = 0;
+	}
+	ImGuiIO& io = context.IO;
+	ImGuiID movedWindow = 0;
+	ImGuiAxis movedAxis = ImGuiAxis_None;
+	const auto scrollBy = [&](float delta) {
+		ImGuiWindow* window = ImGui::FindWindowByID(scrollWindows[axis]);
+		if (window == nullptr || !window->Active || !ImGui::IsWindowContentHoverable(window))
+		{
+			speed = 0.f;
+			return;
+		}
+		const bool moved = movedWindow == window->ID && movedAxis == axis;
+		const float offset = (moved ? window->ScrollTarget[axis] : window->Scroll[axis]) - delta;
+		if (axis == ImGuiAxis_X)
+			ImGui::SetScrollX(window, offset);
+		else
+			ImGui::SetScrollY(window, offset);
+		movedWindow = window->ID;
+		movedAxis = axis;
+	};
+
+	// Keep down, move and up in order even when they arrive within one render
+	// frame. ImGui will deliver any resulting clicks across its own frames.
+	const bool hadSamples = !samples.empty();
+	size_t consumed = 0;
+	while (consumed < samples.size())
+	{
+		const SettingsTouchSample& sample = samples[consumed++];
+		const ImVec2& point = sample.position;
+		const bool valid = point.x >= 0.f && point.y >= 0.f && point.x < io.DisplaySize.x && point.y < io.DisplaySize.y;
+		if (sample.pressed && gesture == Gesture::None)
+		{
+			scrollWindows[ImGuiAxis_X] = scrollWindows[ImGuiAxis_Y] = 0;
+			speed = 0.f;
+			ImGuiWindow* hovered = nullptr;
+			if (valid)
+				ImGui::FindHoveredWindowEx(point, false, &hovered, nullptr);
+			draggable = hovered != nullptr && settingsTouchDragFrame == context.FrameCount
+					&& std::any_of(settingsTouchDragItems.begin(), settingsTouchDragItems.end(), [&](const SettingsTouchDragItem& item) {
+						return item.window == hovered->ID && item.bounds.Contains(point);
+					});
+			for (ImGuiWindow* window = hovered; window != nullptr && window->Active
+					&& ImGui::IsWindowContentHoverable(window); window = window->ParentWindow)
+			{
+				if (window->Flags & ImGuiWindowFlags_NoScrollWithMouse)
+					break;
+				// Direct scrollbar drags keep their usual widget behavior.
+				if ((window->ScrollbarX && ImGui::GetWindowScrollbarRect(window, ImGuiAxis_X).Contains(point))
+						|| (window->ScrollbarY && ImGui::GetWindowScrollbarRect(window, ImGuiAxis_Y).Contains(point)))
+				{
+					scrollWindows[ImGuiAxis_X] = scrollWindows[ImGuiAxis_Y] = 0;
+					break;
+				}
+				if (scrollWindows[ImGuiAxis_X] == 0 && window->ScrollbarX && window->ScrollMax.x > 0.f)
+					scrollWindows[ImGuiAxis_X] = window->ID;
+				if (scrollWindows[ImGuiAxis_Y] == 0 && window->ScrollMax.y > 0.f)
+					scrollWindows[ImGuiAxis_Y] = window->ID;
+				if (window->Flags & ImGuiWindowFlags_Popup)
+					break;
+			}
+			gesture = scrollWindows[ImGuiAxis_X] != 0 || scrollWindows[ImGuiAxis_Y] != 0 ? Gesture::Pending : Gesture::Widget;
+			origin = previous = point;
+		}
+
+		if (gesture == Gesture::Pending && valid)
+		{
+			const ImVec2 distance = point - origin;
+			if (distance != ImVec2() && ImLengthSqr(distance) >= io.MouseDragThreshold * io.MouseDragThreshold)
+			{
+				axis = std::abs(distance.x) > std::abs(distance.y) ? ImGuiAxis_X : ImGuiAxis_Y;
+				if (axis == ImGuiAxis_X && draggable)
+				{
+					// Only a horizontal value control may replay the press as a drag.
+					gesture = Gesture::Widget;
+					io.AddMousePosEvent(origin.x, origin.y);
+					io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+				}
+				else
+					gesture = scrollWindows[axis] != 0 ? Gesture::Scroll : Gesture::Consumed;
+			}
+		}
+
+		if (gesture == Gesture::Scroll && valid)
+		{
+			const float delta = point[axis] - previous[axis];
+			if (delta != 0.f)
+			{
+				speed = movedWindow == scrollWindows[axis] && movedAxis == axis ? speed + delta : delta;
+				scrollBy(delta);
+			}
+			previous = point;
+		}
+		io.AddMousePosEvent(valid ? point.x : -FLT_MAX, valid ? point.y : -FLT_MAX);
+		if (!sample.pressed && gesture == Gesture::Pending && valid)
+			io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+		const ImU32 nextEvent = context.InputEventsNextEventId;
+		io.AddMouseButtonEvent(ImGuiMouseButton_Left, sample.pressed && gesture == Gesture::Widget);
+		if (!sample.pressed)
+		{
+			gesture = Gesture::None;
+			if (context.InputEventsNextEventId != nextEvent)
+			{
+				pendingRelease = context.InputEventsNextEventId - 1;
+				break;
+			}
+		}
+	}
+	samples.erase(samples.begin(), samples.begin() + consumed);
+	if (!hadSamples)
+	{
+		io.AddMousePosEvent(position.x, position.y);
+		if (gesture == Gesture::None)
+		{
+			if (context.NavMoveSubmitted || context.NavActivateId != 0)
+				speed = 0.f;
+			computeScrollSpeed(speed);
+			if (speed != 0.f)
+				scrollBy(speed);
+		}
+		else if (gesture == Gesture::Scroll)
+			speed = 0.f;
+	}
+	return true;
+}
+
+void windowDragScroll(bool allowHorizontal)
 {
 	ImGuiWindow *window = ImGui::GetCurrentWindow();
+	if (gui_state == GuiState::Settings && ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen)
+	{
+		window->DragScrolling = false;
+		window->ScrollSpeed = ImVec2();
+		return;
+	}
+	if (GImGui->NavMoveSubmitted || GImGui->NavActivateId != 0)
+	{
+		window->DragScrolling = false;
+		window->ScrollSpeed = ImVec2();
+	}
+	if (!allowHorizontal)
+	{
+		// Settings rows are vertically paged. Keep a tiny layout overflow from
+		// turning an Android swipe into an unintended horizontal pan.
+		window->ScrollSpeed.x = 0.0f;
+		if (window->Scroll.x != 0.0f)
+			ImGui::SetScrollX(window, 0.0f);
+	}
 	if (window->DragScrolling)
 	{
 		if (!ImGui::GetIO().MouseDown[ImGuiMouseButton_Left])
 		{
-			computeScrollSpeed(window->ScrollSpeed.x);
+			if (allowHorizontal)
+				computeScrollSpeed(window->ScrollSpeed.x);
 			computeScrollSpeed(window->ScrollSpeed.y);
 			if (window->ScrollSpeed == ImVec2())
 			{
@@ -1094,17 +1423,110 @@ void windowDragScroll()
 		}
 		else
 		{
-			ImVec2 delta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
-			if (delta != ImVec2())
+			const bool touch = ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen;
+			ImVec2 delta = touch ? ImGui::GetIO().MouseDelta : ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
+			if (!touch && delta != ImVec2())
 				ImGui::ResetMouseDragDelta();
+			if (!allowHorizontal)
+				delta.x = 0.0f;
 			window->ScrollSpeed = delta;
 		}
 		if (window->DragScrolling)
 		{
-			ImGui::SetScrollX(window, window->Scroll.x - window->ScrollSpeed.x);
+			if (allowHorizontal)
+				ImGui::SetScrollX(window, window->Scroll.x - window->ScrollSpeed.x);
 			ImGui::SetScrollY(window, window->Scroll.y - window->ScrollSpeed.y);
 		}
 	}
+}
+
+void scrollWindowFromTouch()
+{
+	if (ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen)
+	{
+		scrollWhenDraggingOnVoid();
+		windowDragScroll(false);
+	}
+}
+
+bool drawEmptyLibraryPrompt(bool hasContentPath, bool scanning)
+{
+	const char* label = !hasContentPath ? i18n::T("Your game list is empty")
+			: scanning ? i18n::T("Scanning for games...") : i18n::T("No games found");
+	const bool showAddFolder = !hasContentPath || !scanning;
+	const char* button = i18n::T("Add Game Folder");
+	const ImVec2 available = ImGui::GetContentRegionAvail(), origin = ImGui::GetCursorPos();
+	const float preferredSize = uiLargeFontSize();
+	const ImVec2 padding = ScaledVec2(20, 8);
+	const ImVec2 labelSize = ImGui::GetFont()->CalcTextSizeA(preferredSize, FLT_MAX, 0, label);
+	const ImVec2 buttonSize = showAddFolder
+			? ImGui::GetFont()->CalcTextSizeA(preferredSize, FLT_MAX, 0, button) + padding * 2 : ImVec2();
+	const float gap = std::max(ImGui::GetStyle().ItemSpacing.y, uiScaled(8));
+	const float height = labelSize.y + (showAddFolder ? gap + buttonSize.y : 0.f);
+	// Small game browsers (such as Pocket's VMU screen) use the same prompt,
+	// scaled to their own viewport. No child panel obscures the theme artwork.
+	const float scale = std::clamp(std::min(available.x / std::max(labelSize.x, buttonSize.x), available.y / height), 0.01f, 1.f);
+	ImGui::PushFont(nullptr, preferredSize * scale);
+	ImguiStyleVar framePadding(ImGuiStyleVar_FramePadding, padding * scale);
+	ImguiID id("empty");
+	const float top = origin.y + std::max(0.f, (available.y - height * scale) * 0.5f);
+	ImGui::SetCursorPos(ImVec2(origin.x + std::max(0.f, (available.x - std::max(labelSize.x, buttonSize.x) * scale) * 0.5f), top));
+	ImGui::BeginGroup();
+	ImGui::SetCursorPos(ImVec2(origin.x + std::max(0.f, (available.x - labelSize.x * scale) * 0.5f), top));
+	ImGui::TextUnformatted(label);
+	bool addFolder = false;
+	if (showAddFolder)
+	{
+		ImGui::SetCursorPos(ImVec2(origin.x + std::max(0.f, (available.x - buttonSize.x * scale) * 0.5f), top + (labelSize.y + gap) * scale));
+		addFolder = ImGui::Button(button);
+	}
+	ImGui::EndGroup();
+	ImGui::PopFont();
+	return addFolder;
+}
+
+bool drawSetupThemePicker()
+{
+	const auto& catalog = themes::catalog();
+	const char* original[] = {i18n::T("Original icon view"), i18n::T("Original list view")};
+	const bool list = config::LibraryDisplayStyle.get() == static_cast<int>(config::LibraryDisplayStyleMode::List);
+	const char* preview = original[list ? 1 : 0];
+	for (const auto& entry : catalog)
+		if (entry.id == config::CustomTheme.get() && entry.error.empty()) preview = entry.name.c_str();
+	bool changed = false;
+	ImGui::SetNextItemWidth(-FLT_MIN);
+	if (ImGui::BeginCombo("##setup-library-theme", preview))
+	{
+		ImGui::GetCurrentWindow()->Flags |= ImGuiWindowFlags_DragScrolling;
+		scrollWindowFromTouch();
+		for (int i = 0; i < 2; ++i)
+		{
+			const bool selected = config::CustomTheme.get().empty() && list == (i == 1);
+			if (ImGui::Selectable(original[i], selected) && !selected)
+			{
+				config::CustomTheme.get().clear();
+				config::ThemeLayout.get().clear();
+				config::LibraryDisplayStyle = i;
+				changed = true;
+			}
+			if (selected) ImGui::SetItemDefaultFocus();
+		}
+		for (const auto& entry : catalog)
+		{
+			if (!entry.error.empty()) continue;
+			const bool selected = config::CustomTheme.get() == entry.id;
+			ImguiID id(entry.id);
+			if (ImGui::Selectable(entry.name.c_str(), selected) && !selected)
+			{
+				config::CustomTheme = entry.id;
+				config::ThemeLayout.get().clear();
+				changed = true;
+			}
+			if (selected) ImGui::SetItemDefaultFocus();
+		}
+		ImGui::EndCombo();
+	}
+	return changed;
 }
 
 static void setUV(float ar, ImVec2& uv0, ImVec2& uv1)
@@ -1166,54 +1588,425 @@ void ImguiTexture::draw(ImDrawList *drawList, const ImVec2& pos, const ImVec2& s
 }
 
 bool ImguiTexture::button(const char* str_id, const ImVec2& image_size, const std::string& title,
-		const ImVec4& bg_col, const ImVec4& tint_col)
+		const ImVec4& bg_col, const ImVec4& tint_col, float fallbackTitleSize, float rounding)
 {
 	ImTextureID id = getId();
 	if (id == ImTextureID{})
-		return ImGui::Button(title.c_str(), image_size);
+	{
+		if (fallbackTitleSize <= 0.0f || title.empty())
+			return ImGui::Button(title.c_str(), image_size);
+
+		ImGui::PushFont(nullptr, fallbackTitleSize);
+		const bool pressed = ImGui::Button(str_id, image_size);
+		const ImVec2 min = ImGui::GetItemRectMin() + ImGui::GetStyle().FramePadding;
+		const ImVec2 max = ImGui::GetItemRectMax() - ImGui::GetStyle().FramePadding;
+		const float wrapWidth = std::max(1.0f, max.x - min.x);
+		const ImVec4 clipRect(min.x, min.y, max.x, max.y);
+		ImFont *font = ImGui::GetFont();
+		const float fontSize = ImGui::GetFontSize();
+		const char *text = title.c_str();
+		const char *textEnd = text + title.size();
+		std::vector<std::pair<const char *, const char *>> lines;
+		for (const char *line = text; line < textEnd; )
+		{
+			const char *lineEnd = font->CalcWordWrapPosition(fontSize, line, textEnd, wrapWidth);
+			if (lineEnd == line)
+				lineEnd = textEnd;
+			lines.emplace_back(line, lineEnd);
+			line = ImTextCalcWordWrapNextLineStart(lineEnd, textEnd);
+		}
+
+		const float lineHeight = ImGui::GetTextLineHeight();
+		float y = min.y + std::max(0.0f, (max.y - min.y - lineHeight * lines.size()) * 0.5f);
+		for (const auto& line : lines)
+		{
+			const float lineWidth = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, line.first, line.second).x;
+			const ImVec2 textPos(min.x + std::max(0.0f, (max.x - min.x - lineWidth) * 0.5f), y);
+			ImGui::GetWindowDrawList()->AddText(font, fontSize, textPos, ImGui::GetColorU32(ImGuiCol_Text),
+					line.first, line.second, 0.0f, &clipRect);
+			y += lineHeight;
+			if (y > max.y)
+				break;
+		}
+		ImGui::PopFont();
+		return pressed;
+	}
 	else
 	{
 		const float ar = imguiDriver->getAspectRatio(id);
 		const ImVec2 size = image_size - ImGui::GetStyle().FramePadding * 2;
 		ImVec2 uv0, uv1;
 		setUV(ar / size.x * size.y, uv0, uv1);
+		if (rounding > 0.0f) {
+			const bool pressed = ImGui::Button(str_id, image_size);
+			const ImVec2 min = ImGui::GetItemRectMin() + ImGui::GetStyle().FramePadding;
+			const ImVec2 max = ImGui::GetItemRectMax() - ImGui::GetStyle().FramePadding;
+			const ImU32 tint = ImGui::ColorConvertFloat4ToU32(tint_col);
+			ImGui::GetWindowDrawList()->AddImageRounded(id, min, max, uv0, uv1, tint, std::min(rounding, std::min(size.x, size.y) * 0.5f));
+			return pressed;
+		}
 		return ImGui::ImageButton(str_id, id, size, uv0, uv1, bg_col, tint_col);
 	}
 }
 
-static u8 *loadImage(const std::string& path, int& width, int& height)
+static u8 *loadImage(const std::string& path, int& width, int& height, bool boundedImage = false)
 {
-	FILE *file = nowide::fopen(path.c_str(), "rb");
+	std::unique_ptr<hostfs::File> file(hostfs::storage().openFile(path, "rb"));
 	if (file == nullptr)
 		return nullptr;
 
 	int channels;
 	stbi_set_flip_vertically_on_load_thread(0);
-	u8 *imgData = stbi_load_from_file(file, &width, &height, &channels, STBI_rgb_alpha);
-	std::fclose(file);
-	return imgData;
+	const s64 fileSize = file->size();
+	if (fileSize <= 0 || fileSize > std::numeric_limits<int>::max()
+			|| (boundedImage && fileSize > 16 * 1024 * 1024))
+		return nullptr;
+	std::vector<u8> data(fileSize);
+	if (file->read(data.data(), 1, data.size()) != data.size())
+		return nullptr;
+	if (boundedImage) {
+		int sourceWidth = 0, sourceHeight = 0, sourceChannels = 0;
+		if (!stbi_info_from_memory(data.data(), (int)data.size(), &sourceWidth, &sourceHeight, &sourceChannels)
+				|| sourceWidth <= 0 || sourceHeight <= 0 || sourceWidth > 4096 || sourceHeight > 4096
+				|| (u64)sourceWidth * (u64)sourceHeight > 16 * 1024 * 1024)
+			return nullptr;
+	}
+	return stbi_load_from_memory(data.data(), data.size(), &width, &height, &channels, STBI_rgb_alpha);
 }
 
 int ImguiFileTexture::textureLoadCount;
 
-ImTextureID ImguiFileTexture::getId()
+namespace {
+struct ThemeImageFileStamp
+{
+	bool exists = false;
+	size_t size = 0;
+	u64 updateTime = 0;
+
+	bool operator==(const ThemeImageFileStamp& other) const {
+		return exists == other.exists && size == other.size && updateTime == other.updateTime;
+	}
+};
+
+static std::map<std::string, ThemeImageFileStamp> failedThemeImages;
+static std::map<std::string, float> fileImageAspects;
+static constexpr size_t MaxFailedThemeImages = 64;
+
+// Only one file read/decode can be outstanding. Fast scrolling therefore cannot
+// queue the whole library or accumulate decoded images behind the render thread.
+struct DecodedFileImage
+{
+	std::unique_ptr<u8, decltype(&free)> pixels{nullptr, free};
+	std::string key;
+	int width = 0, height = 0;
+	u64 generation = 0;
+	bool nearest = false;
+	themes::PixelArt pixelArt;
+};
+static WorkerThread fileImageWorker{"LibraryImages"};
+static std::future<DecodedFileImage> pendingFileImage;
+static u64 fileImageGeneration = 0;
+static bool invalidateFileTextures = false;
+struct FileTextureUse
+{
+	size_t bytes;
+	int frame;
+};
+static std::map<std::string, FileTextureUse> fileTextureUses;
+static size_t fileTextureBytes = 0;
+static constexpr size_t FileTextureBudget = 256 * 1024 * 1024;
+static std::map<std::string, std::chrono::steady_clock::time_point> failedFileImages;
+
+static void finishFileImage(int& loads)
+{
+	if (loads >= 5 || !pendingFileImage.valid()
+			|| pendingFileImage.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+		return;
+	++loads;
+	DecodedFileImage image = pendingFileImage.get();
+	if (image.generation != fileImageGeneration || !imguiDriver)
+		return;
+	if (!image.pixels)
+	{
+		// Retry transient/missing files, including artwork published by a scraper
+		// after the first lookup. A failed cover must not starve the next request.
+		if (failedFileImages.size() >= 128)
+			failedFileImages.erase(failedFileImages.begin());
+		failedFileImages[image.key] = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		return;
+	}
+	ImTextureID id{};
+	try {
+		if (image.pixelArt.resolution > 0)
+		{
+			const auto pixels = themes::makePixelArtwork(image.pixels.get(), image.width, image.height, image.pixelArt);
+			if (!pixels.pixels.empty())
+			{
+				image.width = pixels.width;
+				image.height = pixels.height;
+				id = imguiDriver->updateTextureAndAspectRatio(image.key, pixels.pixels.data(),
+						image.width, image.height, image.pixelArt.levels <= 4);
+			}
+		}
+		else
+			id = imguiDriver->updateTextureAndAspectRatio(image.key, image.pixels.get(),
+					image.width, image.height, image.nearest);
+	} catch (...) {
+		// A renderer resize can reject the upload; a subsequent lookup retries it.
+	}
+	if (id != ImTextureID{})
+	{
+		auto& use = fileTextureUses[image.key];
+		fileTextureBytes -= use.bytes;
+		use = {static_cast<size_t>(image.width) * image.height * 4, ImGui::GetFrameCount()};
+		fileTextureBytes += use.bytes;
+	}
+}
+
+struct DecodedThemeImage
+{
+	ThemeImageFileStamp stamp;
+	int width = 0;
+	int height = 0;
+	std::vector<u8> pixels;
+};
+static std::map<std::string, DecodedThemeImage> decodedThemeImages;
+static constexpr size_t MaxDecodedThemeImageBytes = 32 * 1024 * 1024;
+static size_t decodedThemeImageBytes;
+
+static void eraseDecodedThemeImage(std::map<std::string, DecodedThemeImage>::iterator image)
+{
+	decodedThemeImageBytes -= image->second.pixels.size();
+	decodedThemeImages.erase(image);
+}
+
+static void cacheThemeImageFailure(const std::string& path, const ThemeImageFileStamp& stamp)
+{
+	if (failedThemeImages.size() >= MaxFailedThemeImages)
+		failedThemeImages.erase(failedThemeImages.begin());
+	failedThemeImages[path] = stamp;
+}
+
+static ThemeImageFileStamp themeImageFileStamp(const std::string& path)
+{
+	ThemeImageFileStamp stamp;
+	stamp.exists = hostfs::storage().exists(path);
+	if (stamp.exists) {
+		try {
+			const hostfs::FileInfo info = hostfs::storage().getFileInfo(path);
+			stamp.size = info.size;
+			stamp.updateTime = info.updateTime;
+		} catch (...) {
+			// A stat failure is still cached as an existing but unknown file.
+		}
+	}
+	return stamp;
+}
+}
+
+void ImguiFileTexture::invalidateFileImages()
+{
+	++fileImageGeneration;
+	invalidateFileTextures = true;
+	failedFileImages.clear();
+	fileImageAspects.clear();
+}
+
+void ImguiFileTexture::stopImageLoader()
+{
+	fileImageWorker.stop();
+	pendingFileImage = {};
+	invalidateFileImages();
+}
+
+void ImguiFileTexture::resetLoadCount()
+{
+	textureLoadCount = 0;
+	// Called after draw submission. Keep recent/visible textures even when their
+	// working set exceeds the budget; evicting them would cause flicker and churn.
+	const int frame = ImGui::GetFrameCount();
+	if (invalidateFileTextures)
+	{
+		if (imguiDriver)
+			for (const auto& image : fileTextureUses)
+				imguiDriver->deleteTextureAndAspectRatio(image.first);
+		fileTextureUses.clear();
+		fileTextureBytes = 0;
+		invalidateFileTextures = false;
+	}
+	while (!fileTextureUses.empty() && fileTextureBytes > FileTextureBudget)
+	{
+		auto oldest = std::min_element(fileTextureUses.begin(), fileTextureUses.end(),
+				[](const auto& a, const auto& b) { return a.second.frame < b.second.frame; });
+		if (oldest->second.frame >= frame - 2)
+			break;
+		if (imguiDriver)
+			imguiDriver->deleteTextureAndAspectRatio(oldest->first);
+		fileTextureBytes -= oldest->second.bytes;
+		fileTextureUses.erase(oldest);
+	}
+}
+
+void ImguiFileTexture::clearThemeImageFailures()
+{
+	failedThemeImages.clear();
+	decodedThemeImages.clear();
+	decodedThemeImageBytes = 0;
+	fileImageAspects.clear();
+}
+
+float ImguiFileTexture::getAspectRatio() const
 {
 	if (path.empty())
-		return {};
-	ImTextureID id = imguiDriver->getTexture(path);
-	if (id == ImTextureID() && textureLoadCount < 10)
+		return 0.f;
+	if (imguiDriver)
 	{
-		textureLoadCount++;
-		int width, height;
-		u8 *imgData = loadImage(path, width, height);
-		if (imgData != nullptr)
+		const ImTextureID id = imguiDriver->getTexture(path);
+		if (id != ImTextureID{})
+			return imguiDriver->getAspectRatio(id);
+	}
+	const auto cached = fileImageAspects.find(path);
+	if (cached != fileImageAspects.end())
+		return cached->second;
+	std::unique_ptr<hostfs::File> file(hostfs::storage().openFile(path, "rb"));
+	int width = 0, height = 0, channels;
+	if (!file || !stbi_info_from_callbacks(&STBI::callbacks, file.get(), &width, &height, &channels)
+			|| width <= 0 || height <= 0)
+		return 0.f;
+	// Successful headers share the texture cache's lifetime. Do not cache missing files:
+	// a queued scrape may publish that path while the library is still open.
+	const float aspect = static_cast<float>(width) / height;
+	fileImageAspects.emplace(path, aspect);
+	return aspect;
+}
+
+ImTextureID ImguiFileTexture::getId()
+{
+	if (path.empty() || !imguiDriver)
+		return {};
+	if (!themeAsset)
+		finishFileImage(textureLoadCount);
+	const std::string textureKey = pixelArt.resolution == 0 ? path : path + "#pixel-art/"
+			+ std::to_string(pixelArt.resolution) + "/" + std::to_string(pixelArt.dark) + "/" + std::to_string(pixelArt.light)
+			+ "/" + std::to_string(pixelArt.levels);
+	ImTextureID id = imguiDriver->getTexture(textureKey);
+	if (!themeAsset)
+	{
+		if (id != ImTextureID{})
 		{
-			try {
-				id = imguiDriver->updateTextureAndAspectRatio(path, imgData, width, height, nearestSampling);
-			} catch (...) {
-				// vulkan can throw during resizing
+			const auto use = fileTextureUses.find(textureKey);
+			if (use != fileTextureUses.end())
+				use->second.frame = ImGui::GetFrameCount();
+			return id;
+		}
+		const auto failed = failedFileImages.find(textureKey);
+		if (failed != failedFileImages.end())
+		{
+			if (std::chrono::steady_clock::now() < failed->second)
+				return {};
+			failedFileImages.erase(failed);
+		}
+		if (!pendingFileImage.valid() && !invalidateFileTextures)
+		{
+			// Copy all inputs: the temporary ImguiFileTexture and renderer can be
+			// destroyed while storage is busy. The worker never touches the GPU.
+			pendingFileImage = fileImageWorker.runFuture([path = path, key = textureKey,
+					bounded = boundedImage, nearest = nearestSampling, style = pixelArt,
+					generation = fileImageGeneration] {
+				DecodedFileImage image;
+				image.key = key;
+				image.generation = generation;
+				image.nearest = nearest;
+				image.pixelArt = style;
+				try {
+					image.pixels.reset(loadImage(path, image.width, image.height, bounded));
+				} catch (const std::exception& e) {
+					WARN_LOG(COMMON, "Cannot load library image %s: %s", path.c_str(), e.what());
+				}
+				return image;
+			});
+		}
+		return {};
+	}
+	if (id == ImTextureID())
+	{
+		ThemeImageFileStamp fileStamp;
+		if (themeAsset) {
+			fileStamp = themeImageFileStamp(path);
+			auto failure = failedThemeImages.find(path);
+			if (failure != failedThemeImages.end()) {
+				if (failure->second == fileStamp)
+					return {};
+				failedThemeImages.erase(failure);
 			}
-			free(imgData);
+			auto decoded = decodedThemeImages.find(path);
+			if (decoded != decodedThemeImages.end() && !(decoded->second.stamp == fileStamp)) {
+				eraseDecodedThemeImage(decoded);
+			}
+		}
+		constexpr int MaxTextureLoadsPerFrame = 5;
+		if (textureLoadCount < MaxTextureLoadsPerFrame)
+		{
+			textureLoadCount++;
+			int width = 0, height = 0;
+			u8 *imgData = nullptr;
+			std::map<std::string, DecodedThemeImage>::iterator decoded;
+			if (themeAsset && (decoded = decodedThemeImages.find(path)) != decodedThemeImages.end()) {
+				width = decoded->second.width;
+				height = decoded->second.height;
+				imgData = decoded->second.pixels.data();
+			} else {
+				imgData = loadImage(path, width, height, boundedImage);
+			}
+			if (imgData == nullptr)
+			{
+				// Only read/decode failures are stable enough to negative-cache.
+				if (themeAsset)
+					cacheThemeImageFailure(path, fileStamp);
+			}
+			else
+			{
+				const bool hasDecodedCache = themeAsset && decodedThemeImages.find(path) != decodedThemeImages.end();
+				bool cachedNewDecode = false;
+				if (themeAsset && !hasDecodedCache) {
+					const size_t pixelBytes = (size_t)width * height * 4;
+					if (pixelBytes <= MaxDecodedThemeImageBytes) {
+						while (!decodedThemeImages.empty() && decodedThemeImageBytes + pixelBytes > MaxDecodedThemeImageBytes)
+							eraseDecodedThemeImage(decodedThemeImages.begin());
+						DecodedThemeImage image;
+						image.stamp = fileStamp;
+						image.width = width;
+						image.height = height;
+						image.pixels.assign(imgData, imgData + pixelBytes);
+						free(imgData);
+						// Keep decoded pixels across upload failures so a transient GPU error
+						// does not force the theme file to be read and decoded every frame.
+						auto inserted = decodedThemeImages.emplace(path, std::move(image));
+						decodedThemeImageBytes += pixelBytes;
+						decoded = inserted.first;
+						imgData = decoded->second.pixels.data();
+						cachedNewDecode = true;
+					}
+				}
+				try {
+					if (pixelArt.resolution > 0)
+					{
+						const auto pixels = themes::makePixelArtwork(imgData, width, height, pixelArt);
+						if (!pixels.pixels.empty())
+							id = imguiDriver->updateTextureAndAspectRatio(textureKey, pixels.pixels.data(), pixels.width, pixels.height, pixelArt.levels <= 4);
+					}
+					else
+						id = imguiDriver->updateTextureAndAspectRatio(textureKey, imgData, width, height, nearestSampling);
+				} catch (...) {
+					// vulkan can throw during resizing
+				}
+				if (cachedNewDecode || hasDecodedCache) {
+					if (id != ImTextureID())
+						eraseDecodedThemeImage(decodedThemeImages.find(path));
+				} else {
+					free(imgData);
+				}
+			}
 		}
 	}
 	return id;
@@ -1308,7 +2101,7 @@ void ImguiVmuTexture::displayVmus(const ImVec2& pos)
 	ImVec2 cpos(pos + ScaledVec2(2.f, 0));	// 96 pixels wide + 2 * 2 -> 100
 	for (int i = 0; i < 8; i++)
 	{
-		if (!vmu_lcd_status[i])
+		if (!vmu_lcd_status[i] || vmu_window::ownsScreen(i))
 			continue;
 
 		ImTextureID texid = Vmus[i].getId();
@@ -1388,30 +2181,48 @@ bool Toast::draw()
 
 std::string middleEllipsis(const std::string& s, float width)
 {
-	float tw = ImGui::CalcTextSize(s.c_str()).x;
-	if (tw <= width)
+	if (width <= 0.0f)
+		return {};
+	if (ImGui::CalcTextSize(s.c_str()).x <= width)
 		return s;
+
 	char buf[5];
 	ImTextCharToUtf8(buf, ImGui::GetFont()->EllipsisChar);
-	std::string ellipsis = buf;
+	const std::string ellipsis = buf;
+	if (ImGui::CalcTextSize(ellipsis.c_str()).x > width)
+		return {};
 
-	int l = s.length() / 2;
-	int d = l;
-
-	while (true)
+	std::string best = ellipsis;
+	size_t low = 0;
+	size_t high = s.size();
+	while (low < high)
 	{
-		std::string ss = s.substr(0, l / 2) + ellipsis + s.substr(s.length() - l / 2 - (l & 1));
-		tw = ImGui::CalcTextSize(ss.c_str()).x;
-		if (tw == width)
-			return ss;
-		d /= 2;
-		if (d == 0)
-			return ss;
-		if (tw > width)
-			l -= d;
+		const size_t keptBytes = low + (high - low) / 2;
+		size_t prefixEnd = (keptBytes + 1) / 2;
+		size_t suffixBegin = s.size() - keptBytes / 2;
+		// Truncation points must stay on UTF-8 boundaries for translated labels and paths.
+		while (prefixEnd > 0 && (static_cast<unsigned char>(s[prefixEnd]) & 0xc0) == 0x80)
+			--prefixEnd;
+		while (suffixBegin < s.size() && (static_cast<unsigned char>(s[suffixBegin]) & 0xc0) == 0x80)
+			++suffixBegin;
+#ifdef IMGUI_ENABLE_HARFBUZZ
+		// A valid UTF-8 boundary can still split a Devanagari vowel or conjunct.
+		if (ImGuiTextShaper::NeedsShaping(s.data(), s.data() + s.size()))
+		{
+			prefixEnd = ImGuiTextShaper::ClusterBoundary(ImGui::GetFont(), ImGui::GetFontSize(), s.data(), s.data() + s.size(), s.data() + prefixEnd, false) - s.data();
+			suffixBegin = ImGuiTextShaper::ClusterBoundary(ImGui::GetFont(), ImGui::GetFontSize(), s.data(), s.data() + s.size(), s.data() + suffixBegin, true) - s.data();
+		}
+#endif
+		std::string candidate = s.substr(0, prefixEnd) + ellipsis + s.substr(suffixBegin);
+		if (ImGui::CalcTextSize(candidate.c_str()).x <= width)
+		{
+			best.swap(candidate);
+			low = keptBytes + 1;
+		}
 		else
-			l += d;
+			high = keptBytes;
 	}
+	return best;
 }
 
 bool beginFrame(const char *label, const ImVec2& size_arg, ImVec2 *out_size)
@@ -1480,6 +2291,30 @@ static int switchInputTextCallback(ImGuiInputTextCallbackData *data)
 }
 #endif
 
+#ifdef HOLLYCAST_TEST_HARNESS
+static void annotateHarnessTextInput(const char* label, const char* value, ImGuiInputTextFlags flags)
+{
+	if (!test_harness::ui::collectingInspection())
+		return;
+	const std::string rawLabel = label ? label : "";
+	const std::size_t hiddenLabel = rawLabel.find("##");
+	const std::string visibleLabel = rawLabel.substr(0, hiddenLabel);
+	const bool password = (flags & ImGuiInputTextFlags_Password) != 0;
+	test_harness::Json metadata = {{"semantic_id", "input." + rawLabel},
+		{"semantic_label", visibleLabel}, {"kind", "text"}, {"password", password},
+		{"read_only", (flags & ImGuiInputTextFlags_ReadOnly) != 0}};
+	if (!password && value != nullptr)
+	{
+		const std::size_t valueLength = std::strlen(value);
+		if (valueLength <= 1024)
+			metadata["value"] = std::string(value, valueLength);
+		else
+			test_harness::ui::markTruncated();
+	}
+	test_harness::ui::annotateItem(test_harness::ui::lastItemId(), metadata);
+}
+#endif
+
 bool InputText(const char *label, std::string *str, ImGuiInputTextFlags flags, ImGuiInputTextCallback callback, void* user_data)
 {
 #ifdef __SWITCH__
@@ -1487,28 +2322,56 @@ bool InputText(const char *label, std::string *str, ImGuiInputTextFlags flags, I
 	{
 		// TODO This doesn't handle growing the string capacity dynamically
 		str->reserve(512);
-		return ImGui::InputText(label, str, flags | ImGuiInputTextFlags_CallbackAlways, switchInputTextCallback);
+		const bool changed = ImGui::InputText(label, str, flags | ImGuiInputTextFlags_CallbackAlways, switchInputTextCallback);
+#ifdef HOLLYCAST_TEST_HARNESS
+		annotateHarnessTextInput(label, str->c_str(), flags);
+#endif
+		return changed;
 	}
 #endif
-	return ImGui::InputText(label, str, flags, callback, user_data);
+	const bool changed = ImGui::InputText(label, str, flags, callback, user_data);
+#ifdef HOLLYCAST_TEST_HARNESS
+	annotateHarnessTextInput(label, str->c_str(), flags);
+#endif
+	return changed;
 }
 
 bool InputText(const char *label, char *str, size_t size, ImGuiInputTextFlags flags, ImGuiInputTextCallback callback, void* user_data)
 {
 #ifdef __SWITCH__
 	if ((flags & ImGuiInputTextFlags_ReadOnly) == 0)
-		return ImGui::InputText(label, str, size, flags | ImGuiInputTextFlags_CallbackAlways, switchInputTextCallback);
+	{
+		const bool changed = ImGui::InputText(label, str, size, flags | ImGuiInputTextFlags_CallbackAlways, switchInputTextCallback);
+#ifdef HOLLYCAST_TEST_HARNESS
+		annotateHarnessTextInput(label, str, flags);
 #endif
-	return ImGui::InputText(label, str, size, flags, callback, user_data);
+		return changed;
+	}
+#endif
+	const bool changed = ImGui::InputText(label, str, size, flags, callback, user_data);
+#ifdef HOLLYCAST_TEST_HARNESS
+	annotateHarnessTextInput(label, str, flags);
+#endif
+	return changed;
 }
 
 bool InputTextMultiline(const char* label, char* buf, size_t buf_size, const ImVec2& size, ImGuiInputTextFlags flags, ImGuiInputTextCallback callback, void* user_data)
 {
 #ifdef __SWITCH__
 	if ((flags & ImGuiInputTextFlags_ReadOnly) == 0)
-		return ImGui::InputTextMultiline(label, buf, buf_size, size, flags | ImGuiInputTextFlags_CallbackAlways | Flags_Multiline, switchInputTextCallback);
+	{
+		const bool changed = ImGui::InputTextMultiline(label, buf, buf_size, size, flags | ImGuiInputTextFlags_CallbackAlways | Flags_Multiline, switchInputTextCallback);
+#ifdef HOLLYCAST_TEST_HARNESS
+		annotateHarnessTextInput(label, buf, flags);
 #endif
-	return ImGui::InputTextMultiline(label, buf, buf_size, size, flags, callback, user_data);
+		return changed;
+	}
+#endif
+	const bool changed = ImGui::InputTextMultiline(label, buf, buf_size, size, flags, callback, user_data);
+#ifdef HOLLYCAST_TEST_HARNESS
+	annotateHarnessTextInput(label, buf, flags);
+#endif
+	return changed;
 }
 
 // ============================================================================
@@ -1672,16 +2535,7 @@ bool ToggleSwitch(const char* label, bool* value, const char* helpText)
 	knob_pos.x = ImLerp(bb.Min.x + radius, bb.Max.x - radius, anim);
 	knob_pos.y = bb.Min.y + radius;
 
-	// Detect light vs dark theme
-	ImGuiStyle& guiStyle = ImGui::GetStyle();
-	float bgLuminance = (guiStyle.Colors[ImGuiCol_WindowBg].x
-	                   + guiStyle.Colors[ImGuiCol_WindowBg].y
-	                   + guiStyle.Colors[ImGuiCol_WindowBg].z) / 3.0f;
-	bool isLightTheme = bgLuminance > 0.5f;
-
-	ImU32 knobColor = isLightTheme
-		? ImGui::GetColorU32(ImGuiCol_Text)  // Dark text color for light themes
-		: IM_COL32(255, 255, 255, 255);      // White for dark themes
+	const ImU32 knobColor = ImGui::GetColorU32(ImGuiCol_Text);
 	draw_list->AddCircleFilled(knob_pos, radius - 1.0f, knobColor);
 
 	return pressed;
@@ -1695,6 +2549,11 @@ bool SettingsOption(const char* label, config::Option<bool, PerGameOption>& opti
 
 	bool value = option;
 	bool changed = ToggleSwitch(("##" + std::string(label)).c_str(), &value);
+#ifdef HOLLYCAST_TEST_HARNESS
+	if (test_harness::ui::collectingInspection())
+		test_harness::ui::annotateItem(test_harness::ui::lastItemId(), {{"semantic_id", std::string("settings.option.") + label},
+			{"semantic_label", label ? label : ""}, {"kind", "toggle"}, {"value", value}});
+#endif
 	if (changed)
 		option = value;
 
@@ -1719,7 +2578,7 @@ namespace SettingsUI {
 
 namespace Detail {
 
-// DuckStation-style layout constants
+// Layout constants
 namespace Layout {
     constexpr float SMALL_POPUP_PADDING = 20.0f;
     constexpr float MENU_BUTTON_PADDING = 8.0f;
@@ -1732,69 +2591,21 @@ namespace Layout {
     constexpr float POPUP_VALUE_RIGHT_PADDING = 28.0f;
 }
 
-// Color helper functions (DuckStation-style)
-static inline ImVec4 ModAlpha(const ImVec4& v, float a)
-{
-    return ImVec4(v.x, v.y, v.z, a);
-}
-
-static inline u32 ModAlpha(u32 col32, float a)
-{
-    return (col32 & ~IM_COL32_A_MASK) | (static_cast<u32>(a * 255.0f) << IM_COL32_A_SHIFT);
-}
-
-static inline ImVec4 DarkerColor(const ImVec4& v, float f = 0.8f)
-{
-    return ImVec4(std::max(v.x, 1.0f / 255.0f) * f,
-                std::max(v.y, 1.0f / 255.0f) * f,
-                std::max(v.z, 1.0f / 255.0f) * f, v.w);
-}
-
-static inline float ColorLuminance(const ImVec4& v)
-{
-    return v.x * 0.299f + v.y * 0.587f + v.z * 0.114f;
-}
-
-static inline ImVec4 BlendColor(const ImVec4& color, const ImVec4& target, float amount)
-{
-    return ImVec4(
-        color.x + (target.x - color.x) * amount,
-        color.y + (target.y - color.y) * amount,
-        color.z + (target.z - color.z) * amount,
-        color.w
-    );
-}
-
 static ImVec4 ReadablePopupTextColor(const ImVec4& bg)
 {
-    return ColorLuminance(bg) > 0.50f
-        ? ImVec4(0.06f, 0.06f, 0.07f, 1.00f)
-        : ImVec4(0.95f, 0.95f, 0.97f, 1.00f);
+    // Keep the authored foreground colors, but preserve their intended alpha
+    // relationship to translucent theme popup surfaces.
+    const ImVec4 text = ImGui::GetStyle().Colors[ImGuiCol_Text];
+    return ImVec4(text.x, text.y, text.z, std::max(text.w, bg.w));
 }
 
 static ImVec4 ReadablePopupDisabledTextColor(const ImVec4& bg)
 {
-    return ColorLuminance(bg) > 0.50f
-        ? ImVec4(0.32f, 0.32f, 0.36f, 1.00f)
-        : ImVec4(0.72f, 0.72f, 0.76f, 1.00f);
+    const ImVec4 text = ImGui::GetStyle().Colors[ImGuiCol_TextDisabled];
+    return ImVec4(text.x, text.y, text.z, std::max(text.w, bg.w));
 }
 
-static ImVec4 ReadablePopupFillColor(ImVec4 fill, const ImVec4& text)
-{
-    const bool lightText = ColorLuminance(text) > 0.50f;
-    const ImVec4 target = lightText ? ImVec4(0.0f, 0.0f, 0.0f, fill.w) : ImVec4(1.0f, 1.0f, 1.0f, fill.w);
-    const float limit = lightText ? 0.42f : 0.58f;
-    for (int i = 0; i < 4; i++)
-    {
-        const float luminance = ColorLuminance(fill);
-        if ((lightText && luminance <= limit) || (!lightText && luminance >= limit))
-            break;
-        fill = BlendColor(fill, target, 0.25f);
-    }
-    return fill;
-}
-
-// Helper: Apply DuckStation-style popup styling
+// Helper: Apply popup styling
 struct PopupStyleScope {
     PopupStyleScope(float padding = Layout::SMALL_POPUP_PADDING, float rounding = Layout::POPUP_ROUNDING) {
         // Popup colors are derived from the current surface so theme switches
@@ -1804,21 +2615,18 @@ struct PopupStyleScope {
         ImVec4 popupText = ReadablePopupTextColor(popupBg);
         ImVec4 popupTextDisabled = ReadablePopupDisabledTextColor(popupBg);
 
-        // DuckStation-style popup background with full opacity
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ModAlpha(popupBg, 1.0f));
+        // Preserve the theme's popup alpha and foreground colors for contrast.
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, popupBg);
         ImGui::PushStyleColor(ImGuiCol_Text, popupText);
         ImGui::PushStyleColor(ImGuiCol_TextDisabled, popupTextDisabled);
-        ImGui::PushStyleColor(ImGuiCol_Header, ReadablePopupFillColor(style.Colors[ImGuiCol_Header], popupText));
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ReadablePopupFillColor(style.Colors[ImGuiCol_HeaderHovered], popupText));
-        ImGui::PushStyleColor(ImGuiCol_HeaderActive, ReadablePopupFillColor(style.Colors[ImGuiCol_HeaderActive], popupText));
-        // Button active state (darker for pressed state)
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ModAlpha(DarkerColor(popupBg, 1.8f), 1.0f));
-        // Button hovered state (medium dark)
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ModAlpha(DarkerColor(popupBg, 1.3f), 1.0f));
-        // Frame background for input widgets
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ModAlpha(DarkerColor(popupBg, 0.8f), 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Header, style.Colors[ImGuiCol_Header]);
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, style.Colors[ImGuiCol_HeaderHovered]);
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, style.Colors[ImGuiCol_HeaderActive]);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, style.Colors[ImGuiCol_ButtonActive]);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, style.Colors[ImGuiCol_ButtonHovered]);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, style.Colors[ImGuiCol_FrameBg]);
 
-        // DuckStation-style window padding and rounding
+        // Window padding and rounding
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(uiScaled(padding), uiScaled(padding)));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, uiScaled(rounding));
         ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, uiScaled(rounding));
@@ -1833,7 +2641,7 @@ struct PopupStyleScope {
     }
 };
 
-// Helper: Begin menu button list (DuckStation-style)
+// Helper: Begin menu button list
 struct BeginMenuButtons {
     BeginMenuButtons() {
         // Apply proper spacing for menu buttons
@@ -1847,7 +2655,7 @@ struct BeginMenuButtons {
     }
 };
 
-// Helper: End menu button list (DuckStation-style)
+// Helper: End menu button list
 struct EndMenuButtons {
     EndMenuButtons() = default;
 };
@@ -1855,6 +2663,51 @@ struct EndMenuButtons {
 // Internal helper to render options popup
 bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
 {
+	static ImGuiID editingPopup = 0;
+	static int openingValue = 0;
+	static int pendingSelection = 0;
+	static int openingFrame = -1;
+	const ImGuiID ownerPopup = ImGui::GetID(cfg.popupID);
+	const bool isOpen = ImGui::IsPopupOpen(cfg.popupID);
+	const bool isTopmost = isOpen && !GImGui->OpenPopupStack.empty()
+			&& GImGui->OpenPopupStack.back().PopupId == ownerPopup;
+
+	if (isTopmost) {
+		const ImGuiPopupData& popup = GImGui->OpenPopupStack.back();
+		if (editingPopup != ownerPopup || openingFrame != popup.OpenFrameCount) {
+			editingPopup = ownerPopup;
+			openingFrame = popup.OpenFrameCount;
+			openingValue = *cfg.currentValue;
+			pendingSelection = openingValue;
+		}
+	}
+
+#ifdef HOLLYCAST_TEST_HARNESS
+	if (cfg.multiSelect && editingPopup == ownerPopup && isTopmost
+			&& test_harness::ui::collectingInspection())
+	{
+		const ImGuiID rowItemId = ImGui::GetID("##row");
+		if (rowItemId != 0)
+			test_harness::ui::annotateItem(rowItemId, {{"draft_value", pendingSelection}});
+	}
+#endif
+
+	if (editingPopup == ownerPopup && isTopmost && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+		const bool changed = !cfg.multiSelect && *cfg.currentValue != openingValue;
+		*cfg.currentValue = openingValue;
+		if (changed && cfg.onChange)
+			cfg.onChange(openingValue);
+		editingPopup = 0;
+		ImGui::ClearActiveID();
+		ImGui::ClosePopupToLevel(GImGui->OpenPopupStack.Size - 1, true);
+		return changed;
+	}
+
+	if (editingPopup == ownerPopup && !isTopmost) {
+		// A different (nested) popup is now active or this one closed; stop tracking it here.
+		editingPopup = 0;
+	}
+
     // Icon and row label
     SettingIcon(cfg.icon, ImVec2(uiScaled(cfg.iconSize), uiScaled(cfg.iconSize)));
     ImGui::SameLine(0, uiScaled(cfg.iconSpacing));
@@ -1930,20 +2783,20 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
     // Render popup
     bool valueChanged = false;
 
-    // Configure popup window BEFORE opening (DuckStation-style)
+    // Configure popup window BEFORE opening
     centerNextWindow();
-    float maxWidth = ImGui::GetIO().DisplaySize.x * 0.5f;
-    float maxHeight = ImGui::GetIO().DisplaySize.y * 0.7f;
+    float maxWidth = ImGui::GetIO().DisplaySize.x * (cfg.multiSelect ? 0.9f : 0.5f);
+    float maxHeight = ImGui::GetIO().DisplaySize.y * (cfg.multiSelect ? 0.85f : 0.7f);
 
-    // Set fixed width for DuckStation-style choice dialog
+    // Set fixed width for choice dialog
     ImGui::SetNextWindowSizeConstraints(
-        ImVec2(uiScaled(Layout::POPUP_MIN_WIDTH), 0),
+        ImVec2(cfg.multiSelect ? std::min(uiScaled(Layout::POPUP_MIN_WIDTH), maxWidth) : uiScaled(Layout::POPUP_MIN_WIDTH), 0),
         ImVec2(maxWidth, maxHeight)
     );
     ImGui::SetNextWindowSize(ImVec2(uiScaled(Layout::POPUP_WIDTH), 0), ImGuiCond_Always);
 
     PopupStyleScope style;
-    if (ImGui::BeginPopup(cfg.popupID, ImGuiWindowFlags_NoScrollbar)) {
+    if (ImGui::BeginPopup(cfg.popupID, cfg.multiSelect ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoScrollbar)) {
         const char* popupTitle = (cfg.title != nullptr && cfg.title[0] != '\0') ? cfg.title : rowLabel;
         const char* popupDescription = (cfg.description != nullptr && cfg.description[0] != '\0') ? cfg.description : cfg.tooltip;
         const bool hasHeader = (popupTitle != nullptr && popupTitle[0] != '\0')
@@ -1969,12 +2822,51 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
             ImGui::Spacing();
         }
 
-        // DuckStation-style menu button layout
+        if (cfg.multiSelect) {
+            for (size_t i = 0; i < cfg.selectionPresets.size(); ++i) {
+                const auto& preset = cfg.selectionPresets[i];
+                const float width = ImGui::CalcTextSize(preset.first).x + ImGui::GetStyle().FramePadding.x * 2;
+                const float nextX = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x;
+                const float rightX = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+                if (i != 0 && nextX + width <= rightX)
+                    ImGui::SameLine();
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Button(preset.first))
+                    pendingSelection = preset.second;
+                ImGui::PopID();
+            }
+            ImGui::Spacing();
+        }
+
+        // Menu button layout
         {
             BeginMenuButtons menuButtons;
+            int highlightedStorageIdx = -1;
+            const char* highlightedOptionText = nullptr;
+
+            if (cfg.multiSelect) {
+                // Bound only the choices so Apply/Cancel stay reachable on small screens.
+                const float rowHeight = ImGui::GetFrameHeight();
+                const float footerHeight = rowHeight + uiScaled(32.0f);
+                const float availableHeight = maxHeight - ImGui::GetCursorPosY()
+                    - ImGui::GetStyle().WindowPadding.y - footerHeight;
+                const float listHeight = std::min(rowHeight * cfg.optionCount, std::max(rowHeight, availableHeight));
+                ImGui::BeginChild("##choices", ImVec2(0, listHeight), ImGuiChildFlags_NavFlattened);
+            }
 
             for (int i = 0; i < cfg.optionCount; i++) {
                 int storageIdx = cfg.storageIndexMap ? cfg.storageIndexMap(i) : i;
+
+                if (cfg.multiSelect) {
+                    if (storageIdx < 0 || storageIdx >= 31)
+                        continue;
+                    ImGui::PushID(i);
+                    ImGui::CheckboxFlags(cfg.options[i], &pendingSelection, 1 << storageIdx);
+                    if (i == 0)
+                        ImGui::SetItemDefaultFocus();
+                    ImGui::PopID();
+                    continue;
+                }
                 bool isSelected = (*cfg.currentValue == storageIdx);
 
                 // Render selectable with proper sizing
@@ -1989,6 +2881,7 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
                             shouldClose = cfg.onChange(storageIdx);
                         }
                         if (shouldClose) {
+                            editingPopup = 0;
                             ImGui::CloseCurrentPopup();
                         }
                     }
@@ -2007,8 +2900,38 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
                 if (isSelected) {
                     ImGui::SetItemDefaultFocus();
                 }
+                if (ImGui::IsItemHovered() || ImGui::IsItemFocused()) {
+                    highlightedStorageIdx = storageIdx;
+                    highlightedOptionText = cfg.options[i];
+                } else if (isSelected && highlightedStorageIdx < 0) {
+                    highlightedStorageIdx = storageIdx;
+                    highlightedOptionText = cfg.options[i];
+                }
             }
+            if (cfg.multiSelect)
+                ImGui::EndChild();
+            if (cfg.onOptionHighlight && highlightedStorageIdx >= 0)
+                cfg.onOptionHighlight(highlightedStorageIdx, highlightedOptionText);
         } // End menu buttons
+
+        if (cfg.multiSelect) {
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+            if (ImGui::Button(T("Apply"))) {
+                valueChanged = *cfg.currentValue != pendingSelection;
+                *cfg.currentValue = pendingSelection;
+                if (!cfg.onChange || cfg.onChange(pendingSelection)) {
+                    editingPopup = 0;
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(T("Cancel"))) {
+                editingPopup = 0;
+                ImGui::CloseCurrentPopup();
+            }
+        }
 
         ImGui::EndPopup();
     }
@@ -2016,9 +2939,65 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
     return valueChanged;
 }
 
-// Internal helper to render slider popup (DuckStation-style)
+static ImGuiID liveSliderPopup = 0;
+static int liveSliderPopupFrame = -1;
+
+// Internal helper to render slider popup
 bool RenderSliderPopup(PopupSliderConfig& cfg)
 {
+	static ImGuiID editingPopup = 0;
+	static int openingValue = 0;
+	static int openingFrame = -1;
+	const ImGuiID ownerPopup = ImGui::GetID(cfg.popupID);
+	const bool isOpen = ImGui::IsPopupOpen(cfg.popupID);
+	const bool isTopmost = isOpen && !GImGui->OpenPopupStack.empty()
+			&& GImGui->OpenPopupStack.back().PopupId == ownerPopup;
+
+	if (isTopmost)
+	{
+		const ImGuiPopupData& popup = GImGui->OpenPopupStack.back();
+		if (editingPopup != ownerPopup || openingFrame != popup.OpenFrameCount)
+		{
+			editingPopup = ownerPopup;
+			openingFrame = popup.OpenFrameCount;
+			if (cfg.onOpen)
+				cfg.onOpen();
+			openingValue = *cfg.currentValue;
+		}
+	}
+
+	const auto cancel = [&]()
+	{
+		const bool changed = *cfg.currentValue != openingValue;
+		*cfg.currentValue = openingValue;
+		if (changed && cfg.onValueChange)
+			cfg.onValueChange();
+		if (cfg.onCancel)
+			cfg.onCancel();
+		cfg.hasPendingChanges = false;
+		if (cfg.showApplyFlag)
+			*cfg.showApplyFlag = false;
+		editingPopup = 0;
+		ImGui::ClearActiveID();
+		ImGui::ClosePopupToLevel(GImGui->OpenPopupStack.Size - 1, true);
+		return changed;
+	};
+
+	const bool liveRollback = !cfg.onApply && cfg.onCancel;
+	const ImGuiID cancelOwner = liveRollback ? ownerPopup : ImGuiKeyOwner_NoOwner;
+	const auto cancelPressed = [&](ImGuiKey key) {
+		return (!liveRollback || ImGui::GetKeyOwner(key) == cancelOwner)
+				&& ImGui::IsKeyPressed(key, ImGuiInputFlags_None, cancelOwner);
+	};
+	// Let an active numeric editor handle its own cancel before closing the popup.
+	if (editingPopup == ownerPopup && isTopmost && ImGui::GetInputTextState(GImGui->ActiveId) == nullptr
+			&& (cancelPressed(ImGuiKey_GamepadFaceRight) || ((cfg.onApply || liveRollback) && cancelPressed(ImGuiKey_Escape))))
+		return cancel();
+
+	if (editingPopup == ownerPopup && !isTopmost) {
+		editingPopup = 0; // Nested popup took over, or this one closed; release tracking.
+	}
+
     const auto formatValueText = [&](int value, char* out, size_t outSize) {
         if (cfg.valueFormatter) {
             const std::string text = cfg.valueFormatter(value);
@@ -2074,7 +3053,7 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
     // Render popup
     bool valueChanged = false;
 
-    // Configure popup window BEFORE opening (DuckStation-style)
+    // Configure popup window BEFORE opening
     centerNextWindow();
     float maxWidth = ImGui::GetIO().DisplaySize.x * 0.85f;
     float maxHeight = ImGui::GetIO().DisplaySize.y * 0.7f;
@@ -2085,7 +3064,23 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
     ImGui::SetNextWindowSize(ImVec2(popupWidth, 0), ImGuiCond_Always);
 
     PopupStyleScope style;
-    if (ImGui::BeginPopup(cfg.popupID, ImGuiWindowFlags_NoScrollbar)) {
+
+    // A pending preview may require explicit confirmation. Making only that
+    // state modal prevents outside input from discarding the popup before its
+    // Apply callback rebuilds the UI using the selected value.
+    // Keep the same popup identity while becoming modal; switching to
+    // BeginPopupModal creates a different window and loses the editing state.
+    const bool popupVisible = (
+		cfg.onApply
+		? ImGui::BeginPopupModal(cfg.popupID, nullptr, ImGuiWindowFlags_NoScrollbar)
+		: ImGui::BeginPopup(cfg.popupID, ImGuiWindowFlags_NoScrollbar)
+	);
+
+    if (popupVisible) {
+        if (liveRollback && isTopmost) {
+            liveSliderPopup = ownerPopup;
+            liveSliderPopupFrame = ImGui::GetFrameCount();
+        }
         if (rowLabel[0] != '\0') {
             ImGui::PushFont(largeFont);
             ImGui::TextUnformatted(rowLabel);
@@ -2106,7 +3101,7 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
         ImGui::Separator();
         ImGui::Spacing();
 
-        // Display value range and default value (DuckStation-style)
+        // Display value range and default value
         char rangeText[128];
         snprintf(rangeText, sizeof(rangeText), "Value Range: %d - %d", cfg.minValue, cfg.maxValue);
         ImGui::PushFont(PopupEmphasisFont());
@@ -2129,7 +3124,7 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
         ImGui::Separator();
         ImGui::Spacing();
 
-        // DuckStation-style rounded slider with no border
+        // Rounded slider with no border
         const float frameRounding = 20.0f;
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, uiScaled(frameRounding));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
@@ -2214,12 +3209,16 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
                         cfg.onValueChange();
                 }
                 if (cfg.onApply)
-                    cfg.onApply();
-                cfg.hasPendingChanges = false;
-                modePendingChanges = false;
-                if (cfg.showApplyFlag)
-                    *cfg.showApplyFlag = false;
-                ImGui::CloseCurrentPopup();
+                {
+                    cfg.hasPendingChanges = modePendingChanges = true;
+                    requestFocusApply = true;
+                }
+                else
+                {
+                    cfg.hasPendingChanges = modePendingChanges = false;
+                    editingPopup = 0;
+                    ImGui::CloseCurrentPopup();
+                }
             }
         }
         else
@@ -2229,14 +3228,14 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
                 ImGui::SetKeyboardFocusHere();
 
             int tempValue = *cfg.currentValue;
-            const bool sliderChanged = ImGui::SliderInt(
+            const bool sliderChanged = allowSettingsTouchDrag(ImGui::SliderInt(
                 "##SliderPopup",
                 &tempValue,
                 cfg.minValue,
                 cfg.maxValue,
                 "",
                 ImGuiSliderFlags_NoInput
-            );
+            ));
             const bool sliderFocused = ImGui::IsItemFocused();
             const bool sliderActive = ImGui::IsItemActive();
             if (modeControllerSlider && (ImGui::IsItemHovered() || sliderActive) && ImGui::IsMouseDown(ImGuiMouseButton_Left))
@@ -2248,6 +3247,12 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
                     && modeControllerSlider
                     && !popupAppearing
                     && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false);
+                if (controllerAcceptValue && cfg.onApply)
+                {
+                    controllerAcceptValue = false;
+                    requestFocusApply = true;
+                    ImGui::ClearActiveID();
+                }
 
                 int navDelta = 0;
                 if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)
@@ -2303,7 +3308,7 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
                     cfg.onValueChange();
                 }
             }
-            keyboardAcceptValue = !modeControllerSlider
+            keyboardAcceptValue = !cfg.onApply && !modeControllerSlider
                 && (cfg.hasPendingChanges || modePendingChanges || (cfg.showApplyFlag && *cfg.showApplyFlag))
                 && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
 
@@ -2323,10 +3328,6 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
 
         ImGui::Spacing();
 
-        // DuckStation-style button layout (right-aligned)
-        bool shouldShowApply = !modeControllerSlider &&
-                               (cfg.hasPendingChanges || modePendingChanges || (cfg.showApplyFlag && *cfg.showApplyFlag));
-
         if (controllerAcceptValue || keyboardAcceptValue) {
             if (cfg.onApply)
                 cfg.onApply();
@@ -2337,25 +3338,19 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
             if (cfg.showApplyFlag)
                 *cfg.showApplyFlag = false;
             ImGui::CloseCurrentPopup();
-        } else if (cfg.onApply && shouldShowApply) {
-            // Begin menu buttons container
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(uiScaled(8), uiScaled(8)));
-
-            const float buttonWidth = uiScaled(120);
-            const float buttonHeight = uiScaled(32);
-
-            // Right-align buttons
-            float availableWidth = ImGui::GetContentRegionAvail().x;
-            ImGui::SetCursorPosX(availableWidth - buttonWidth);
-
-            // Apply button with rounded corners
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, uiScaled(8.0f));
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(uiScaled(16), uiScaled(8)));
+            editingPopup = 0;
+        } else if (cfg.onApply) {
+            ImGui::Separator();
+            ImGui::Spacing();
 
             if (requestFocusApply)
                 ImGui::SetKeyboardFocusHere();
 
-            if (ImGui::Button(cfg.applyButtonText, ImVec2(buttonWidth, buttonHeight))) {
+            const bool applyPressed = ImGui::Button(cfg.applyButtonText);
+            ImGui::SameLine();
+            if (ImGui::Button(T("Cancel"))) {
+                valueChanged = cancel() || valueChanged;
+            } else if (applyPressed) {
                 cfg.onApply();
                 cfg.hasPendingChanges = false; // Reset state
                 modePendingChanges = false;
@@ -2363,9 +3358,8 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
                     *cfg.showApplyFlag = false; // Reset external flag
                 }
                 ImGui::CloseCurrentPopup();
+                editingPopup = 0;
             }
-
-            ImGui::PopStyleVar(3); // Pop ItemSpacing, FrameRounding, FramePadding
         }
 
         ImGui::EndPopup();
@@ -2375,6 +3369,21 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
 }
 
 } // namespace Detail
+
+void PrepareSliderPopupNavigation()
+{
+	ImGuiContext& g = *GImGui;
+	if (Detail::liveSliderPopupFrame != g.FrameCount || g.ActiveId != 0 || g.OpenPopupStack.empty())
+		return;
+	const ImGuiID popup = g.OpenPopupStack.back().PopupId;
+	if (popup != Detail::liveSliderPopup)
+		return;
+
+	// ImGui closes non-modal popups in NewFrame. Keep cancel available to the
+	// live slider so it can roll back, while leaving outside-click handling alone.
+	ImGui::SetKeyOwner(ImGuiKey_GamepadFaceRight, popup, ImGuiInputFlags_LockUntilRelease);
+	ImGui::SetKeyOwner(ImGuiKey_Escape, popup, ImGuiInputFlags_LockUntilRelease);
+}
 
 // Main entry point
 bool SettingPopup(PopupConfig& config)
@@ -2437,6 +3446,16 @@ bool SettingPopup(
     cfg.slider.format = format;
     cfg.slider.onApply = std::move(onApply);
     return SettingPopup(cfg);
+}
+
+bool TextFilter::Draw(const char* label, float width)
+{
+    if (width != 0.0f)
+        ImGui::SetNextItemWidth(width);
+    bool value_changed = InputText(label, InputBuf, IM_COUNTOF(InputBuf));
+    if (value_changed)
+        Build();
+    return value_changed;
 }
 
 } // namespace SettingsUI

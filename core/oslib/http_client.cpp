@@ -1,5 +1,6 @@
 /*
 	Copyright 2022 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -23,10 +24,10 @@
 namespace http
 {
 
-int get(const std::string& url, std::vector<u8>& content, std::string& contentType)
+int get(const std::string& url, std::vector<u8>& content, std::string& contentType, size_t maxBodyBytes)
 {
 	Headers headers;
-	int code = get(url, content, nullptr, &headers);
+	int code = get(url, content, nullptr, &headers, 0, nullptr, maxBodyBytes);
 	for (const auto& [ key, value ] : headers)
 	{
 		if (key == "content-type") {
@@ -39,13 +40,14 @@ int get(const std::string& url, std::vector<u8>& content, std::string& contentTy
 
 }
 
-#if !defined(__ANDROID__) && !defined(__APPLE__)
-
 #ifdef _WIN32
 #ifndef TARGET_UWP
 #include "stdclass.h"
 #include <windows.h>
 #include <wininet.h>
+#include <condition_variable>
+#include <mutex>
+#include <memory>
 
 namespace http {
 
@@ -61,17 +63,25 @@ void init()
 	}
 }
 
-static bool crackUrl(const std::string& url, URL_COMPONENTS& components)
+struct CrackedUrl
 {
-	static char scheme[16], host[256], path[256];
+	char scheme[16];
+	char host[256];
+	char path[2048];
+	URL_COMPONENTS components;
+};
+
+static bool crackUrl(const std::string& url, CrackedUrl& cracked)
+{
+	URL_COMPONENTS& components = cracked.components;
 	components = {};
 	components.dwStructSize = sizeof(components);
-	components.lpszScheme = scheme;
-	components.dwSchemeLength = sizeof(scheme) / sizeof(scheme[0]);
-	components.lpszHostName = host;
-	components.dwHostNameLength = sizeof(host) / sizeof(host[0]);
-	components.lpszUrlPath = path;
-	components.dwUrlPathLength = sizeof(path) / sizeof(path[0]);
+	components.lpszScheme = cracked.scheme;
+	components.dwSchemeLength = sizeof(cracked.scheme) / sizeof(cracked.scheme[0]);
+	components.lpszHostName = cracked.host;
+	components.dwHostNameLength = sizeof(cracked.host) / sizeof(cracked.host[0]);
+	components.lpszUrlPath = cracked.path;
+	components.dwUrlPathLength = sizeof(cracked.path) / sizeof(cracked.path[0]);
 
 	return InternetCrackUrlA(url.c_str(), url.length(), 0, &components);
 }
@@ -80,11 +90,117 @@ static HINTERNET connect(const URL_COMPONENTS& comp) {
 	return InternetConnect(hInet, comp.lpszHostName, comp.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
 }
 
-int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders)
+struct AsyncGetState {
+	std::mutex mutex;
+	std::condition_variable changed;
+	bool complete = false, closed = false;
+	DWORD error = 0;
+};
+
+static void CALLBACK getCallback(HINTERNET, DWORD_PTR context, DWORD status, void* info, DWORD) {
+	if (context == 0) return;
+	auto& state = *reinterpret_cast<AsyncGetState*>(context);
+	std::lock_guard<std::mutex> lock(state.mutex);
+	if (status == INTERNET_STATUS_REQUEST_COMPLETE) {
+		state.error = static_cast<INTERNET_ASYNC_RESULT*>(info)->dwError;
+		state.complete = true;
+	} else if (status == INTERNET_STATUS_HANDLE_CLOSING) state.closed = true;
+	state.changed.notify_one();
+}
+
+static int cancellableGet(const std::string& url, std::vector<u8>& content, const Headers* reqHeaders,
+		Headers* respHeaders, int timeoutMs, const std::atomic<bool>& cancelled, size_t maxBodyBytes) {
+	content.clear();
+	if (cancelled.load()) return 499;
+	CrackedUrl cracked;
+	if (!crackUrl(url, cracked)) return 500;
+	using Internet = std::unique_ptr<void, decltype(&InternetCloseHandle)>;
+	Internet session(InternetOpenA(getUserAgent().c_str(), INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, INTERNET_FLAG_ASYNC), InternetCloseHandle);
+	if (!session || InternetSetStatusCallbackA(session.get(), getCallback) == INTERNET_INVALID_STATUS_CALLBACK) return 500;
+	const auto& parts = cracked.components;
+	Internet connection(InternetConnectA(session.get(), parts.lpszHostName, parts.nPort, nullptr, nullptr, INTERNET_SERVICE_HTTP, 0, 0), InternetCloseHandle);
+	if (!connection) return 500;
+	AsyncGetState state;
+	const auto close = [&](void* handle) {
+		InternetCloseHandle(handle);
+		// WinINet can finish cancellation asynchronously. HANDLE_CLOSING is its
+		// final callback; wait for it before releasing the context or I/O buffers.
+		std::unique_lock<std::mutex> lock(state.mutex);
+		state.changed.wait(lock, [&] { return state.closed; });
+	};
+	std::unique_ptr<void, decltype(close)> request(HttpOpenRequestA(connection.get(), "GET", parts.lpszUrlPath,
+		nullptr, nullptr, nullptr, !strcmp(parts.lpszScheme, "https") ? INTERNET_FLAG_SECURE : 0,
+		reinterpret_cast<DWORD_PTR>(&state)), close);
+	if (!request) return 500;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 30000);
+	const auto prepare = [&] {
+		std::lock_guard<std::mutex> lock(state.mutex);
+		state.complete = false;
+		state.error = 0;
+	};
+	const auto wait = [&](BOOL issued) {
+		if (issued) return true;
+		if (GetLastError() != ERROR_IO_PENDING) return false;
+		std::unique_lock<std::mutex> lock(state.mutex);
+		while (!state.complete) {
+			if (cancelled.load() || std::chrono::steady_clock::now() >= deadline) {
+				lock.unlock();
+				request.reset(); // No WinINet call is active: cancel only pending asynchronous I/O.
+				return false;
+			}
+			state.changed.wait_for(lock, std::chrono::milliseconds(25));
+		}
+		return state.error == 0;
+	};
+	std::string headers;
+	if (reqHeaders) for (const auto& [name, value] : *reqHeaders) headers += name + ": " + value + "\r\n";
+	prepare();
+	if (!wait(HttpSendRequestA(request.get(), headers.c_str(), static_cast<DWORD>(headers.size()), nullptr, 0)))
+		return cancelled.load() ? 499 : 500;
+	if (cancelled.load()) return 499;
+	DWORD status = 500, size = sizeof(status);
+	if (!HttpQueryInfoA(request.get(), HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, nullptr)) return 500;
+	if (respHeaders) {
+		char raw[4096]; size = sizeof(raw);
+		if (HttpQueryInfoA(request.get(), HTTP_QUERY_RAW_HEADERS_CRLF, raw, &size, nullptr)) {
+			std::istringstream lines(std::string(raw, size));
+			std::string line;
+			while (std::getline(lines, line)) {
+				const auto colon = line.find(':');
+				if (colon == std::string::npos) continue;
+				auto name = trim_ws(line.substr(0, colon), " \t\r\n");
+				string_tolower(name);
+				respHeaders->emplace_back(name, trim_ws(line.substr(colon + 1), " \t\r\n"));
+			}
+		}
+	}
+	if (maxBodyBytes != unlimitedBody) {
+		DWORD length = 0, lengthSize = sizeof(length);
+		if (HttpQueryInfoA(request.get(), HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &length, &lengthSize, nullptr)
+				&& static_cast<u64>(length) > maxBodyBytes) return bodyTooLarge;
+	}
+	for (;;) {
+		if (cancelled.load()) { content.clear(); return 499; }
+		u8 buffer[4096]; DWORD read = 0;
+		prepare();
+		if (!wait(InternetReadFile(request.get(), buffer, sizeof(buffer), &read))) {
+			content.clear();
+			return cancelled.load() ? 499 : 500;
+		}
+		if (read == 0) break;
+		if (!appendBody(content, buffer, read, maxBodyBytes)) return bodyTooLarge;
+	}
+	return static_cast<int>(status);
+}
+
+int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
 {
-	URL_COMPONENTS components;
-	if (!crackUrl(url, components))
+	content.clear();
+	if (cancelled != nullptr) return cancellableGet(url, content, reqHeaders, respHeaders, timeoutMs, *cancelled, maxBodyBytes);
+	CrackedUrl cracked;
+	if (!crackUrl(url, cracked))
 		return 500;
+	const URL_COMPONENTS& components = cracked.components;
 
 	bool https = !strcmp(components.lpszScheme, "https");
 
@@ -99,6 +215,12 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 		WARN_LOG(NETWORK, "Open URL failed: %lx", GetLastError());
 		return 500;
 	}
+	if (timeoutMs > 0)
+	{
+		DWORD timeout = static_cast<DWORD>(timeoutMs);
+		for (DWORD option : {INTERNET_OPTION_CONNECT_TIMEOUT, INTERNET_OPTION_SEND_TIMEOUT, INTERNET_OPTION_RECEIVE_TIMEOUT})
+			InternetSetOption(hreq, option, &timeout, sizeof(timeout));
+	}
 	std::string headers;
 	if (reqHeaders != nullptr)
 	{
@@ -111,6 +233,14 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	}
 	else
 	{
+		DWORD status;
+		DWORD size = sizeof(status);
+		DWORD index = 0;
+		if (HttpQueryInfo(hreq, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, &index))
+			rc = status;
+		else
+			WARN_LOG(NETWORK, "HttpQueryInfo Error %d", GetLastError());
+
 		if (respHeaders != nullptr)
 		{
 			std::string headers(4096, '\0');
@@ -142,6 +272,15 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 				}
 			}
 		}
+		if (maxBodyBytes != unlimitedBody) {
+			DWORD length = 0, lengthSize = sizeof(length);
+			if (HttpQueryInfo(hreq, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &length, &lengthSize, nullptr)
+					&& static_cast<u64>(length) > maxBodyBytes) {
+				InternetCloseHandle(hreq);
+				InternetCloseHandle(ic);
+				return bodyTooLarge;
+			}
+		}
 		u8 buffer[4096];
 		DWORD bytesRead = sizeof(buffer);
 
@@ -151,26 +290,32 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			if (!InternetReadFile(hreq, buffer, sizeof(buffer), &bytesRead))
 			{
 				WARN_LOG(NETWORK, "InternetReadFile failed: %lx", GetLastError());
+				content.clear();
 				InternetCloseHandle(hreq);
 				InternetCloseHandle(ic);
 				return 500;
 			}
 			if (bytesRead == 0)
 				break;
-			content.insert(content.end(), buffer, buffer + bytesRead);
+			if (!appendBody(content, buffer, bytesRead, maxBodyBytes)) {
+				InternetCloseHandle(hreq);
+				InternetCloseHandle(ic);
+				return bodyTooLarge;
+			}
 		}
 	}
 	InternetCloseHandle(hreq);
 	InternetCloseHandle(ic);
 
-	return 200;
+	return rc;
 }
 
 static int post(const std::string& url, const char *headers, const u8 *payload, u32 payloadSize, std::vector<u8>& reply)
 {
-	URL_COMPONENTS components;
-	if (!crackUrl(url, components))
+	CrackedUrl cracked;
+	if (!crackUrl(url, cracked))
 		return 500;
+	const URL_COMPONENTS& components = cracked.components;
 
 	bool https = !strcmp(components.lpszScheme, "https");
 
@@ -308,7 +453,8 @@ void term()
 }
 #endif	// !TARGET_UWP
 
-#else
+#elif (!defined(__ANDROID__) || defined(LIBRETRO)) && !defined(__APPLE__)
+
 #include <curl/curl.h>
 
 namespace http {
@@ -318,10 +464,17 @@ void init()
 	curl_global_init(CURL_GLOBAL_ALL);
 }
 
-static size_t receiveData(void *buffer, size_t size, size_t nmemb, std::vector<u8> *recvBuffer)
+struct ReceiveContext { std::vector<u8> *buffer; size_t limit; bool exceeded = false; };
+
+static size_t receiveData(void *buffer, size_t size, size_t nmemb, ReceiveContext *context)
 {
-	recvBuffer->insert(recvBuffer->end(), (u8 *)buffer, (u8 *)buffer + size * nmemb);
-	return nmemb * size;
+	if (size != 0 && nmemb > std::numeric_limits<size_t>::max() / size) return 0;
+	const size_t bytes = size * nmemb;
+	if (!appendBody(*context->buffer, buffer, bytes, context->limit)) {
+		context->exceeded = true;
+		return 0;
+	}
+	return bytes;
 }
 
 static size_t receiveHeader(const char *buffer, size_t size, size_t nitems, Headers *headers)
@@ -352,10 +505,28 @@ static CURL *makeCurlEasy(const std::string& url)
 	return curl;
 }
 
-int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders)
+int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
 {
+	content.clear();
+	if (cancelled && cancelled->load()) return 499;
 	CURL *curl = makeCurlEasy(url);
+	if (cancelled != nullptr) {
+		curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+		curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancelled);
+		curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+			+[](void* token, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+				return static_cast<const std::atomic<bool>*>(token)->load() ? 1 : 0;
+			});
+	}
 
+	if (timeoutMs > 0)
+	{
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
+		// DCnet GETs run on workers; libcurl must not install process-wide signals.
+		curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	}
+	if (maxBodyBytes != unlimitedBody && maxBodyBytes <= static_cast<size_t>(std::numeric_limits<curl_off_t>::max()))
+		curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(maxBodyBytes));
 	curl_slist *headers = nullptr;
 	if (reqHeaders != nullptr)
 	{
@@ -363,9 +534,9 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			headers = curl_slist_append(headers, (key + ": " + value).c_str());
 		curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	}
-	std::vector<u8> recvBuffer;
+	ReceiveContext receive{&content, maxBodyBytes};
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveData);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &recvBuffer);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &receive);
 	if (respHeaders != nullptr) {
 		curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, receiveHeader);
 		curl_easy_setopt(curl, CURLOPT_HEADERDATA, respHeaders);
@@ -375,7 +546,14 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	if (res == CURLE_OK)
 	{
 		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-		content = recvBuffer;
+	}
+	else
+	{
+		content.clear();
+		if (receive.exceeded || res == CURLE_FILESIZE_EXCEEDED)
+			httpCode = bodyTooLarge;
+		else if (cancelled != nullptr && cancelled->load())
+			httpCode = 499;
 	}
 	curl_slist_free_all(headers);
 	curl_easy_cleanup(curl);
@@ -398,8 +576,9 @@ int post(const std::string& url, const char *payload, const char *contentType, s
 	}
 
 	std::vector<u8> recvBuffer;
+	ReceiveContext receive{&recvBuffer, unlimitedBody};
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveData);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &recvBuffer);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &receive);
 	CURLcode res = curl_easy_perform(curl);
 
 	long httpCode = 500;
@@ -457,5 +636,4 @@ void term()
 }
 
 }
-#endif	// !_WIN32
-#endif	// !defined(__ANDROID__) && !defined(__APPLE__)
+#endif	// !_WIN32 && (!__ANDROID__ || LIBRETRO) && !__APPLE__

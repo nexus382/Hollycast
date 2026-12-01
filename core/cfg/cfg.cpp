@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "cfg.h"
 #include "ini.h"
 #include "stdclass.h"
@@ -51,6 +52,7 @@ bool open()
 		{
 			// Config file didn't exist
 			INFO_LOG(COMMON, "Creating new empty config file at '%s'", cfgPath.c_str());
+			cfgdb.set("hollycast", "SetupChecklistPending", true);
 			saveFile();
 		}
 	}
@@ -103,6 +105,10 @@ bool isTransient(const std::string& section, const std::string& key) {
 
 bool hasSection(const std::string& section) {
 	return cfgdb.hasSection(section);
+}
+
+bool hasEntry(const std::string& section, const std::string& key) {
+	return cfgdb.hasEntry(section, key);
 }
 
 void deleteSection(const std::string& section) {

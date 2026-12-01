@@ -69,6 +69,7 @@ bool areDevToolsLoaded();
 std::vector<DevToolsMenuItem> getDevToolsMenu();
 bool activateDevToolsMenuItem(u32 id);
 bool canPause();
+std::string getRichPresence();
 void setHostOverride(const std::string& host);
 
 #else
@@ -90,6 +91,10 @@ static inline std::vector<DevToolsMenuItem> getDevToolsMenu() {
 }
 static inline bool activateDevToolsMenuItem(u32) {
 	return false;
+}
+
+static inline std::string getRichPresence() {
+	return {};
 }
 
 #endif

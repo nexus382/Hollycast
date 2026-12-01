@@ -1,10 +1,10 @@
 /*
 	Basic gdrom syscall emulation
 	Adapted from some (very) old pre-nulldc hle code
+	Portions Copyright 2026 The Hollycast Authors
 	Bits and pieces from redream (https://github.com/inolen/redream)
 */
 
-#include <cstdio>
 #include "types.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_sched.h"
@@ -18,6 +18,7 @@
 #include "hw/sh4/modules/mmu.h"
 
 #include <algorithm>
+#include <cstddef>
 
 #define SWAP32(a) ((((a) & 0xff) << 24)  | (((a) & 0xff00) << 8) | (((a) >> 8) & 0xff00) | (((a) >> 24) & 0xff))
 
@@ -138,8 +139,7 @@ void gdrom_hle_reset() {
 
 void reios_term()
 {
-	if (schedId != -1)
-		sh4_sched_unregister(schedId);
+	sh4_sched_unregister(schedId);
 	schedId = -1;
 }
 
@@ -185,11 +185,12 @@ static void GDROM_HLE_ReadTOC()
 static void readSectors(u32 addr, u32 sector, u32 count, bool virtualAddr)
 {
 	gd_hle_state.cur_sector = sector + count - 1;
-	if (!virtualAddr || !mmu_enabled())
+	// Bound the bulk read before converting the sector count to bytes.
+	if ((!virtualAddr || !mmu_enabled()) && count <= RAM_SIZE / 2048)
 	{
-		u8 * pDst = GetMemPtr(addr, 0);
+		u8 *pDst = GetMemPtr(addr, count * 2048);
 
-		if (pDst != NULL)
+		if (pDst != nullptr)
 		{
 			libGDR_ReadSector(pDst, sector, count, 2048);
 			return;

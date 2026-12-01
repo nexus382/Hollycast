@@ -1,5 +1,6 @@
 /*
 	Copyright 2020 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -17,12 +18,13 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #pragma once
+#include <string>
+
 #ifndef FEAT_NO_MINIUPNPC
 #include <cstddef>
 #include <miniupnpc.h>
 
 #include <cstring>
-#include <string>
 #include <utility>
 #include <vector>
 #include <mutex>
@@ -37,8 +39,11 @@ public:
 	}
 	bool Init();
 	void Term();
-	bool AddPortMapping(int port, bool tcp);
+	bool AddPortMapping(int port, bool tcp, bool preserveExisting = false);
+	void RemovePortMapping(int port, bool tcp);
 	bool isInitialized() const { return initialized; }
+	static std::string GetExternalIPv4Address();
+	std::string externalIPv4Address() const;
 
 private:
 	UPNPUrls urls;
@@ -56,8 +61,11 @@ class MiniUPnP
 public:
 	bool Init() { return true; }
 	void Term() {}
-	bool AddPortMapping(int port, bool tcp) { return true; }
+	bool AddPortMapping(int port, bool tcp, bool preserveExisting = false) { return true; }
+	void RemovePortMapping(int port, bool tcp) {}
 	bool isInitialized() const { return false; }
+	static std::string GetExternalIPv4Address() { return {}; }
+	std::string externalIPv4Address() const { return {}; }
 };
 
 #endif

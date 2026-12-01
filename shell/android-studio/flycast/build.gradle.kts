@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 plugins {
     alias(libs.plugins.android.application)
 }
@@ -8,8 +9,18 @@ fun gitVersionName(): String {
     }.standardOutput.asText.get().trim()
 }
 
+val githubUpdates = providers.gradleProperty("githubUpdates").orNull == "true"
+
 android {
-    namespace = "com.flycast.emulator"
+    providers.gradleProperty("remotePlayCloudflaredJniLibs").orNull?.let { directory ->
+        sourceSets.getByName("main").jniLibs.srcDir(directory)
+        packaging.jniLibs.keepDebugSymbols += "**/libhollycast_cloudflared.so"
+    }
+    providers.gradleProperty("remotePlayNotices").orNull?.let { directory ->
+        sourceSets.getByName("main").assets.srcDir(directory)
+    }
+    namespace = "com.hollycast.emulator"
+    buildFeatures { buildConfig = true }
     ndkVersion = "29.0.14206865"
     compileSdk {
         version = release(36) {
@@ -18,9 +29,10 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.hollycast.emulator"
+        buildConfigField("boolean", "GITHUB_UPDATES", githubUpdates.toString())
+        applicationId = "com.hollycast.emu"
         minSdk = 21
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 8
         versionName = gitVersionName()
         vectorDrawables.useSupportLibrary = true
@@ -28,13 +40,23 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += "-DANDROID_ARM_MODE=arm"
-                arguments += "-DSENTRY_UPLOAD_URL=" + (System.getenv("SENTRY_UPLOAD_URL") ?: "")
                 arguments += "-DUSE_OPENMP=OFF"
                 arguments += "-DANDROID_WEAK_API_DEFS=ON"
+                providers.gradleProperty("remotePlayAndroidOpenSslDir").orNull?.let { directory ->
+                    arguments += "-DHOLLYCAST_ANDROID_WEBRTC_OPENSSL=$directory"
+                }
             }
         }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    // GitHub APKs use Android's package installer. Store bundles omit this permission.
+    if (githubUpdates) {
+        sourceSets.configureEach {
+            if (name in listOf("debug", "release", "developerRelease"))
+                manifest.srcFile("src/github/AndroidManifest.xml")
+        }
     }
 
     signingConfigs {
@@ -50,6 +72,9 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".networktest"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -57,6 +82,19 @@ android {
                 "proguard-rules.pro"
             )
             signingConfig = signingConfigs.getByName("release")
+        }
+
+        // Release build for local development.
+        create("developerRelease") {
+            applicationIdSuffix = ".networktest"
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            // Causes error "Build type isn't debuggable"
+            // to prevent accidentally debugging a painful-to-debug build.
+            // Enable this locally if you need it.
+            isDebuggable = false
+            isJniDebuggable = false
+            matchingFallbacks += "release"
         }
     }
     compileOptions {
@@ -91,6 +129,7 @@ androidComponents {
 }
 
 dependencies {
+    implementation("com.google.android.play:app-update:2.1.0")
     implementation(libs.appcompat)
     implementation(libs.commons.lang3)
     implementation(libs.httpclient5)
@@ -98,6 +137,8 @@ dependencies {
     implementation(fileTree("libs") { include("*.aar", "*.jar") })
     implementation(libs.documentfile)
     testImplementation(libs.junit)
+    testImplementation("org.mockito:mockito-core:5.14.2")
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.espresso.core)
     androidTestImplementation(libs.ext.junit)
 }

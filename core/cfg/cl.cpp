@@ -1,5 +1,6 @@
 /*
 	Copyright 2025 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -18,6 +19,7 @@
 */
 #include "cfg/cfg.h"
 #include "stdclass.h"
+#include "imgread/disc_image.h"
 #include <cstdio>
 #include <cstring>
 
@@ -57,6 +59,7 @@ static void parseConfigOption(const std::string& str)
 			switch (step)
 			{
 			case 0:
+				section = trim_trailing_ws(section);
 				if (section.empty()) {
 					WARN_LOG(COMMON, "Invalid -config option '%s'. Format is: -config section:key=value,...", str.c_str());
 					return;
@@ -78,6 +81,7 @@ static void parseConfigOption(const std::string& str)
 				WARN_LOG(COMMON, "Invalid -config option '%s'. Format is: -config section:key=value,...", str.c_str());
 				return;
 			case 1:
+				key = trim_trailing_ws(key);
 				if (key.empty()) {
 					WARN_LOG(COMMON, "Invalid -config option '%s'. Format is: -config section:key=value,...", str.c_str());
 					return;
@@ -138,8 +142,14 @@ static void parseConfigOption(const std::string& str)
 			switch (step)
 			{
 			case 0:
+				// Ignore leading spaces. Inner spaces are kept (game ids such as "INITIAL D Ver.2")
+				// and trailing ones are trimmed at the ':' and '=' separators
+				if (!section.empty())
+					section += c;
+				break;
 			case 1:
-				// Ignore
+				if (!key.empty())
+					key += c;
 				break;
 			case 2:
 				value += c;
@@ -170,6 +180,12 @@ static void parseConfigOption(const std::string& str)
 void parseCommandLine(int argc, const char * const argv[])
 {
 	settings.content.path.clear();
+	if (argc == 0) {
+		return;
+	}
+	if (argv == nullptr) {
+		std::abort();
+	}
 	const char *exe = argv[0];
 	for (int i = 1; i < argc; i++)
 	{
@@ -193,8 +209,7 @@ void parseCommandLine(int argc, const char * const argv[])
 			continue;
 		}
 		std::string extension = get_file_extension(argv[i]);
-		if (extension == "cdi" || extension == "chd"
-				|| extension == "gdi"|| extension == "cue")
+		if (discimage::supportsExtension(extension))
 		{
 			INFO_LOG(COMMON, "Using '%s' as CD image", argv[i]);
 			settings.content.path = argv[i];

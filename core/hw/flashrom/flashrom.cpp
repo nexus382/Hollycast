@@ -1,4 +1,5 @@
 /*
+	Portions Copyright 2026 The Hollycast Authors
 	This file is part of Flycast.
 
     Flycast is free software: you can redistribute it and/or modify
@@ -18,6 +19,7 @@
 #include "oslib/oslib.h"
 #include "stdclass.h"
 #include "oslib/storage.h"
+#include "oslib/directory.h"
 
 bool MemChip::Load(const std::string& file)
 {
@@ -42,15 +44,31 @@ void MemChip::Load(const u8 *data, size_t size)
 
 void WritableChip::Save(const std::string& file)
 {
-	FILE *f = nowide::fopen(file.c_str(), "wb");
+	// Keep the existing save intact until the complete replacement is ready.
+	const std::string tmpFile = file + ".tmp";
+	FILE *f = nowide::fopen(tmpFile.c_str(), "wb");
 	if (f == nullptr)
 	{
-		ERROR_LOG(FLASHROM, "Cannot save flash/nvmem to file '%s'", file.c_str());
+		ERROR_LOG(FLASHROM, "Cannot open temp save file '%s'", tmpFile.c_str());
 		return;
 	}
-	if (std::fwrite(data + write_protect_size, 1, size - write_protect_size, f) != size - write_protect_size)
-		ERROR_LOG(FLASHROM, "Failed or truncated write to flash file '%s'", file.c_str());
-	std::fclose(f);
+	bool ok = std::fwrite(data + write_protect_size, 1, size - write_protect_size, f)
+			== size - write_protect_size;
+	if (ok && std::fflush(f) != 0)
+		ok = false;
+	if (std::fclose(f) != 0)
+		ok = false;
+	if (!ok)
+	{
+		ERROR_LOG(FLASHROM, "Failed or truncated write to flash temp file '%s'", tmpFile.c_str());
+		flycast::unlink(tmpFile.c_str());
+		return;
+	}
+	if (flycast::rename(tmpFile.c_str(), file.c_str()) != 0)
+	{
+		ERROR_LOG(FLASHROM, "Failed to commit flash/nvmem save (rename '%s' -> '%s')", tmpFile.c_str(), file.c_str());
+		flycast::unlink(tmpFile.c_str());
+	}
 }
 
 bool MemChip::Load(const std::string &prefix, const std::string &names_ro, const std::string &title)
@@ -146,7 +164,10 @@ void DCFlashChip::Write(u32 addr,u32 val,u32 sz)
 		break;
 	case FS_ByteProgram:
 		if ((addr & 0x1e000) != 0x1a000 && addr >= write_protect_size)
+		{
+			rewind_state::invalidateStorageWrite();
 			data[addr] &= val;
+		}
 		state = FS_Normal;
 		break;
 
@@ -183,6 +204,7 @@ void DCFlashChip::Write(u32 addr,u32 val,u32 sz)
 			|| ((addr & 0xfff) == 0xaaa && (val & 0xff) == 0x10))
 		{
 			// chip erase
+			rewind_state::invalidateStorageWrite();
 			INFO_LOG(FLASHROM, "Erasing Chip!");
 			u8 save[0x2000];
 			// this area is write-protected
@@ -226,7 +248,10 @@ void DCFlashChip::Write(u32 addr,u32 val,u32 sz)
 				}
 				INFO_LOG(FLASHROM, "Erase Sector %08X!", addr);
 				if (start != nullptr)
+				{
+					rewind_state::invalidateStorageWrite();
 					memset(start, 0xFF, len);
+				}
 			}
 		}
 		else if (val != 0xf0)
@@ -272,6 +297,7 @@ int DCFlashChip::WriteBlock(u32 part_id, u32 block_id, const void *data)
 	user.block_id = block_id;
 	user.crc = crc_block(&user);
 
+	rewind_state::invalidateStorageWrite();
 	write_physical_block(offset, phys_id, &user);
 
 	return 1;

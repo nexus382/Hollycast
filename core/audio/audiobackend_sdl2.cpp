@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #if defined(USE_SDL_AUDIO)
 
 #include <SDL.h>
@@ -7,7 +8,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
+#ifdef USE_HIKARU
+#include "sdl_partial.h"
+#endif
 
 class SDLAudioBackend : AudioBackend
 {
@@ -19,6 +24,11 @@ class SDLAudioBackend : AudioBackend
 	unsigned sample_buffer_size = 0;
 	unsigned sample_count = 0;
 	SDL_AudioCVT audioCvt;
+#ifdef USE_HIKARU
+	bool partialUnderrun = false;
+	audio::SdlPartialOutput partialOutput;
+	size_t conversionCapacity = 0;
+#endif
 
 	SDL_AudioDeviceID recorddev {};
 	u8 recordbuf[480 * 4];
@@ -32,6 +42,32 @@ class SDLAudioBackend : AudioBackend
 		backend->stream_mutex.lock();
 		// Wait until there's enough samples to feed the kraken
 		unsigned oslen = len / sizeof(uint32_t);
+#ifdef USE_HIKARU
+		if (backend->partialUnderrun)
+		{
+			audioOutputRequested(oslen);
+			auto convert = [backend](const uint32_t* src, unsigned frames, uint8_t* scratch, size_t capacity) -> int {
+				SDL_AudioCVT& cvt = backend->audioCvt;
+				const size_t bytes = size_t(frames) * sizeof(uint32_t);
+				if (bytes > capacity / size_t(cvt.len_mult)) return -1;
+				cvt.len = int(bytes);
+				std::memcpy(scratch, src, bytes);
+				return SDL_ConvertAudio(&cvt) == 0 ? cvt.len_cvt : -1;
+			};
+			const unsigned silent = backend->partialOutput.render(
+				backend->sample_buffer, backend->sample_count, stream, oslen,
+				backend->needs_resampling ? backend->audioCvt.buf : nullptr,
+				backend->conversionCapacity, SAMPLE_COUNT * 2,
+				backend->needs_resampling ? backend->audioCvt.len_ratio : 1.0,
+				backend->needs_resampling, convert);
+			if (silent) audioOutputUnderrun(silent);
+			if (size_t(len) > size_t(oslen) * sizeof(uint32_t))
+				std::memset(stream + size_t(oslen) * sizeof(uint32_t), 0, size_t(len) - size_t(oslen) * sizeof(uint32_t));
+			backend->stream_mutex.unlock();
+			backend->read_wait.Set();
+			return;
+		}
+#endif
 		unsigned islen = backend->needs_resampling ? std::ceil(oslen / backend->audioCvt.len_ratio) : oslen;
 
 		if (backend->sample_count < islen)
@@ -81,11 +117,15 @@ public:
 		sample_buffer_size = std::max<u32>(SAMPLE_COUNT * 2, config::AudioBufferSize);
 		sample_buffer = new uint32_t[sample_buffer_size]();
 		sample_count = 0;
+#ifdef USE_HIKARU
+		partialUnderrun = settings.platform.isHikaru();
+		partialOutput.reset();
+		conversionCapacity = 0;
+#endif
 
-		// Support 44.1KHz (native) but also upsampling to 48KHz
 		SDL_AudioSpec wav_spec, out_spec;
 		memset(&wav_spec, 0, sizeof(wav_spec));
-		wav_spec.freq = 44100;
+		wav_spec.freq = audio::OutputSampleRate;
 		wav_spec.format = AUDIO_S16;
 		wav_spec.channels = 2;
 		wav_spec.samples = SAMPLE_COUNT * 2;  // Must be power of two
@@ -93,7 +133,6 @@ public:
 		wav_spec.userdata = this;
 		needs_resampling = false;
 
-		// Try 44.1KHz which should be faster since it's native.
 		audiodev = SDL_OpenAudioDevice(NULL, 0, &wav_spec, &out_spec, 0);
 		if (audiodev == 0)
 		{
@@ -106,7 +145,7 @@ public:
 			else
 			{
 				INFO_LOG(AUDIO, "SDL2: Using resampling to 48 KHz");
-				int ret = SDL_BuildAudioCVT(&audioCvt, AUDIO_S16, 2, 44100, AUDIO_S16, 2, 48000);
+				int ret = SDL_BuildAudioCVT(&audioCvt, AUDIO_S16, 2, audio::OutputSampleRate, out_spec.format, out_spec.channels, out_spec.freq);
 				if (ret != 1 || audioCvt.needed == 0)
 				{
 					ERROR_LOG(AUDIO, "SDL2: can't build audio converter: %s", SDL_GetError());
@@ -115,7 +154,11 @@ public:
 				}
 				else
 				{
-					audioCvt.buf = new u8[SAMPLE_COUNT * 2 * sizeof(uint32_t) * audioCvt.len_mult];
+					const size_t capacity = SAMPLE_COUNT * 2 * sizeof(uint32_t) * audioCvt.len_mult;
+					audioCvt.buf = new u8[capacity];
+#ifdef USE_HIKARU
+					conversionCapacity = capacity;
+#endif
 				}
 			}
 		}
@@ -125,7 +168,6 @@ public:
 
 	u32 push(const void* frame, u32 samples, bool wait) override
 	{
-		// Unpause the device shall it be paused.
 		if (SDL_GetAudioDeviceStatus(audiodev) != SDL_AUDIO_PLAYING)
 			SDL_PauseAudioDevice(audiodev, 0);
 
@@ -134,7 +176,14 @@ public:
 		if (wait) {
 			while (sample_count + samples > sample_buffer_size) {
 				stream_mutex.unlock();
-				read_wait.Wait();
+#ifdef USE_HIKARU
+				if (partialUnderrun) {
+					const auto start = std::chrono::steady_clock::now();
+					read_wait.Wait();
+					audioOutputWaited(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+				} else
+#endif
+					read_wait.Wait();
 				stream_mutex.lock();
 			}
 		}
@@ -142,6 +191,9 @@ public:
 		// Copy as many samples as possible, drop any remaining (this should not happen usually)
 		unsigned free_samples = sample_buffer_size - sample_count;
 		unsigned tocopy = samples < free_samples ? samples : free_samples;
+#ifdef USE_HIKARU
+		if (partialUnderrun && tocopy < samples) audioOutputDropped(samples - tocopy);
+#endif
 		memcpy(&sample_buffer[sample_count], frame, tocopy * sizeof(uint32_t));
 		sample_count += tocopy;
 		stream_mutex.unlock();
@@ -159,6 +211,10 @@ public:
 			SDL_CloseAudioDevice(audiodev);
 			audiodev = SDL_AudioDeviceID();
 		}
+#ifdef USE_HIKARU
+		partialOutput.reset();
+		conversionCapacity = 0;
+#endif
 		delete [] sample_buffer;
 		sample_buffer = nullptr;
 		if (needs_resampling)
@@ -167,6 +223,29 @@ public:
 			audioCvt.buf = nullptr;
 		}
 	}
+
+	void clear() override
+	{
+		std::lock_guard<std::mutex> lock(stream_mutex);
+		sample_count = 0;
+#ifdef USE_HIKARU
+		partialOutput.reset();
+#endif
+		read_wait.Set();
+	}
+
+	u32 queuedFrames() override
+	{
+		std::lock_guard<std::mutex> lock(stream_mutex);
+#ifdef USE_HIKARU
+		const unsigned carry = needs_resampling && partialUnderrun
+			? unsigned(std::ceil((partialOutput.pendingBytes() / sizeof(uint32_t)) / audioCvt.len_ratio)) : 0;
+		return sample_count + carry;
+#else
+		return sample_count;
+#endif
+	}
+	bool hasQueueControl() const override { return true; }
 
 	static void recordCallback(void *userdata, u8 *stream, int len)
 	{

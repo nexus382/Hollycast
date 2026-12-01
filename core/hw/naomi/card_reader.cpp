@@ -1,5 +1,6 @@
 /*
 	Copyright 2022 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -17,14 +18,23 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "card_reader.h"
+#include "hw/hikaru/state_io.h"
+#ifdef USE_HIKARU
+#include "hw/hikaru/frontend.h"
+#endif
 #include "oslib/oslib.h"
 #include "hw/sh4/modules/modules.h"
 #include "hw/maple/maple_cfg.h"
 #include "hw/maple/maple_devs.h"
 #include "oslib/i18n.h"
+#include "stdclass.h"
+#include "input/gamepad_device.h"
 #include <deque>
 #include <memory>
 #include <cerrno>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
 
 namespace card_reader {
 
@@ -39,6 +49,8 @@ public:
 		if (cardInserted)
 			INFO_LOG(NAOMI, "Card inserted");
 	}
+
+	virtual void ejectCard() {}
 
 protected:
 	virtual bool loadCard() = 0;
@@ -187,6 +199,9 @@ public:
 	int available() override {
 		return outBuffer.size();
 	}
+
+	void saveState(hikaru::StateWriter& writer) const;
+	void loadState(hikaru::StateReader& reader);
 
 protected:
 	enum Commands
@@ -354,13 +369,111 @@ protected:
 		outBuffer.push_back(calcCrc(outBuffer.begin() + crcIdx, outBuffer.end()));
 	}
 
-	u8 rxCommand[256];
+	u8 rxCommand[256]{};
 	u32 rxCommandLen = 0;
 
 	static constexpr u32 TRACK_SIZE = 0x45;
-	u8 cardData[TRACK_SIZE * 3];
+	u8 cardData[TRACK_SIZE * 3]{};
 	bool doorOpen = false;
 };
+
+void SanwaCRP1231BR::saveState(hikaru::StateWriter& writer) const
+{
+    constexpr u32 maxQueuedBytes = 1024 * 1024;
+    if (outBuffer.size() > maxQueuedBytes || inBuffer.size() > 255)
+        throw std::runtime_error("Sanwa card-reader state exceeds bounds");
+    writer.value(cardInserted);
+    writer.value(static_cast<u32>(outBuffer.size()));
+    for (u8 byte : outBuffer)
+        writer.value(byte);
+    writer.value(static_cast<u32>(inBuffer.size()));
+    if (!inBuffer.empty())
+        writer.bytes(inBuffer.data(), inBuffer.size());
+    writer.bytes(rxCommand, sizeof(rxCommand));
+    writer.value(rxCommandLen);
+    writer.bytes(cardData, sizeof(cardData));
+    writer.value(doorOpen);
+}
+
+void SanwaCRP1231BR::loadState(hikaru::StateReader& reader)
+{
+    constexpr u32 maxQueuedBytes = 1024 * 1024;
+    bool stagedCardInserted, stagedDoorOpen;
+    u32 queuedSize, inputSize, stagedCommandLength;
+    std::deque<u8> stagedOutput;
+    std::vector<u8> stagedInput;
+    u8 stagedCommand[sizeof(rxCommand)];
+    u8 stagedCardData[sizeof(cardData)];
+    reader.value(stagedCardInserted);
+    reader.value(queuedSize);
+    hikaru::StateReader::require(queuedSize <= maxQueuedBytes,
+        "Sanwa card-reader response queue is too large");
+    for (u32 i = 0; i < queuedSize; ++i) {
+        u8 byte;
+        reader.value(byte);
+        stagedOutput.push_back(byte);
+    }
+    reader.value(inputSize);
+    hikaru::StateReader::require(inputSize <= 255, "Sanwa card-reader input is too large");
+    stagedInput.resize(inputSize);
+    if (!stagedInput.empty())
+        reader.bytes(stagedInput.data(), stagedInput.size());
+    reader.bytes(stagedCommand, sizeof(stagedCommand));
+    reader.value(stagedCommandLength);
+    reader.bytes(stagedCardData, sizeof(stagedCardData));
+    reader.value(stagedDoorOpen);
+
+    hikaru::StateReader::require(stagedCommandLength <= sizeof(rxCommand),
+        "Invalid Sanwa card-reader command length");
+    if (!stagedInput.empty()) {
+        hikaru::StateReader::require(stagedInput.size() < 3 || stagedInput[0] == STX,
+            "Invalid Sanwa card-reader packet start");
+        if (stagedInput.size() >= 3) {
+            hikaru::StateReader::require(stagedInput.size() < static_cast<size_t>(stagedInput[1]) + 2,
+                "Invalid Sanwa card-reader partial packet");
+        }
+    }
+    if (stagedCommandLength) {
+        if (stagedCommand[0] == CARD_DOOR)
+            hikaru::StateReader::require(stagedCommandLength >= 5,
+                "Truncated Sanwa door command");
+        if (stagedCommand[0] == CARD_READ || stagedCommand[0] == CARD_WRITE)
+            hikaru::StateReader::require(stagedCommandLength >= 7,
+                "Truncated Sanwa card command");
+    }
+
+    cardInserted = stagedCardInserted;
+    outBuffer.swap(stagedOutput);
+    inBuffer.swap(stagedInput);
+    std::memcpy(rxCommand, stagedCommand, sizeof(rxCommand));
+    rxCommandLen = stagedCommandLength;
+    std::memcpy(cardData, stagedCardData, sizeof(cardData));
+    doorOpen = stagedDoorOpen;
+}
+
+void saveSanwaReaderState(SerialPort::Pipe& pipe, hikaru::StateWriter& writer)
+{
+    auto* reader = dynamic_cast<SanwaCRP1231BR*>(&pipe);
+    writer.value(reader != nullptr);
+    if (reader)
+        reader->saveState(writer);
+}
+
+void loadSanwaReaderState(SerialPort::Pipe& pipe, hikaru::StateReader& reader)
+{
+    bool hasSanwaReader;
+    reader.value(hasSanwaReader);
+    auto* sanwaReader = dynamic_cast<SanwaCRP1231BR*>(&pipe);
+    hikaru::StateReader::require(hasSanwaReader == (sanwaReader != nullptr),
+        "Hikaru card-reader type does not match saved state");
+    if (sanwaReader)
+        sanwaReader->loadState(reader);
+}
+
+std::unique_ptr<SerialPort::Pipe> createSanwaReader()
+{
+	return std::make_unique<SanwaCRP1231BR>();
+}
 
 class SanwaCRP1231LR : public SanwaCRP1231BR
 {
@@ -655,6 +768,329 @@ const u8 ClubKartCardReader::CommandBytes[][2]
 
 static std::unique_ptr<CardReaderWriter> cardReader;
 
+#define HWLOG(...) DEBUG_LOG(NAOMI, __VA_ARGS__)
+
+// WCCF, Dragon Treasure IC card reader/writer (Saxa HW210), hooked to the SH4 SCIF port
+class SaxaHW210 : public CardReaderWriter, public SerialPort::Pipe
+{
+public:
+	SaxaHW210() {
+		SCIFSerialPort::Instance().setPipe(this);
+	}
+	~SaxaHW210() override {
+		SCIFSerialPort::Instance().setPipe(nullptr);
+		kcode[1] |= DC_DPAD_UP;
+	}
+
+	void write(u8 b) override
+	{
+		inBuffer.push_back(b);
+		if (inBuffer.size() < 6)
+			return;
+
+		u32 size = (inBuffer[2] << 8) + inBuffer[3] + 5;
+		if (inBuffer.size() < size)
+			return;
+
+		u8 crc = calcCrc(inBuffer.begin(), inBuffer.begin() + size - 1);
+		if (crc != inBuffer[size - 1]) {
+			WARN_LOG(NAOMI, "Invalid CRC for command %02x size %d", inBuffer[1], size);
+		}
+		else
+		{
+			dumpPkt();
+			size_t outStart = outBuffer.size();
+			const u16 arg = (inBuffer[4] << 8) | inBuffer[5];
+			switch (inBuffer[1])
+			{
+			case 0x10: // sz 0 arg 1000
+				sendCmd(0x10); // returned arg should be != 0x20
+				break;
+			case 0x11: // sz 8 arg 6: 00 00 00 00 00 00
+				sendCmd(0x11);
+				break;
+			case 0x14: // NFC field status?
+				// Called after returning arg=0x20 in cmd 10.
+				sendCmd(0x14, 0, cardInserted);
+				break;
+			case 0x20: // Select card slot
+				// sz 8 arg 1: 00 00 00 00 00 00
+				// arg is selected card slot#. Normally 1 but set to 0 to access other card
+				// expects arg=0, no payload
+				if (!cardInserted || (!cardExpired && arg == 0))
+					sendCmd(0x20, 0, 0x8000);
+				else {
+					cardIndex = arg;
+					sendCmd(0x20);
+				}
+				break;
+			case 0x21: // sz 10 arg 0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+				// Returning arg=1 indicates that 2 cards are in the reader
+				// payload is some card identifier, sent back in cmd 22
+				sendCmd(0x21, 8, cardExpired && cardIndex == 1);
+				outBuffer.push_back(0);
+				outBuffer.push_back(cardIndex);
+				outBuffer.push_back(0);
+				outBuffer.push_back(cardIndex);
+				for (int i = 0; i < 4; i++)
+					outBuffer.push_back(0);
+				break;
+			case 0x22: // sz 8 arg 0: 00 00 00 00 00 00
+				// expects arg=0
+				// payload[0-1] is used as cmd arg for all operations below
+				sendCmd(0x22, 8);
+				outBuffer.push_back(0);
+				outBuffer.push_back(arg);
+				for (int i = 0; i < 6; i++)
+					outBuffer.push_back(0);
+				break;
+
+			case 0x24: // Read single block
+				{
+					// sz 8 arg 0: 00 04 00 00 00 00
+					if (!cardInserted) {
+						sendCmd(0x24, 0, 0x8000);
+						break;
+					}
+					sendCmd(0x24, 8);
+					u32 offset = inBuffer[7] * 8;
+					for (int i = 0; i < 8; i++)
+					{
+						if (offset + i < CARD_SZ)
+							outBuffer.push_back(cardData[arg][offset + i]);
+						else
+							outBuffer.push_back(0);
+					}
+					break;
+				}
+			case 0x25: // Write single block
+				// sz 10 arg 0: 00 00 00 04 95 71 25 76 12 34 56 78 00 00
+				if (!cardInserted)
+					sendCmd(0x25, 0, 0x8000);
+				else if (inBuffer[9] < 6)
+					sendCmd(0x25, 0, 0x8001);
+				else {
+					writeCard(arg, inBuffer[9], 1, &inBuffer[10]);
+					sendCmd(0x25);
+				}
+				break;
+
+			case 0x26:	// Decrement remaining writes
+				// sz 8 arg 800: 00 05 00 01 00 00
+				// sz 8 arg 800: 00 05 ff fd 00 00 after resigning
+				{
+					if (!cardInserted) {
+						sendCmd(0x26, 0, 0x8000);
+						break;
+					}
+					u8 *p = &cardData[arg][inBuffer[7] * 8];
+					u16 remain = (p[0] << 8) | p[1];
+					const u16 count = (inBuffer[8] << 8) | inBuffer[9];
+					remain -= count;
+					p[0] = remain >> 8;
+					p[1] = remain & 0xff;
+					// After transferring an expired club card, the game will decrease
+					// the source card write count to 0. This prevents the card from being
+					// transferred again. In the Flycast case, the old card doesn't exist anymore
+					// so we ignore it.
+					saveCard(arg);
+					sendCmd(0x26);
+					break;
+				}
+			case 0x27: // sz 8 arg 800: 00 00 00 00 00 00
+				sendCmd(0x27);
+				break;
+			case 0x31: // sz 8 arg 800: 00 00 00 06 00 00
+				sendCmd(0x31);
+				break;
+			case 0x33: // Get remaining writes
+				{
+					// sz 8 arg 0: 00 05 00 00 00 00
+					if (!cardInserted) {
+						sendCmd(0x33, 0, 0x8000);
+						break;
+					}
+					// expects arg=8008 or 0
+					sendCmd(0x33, 8);
+					// must be ffff for blank cards
+					const u8 *p = &cardData[arg][inBuffer[7] * 8];
+					outBuffer.push_back(p[0]);
+					outBuffer.push_back(p[1]);
+					for (int i = 0; i < 6; i++)
+						outBuffer.push_back(0);
+
+					break;
+				}
+
+			case 0x34: // Read card
+				{
+					// sz 8 arg 0: 00 08 00 1e 00 00
+					if (!cardInserted) {
+						sendCmd(0x34, 0, 0x8000);
+						break;
+					}
+					//            offset size (in 8-byte blocks)
+					const u32 offset = ((inBuffer[6] << 8) | inBuffer[7]) * 8;
+					u32 size = ((inBuffer[8] << 8) | inBuffer[9]) * 8;
+					size = std::min(size, (u32)CARD_SZ - offset);
+					sendCmd(0x34, size);
+					for (u32 i = 0; i < size; i++)
+						outBuffer.push_back(cardData[arg][offset + i]);
+					break;
+				}
+			case 0x35: // Write card
+				{
+					if (!cardInserted)
+						sendCmd(0x35, 0, 0x8000);
+					else {
+						const u32 block = (inBuffer[6] << 8) | inBuffer[7];
+						if (block < 6)
+							sendCmd(0x35, 0, 0x8001);
+						else {
+							writeCard(arg, block, (inBuffer[8] << 8) | inBuffer[9], &inBuffer[10]);
+							sendCmd(0x35);
+						}
+					}
+					break;
+				}
+				break;
+
+			default:
+				WARN_LOG(NAOMI, "HW210: unhandled command %02x", inBuffer[1]);
+				break;
+			}
+			if (outBuffer.size() != outStart)
+				outBuffer.push_back(calcCrc(outBuffer.begin() + outStart, outBuffer.end()));
+		}
+		inBuffer.erase(inBuffer.begin(), inBuffer.begin() + size);
+	}
+
+	int available() override {
+		return outBuffer.size();
+	}
+
+	u8 read() override
+	{
+		if (outBuffer.empty())
+			return 0;
+		u8 b = outBuffer.front();
+		outBuffer.pop_front();
+		return b;
+	}
+
+	void ejectCard() override
+	{
+		if (!cardInserted)
+			return;
+		NOTICE_LOG(NAOMI, "Card ejected");
+		os_notify(i18n::T("Card ejected"), 2000);
+		cardInserted = false;
+		cardExpired = false;
+		memset(cardData[0], 0, CARD_SZ);
+		memset(cardData[1], 0, CARD_SZ);
+		kcode[1] |= DC_DPAD_UP;
+	}
+
+protected:
+	bool loadCard() override
+	{
+		memset(cardData[0], 0, CARD_SZ);
+		memset(cardData[1], 0, CARD_SZ);
+		bool ret = CardReaderWriter::loadCard(cardData[1], CARD_SZ);
+		if (!ret) {
+			initCard(1);
+		}
+		else
+		{
+			cardExpired = cardData[1][0x28] == 0 && cardData[1][0x29] == 1;
+			if (cardExpired) {
+				memcpy(cardData[0], cardData[1], CARD_SZ);
+				initCard(1);
+			}
+		}
+		kcode[1] &= ~DC_DPAD_UP; // card sensor
+		return true;
+	}
+
+private:
+	void dumpPkt()
+	{
+		std::string payload;
+		u32 size = (inBuffer[2] << 8) + inBuffer[3];
+		for (u32 i = 2; i < size; i++)
+			payload += strprintf("%02x ", inBuffer[4 + i]);
+		if (inBuffer[1] != 0x24 || inBuffer[6] != 0 || inBuffer[7] != 0)
+			HWLOG("HW210: cmd %02x sz %x arg %x: %s", inBuffer[1], size, (inBuffer[4] << 8) + inBuffer[5], payload.c_str());
+	}
+
+	void sendCmd(u8 cmd, u16 payloadSz = 0, u16 arg = 0)
+	{
+		outBuffer.push_back(0x10);	// status = OK? FF seems to be accepted too
+		outBuffer.push_back(cmd);
+		outBuffer.push_back((payloadSz + 2) >> 8);
+		outBuffer.push_back(payloadSz + 2);
+		outBuffer.push_back(arg >> 8);
+		outBuffer.push_back(arg);
+	}
+
+	void initCard(int index)
+	{
+		u8 *card = cardData[index];
+		memset(card, 0, CARD_SZ);
+		for (int i = 0; i < 8; i++)
+			card[i] = rand() & 0xff;
+		// Block 4 must start with 95 71 25 7x ?? ?? ?? ??
+		// ? can be any digit [0-9]
+		// x must be the sum of all ? digits % 10
+		static constexpr u8 UID[] = { 0x95, 0x71, 0x25, 0x70 };
+		const u32 offset = 4 * 8;
+		memcpy(&card[offset], UID, sizeof(UID));
+		int sum = 0;
+		srand(time(nullptr) + index * 2);
+		for (int i = 0; i < 4; i++)
+		{
+			const u8 n = rand() % 100;
+			card[i + offset + 4] = ((n / 10) << 4) | (n % 10);
+			sum += n / 10 + n % 10;
+		}
+		card[offset + 3] = (card[offset + 3] & 0xf0) | (sum % 10);
+		card[0x28] = 0xff;
+		card[0x29] = 0xff;
+		memcpy(card + 0x30, card, 8);
+		NOTICE_LOG(NAOMI, "WCCF IC card %d created: %02x %02x %02x %02x %02x", index, card[offset + 3],
+				card[offset + 4], card[offset + 5],
+				card[offset + 6], card[offset + 7]);
+	}
+
+	void writeCard(int cardIndex, u32 offset, u32 blocks, const u8 *data)
+	{
+		offset *= 8; // in bytes
+		if (offset >= CARD_SZ)
+			return;
+
+		u32 size = blocks * 8;
+		size = std::min(size, (u32)CARD_SZ - offset);
+		if (memcmp(&cardData[cardIndex][offset], data, size) == 0)
+			return;
+
+		memcpy(&cardData[cardIndex][offset], data, size);
+		saveCard(cardIndex);
+	}
+
+	void saveCard(int cardIndex)
+	{
+		if (cardIndex == 1)
+			CardReaderWriter::saveCard(cardData[1], CARD_SZ);
+		else
+			WARN_LOG(NAOMI, "Card #0 not saved");
+	}
+
+	static constexpr size_t CARD_SZ = 0x270;
+	u8 cardData[2][CARD_SZ] {};
+	int cardIndex = 1;
+	bool cardExpired = false;
+};
+
 void initdInit() {
 	term();
 	cardReader = std::make_unique<InitialDCardReader>();
@@ -672,6 +1108,11 @@ void derbyInit()
 void clubkInit() {
 	term();
 	cardReader = std::make_unique<ClubKartCardReader>();
+}
+
+void wccfInit() {
+	term();
+	cardReader = std::make_unique<SaxaHW210>();
 }
 
 void term() {
@@ -758,6 +1199,12 @@ void barcodeSetCard(const std::string& card)
 
 void insertCard(int playerNum)
 {
+#ifdef USE_HIKARU
+    if (settings.platform.isHikaru()) {
+        hikaru::frontend::cardAction();
+        return;
+    }
+#endif
 	if (cardReader != nullptr)
 		cardReader->insertCard();
 	else if (barcodeReader != nullptr)
@@ -765,12 +1212,23 @@ void insertCard(int playerNum)
 	else
 		insertRfidCard(playerNum);
 }
+void ejectCard()
+{
+	if (cardReader != nullptr)
+		cardReader->ejectCard();
+}
 
 bool readerAvailable()
 {
-	return cardReader != nullptr
-			|| barcodeAvailable()
-			|| getRfidCardData(0) != nullptr;
+#ifdef USE_HIKARU
+    if (settings.platform.isHikaru()) return hikaru::frontend::cardReaderAvailable();
+#endif
+	return serialReaderActive() || getRfidCardData(0) != nullptr;
+}
+
+bool serialReaderActive()
+{
+	return cardReader != nullptr || barcodeAvailable();
 }
 
 }

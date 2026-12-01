@@ -28,7 +28,6 @@
 #include "ui/mainui.h"
 #include "ui/gui.h"
 #include "SDLApplicationDelegate.h"
-#include <future>
 #include <exception>
 
 int darw_printf(const char* text, ...)
@@ -141,10 +140,6 @@ extern "C" int SDL_main(int argc, char *argv[])
 		[[NSApp dockTile] setBadgeLabel:label];
 	}
 	
-#ifdef USE_BREAKPAD
-	auto async = std::async(std::launch::async, uploadCrashes, "/tmp");
-#endif
-
 	try {
 		mainui_loop();
 	} catch (const std::exception& e) {
@@ -351,6 +346,29 @@ void os_VideoRoutingTermVk()
 	[syphonMtlServer stop];
 	[syphonMtlServer release];
 	syphonMtlServer = NULL;
+}
+#endif
+
+#if defined(USE_METAL) && defined(VIDEO_ROUTING)
+static SyphonMetalServer *syphonNativeMetalServer;
+
+void os_VideoRoutingPublishMetalTexture(id<MTLDevice> device, id<MTLTexture> texture,
+                                      id<MTLCommandBuffer> commandBuffer)
+{
+    if (syphonNativeMetalServer == nil) {
+        int boardID = config::loadInt("naomi", "BoardId");
+        NSString *name = [NSString stringWithFormat:(boardID == 0 ? @"Video Content" : @"Video Content - %d"), boardID];
+        syphonNativeMetalServer = [[SyphonMetalServer alloc] initWithName:name device:device options:nil];
+    }
+    [syphonNativeMetalServer publishFrameTexture:texture onCommandBuffer:commandBuffer
+        imageRegion:NSMakeRect(0, 0, texture.width, texture.height) flipped:YES];
+}
+
+void os_VideoRoutingTermMetal()
+{
+    [syphonNativeMetalServer stop];
+    [syphonNativeMetalServer release];
+    syphonNativeMetalServer = nil;
 }
 #endif
 

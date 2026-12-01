@@ -2,6 +2,7 @@
 
 #if defined(USE_SDL)
 #include "types.h"
+#include "rewind.h"
 #include "cfg/cfg.h"
 #include "sdl/sdl.h"
 #ifdef _WIN32
@@ -10,6 +11,9 @@
 #include <SDL_video.h>
 #if defined(USE_VULKAN)
 #include <SDL_vulkan.h>
+#endif
+#ifdef USE_METAL
+#include <SDL_metal.h>
 #endif
 #endif
 #include "hw/maple/maple_devs.h"
@@ -21,6 +25,7 @@
 #include "emulator.h"
 #include "ui/gui.h"
 #include "stdclass.h"
+#include "rend/vmu_window.h"
 #include "imgui.h"
 #include "hw/naomi/card_reader.h"
 #include "hw/naomi/multiboard.h"
@@ -34,19 +39,23 @@
 #include "nswitch.h"
 #include "switch_gamepad.h"
 #endif
-#include "dreamlink/dreamlinkgamepad.h"
+#include "dreamlink/dreamlink_sdl_gamepad.h"
 #include "oslib/i18n.h"
 #include <unordered_map>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
+#include <memory>
 
 static SDL_Window* window = NULL;
 static u32 windowFlags;
 
-#define WINDOW_WIDTH  640
-#define WINDOW_HEIGHT  480
+// Used only when no saved desktop window size exists.
+// These should match DEFAULT_WINDOW_WIDTH and DEFAULT_WINDOW_HEIGHT in core/linux-dist/x11.cpp
+#define WINDOW_WIDTH  800
+#define WINDOW_HEIGHT  600
 
 static std::unordered_map<u32, std::shared_ptr<SDLMouse>> sdl_mice;
 static std::shared_ptr<SDLKeyboardDevice> sdl_keyboard;
@@ -97,9 +106,18 @@ static bool isWindowFullscreen()
 	return false;
 }
 
+static bool keepVmuCursorVisible()
+{
+#ifdef HAVE_MOVABLE_VMUS
+	return vmu_window::detachedActive() && !mouseCaptured;
+#else
+	return false;
+#endif
+}
+
 static void updateFullscreenCursorVisibility(int mouseY)
 {
-	if (!isWindowFullscreen() || !gameRunning || mouseCaptured)
+	if (!isWindowFullscreen() || !gameRunning || mouseCaptured || keepVmuCursorVisible())
 		return;
 
 	const ImGuiContext* context = ImGui::GetCurrentContext();
@@ -138,10 +156,10 @@ static void sdl_open_joystick(int index)
 		std::shared_ptr<SDLGamepad> gamepad = std::make_shared<SwitchGamepad>(index < MAPLE_PORTS ? index : -1, index, pJoystick);
 #elif defined(USE_DREAMLINK_DEVICES)
 		std::shared_ptr<SDLGamepad> gamepad;
-		if (DreamLinkGamepad::isDreamcastController(index))
+		if (DreamLinkSDLGamepad::isDreamcastController(index))
 		{
 			NOTICE_LOG(INPUT, "Dreamcast controller found!");
-			gamepad = createDreamLinkGamepad(index < MAPLE_PORTS ? index : -1, index, pJoystick);
+			gamepad = createDreamLinkSDLGamepad(index < MAPLE_PORTS ? index : -1, index, pJoystick);
 		}
 		else
 		{
@@ -177,10 +195,10 @@ static void setWindowTitleGame()
 	SDL_SetWindowTitle(window, ("Hollycast - " + title).c_str());
 }
 
-static void captureMouse(bool capture)
+static bool captureMouse(bool capture)
 {
 	if (window == nullptr || !gameRunning)
-		return;
+		return false;
 	if (!capture)
 	{
 		if (!config::UseRawInput)
@@ -189,6 +207,7 @@ static void captureMouse(bool capture)
 			SDL_ShowCursor(SDL_ENABLE);
 		setWindowTitleGame();
 		mouseCaptured = false;
+		return true;
 	}
 	else
 	{
@@ -199,8 +218,10 @@ static void captureMouse(bool capture)
 				SDL_ShowCursor(SDL_DISABLE);
 			SDL_SetWindowTitle(window, "Hollycast - mouse capture");
 			mouseCaptured = true;
+			return true;
 		}
 	}
+	return false;
 }
 
 static void emuEventCallback(Event event, void *)
@@ -222,7 +243,7 @@ static void emuEventCallback(Event event, void *)
 	case Event::Resume:
 		gameRunning = true;
 		captureMouse(mouseCaptured);
-		if (window_fullscreen && !mouseCaptured)
+		if (window_fullscreen && !mouseCaptured && !keepVmuCursorVisible())
 			SDL_ShowCursor(SDL_DISABLE);
 		resumeHaptic();
 		break;
@@ -378,13 +399,143 @@ static std::shared_ptr<SDLMouse> getMouse(u32 mouseId)
 	return mouse;
 }
 
+static u32 openFileEventType()
+{
+	static const u32 eventType = SDL_RegisterEvents(1);
+	return eventType;
+}
+
+// Queue a game to be started from the main loop.
+// A user event is used rather than SDL_DROPFILE because sdl2-compat doesn't carry over
+// the file name of drop events pushed by the application, and crashes when converting them back.
+bool sdl_queue_open_file(const char *path)
+{
+	if (openFileEventType() == (u32)-1)
+		return false;
+	if (SDL_WasInit(SDL_INIT_EVENTS) == 0 && SDL_InitSubSystem(SDL_INIT_EVENTS) != 0)
+		return false;
+
+	SDL_Event event = {};
+	event.type = openFileEventType();
+	event.user.data1 = SDL_strdup(path);
+	if (event.user.data1 == nullptr)
+		return false;
+	if (SDL_PushEvent(&event) != 1)
+	{
+		SDL_free(event.user.data1);
+		return false;
+	}
+	return true;
+}
+
 void input_sdl_handle()
 {
 	SDLGamepad::UpdateRumble();
+#ifdef HAVE_MOVABLE_VMUS
+	static bool movableVmusActive = false;
+	static bool restoreVmuMouseCapture = false;
+	static Uint64 vmuCaptureRetryAt = 0;
+	const bool movableVmus = vmu_window::detachedActive();
+#ifdef HAVE_SDL_VMUS
+	static Uint64 vmuCaptureFocusDeadline = 0;
+	if (vmuCaptureFocusDeadline != 0)
+	{
+		if (!gameRunning || !vmu_window::placementActive() || SDL_GetTicks64() >= vmuCaptureFocusDeadline)
+			vmuCaptureFocusDeadline = 0;
+		else if (SDL_GetKeyboardFocus() == window)
+		{
+			vmuCaptureFocusDeadline = 0;
+			if (captureMouse(true))
+				restoreVmuMouseCapture = false;
+		}
+	}
+#endif
+	if (movableVmus && !movableVmusActive)
+	{
+		restoreVmuMouseCapture = restoreVmuMouseCapture || mouseCaptured;
+		captureMouse(false);
+		// Enabling while paused must also clear the capture preference used on resume.
+		mouseCaptured = false;
+	}
+	else if (!movableVmus && restoreVmuMouseCapture)
+	{
+		if (!gameRunning)
+		{
+#ifdef HAVE_SDL_VMUS
+			// Resume must not bind relative mode to a focused utility window.
+			mouseCaptured = SDL_GetKeyboardFocus() == window;
+#else
+			mouseCaptured = true;
+#endif
+			// Resume must not inherit a delay from an earlier failed attempt.
+			vmuCaptureRetryAt = 0;
+		}
+		else if (movableVmusActive || SDL_GetTicks64() >= vmuCaptureRetryAt)
+		{
+			// Keep the preference pending through pause and failed SDL recapture.
+			// Retry at most once a second until restored or explicitly overridden.
+#ifdef HAVE_SDL_VMUS
+			restoreVmuMouseCapture = !vmu_window::focusGameWindow() || !captureMouse(true);
+#else
+			restoreVmuMouseCapture = !captureMouse(true);
+#endif
+			if (restoreVmuMouseCapture)
+				mouseCaptured = false;
+			vmuCaptureRetryAt = SDL_GetTicks64() + 1000;
+		}
+	}
+	movableVmusActive = movableVmus;
+	if (keepVmuCursorVisible())
+		SDL_ShowCursor(SDL_ENABLE);
+	const bool pointerAvailable = !gameRunning
+			|| (!mouseCaptured && SDL_ShowCursor(SDL_QUERY) == SDL_ENABLE);
+#ifdef HAVE_SDL_VMUS
+	vmu_window::update(window, pointerAvailable);
+#else
+	vmu_window::update(pointerAvailable);
+#endif
+#endif
 
 	SDL_Event event;
 	while (SDL_PollEvent(&event))
 	{
+		if (event.type == openFileEventType())
+		{
+			gui_start_game((const char *)event.user.data1);
+			SDL_free(event.user.data1);
+			continue;
+		}
+		// SDL_FINGER events already deliver touchscreen input. Drop the synthetic
+		// mouse events before they can change the GUI input source or mouse state.
+		if ((event.type == SDL_MOUSEMOTION && event.motion.which == SDL_TOUCH_MOUSEID)
+				|| ((event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP)
+					&& event.button.which == SDL_TOUCH_MOUSEID))
+			continue;
+#ifdef HAVE_SDL_VMUS
+		// Utility-window input and close/resize events belong to that VMU only.
+		// Let keyboard events reach application shortcuts before filtering game input.
+		const bool vmuEvent = vmu_window::handleEvent(event);
+		if (vmuEvent && event.type != SDL_KEYDOWN && event.type != SDL_KEYUP)
+			continue;
+		if (vmuEvent && (SDL_GetKeyboardFocus() == nullptr
+				|| event.key.windowID != SDL_GetWindowID(SDL_GetKeyboardFocus())))
+			continue;
+#endif
+#if defined(_WIN32) && !defined(TARGET_UWP) && !defined(LIBRETRO)
+		if ((event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEBUTTONDOWN
+				|| event.type == SDL_MOUSEBUTTONUP || event.type == SDL_MOUSEWHEEL) && vmu_window::blocksMouseInput())
+		{
+			for (int button = 0; button < 3; ++button)
+				gui_set_mouse_button(button, false, false);
+			if (!config::UseRawInput)
+			{
+				auto mouse = getMouse(event.button.which);
+				for (Mouse::Button button : {Mouse::LEFT_BUTTON, Mouse::MIDDLE_BUTTON, Mouse::RIGHT_BUTTON, Mouse::BUTTON_4, Mouse::BUTTON_5})
+					mouse->setButton(button, false);
+			}
+			continue;
+		}
+#endif
 		switch (event.type)
 		{
 			case SDL_QUIT:
@@ -396,7 +547,32 @@ void input_sdl_handle()
 				checkRawInput();
 				if (event.key.repeat == 0)
 				{
+					// Alt-Return and F11 toggle full screen
+					if (event.type == SDL_KEYDOWN
+							&& ((event.key.keysym.sym == SDLK_RETURN && (event.key.keysym.mod & KMOD_ALT))
+								|| (event.key.keysym.sym == SDLK_F11 && (event.key.keysym.mod & (KMOD_ALT | KMOD_CTRL | KMOD_SHIFT | KMOD_GUI)) == 0)))
+					{
+						if (window_fullscreen)
+						{
+							SDL_SetWindowFullscreen(window, 0);
+							if (!gameRunning || !mouseCaptured)
+								SDL_ShowCursor(SDL_ENABLE);
+						}
+						else
+						{
+							SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+							if (gameRunning && !keepVmuCursorVisible())
+								SDL_ShowCursor(SDL_DISABLE);
+						}
+						window_fullscreen = !window_fullscreen;
+						break;
+					}
+					// Route other keyboard events to master in multiboard mode
 					if (settings.naomi.slave) {
+#ifdef HAVE_SDL_VMUS
+						if (vmuEvent)
+							break;
+#endif
 						Multiboard::keyboardEvent(event.key.keysym.scancode, event.type == SDL_KEYDOWN);
 						break;
 					}
@@ -422,34 +598,40 @@ void input_sdl_handle()
 							return (sdl_keyboard->get_input_mapping()->get_button_id(0, inputSet) != EMU_BTN_NONE);
 						}
 					};
+
+					// Left-Alt + Left-CTRL toggles mouse capture
+					if (event.type == SDL_KEYDOWN && (event.key.keysym.mod & KMOD_LALT) && (event.key.keysym.mod & KMOD_LCTRL)
+							&& !(is_key_mapped(SDL_SCANCODE_LALT) || is_key_mapped(SDL_SCANCODE_LCTRL)))
+					{
+						const bool wasCaptured = mouseCaptured;
+#ifdef HAVE_SDL_VMUS
+						vmuCaptureFocusDeadline = 0;
+						if (!wasCaptured && vmuEvent && gameRunning)
+						{
+							// Raising can change focus asynchronously. Wait briefly for the
+							// game to gain focus instead of capturing the utility window.
+							if (!vmu_window::focusGameWindow())
+								vmuCaptureFocusDeadline = SDL_GetTicks64() + 1000;
+						}
+						// SDL attaches relative mode to the current keyboard-focus window.
+						if (vmuCaptureFocusDeadline != 0)
+							break;
+#endif
+						captureMouse(!wasCaptured);
+#ifdef HAVE_MOVABLE_VMUS
+						// Only effective capture changes supersede the saved state (pause
+						// and a failed SDL capture leave the existing preference intact).
+						if (mouseCaptured != wasCaptured)
+							restoreVmuMouseCapture = false;
+#endif
+						break;
+					}
+#ifdef HAVE_SDL_VMUS
+					if (vmuEvent)
+						break;
+#endif
 					if (event.type == SDL_KEYDOWN)
 					{
-						// Alt-Return and F11 toggle full screen
-						if ((event.key.keysym.sym == SDLK_RETURN && (event.key.keysym.mod & KMOD_ALT))
-								|| (event.key.keysym.sym == SDLK_F11 && (event.key.keysym.mod & (KMOD_ALT | KMOD_CTRL | KMOD_SHIFT | KMOD_GUI)) == 0))
-						{
-							if (window_fullscreen)
-							{
-								SDL_SetWindowFullscreen(window, 0);
-								if (!gameRunning || !mouseCaptured)
-									SDL_ShowCursor(SDL_ENABLE);
-							}
-							else
-							{
-								SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
-								if (gameRunning)
-									SDL_ShowCursor(SDL_DISABLE);
-							}
-							window_fullscreen = !window_fullscreen;
-							break;
-						}
-						// Left-Alt + Left-CTRL toggles mouse capture
-						if ((event.key.keysym.mod & KMOD_LALT) && (event.key.keysym.mod & KMOD_LCTRL)
-								&& !(is_key_mapped(SDL_SCANCODE_LALT) || is_key_mapped(SDL_SCANCODE_LCTRL)))
-						{
-							captureMouse(!mouseCaptured);
-							break;
-						}
 						// Barcode scanner
 						if (card_reader::barcodeAvailable() && handleBarcodeScanner(event))
 							break;
@@ -465,6 +647,12 @@ void input_sdl_handle()
 
 			case SDL_WINDOWEVENT:
 			{
+#ifdef HAVE_SDL_VMUS
+				// With utility windows present SDL no longer synthesizes SDL_QUIT
+				// when the main window closes. VMU close events were consumed above.
+				if (event.window.event == SDL_WINDOWEVENT_CLOSE && event.window.windowID == SDL_GetWindowID(window))
+					gui_request_exit_emulator();
+#endif
 				bool displayMetricsEvent = event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED
 						|| event.window.event == SDL_WINDOWEVENT_RESTORED
 						|| event.window.event == SDL_WINDOWEVENT_MINIMIZED
@@ -479,11 +667,22 @@ void input_sdl_handle()
 				}
 				else if (event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED)
 				{
-					if (window_fullscreen && gameRunning)
+					if (window_fullscreen && gameRunning && !keepVmuCursorVisible())
 						SDL_ShowCursor(SDL_DISABLE);
 				}
 				else if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
 				{
+					if (event.window.windowID == SDL_GetWindowID(window))
+					{
+						// Raw Input does not receive releases made in another window.
+						for (int i = 0; i < GamepadDevice::GetGamepadCount(); ++i)
+						{
+							const auto device = GamepadDevice::GetGamepad(i);
+							if (auto* keyboard = dynamic_cast<KeyboardDevice*>(device.get()))
+								keyboard->releaseKeys();
+						}
+					}
+					rewind_state::releaseRequests();
 					if (window_fullscreen)
 						SDL_ShowCursor(SDL_ENABLE);
 				}
@@ -606,14 +805,24 @@ void input_sdl_handle()
 				}
 				break;
 
-			case SDL_MOUSEWHEEL:
+			case SDL_MOUSEWHEEL: {
+				// Use SDL's precise delta on macOS so trackpad motion stays smooth.
+				// A 1:1 ImGui wheel scale also avoids multiplying fractional trackpad
+				// motion by the legacy 35/16 factor. SDL does not identify the device
+				// source, so conventional mouse wheels use this scale too.
+#if defined(TARGET_MAC)
+				const float preciseY = event.wheel.preciseY != 0 ? event.wheel.preciseY : (float)event.wheel.y;
+				gui_set_mouse_wheel(-preciseY * 16);
+#else
 				gui_set_mouse_wheel(-event.wheel.y * 35);
+#endif
 				checkRawInput();
 				if (!config::UseRawInput) {
 					auto mouse = getMouse(event.wheel.which);
 					mouse->setWheel(-event.wheel.y);
 				}
 				break;
+			}
 
 			case SDL_JOYDEVICEADDED:
 				sdl_open_joystick(event.jdevice.which);
@@ -625,20 +834,30 @@ void input_sdl_handle()
 
 			case SDL_DROPFILE:
 				gui_start_game(event.drop.file);
+				SDL_free(event.drop.file);
 				break;
 
 			// Switch touchscreen support
 			case SDL_FINGERDOWN:
 			case SDL_FINGERMOTION:
+			case SDL_FINGERUP:
 				{
+					if (window == nullptr || (event.tfinger.windowID != 0 && event.tfinger.windowID != SDL_GetWindowID(window)))
+						break;
 					auto mouse = getMouse(0);
-					int x = event.tfinger.x * settings.display.width;
-					int y = event.tfinger.y * settings.display.height;
+					// GUI input applies the display scale to SDL window coordinates.
+					int windowWidth, windowHeight;
+					SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+					const int x = event.tfinger.x * windowWidth;
+					const int y = event.tfinger.y * windowHeight;
 					gui_set_mouse_position(x, y, true);
+					if (event.type == SDL_FINGERUP)
+						gui_set_mouse_button(0, false, true);
+
 					if (mouseCaptured && gameRunning && event.type == SDL_FINGERMOTION)
 					{
-						int dx = event.tfinger.dx * settings.display.width;
-						int dy = event.tfinger.dy * settings.display.height;
+						const int dx = event.tfinger.dx * windowWidth;
+						const int dy = event.tfinger.dy * windowHeight;
 						mouse->setRelPos(dx, dy);
 					}
 					else
@@ -647,17 +866,8 @@ void input_sdl_handle()
 						mouse->setButton(Mouse::LEFT_BUTTON, true);
 						gui_set_mouse_button(0, true, true);
 					}
-				}
-				break;
-			case SDL_FINGERUP:
-				{
-					auto mouse = getMouse(0);
-					int x = event.tfinger.x * settings.display.width;
-					int y = event.tfinger.y * settings.display.height;
-					gui_set_mouse_position(x, y, true);
-					gui_set_mouse_button(0, false, true);
-					mouse->setAbsPos(x, y);
-					mouse->setButton(Mouse::LEFT_BUTTON, false);
+					else if (event.type == SDL_FINGERUP)
+						mouse->setButton(Mouse::LEFT_BUTTON, false);
 				}
 				break;
 		}
@@ -666,7 +876,9 @@ void input_sdl_handle()
 
 void sdlReceiveSlaveKeyboardEvent(u16 scancode, bool pressed)
 {
-	sdl_keyboard->input((SDL_Scancode)scancode, pressed);
+	if (sdl_keyboard != nullptr)
+		// TODO raw input support
+		sdl_keyboard->input((SDL_Scancode)scancode, pressed);
 	if (pressed)
 	{
 		u32 flags = SDL_GetWindowFlags(window);
@@ -701,10 +913,18 @@ bool sdl_update_display_metrics(SDL_Window *window, u32 windowFlags)
 		SDL_GL_GetDrawableSize(window, &settings.display.width, &settings.display.height);
 	else
 #endif
+#ifdef USE_METAL
+	if (windowFlags & SDL_WINDOW_METAL)
+		SDL_Metal_GetDrawableSize(window, &settings.display.width, &settings.display.height);
+	else
+#endif
 	{
 		settings.display.width = windowWidth;
 		settings.display.height = windowHeight;
 	}
+	// windows can report a 0x0 size when window is minimized
+	settings.display.width = std::max(settings.display.width, 1);
+	settings.display.height = std::max(settings.display.height, 1);
 
 	if (windowWidth > 0)
 		settings.display.pointScale = (float)settings.display.width / windowWidth;
@@ -900,6 +1120,9 @@ bool sdl_recreate_window(u32 flags)
 
 	if (window != nullptr)
 	{
+#ifdef HAVE_MOVABLE_VMUS
+		vmu_window::shutdown();
+#endif
 		SDL_DestroyWindow(window);
 		window = nullptr;
 	}
@@ -914,6 +1137,11 @@ bool sdl_recreate_window(u32 flags)
 	flags |= SDL_WINDOW_FULLSCREEN;
 #endif
 
+#if defined(TEST_AUTOMATION) && defined(__APPLE__)
+	const char *backgroundTest = std::getenv("HOLLYCAST_TEST_BACKGROUND");
+	if (backgroundTest != nullptr && std::strcmp(backgroundTest, "1") == 0)
+		flags |= SDL_WINDOW_HIDDEN;
+#endif
 	window = SDL_CreateWindow("Hollycast", windowPos.x, windowPos.y,
 			windowPos.w * hdpiScaling, windowPos.h * hdpiScaling, flags);
 	if (window == nullptr)
@@ -990,6 +1218,8 @@ bool sdl_recreate_window(u32 flags)
 			}
 		}
 	}
+	settings.display.width = std::max(settings.display.width, 1);
+	settings.display.height = std::max(settings.display.height, 1);
 
 	return true;
 }
@@ -1039,7 +1269,7 @@ void sdl_window_create()
 			die("error initializing SDL Video subsystem");
 		}
 #if defined(__APPLE__) && defined(USE_VULKAN)
-		SDL_Vulkan_LoadLibrary("libvulkan.dylib");
+		SDL_Vulkan_LoadLibrary("@executable_path/../Frameworks/libMoltenVK.dylib");
 #endif
 	}
 	sdlDeInit.initialized = true;
@@ -1060,6 +1290,9 @@ void sdl_window_create()
 
 void sdl_window_destroy()
 {
+#ifdef HAVE_MOVABLE_VMUS
+	vmu_window::shutdown();
+#endif
 #ifndef __SWITCH__
 	if (!settings.naomi.slave && settings.naomi.drivingSimSlave == 0)
 	{

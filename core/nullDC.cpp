@@ -14,17 +14,29 @@
 #include "debug/gdb_server.h"
 #include "archive/rzip.h"
 #include "ui/mainui.h"
+#include "ui/test_harness.h"
 #include "input/gamepad_device.h"
 #include "lua/lua.h"
 #include "stdclass.h"
 #include "serialize.h"
+#include <memory>
 #include "oslib/i18n.h"
-#include "input/maplelinkregistry.h"
-#include <time.h>
+#include "input/dreamlink/maplelinkregistry.h"
+#include "input/dreamlink/maplelink.h"
+#include "rend/postprocess/shader_chain.h"
+#ifdef USE_HIKARU
+#include "hw/hikaru/frontend.h"
+#endif
 #ifdef TARGET_UWP
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.Foundation.h>
 #endif
+
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <memory>
+#include <vector>
 
 static std::string lastStateFile;
 static time_t lastStateTime;
@@ -43,6 +55,11 @@ static time_t lastStateTime;
 #ifdef HAS_FMEMOPEN
 const u32 QUICKSAVE_DEFAULT_SIZE = 32 * 1024 * 1024; // 32 MB
 static u8 quicksave_buf[QUICKSAVE_DEFAULT_SIZE] = {0};
+#ifdef USE_HIKARU
+#include <zlib.h>
+// Hikaru RAM alone exceeds the fixed 32 MiB quicksave buffer above.
+static std::vector<u8> hikaru_quicksave_buf;
+#endif
 #endif
 
 struct SavestateHeader
@@ -76,6 +93,7 @@ int flycast_init(int argc, char* argv[])
 	settings.aica.muteAudio = true;
 #endif
 	try {
+		test_harness::prepareStorage();
 		if (!addrspace::reserve())
 		{
 			ERROR_LOG(VMEM, "Failed to alloc mem");
@@ -103,6 +121,9 @@ int flycast_init(int argc, char* argv[])
 			config::Settings::instance().load(false);
 		}
 		i18n::reloadLanguage();
+		std::string shaderInstallError;
+		if (!postprocess::installBundledShaders(get_writable_data_path("shaders"), shaderInstallError))
+			WARN_LOG(BOOT, "Bundled shader installation failed: %s", shaderInstallError.c_str());
 		gui_init();
 		os_CreateWindow();
 		os_SetupInput();
@@ -168,6 +189,9 @@ void SaveSettings()
 void flycast_term()
 {
 	gui_cancel_load();
+	// Closing the window can bypass the settings exit callback, so persist the
+	// current VMU/DreamLink slot choices before controllers are torn down.
+	SaveSettings();
 	lua::term();
 	emu.term();
 	os_DestroyWindow();
@@ -176,53 +200,89 @@ void flycast_term()
 }
 
 bool dc_savestateAllowed() {
+	#ifndef USE_HIKARU
+	if (settings.platform.isHikaru()) return false;
+#endif
 	return !settings.content.path.empty() && !settings.network.online
 			&& !settings.naomi.multiboard;
 }
 
 void dc_savestate(int index, const u8 *pngData, u32 pngSize)
 {
-	if (!dc_savestateAllowed())
+	if (!dc_savestateAllowed() || emu.isGgpoGuestGame())
 		return;
 
 	lastStateFile.clear();
 
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru() && !hikaru::frontend::stateReady()) {
+		os_notify("Hikaru save state is not ready", 5000);
+		return;
+	}
+#endif
 	Serializer ser;
-	dc_serialize(ser);
-
-	void *data = malloc(ser.size());
-	if (data == nullptr)
-	{
-		WARN_LOG(SAVESTATE, "Failed to save state - could not malloc %d bytes", (int)ser.size());
-		os_notify(i18n::T("Save state failed - memory full"), 5000);
-    	return;
+	std::vector<u8> data;
+#if defined(HAS_FMEMOPEN) && defined(USE_HIKARU)
+	std::vector<u8> ramState;
+#endif
+	try {
+		dc_serialize(ser);
+		data.resize(ser.size());
+		ser = Serializer(data.data(), data.size());
+		dc_serialize(ser);
+#if defined(HAS_FMEMOPEN) && defined(USE_HIKARU)
+		if (index == -2 && settings.platform.isHikaru()) {
+			// RZIP uses 1 MiB zlib chunks. Include each worst-case compressed
+			// chunk and its length, plus the RZIP and savestate headers.
+			constexpr size_t chunkSize = 1024 * 1024;
+			const u64 chunks = (ser.size() + chunkSize - 1) / chunkSize;
+			const u64 capacity = sizeof(SavestateHeader) + u64(pngSize) + 20
+				+ chunks * (compressBound(chunkSize) + sizeof(u32));
+			if (capacity > std::numeric_limits<size_t>::max())
+				throw Serializer::Exception("RAM save state is too large");
+			ramState.resize(size_t(capacity));
+		}
+#endif
+	} catch (const std::exception& error) {
+		WARN_LOG(SAVESTATE, "Failed to serialize state: %s", error.what());
+		os_notify(i18n::T("Failed to save state"), 5000, error.what());
+		return;
 	}
 
-	ser = Serializer(data, ser.size());
-	dc_serialize(ser);
-
 	hostfs::File *f = nullptr;
+	std::unique_ptr<hostfs::AtomicFile> atomicFile;
 	std::string filename = "";
 #ifdef HAS_FMEMOPEN
 	if (index == -2)
 	{
 		// in-ram savestate
 		filename = "RAM";
-		f = new hostfs::StdFile(fmemopen(quicksave_buf, QUICKSAVE_DEFAULT_SIZE, "wb"));
+#ifdef USE_HIKARU
+		if (settings.platform.isHikaru())
+		{
+			if (FILE* stream = fmemopen(ramState.data(), ramState.size(), "wb"))
+				f = new hostfs::StdFile(stream);
+		}
+		else
+#endif
+		{
+			if (FILE *stream = fmemopen(quicksave_buf, QUICKSAVE_DEFAULT_SIZE, "wb"))
+				f = new hostfs::StdFile(stream);
+		}
 	}
 	else
 #endif
 	{
 		// regular file savestate
 		filename = hostfs::getSavestatePath(index, true);
-		f = hostfs::storage().openFile(filename.c_str(), "wb");
+		atomicFile = std::make_unique<hostfs::AtomicFile>(hostfs::storage(), filename);
+		f = atomicFile->file();
 	}
-	
+
 	if (f == nullptr)
 	{
 		WARN_LOG(SAVESTATE, "Failed to save state - could not open %s for writing", filename.c_str());
 		os_notify(i18n::T("Cannot open save file"), 5000);
-		free(data);
     	return;
 	}
 
@@ -235,19 +295,28 @@ void dc_savestate(int index, const u8 *pngData, u32 pngSize)
 	if (pngSize > 0 && f->write(pngData, 1, pngSize) != pngSize)
 		goto fail;
 
-#if 0
-	// Uncompressed savestate
-	f->write(data, 1, ser.size());
-	delete f;
-#else
 	if (!zipFile.Open(f, true))
-		goto fail;
-	if (zipFile.Write(data, ser.size()) != ser.size())
-		goto fail;
-	zipFile.Close();
+	{
+#ifdef HAS_FMEMOPEN
+		if (index == -2)
+			delete f;
 #endif
+		f = nullptr;
+		goto fail;
+	}
+	if (atomicFile != nullptr)
+		atomicFile->takeFile();
+	f = nullptr;
+	if (zipFile.Write(data.data(), ser.size()) != ser.size())
+		goto fail;
+	if (!zipFile.Finish())
+		goto fail;
+	if (atomicFile != nullptr && !atomicFile->publish())
+		goto fail;
 
-	free(data);
+#if defined(HAS_FMEMOPEN) && defined(USE_HIKARU)
+	if (index == -2 && settings.platform.isHikaru()) hikaru_quicksave_buf.swap(ramState);
+#endif
 	NOTICE_LOG(SAVESTATE, "Saved state to %s size %d", filename.c_str(), (int)ser.size());
 	os_notify(i18n::T("State saved"), 2000);
 	return;
@@ -256,17 +325,16 @@ fail:
 	WARN_LOG(SAVESTATE, "Failed to save state - error writing %s", filename.c_str());
 	os_notify(i18n::T("Error saving state"), 5000);
 	if (zipFile.rawFile() != nullptr)
-		zipFile.Close();
-	else
+		zipFile.Finish();
+	else if (atomicFile == nullptr)
 		delete f;
-	free(data);
 	// delete failed savestate?
 }
 
-void dc_loadstate(int index)
+static StateLoadResult loadState(int index, const std::string& statePath)
 {
 	if (!dc_savestateAllowed() || settings.raHardcoreMode)
-		return;
+		return StateLoadResult::Rejected;
 	u32 total_size = 0;
 
 	hostfs::File *f = nullptr;
@@ -276,57 +344,105 @@ void dc_loadstate(int index)
 	{
 		// in-ram savestate
 		filename = "RAM";
-		f = new hostfs::StdFile(fmemopen(quicksave_buf, QUICKSAVE_DEFAULT_SIZE, "rb"));
+#ifdef USE_HIKARU
+		if (settings.platform.isHikaru())
+		{
+			if (!hikaru_quicksave_buf.empty())
+				if (FILE* stream = fmemopen(hikaru_quicksave_buf.data(), hikaru_quicksave_buf.size(), "rb"))
+					f = new hostfs::StdFile(stream);
+		}
+		else
+#endif
+			f = new hostfs::StdFile(fmemopen(quicksave_buf, QUICKSAVE_DEFAULT_SIZE, "rb"));
 	}
 	else
 #endif
 	{
 		// regular file savestate
-		filename = hostfs::getSavestatePath(index, false);
-		f = hostfs::storage().openFile(filename, "rb");
+		filename = statePath.empty() ? hostfs::getSavestatePath(index, false) : statePath;
+		try {
+			f = hostfs::storage().openFile(filename, "rb");
+		} catch (const std::exception& e) {
+			WARN_LOG(SAVESTATE, "Failed to open state %s: %s", filename.c_str(), e.what());
+			os_notify(i18n::T("Failed to load state"), 5000, e.what());
+			return StateLoadResult::Rejected;
+		}
 	}
-	
+
 	if (f == nullptr)
 	{
 		WARN_LOG(SAVESTATE, "Failed to load state - could not open %s for reading", filename.c_str());
 		os_notify(i18n::T("Save state not found"), 2000);
-		return;
+		return StateLoadResult::Rejected;
 	}
 	SavestateHeader header;
-	if (f->read(&header, sizeof(header), 1) == 1)
-	{
-		if (!header.isValid())
-			// seek to beginning of file if this isn't a valid header (legacy savestate)
+	try {
+		if (f->read(&header, sizeof(header), 1) == 1)
+		{
+			if (!header.isValid())
+				// seek to beginning of file if this isn't a valid header (legacy savestate)
+				f->seek(0, SEEK_SET);
+			else
+				// skip png data
+				f->seek(header.pngSize, SEEK_CUR);
+		}
+		else {
+			// probably not a valid savestate but we'll fail later
 			f->seek(0, SEEK_SET);
-		else
-			// skip png data
-			f->seek(header.pngSize, SEEK_CUR);
-	}
-	else {
-		// probably not a valid savestate but we'll fail later
-		f->seek(0, SEEK_SET);
+		}
+	} catch (const std::exception& e) {
+		delete f;
+		WARN_LOG(SAVESTATE, "Failed to read state header %s: %s", filename.c_str(), e.what());
+		os_notify(i18n::T("Failed to load state"), 5000, e.what());
+		return StateLoadResult::Rejected;
 	}
 
 	if (index == -1 && config::GGPOEnable)
 	{
-		long pos = f->tell();
-		MD5Sum().add(f)
-				.getDigest(settings.network.md5.savestate);
-		f->seek(pos, SEEK_SET);
+		try {
+			long pos = f->tell();
+			MD5Sum().add(f)
+					.getDigest(settings.network.md5.savestate);
+			f->seek(pos, SEEK_SET);
+		} catch (const std::exception& e) {
+			delete f;
+			WARN_LOG(SAVESTATE, "Failed to hash network state %s: %s", filename.c_str(), e.what());
+			os_notify(i18n::T("Failed to load state"), 5000, e.what());
+			return StateLoadResult::Rejected;
+		}
 	}
 	RZipFile zipFile;
-	if (zipFile.Open(f, false)) {
-		total_size = (u32)zipFile.Size();
+	try {
+		if (zipFile.Open(f, false)) {
+			total_size = (u32)zipFile.Size();
+		}
+		else
+		{
+			const s64 pos = f->tell();
+			const s64 end = f->size();
+			if (pos < 0 || end < pos || static_cast<u64>(end - pos) > RZipFile::MaxStateSize)
+				throw FlycastException("Invalid uncompressed state size");
+			total_size = static_cast<u32>(end - pos);
+		}
+	} catch (const std::exception& e) {
+		if (zipFile.rawFile() != nullptr)
+			zipFile.Close();
+		else
+			delete f;
+		WARN_LOG(SAVESTATE, "Failed to inspect state %s: %s", filename.c_str(), e.what());
+		os_notify(i18n::T("Failed to load state"), 5000, e.what());
+		return StateLoadResult::Rejected;
 	}
-	else
-	{
-		long pos = f->tell();
-		f->seek(0, SEEK_END);
-		total_size = (u32)f->tell() - pos;
-		f->seek(pos, SEEK_SET);
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru() && total_size > 256 * 1024 * 1024 + 64) {
+		os_notify("Hikaru save state is too large", 5000);
+		if (zipFile.rawFile() != nullptr) zipFile.Close();
+		else delete f;
+		return StateLoadResult::Rejected;
 	}
-	void *data = malloc(total_size);
-	if (data == nullptr)
+#endif
+	std::unique_ptr<void, decltype(&free)> data(malloc(total_size), &free);
+	if (!data)
 	{
 		WARN_LOG(SAVESTATE, "Failed to load state - could not malloc %d bytes", total_size);
 		os_notify(i18n::T("Failed to load state"), 5000, i18n::T("Not enough memory"));
@@ -334,41 +450,92 @@ void dc_loadstate(int index)
 			delete f;
 		else
 			zipFile.Close();
-		return;
+		return StateLoadResult::Rejected;
 	}
 
 	size_t read_size;
 	if (zipFile.rawFile() != nullptr)
 	{
-		read_size = zipFile.Read(data, total_size);
-		zipFile.Close();
+		try {
+			read_size = zipFile.Read(data.get(), total_size);
+			zipFile.Close();
+		} catch (const std::exception& e) {
+			zipFile.Close();
+			WARN_LOG(SAVESTATE, "Failed to decompress state %s: %s", filename.c_str(), e.what());
+			os_notify(i18n::T("Failed to load state"), 5000, e.what());
+			return StateLoadResult::Rejected;
+		}
 	}
 	else
 	{
-		read_size = f->read(data, 1, total_size);
+		try {
+			read_size = f->read(data.get(), 1, total_size);
+		} catch (const std::exception& e) {
+			delete f;
+			WARN_LOG(SAVESTATE, "Failed to read state %s: %s", filename.c_str(), e.what());
+			os_notify(i18n::T("Failed to load state"), 5000, e.what());
+			return StateLoadResult::Rejected;
+		}
 		delete f;
 	}
 	if (read_size != total_size)
 	{
 		WARN_LOG(SAVESTATE, "Failed to load state - I/O error");
 		os_notify(i18n::T("Failed to load state"), 5000, i18n::T("I/O error"));
-		free(data);
-		return;
+		return StateLoadResult::Rejected;
 	}
 
+	bool applying = false;
 	try {
-		Deserializer deser(data, total_size);
+		Deserializer deser(data.get(), total_size);
+		applying = true;
 		emu.loadstate(deser);
 	    NOTICE_LOG(SAVESTATE, "Loaded state ver %d from %s size %d", deser.version(), filename.c_str(), total_size);
 		if (deser.size() != total_size)
 			// Note: this isn't true for RA savestates
 			WARN_LOG(SAVESTATE, "Savestate size %d but only %d bytes used", total_size, (int)deser.size());
-	} catch (const Deserializer::Exception& e) {
+		return StateLoadResult::Loaded;
+	} catch (const std::exception& e) {
 		ERROR_LOG(SAVESTATE, "%s", e.what());
 		os_notify(i18n::T("Failed to load state"), 5000, e.what());
+		if (applying)
+		{
+			// A late failure can leave devices partially restored. Prevent the
+			// next unload from saving that state over the last known-good one.
+			dc_skipAutoSaveOnNextUnload();
+			return StateLoadResult::PartialApplyFailure;
+		}
+	} catch (...) {
+		ERROR_LOG(SAVESTATE, "Unknown error while loading state");
+		os_notify(i18n::T("Failed to load state"), 5000);
+		if (applying)
+		{
+			dc_skipAutoSaveOnNextUnload();
+			return StateLoadResult::PartialApplyFailure;
+		}
 	}
 
-	free(data);
+	return StateLoadResult::Rejected;
+}
+
+void dc_loadstate(int index)
+{
+	(void)dc_loadstateResult(index);
+}
+
+StateLoadResult dc_loadstateResult(int index)
+{
+	return loadState(index, "");
+}
+
+bool dc_loadstateForPath(const std::string& statePath)
+{
+	return dc_loadstateForPathResult(statePath) == StateLoadResult::Loaded;
+}
+
+StateLoadResult dc_loadstateForPathResult(const std::string& statePath)
+{
+	return statePath.empty() ? StateLoadResult::Rejected : loadState(0, statePath);
 }
 
 time_t dc_getStateCreationDate(int index)
@@ -377,43 +544,87 @@ time_t dc_getStateCreationDate(int index)
 	if (filename != lastStateFile)
 	{
 		lastStateFile = filename;
-		hostfs::File *f = hostfs::storage().openFile(filename, "rb");
-		if (f == nullptr)
-			lastStateTime = 0;
-		else
-		{
-			SavestateHeader header;
-			if (f->read(&header, sizeof(header), 1) != 1 || !header.isValid())
-			{
-				delete f;
-				try {
-					hostfs::FileInfo fileInfo = hostfs::storage().getFileInfo(filename);
-					lastStateTime = fileInfo.updateTime;
-				} catch (...) {
-					lastStateTime = 0;
-				}
-			}
-			else {
-				delete f;
-				lastStateTime = (time_t)header.creationDate;
-			}
-		}
+		lastStateTime = dc_getStateCreationDateForPath(filename);
 	}
 	return lastStateTime;
 }
 
+time_t dc_getStateCreationDateForPath(const std::string& filename)
+{
+	// Background library scans must not share the active slot's mutable cache.
+	hostfs::File *f = hostfs::storage().openFile(filename, "rb");
+	if (f == nullptr)
+		return 0;
+	SavestateHeader header;
+	const bool validHeader = f->read(&header, sizeof(header), 1) == 1 && header.isValid();
+	delete f;
+	if (validHeader)
+		return (time_t)header.creationDate;
+	try {
+		return hostfs::storage().getFileInfo(filename).updateTime;
+	} catch (...) {
+		return 0;
+	}
+}
+
+SavestateInfo dc_getLatestStateForGame(const std::string& contentPath)
+{
+	if (contentPath.empty())
+		return {};
+	std::string fileName = contentPath;
+	try {
+		const hostfs::FileInfo info = hostfs::storage().getFileInfo(contentPath);
+		if (!info.name.empty())
+			fileName = info.name;
+	} catch (const hostfs::StorageException&) {
+		// Match the live loader's fallback for Naomi slave content.
+	}
+	return dc_getLatestStateForGame(contentPath, fileName, hostfs::getSavestateFolders());
+}
+
+SavestateInfo dc_getLatestStateForGame(const std::string& contentPath, const std::string& fileName,
+		const hostfs::SavestateFolders& folders)
+{
+	SavestateInfo latest;
+	if (contentPath.empty())
+		return latest;
+	const int autoSaveSlot = dc_getAutoSaveSlot();
+	// Include every manual slot and the hidden autosave; never offer netplay or RAM states.
+	for (int slot = 0; slot <= autoSaveSlot; ++slot)
+	{
+		const std::string path = hostfs::getSavestatePathForGame(contentPath, fileName, slot, folders);
+		const time_t creationDate = path.empty() ? 0 : dc_getStateCreationDateForPath(path);
+		// Autosave wins equal timestamps; otherwise keep the lowest numbered slot.
+		if (creationDate > latest.creationDate
+				|| (creationDate != 0 && creationDate == latest.creationDate && slot == autoSaveSlot))
+			latest = { path, creationDate };
+	}
+	return latest;
+}
+
 void dc_getStateScreenshot(int index, std::vector<u8>& pngData)
 {
-	pngData.clear();
 	std::string filename = hostfs::getSavestatePath(index, false);
+	dc_getStateScreenshotForPath(filename, pngData);
+}
+
+void dc_getStateScreenshotForPath(const std::string& filename, std::vector<u8>& pngData)
+{
+	static constexpr u32 MAX_SAVESTATE_SCREENSHOT_SIZE = 64 * 1024 * 1024;
+	pngData.clear();
 	hostfs::File *f = hostfs::storage().openFile(filename, "rb");
 	if (f == nullptr)
 		return;
 	SavestateHeader header;
-	if (f->read(&header, sizeof(header), 1) == 1 && header.isValid() && header.pngSize != 0)
+	const s64 fileSize = f->size();
+	if (f->read(&header, sizeof(header), 1) == 1 && header.isValid()
+			&& header.pngSize >= 8 && header.pngSize <= MAX_SAVESTATE_SCREENSHOT_SIZE
+			&& fileSize >= (s64)sizeof(header) + header.pngSize)
 	{
 		pngData.resize(header.pngSize);
 		if (f->read(pngData.data(), 1, pngData.size()) != pngData.size())
+			pngData.clear();
+		else if (memcmp(pngData.data(), "\x89PNG\r\n\x1a\n", 8) != 0)
 			pngData.clear();
 	}
 	delete f;

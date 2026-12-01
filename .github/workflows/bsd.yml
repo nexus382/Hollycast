@@ -1,10 +1,8 @@
+# Portions Copyright 2026 The Hollycast Authors
 name: BSD
 
 on:
-  push:
-    branches-ignore:
-      - 'l10n_**'
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
@@ -12,17 +10,21 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
     runs-on: ubuntu-latest
     strategy:
+      # Collect failures from every BSD variant in the same build batch.
+      fail-fast: false
       matrix:
         operating_system: [ freebsd, netbsd, openbsd ]
         architecture: [ arm64, x86-64 ]
         libretro: [ OFF, ON ]
         include:
           - operating_system: freebsd
-            version: '15.0'
-            pkginstall: sudo pkg update && sudo pkg install -y alsa-lib ccache cmake evdev-proto git libao libcdio libevdev libudev-devd libzip lua54 miniupnpc ninja pkgconf pulseaudio sdl2
+            version: '15.1'
+            # FreeBSD packages the command-line build tools separately from the CMake GUI.
+            pkginstall: sudo pkg upgrade -y && sudo pkg install -y alsa-lib ccache cmake-core evdev-proto git libao libcdio libevdev libudev-devd libzip lua54 miniupnpc ninja pkgconf pulseaudio sdl2
           - operating_system: netbsd
-            version: '10.1'
-            pkginstall: sudo pkgin update && sudo pkgin -y install alsa-lib ccache clang cmake git libao libcdio libusb1-1.0.29 libzip lua54 miniupnpc ninja-build pkgconf pulseaudio SDL2
+            version: '11.0'
+            # Use NetBSD's base compiler and clear downloaded packages to leave room for the build.
+            pkginstall: sudo pkgin update && sudo pkgin -y install alsa-lib ccache cmake git libao libcdio libusb1 libzip lua54 miniupnpc ninja-build pkgconf pulseaudio SDL2 && sudo pkgin clean
           - operating_system: openbsd
             version: '7.9'
             pkginstall: sudo pkg_add -u && sudo pkg_add ccache cmake git libao libcdio libusb1-1.0.29 libzip lua-5.4.8p0 miniupnpc ninja pulseaudio sdl2
@@ -30,24 +32,28 @@ jobs:
           - architecture: arm64
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: recursive
 
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ matrix.operating_system }}-${{ matrix.architecture }}-${{ github.sha }}
-          restore-keys: ccache-${{ matrix.operating_system }}-${{ matrix.architecture }}-
+          key: ccache-${{ matrix.operating_system }}-${{ matrix.architecture }}-${{ matrix.libretro }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.operating_system }}-${{ matrix.architecture }}-${{ matrix.libretro }}-
 
       - name: Start VM
+        env:
+          HOLLYCAST_SCREENSCRAPER_DEV_ID: ${{ matrix.libretro == 'OFF' && secrets.HOLLYCAST_SCREENSCRAPER_DEV_ID || '' }}
+          HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD: ${{ matrix.libretro == 'OFF' && secrets.HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD || '' }}
+          HOLLYCAST_REQUIRE_SCREENSCRAPER: ${{ matrix.libretro == 'OFF' && github.repository == 'nexus382/Hollycast' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         uses: cross-platform-actions/action@v1
         with:
           operating_system: ${{ matrix.operating_system }}
           architecture: ${{ matrix.architecture }}
           version: ${{ matrix.version }}
-          environment_variables: CCACHE_DIR
+          environment_variables: CCACHE_DIR HOLLYCAST_SCREENSCRAPER_DEV_ID HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD HOLLYCAST_REQUIRE_SCREENSCRAPER
 
       - name: Set up build environment
         run: ${{ matrix.pkginstall }}

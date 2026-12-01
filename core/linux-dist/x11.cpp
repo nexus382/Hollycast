@@ -15,12 +15,15 @@
 #include "wsi/gl_context.h"
 #include "hw/maple/maple_devs.h"
 #include "emulator.h"
+#include "rewind.h"
 
 #include "x11_keyboard.h"
 
 #define DEFAULT_FULLSCREEN    false
-#define DEFAULT_WINDOW_WIDTH  640
-#define DEFAULT_WINDOW_HEIGHT   480
+
+// These should match WINDOW_WIDTH and WINDOW_HEIGHT in sdl.cpp
+#define DEFAULT_WINDOW_WIDTH  800
+#define DEFAULT_WINDOW_HEIGHT 600
 
 static void x11_window_set_text(const char *text);
 
@@ -206,6 +209,9 @@ void input_x11_handle()
 				if (capturing_mouse)
 					x11_uncapture_mouse();
 				capturing_mouse = false;
+				// X11 stops delivering key releases when the window loses focus.
+				x11Keyboard->releaseKeys();
+				rewind_state::releaseRequests();
 				break;
 
 			case ButtonPress:

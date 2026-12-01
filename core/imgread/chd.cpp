@@ -1,15 +1,18 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "common.h"
 #include "stdclass.h"
 #include "oslib/storage.h"
 #include "oslib/i18n.h"
 #include "chd.h"
 
+#include <limits>
+
 struct CHDDisc : Disc
 {
 	// tracks are padded to a multiple of this many frames
 	static constexpr u32 CD_TRACK_PADDING = 4;
-	// lead out, lead in and pregap between 2 sessions of MIL-CDs
-	static constexpr u32 SESSION_GAP = 11400;
+	// lead out (01:30:00), lead in (01:00:00) and pregap (00:02:00) between 2 sessions of MIL-CDs
+	static constexpr u32 SESSION_GAP = 6750 + 4500 + 150;
 
 	chd_file *chd = nullptr;
 	u8* hunk_mem = nullptr;
@@ -32,11 +35,11 @@ struct CHDDisc : Disc
 struct CHDTrack : TrackFile
 {
 	CHDDisc* disc;
-	s32 Offset;
+	u32 Offset; // FAD plus Offset uses unsigned arithmetic to reach the file sector.
 	u32 fmt;
 	bool swap_bytes;
 
-	CHDTrack(CHDDisc* disc, s32 Offset, u32 fmt, bool swap_bytes)
+	CHDTrack(CHDDisc* disc, u32 Offset, u32 fmt, bool swap_bytes)
 	{
 		this->disc = disc;
 		this->Offset = Offset;
@@ -126,13 +129,11 @@ void CHDDisc::tryOpen(const char* file)
 	const chd_header* head = chd_get_header(chd);
 
 	hunkbytes = head->hunkbytes;
+	if (hunkbytes == 0 || hunkbytes % (2352 + 96) != 0)
+		throw FlycastException(strprintf(i18n::T("Invalid hunkbytes for CHD file %s"), file));
 	hunk_mem = new u8[hunkbytes];
 	old_hunk=0xFFFFFFF;
-
 	sph = hunkbytes/(2352+96);
-
-	if (hunkbytes % (2352 + 96) != 0)
-		throw FlycastException(strprintf(i18n::T("Invalid hunkbytes for CHD file %s"), file));
 
 	u32 tag;
 	u8 flags;
@@ -143,22 +144,41 @@ void CHDDisc::tryOpen(const char* file)
 	u32 Offset = 0;
 	bool isGdrom = head->version < 5;	// MIL-CDs only supported starting with CHD v5
 	bool needAudioSwap = false;
+	u32 lastPregap = 0;
 
 	for(;;)
 	{
 		char type[16], subtype[16], pgtype[16], pgsub[16];
-		int tkid=-1, frames=0, pregap=0, postgap=0, padframes=0;
+		long long tkid = -1, frames = 0, pregap = 0, postgap = 0, padframes = 0;
+		const auto terminateMetadata = [&]() {
+			if (temp_len == 0 || temp_len >= sizeof(temp))
+				throw FlycastException(i18n::Ts("Invalid CHD track metadata"));
+			temp[temp_len] = '\0';
+		};
+		strcpy(subtype, "NONE");
+		strcpy(pgtype, "NONE");
+		strcpy(pgsub, "NONE");
 
 		err = chd_get_metadata(chd, CDROM_TRACK_METADATA2_TAG, (u32)tracks.size(), temp, sizeof(temp), &temp_len, &tag, &flags);
 		if (err == CHDERR_NONE)
 		{
-			//"TRACK:%d TYPE:%s SUBTYPE:%s FRAMES:%d PREGAP:%d PGTYPE:%s PGSUB:%s POSTGAP:%d"
-			sscanf(temp, CDROM_TRACK_METADATA2_FORMAT, &tkid, type, subtype, &frames, &pregap, pgtype, pgsub, &postgap);
+			// Keep in sync with libchdr's CDROM_TRACK_METADATA2_FORMAT, adding widths for the local buffers.
+			terminateMetadata();
+			if (sscanf(temp, "TRACK:%11lld TYPE:%15s SUBTYPE:%15s FRAMES:%11lld PREGAP:%11lld PGTYPE:%15s PGSUB:%15s POSTGAP:%11lld",
+					&tkid, type, subtype, &frames, &pregap, pgtype, pgsub, &postgap) != 8)
+				throw FlycastException(i18n::Ts("Invalid CHD track metadata"));
+			// CD-Rom audio tracks are always stored big-endian
+			needAudioSwap = true;
 		}
 		else if (CHDERR_NONE== (err = chd_get_metadata(chd, CDROM_TRACK_METADATA_TAG, (u32)tracks.size(), temp, sizeof(temp), &temp_len, &tag, &flags)) )
 		{
-			//CDROM_TRACK_METADATA_FORMAT	"TRACK:%d TYPE:%s SUBTYPE:%s FRAMES:%d"
-			sscanf(temp, CDROM_TRACK_METADATA_FORMAT, &tkid, type, subtype, &frames);
+			// Keep in sync with libchdr's CDROM_TRACK_METADATA_FORMAT, adding widths for the local buffers.
+			terminateMetadata();
+			if (sscanf(temp, "TRACK:%11lld TYPE:%15s SUBTYPE:%15s FRAMES:%11lld",
+					&tkid, type, subtype, &frames) != 4)
+				throw FlycastException(i18n::Ts("Invalid CHD track metadata"));
+			// CD-Rom audio tracks are always stored big-endian
+			needAudioSwap = true;
 		}
 		else
 		{
@@ -172,32 +192,58 @@ void CHDDisc::tryOpen(const char* file)
 
 			if (err != CHDERR_NONE)
 				break;
-			//GDROM_TRACK_METADATA_FORMAT	"TRACK:%d TYPE:%s SUBTYPE:%s FRAMES:%d PAD:%d PREGAP:%d PGTYPE:%s PGSUB:%s POSTGAP:%d"
-			sscanf(temp, GDROM_TRACK_METADATA_FORMAT, &tkid, type, subtype, &frames, &padframes, &pregap, pgtype, pgsub, &postgap);
+			// Keep in sync with libchdr's GDROM_TRACK_METADATA_FORMAT, adding widths for the local buffers.
+			terminateMetadata();
+			if (sscanf(temp, "TRACK:%11lld TYPE:%15s SUBTYPE:%15s FRAMES:%11lld PAD:%11lld PREGAP:%11lld PGTYPE:%15s PGSUB:%15s POSTGAP:%11lld",
+					&tkid, type, subtype, &frames, &padframes, &pregap, pgtype, pgsub, &postgap) != 9)
+				throw FlycastException(i18n::Ts("Invalid CHD track metadata"));
 			isGdrom = true;
 		}
 
-		if (tkid != (int)tracks.size() + 1)
+		if (tkid != static_cast<long long>(tracks.size()) + 1)
 			throw FlycastException(i18n::Ts("Unexpected track number"));
+		constexpr auto maxField = std::numeric_limits<int>::max();
+		if (frames <= 0 || frames > maxField || pregap < 0 || pregap > maxField
+				|| postgap < 0 || postgap > maxField || padframes < 0 || padframes > maxField)
+			throw FlycastException(i18n::Ts("Invalid CHD track metadata"));
 
-		if (strcmp(subtype, "NONE") != 0 || pregap != 0 || postgap != 0)
-			throw FlycastException(i18n::Ts("Unsupported subtype or pre/postgap"));
+		// Subcode data is stored in the CHD but we don't use it. It doesn't change the sector layout.
+		if (strcmp(subtype, "NONE") != 0)
+			WARN_LOG(GDROM, "chd: track %lld has subcode data (%s). Ignoring", tkid, subtype);
+		// Postgap sectors are never stored in the file
+		if (postgap != 0)
+			WARN_LOG(GDROM, "chd: track %lld has a %lld frame postgap. Ignoring", tkid, postgap);
 
 		DEBUG_LOG(GDROM, "%s", temp);
+		// When PGTYPE is prefixed with 'V', the pregap sectors are included in the track data,
+		// and thus counted in FRAMES. Otherwise they only take up space on the disc.
+		const u32 pregapInFile = pregap > 0 && pgtype[0] == 'V' ? (u32)pregap : 0;
+		if ((int)pregapInFile > frames)
+			throw FlycastException(i18n::Ts("Invalid CHD: pregap is longer than the track"));
+		const u64 startFad = static_cast<u64>(total_frames) + static_cast<u32>(pregap);
+		const u64 trackLength = static_cast<u32>(frames) - pregapInFile;
+		const u64 nextTotalFrames = startFad + trackLength;
+		if (nextTotalFrames > std::numeric_limits<u32>::max() || static_cast<u64>(padframes) >= trackLength)
+			throw FlycastException(i18n::Ts("Invalid CHD track metadata"));
+		const u64 paddedFrames = (static_cast<u64>(frames) + CD_TRACK_PADDING - 1) / CD_TRACK_PADDING * CD_TRACK_PADDING;
+		if (static_cast<u64>(Offset) + paddedFrames > std::numeric_limits<u32>::max())
+			throw FlycastException(i18n::Ts("Invalid CHD track metadata"));
+
 		Track t;
-		t.StartFAD = total_frames;
-		total_frames += frames;
+		// StartFAD is the position of INDEX 01, hence after the pregap
+		t.StartFAD = static_cast<u32>(startFad);
+		lastPregap = pregap;
+		total_frames = static_cast<u32>(nextTotalFrames);
 		t.EndFAD = total_frames - 1 - padframes;
 		t.CTRL = strcmp(type,"AUDIO") == 0 ? 0 : 4;
 
 		u32 sectorSize = getSectorSize(type);
-		t.file = new CHDTrack(this, Offset - t.StartFAD, sectorSize,
+		t.file = new CHDTrack(this, Offset + pregapInFile - t.StartFAD, sectorSize,
 							  // audio tracks are byteswapped in recent CHDv5+
 							  !t.isDataTrack() && needAudioSwap);
 
 		// CHD files are padded, so we have to respect the offset
-		int padded = (frames + CD_TRACK_PADDING - 1) / CD_TRACK_PADDING;
-		Offset += padded * CD_TRACK_PADDING;
+		Offset += static_cast<u32>(paddedFrames);
 
 		tracks.push_back(t);
 	}
@@ -221,25 +267,39 @@ void CHDDisc::tryOpen(const char* file)
 		sessions.push_back(ses);
 		DEBUG_LOG(GDROM, "session 1: FAD %d", ses.StartFAD);
 
-		if (tracks.size() > 1)
+		// MIL-CDs are multisession CD-Roms whose last session holds the bootable data track.
+		// CHD files don't carry any session information so we assume that a multi-track disc
+		// ending with a data track is a MIL-CD, and that its last session has a single track.
+		if (tracks.size() > 1 && tracks.back().isDataTrack())
 		{
 			type = CdRom_XA;
 			ses.FirstTrack = tracks.size();
-			// session 1 lead-out: 01:30:00, session 2 lead-in: 01:00:00, pregap: 00:02:00
-			tracks.back().StartFAD += SESSION_GAP;
-			tracks.back().EndFAD += SESSION_GAP;
-			((CHDTrack *)tracks.back().file)->Offset -= SESSION_GAP;
+			// SESSION_GAP includes the pregap of the first track of the second session.
+			// When these sectors are part of the track data they have already been accounted for.
+			const u32 gap = SESSION_GAP - std::min(lastPregap, 150u);
+			if (total_frames > std::numeric_limits<u32>::max() - gap)
+				throw FlycastException(i18n::Ts("Invalid CHD track metadata"));
+			tracks.back().StartFAD += gap;
+			tracks.back().EndFAD += gap;
+			((CHDTrack *)tracks.back().file)->Offset -= gap;
 			ses.StartFAD = tracks.back().StartFAD;
 			sessions.push_back(ses);
 			DEBUG_LOG(GDROM, "session 2: track %d FAD %d", ses.FirstTrack, ses.StartFAD);
 
-			EndFAD = LeadOut.StartFAD = total_frames + SESSION_GAP - 1;
+			EndFAD = LeadOut.StartFAD = total_frames + gap;
 		}
 		else
 		{
-			// Single-track CD-ROMs aren't supported with the exception of naomi mj1/cdp-10002b.chd
+			// Single-session disc: mixed mode or audio CD. Single-track CD-ROMs aren't
+			// supported with the exception of naomi mj1/cdp-10002b.chd
 			type = CdRom;
-			EndFAD = LeadOut.StartFAD = total_frames - 1;
+			if (tracks.size() > 1)
+				for (const Track& track : tracks)
+					if (track.isDataTrack()) {
+						type = CdRom_XA;
+						break;
+					}
+			EndFAD = LeadOut.StartFAD = total_frames;
 		}
 	}
 }

@@ -1,7 +1,11 @@
+/*
+	Portions Copyright 2026 The Hollycast Authors
+ */
 #include "maple_devs.h"
 #include "maple_cfg.h"
 #include "maple_helper.h"
 #include "maple_if.h"
+#include "emulator.h"
 #include "hw/pvr/spg.h"
 #include "audio/audiostream.h"
 #include "oslib/oslib.h"
@@ -9,13 +13,24 @@
 #include "oslib/i18n.h"
 #include "hw/aica/sgc_if.h"
 #include "cfg/option.h"
-#include "input/maplelinkregistry.h"
+#include "input/dreamlink/maplelinkregistry.h"
+#include "network/phone_vmu_backup.h"
+#include "rewind.h"
 #include <zlib.h>
-#include <cerrno>
+#include <algorithm>
 #include <ctime>
 #include <thread>
 #include <chrono>
 #include <limits>
+#include <filesystem>
+#include <atomic>
+#include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <nowide/stackstring.hpp>
+#endif
 
 const char* maple_sega_controller_name = "Dreamcast Controller";
 const char* maple_sega_vmu_name        = "Visual Memory";
@@ -348,6 +363,13 @@ u8 vmu_default[] = {
 		0x77,0x19,0x06,0xef,
 };
 
+bool buildDefaultVmuImage(u8 *buffer, size_t bufferSize)
+{
+	uLongf dec_sz = bufferSize;
+	return uncompress(buffer, &dec_sz, vmu_default, sizeof(vmu_default)) == Z_OK
+		&& dec_sz == bufferSize;
+}
+
 MapleDeviceType maple_sega_vmu::get_device_type()
 {
 	return MDT_SegaVMU;
@@ -388,17 +410,24 @@ void maple_sega_vmu::deserialize(Deserializer& deser)
 		memset(&accessed_blocks[0], 0, sizeof(accessed_blocks));
 		loaded_us_since_write = std::numeric_limits<u64>::max();
 	}
-	for (u8 b : lcd_data)
-		if (b != 0)
-		{
-			setLcd();
-			break;
-		}
+	if (std::any_of(std::begin(lcd_data), std::end(lcd_data), [](u8 b) { return b != 0; }))
+		setLcd();
+	else if (deser.rewind() && config)
+		// Rewind reuses the device. Clear the previous image without activating an unused LCD.
+		config->ResetImage();
 	fullSaveNeeded = true;
+#ifdef HAVE_PHONE_VMU
+	phone_vmu::publishCard(bus_id * 2 + bus_port, flash_data, sizeof(flash_data), file != nullptr && !settings.network.online);
+#endif
 }
 
 bool maple_sega_vmu::fullSave()
 {
+	if (memoryOnly)
+	{
+		fullSaveNeeded = false;
+		return true;
+	}
 	if (file == nullptr)
 		return false;
 	if (std::fseek(file, 0, SEEK_SET) != 0) {
@@ -413,15 +442,187 @@ bool maple_sega_vmu::fullSave()
 	return true;
 }
 
+bool maple_sega_vmu::isMemoryOnlySession() const
+{
+	return emu.isGgpoGuestGame();
+}
+
+bool maple_sega_vmu::writeMigrationImage(FILE *destination, const u8 *image, size_t size)
+{
+	return std::fwrite(image, size, 1, destination) == 1 && std::fflush(destination) == 0;
+}
+
+bool maple_sega_vmu::publishMigrationImage(const std::string& temporary, const std::string& destination)
+{
+	std::error_code error;
+	std::filesystem::create_hard_link(std::filesystem::u8path(temporary),
+			std::filesystem::u8path(destination), error);
+	return !error;
+}
+
+FILE *maple_sega_vmu::reopenMigrationDestination(const std::string& path)
+{
+	return nowide::fopen(path.c_str(), "rb+");
+}
+
+namespace {
+
+bool sameVmuImage(const std::string& path, const u8 *image, size_t size)
+{
+	hostfs::File *file = hostfs::storage().openFile(path, "rb");
+	if (file == nullptr)
+		return false;
+	u8 buffer[128_KB];
+	const bool matches = file->size() == static_cast<s64>(size)
+			&& file->read(buffer, size, 1) == 1
+			&& std::memcmp(buffer, image, size) == 0;
+	delete file;
+	return matches;
+}
+
+FILE *verifyVmuBacking(FILE *file, const u8 *image, size_t size)
+{
+	if (file == nullptr)
+		return nullptr;
+	std::vector<u8> reopenedImage(size);
+	const bool matches = std::fread(reopenedImage.data(), size, 1, file) == 1
+			&& std::memcmp(reopenedImage.data(), image, size) == 0
+			&& std::fgetc(file) == EOF && !std::ferror(file)
+			&& std::fseek(file, 0, SEEK_SET) == 0;
+	if (!matches)
+	{
+		std::fclose(file);
+		return nullptr;
+	}
+	return file;
+}
+
+bool readVmuImage(const std::string& path, u8 *image, size_t size)
+{
+	hostfs::File *file = hostfs::storage().openFile(path, "rb");
+	if (file == nullptr)
+		return false;
+	std::vector<u8> buffer(size);
+	const bool complete = file->read(buffer.data(), size, 1) == 1;
+	delete file;
+	if (complete)
+		std::memcpy(image, buffer.data(), size);
+	return complete;
+}
+
+bool isNativeVmuPath(const std::string& path)
+{
+	return path.find("://") == std::string::npos;
+}
+
+FILE *createExclusiveVmuFile(const std::string& path, bool update)
+{
+#ifdef _WIN32
+	// The MinGW MSVCRT rejects the "x" fopen modifier.
+	nowide::wstackstring name;
+	if (!name.convert(path.c_str()))
+		return nullptr;
+	const int fd = _wopen(name.get(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY,
+			_S_IREAD | _S_IWRITE);
+	if (fd < 0)
+		return nullptr;
+	FILE *file = _fdopen(fd, update ? "w+b" : "wb");
+	if (file == nullptr)
+	{
+		_close(fd);
+		_wunlink(name.get());
+	}
+	return file;
+#else
+	return nowide::fopen(path.c_str(), update ? "w+bx" : "wbx");
+#endif
+}
+
+FILE *createVmuMigrationFile(const std::string& destination, std::string& temporaryPath)
+{
+	static std::atomic<u64> sequence { 0 };
+	const u64 base = std::chrono::steady_clock::now().time_since_epoch().count();
+	for (unsigned int attempt = 0; attempt < 32; attempt++)
+	{
+		temporaryPath = destination + ".migration-" + std::to_string(base)
+				+ "-" + std::to_string(sequence.fetch_add(1));
+		FILE *file = createExclusiveVmuFile(temporaryPath, false);
+		if (file != nullptr)
+			return file;
+	}
+	return nullptr;
+}
+
+bool migrateVmuImage(maple_sega_vmu& vmu, const std::string& source,
+		const std::string& destination, const u8 *image, size_t size, FILE *&destinationFile)
+{
+	if (!isNativeVmuPath(destination))
+		return false;
+	std::error_code error;
+	const bool destinationExists = std::filesystem::exists(std::filesystem::u8path(destination), error);
+	if (error)
+		return false;
+	if (destinationExists)
+	{
+		// A concurrent publisher can be adopted only when it committed the exact
+		// verified source image. Leave the source alone in this case.
+		destinationFile = verifyVmuBacking(vmu.reopenMigrationDestination(destination), image, size);
+		return destinationFile != nullptr;
+	}
+
+	std::string temporaryPath;
+	FILE *temporary = createVmuMigrationFile(destination, temporaryPath);
+	if (temporary == nullptr)
+		return false;
+	bool complete = vmu.writeMigrationImage(temporary, image, size);
+	if (std::fclose(temporary) != 0)
+		complete = false;
+	if (complete)
+		complete = sameVmuImage(temporaryPath, image, size);
+	if (!complete)
+	{
+		std::filesystem::remove(std::filesystem::u8path(temporaryPath), error);
+		return false;
+	}
+
+	// A hard link publishes without replacing a destination created concurrently.
+	// Some removable filesystems do not support hard links. On those volumes the
+	// caller keeps the verified source open as backing and retries on next setup.
+	const bool published = vmu.publishMigrationImage(temporaryPath, destination);
+	if (!published)
+	{
+		std::filesystem::remove(std::filesystem::u8path(temporaryPath), error);
+		if (!std::filesystem::exists(std::filesystem::u8path(destination), error) || error)
+			return false;
+		destinationFile = verifyVmuBacking(vmu.reopenMigrationDestination(destination), image, size);
+		return destinationFile != nullptr;
+	}
+	std::filesystem::remove(std::filesystem::u8path(temporaryPath), error);
+	destinationFile = verifyVmuBacking(vmu.reopenMigrationDestination(destination), image, size);
+	if (destinationFile == nullptr)
+		return false;
+
+	// The source may be a custom-storage URL or an alias; only retire a distinct,
+	// native source after its identity and bytes have been checked.
+	if (isNativeVmuPath(source))
+	{
+		std::error_code identityError;
+		const auto sourcePath = std::filesystem::u8path(source);
+		const auto destinationPath = std::filesystem::u8path(destination);
+		const bool sameFile = std::filesystem::equivalent(sourcePath, destinationPath, identityError);
+		if (!identityError && !sameFile && sameVmuImage(source, image, size))
+			std::filesystem::remove(sourcePath, identityError);
+	}
+	return true;
+}
+
+}
+
 void maple_sega_vmu::initializeVmu()
 {
 	INFO_LOG(MAPLE, "Initialising empty VMU %s...", logical_port);
 
-	uLongf dec_sz = sizeof(flash_data);
-	int rv = uncompress(flash_data, &dec_sz, vmu_default, sizeof(vmu_default));
-
-	verify(rv == Z_OK);
-	verify(dec_sz == sizeof(flash_data));
+	verify(buildDefaultVmuImage(flash_data, sizeof(flash_data)));
 
 	fullSave();
 }
@@ -434,35 +635,56 @@ void maple_sega_vmu::OnSetup()
 	memset(accessed_blocks, 0, sizeof(accessed_blocks));
 	last_write_tick = 0;
 	loaded_us_since_write = std::numeric_limits<u64>::max();
+	memoryOnly = isMemoryOnlySession();
 
-	// Load existing vmu file if found
+	// Load existing vmu file if found. A failed read is distinct from a missing
+	// card: never turn a partial image into a blank card or a writable placeholder.
 	std::string rpath = hostfs::getVmuPath(logical_port, false);
-	// this might be a storage url
-	hostfs::File *rfile = hostfs::storage().openFile(rpath, "rb");
-	if (rfile == nullptr) {
-		INFO_LOG(MAPLE, "Unable to open VMU file \"%s\", creating new file", rpath.c_str());
+	bool sourceExists = false;
+	try {
+		sourceExists = !rpath.empty() && hostfs::storage().exists(rpath);
+	} catch (const hostfs::StorageException&) {
+		// An unknown path state must not be treated as an absent card.
+		sourceExists = true;
 	}
-	else
+	const bool sourceRead = sourceExists && readVmuImage(rpath, flash_data, sizeof(flash_data));
+	if (sourceExists && !sourceRead)
+		WARN_LOG(MAPLE, "Failed to read the VMU file \"%s\" from disk", rpath.c_str());
+	else if (!sourceExists)
+		INFO_LOG(MAPLE, "Unable to open VMU file \"%s\"", rpath.c_str());
+	// GGPO guests use the same initial image without creating or migrating a save.
+	if (!memoryOnly)
 	{
-		if (rfile->read(flash_data, sizeof(flash_data), 1) != 1)
-			WARN_LOG(MAPLE, "Failed to read the VMU file \"%s\" from disk", rpath.c_str());
-		delete rfile;
-	}
-	// Open or create the vmu file to save to
-	std::string wpath = hostfs::getVmuPath(logical_port, true);
-	file = nowide::fopen(wpath.c_str(), "rb+");
-	if (file == nullptr)
-	{
-		file = nowide::fopen(wpath.c_str(), "wb+");
-		if (file == nullptr) {
-			ERROR_LOG(MAPLE, "Failed to create VMU save file \"%s\"", wpath.c_str());
-		}
-		else if (rfile != nullptr)
+		std::string wpath = hostfs::getVmuPath(logical_port, true);
+		if (sourceRead)
 		{
-			// VMU file is being renamed so save it fully now
-			// and delete the old file
-			if (fullSave())
-				nowide::remove(rpath.c_str());
+			if (rpath == wpath)
+				file = nowide::fopen(wpath.c_str(), "rb+");
+			else if (!migrateVmuImage(*this, rpath, wpath, flash_data, sizeof(flash_data), file)
+					&& isNativeVmuPath(rpath) && hostfs::getVmuPath(logical_port, false) == rpath)
+			{
+				// Only acknowledge writes to a legacy card if the next setup will select it.
+				file = verifyVmuBacking(nowide::fopen(rpath.c_str(), "rb+"), flash_data, sizeof(flash_data));
+			}
+			if (file == nullptr)
+				ERROR_LOG(MAPLE, "VMU %s has no writable backing file; persistent writes will fail", logical_port);
+		}
+		else if (!sourceExists)
+		{
+			file = nowide::fopen(wpath.c_str(), "rb+");
+			if (file == nullptr)
+			{
+				bool destinationExists = true;
+				try {
+					destinationExists = hostfs::storage().exists(wpath);
+				} catch (const hostfs::StorageException&) {
+					// Do not truncate a destination whose state cannot be verified.
+				}
+				if (!destinationExists)
+					file = createExclusiveVmuFile(wpath, true);
+			}
+			if (file == nullptr)
+				ERROR_LOG(MAPLE, "Failed to create VMU save file \"%s\"", wpath.c_str());
 		}
 	}
 
@@ -470,17 +692,62 @@ void maple_sega_vmu::OnSetup()
 	for (u32 i = 0; i < sizeof(flash_data); i++)
 		sum |= flash_data[i];
 
-	if (sum == 0)
+	if ((!sourceExists || sourceRead) && sum == 0)
 		// This means the existing VMU file is completely empty and needs to be recreated
 		initializeVmu();
 	fullSaveNeeded = false;
+#ifdef HAVE_PHONE_VMU
+	phone_vmu::publishCard(bus_id * 2 + bus_port, flash_data, sizeof(flash_data), file != nullptr && !settings.network.online);
+#endif
 }
 
 maple_sega_vmu::~maple_sega_vmu()
 {
+#ifdef HAVE_PHONE_VMU
+	phone_vmu::unpublishCard(bus_id * 2 + bus_port, flash_data);
+#endif
 	if (file != nullptr)
 		std::fclose(file);
 	memset(lcd_data, 0, sizeof(lcd_data));
+}
+
+bool maple_sega_vmu::linkStatus()
+{
+#ifdef HAVE_PHONE_VMU
+	// linkStatus runs on the emulation thread, including for detached expansion
+	// devices. Never let the HTTP thread touch live flash or its FILE handle.
+	if (phone_vmu::syncCard(bus_id * 2 + bus_port, flash_data, sizeof(flash_data),
+			file != nullptr && !settings.network.online,
+			[this](const std::uint8_t *data, std::size_t size, bool backupNeeded) {
+		if (backupNeeded && !phone_vmu::backupCard(std::filesystem::u8path(hostfs::getVmuPath(logical_port, true)),
+				flash_data, sizeof(flash_data), std::time(nullptr)))
+			return false;
+		if (std::fseek(file, 0, SEEK_SET) != 0 || std::fwrite(data, size, 1, file) != 1 || std::fflush(file) != 0)
+		{
+			// Keep the live card unchanged and restore its disk image on a failed
+			// checkpoint. The separate backup survives even if restoration fails.
+			std::clearerr(file);
+			fullSaveNeeded = true;
+			fullSave();
+			std::fflush(file);
+			ERROR_LOG(MAPLE, "Failed to sync phone VMU %s to disk", logical_port);
+			return false;
+		}
+		fullSaveNeeded = false;
+		memset(accessed_blocks, 0, sizeof(accessed_blocks));
+		accessed_blocks_valid = true;
+		last_write_tick = sh4_sched_now64();
+		rewind_state::invalidate();
+		return true;
+	}))
+	{
+		// Preserve a visible unplug/replug even if checkout and return arrive
+		// between two guest polls, so games discard their cached VMU contents.
+		reconnect_requested = true;
+		return false;
+	}
+#endif
+	return maple_base::linkStatus();
 }
 
 u32 maple_sega_vmu::dma(u32 cmd)
@@ -698,7 +965,19 @@ u32 maple_sega_vmu::dma(u32 cmd)
 						skip(write_len);
 						return MDRE_FileError; //invalid params
 					}
+					if (file == nullptr && !memoryOnly)
+					{
+						INFO_LOG(MAPLE, "Failed to write VMU %s: no persistent backing file", logical_port);
+						skip(write_len);
+						return MDRE_FileError;
+					}
+					// Never cross a durable card write when rewinding. Keep saves on the
+					// current timeline, including games which save in several DMA phases.
+					rewind_state::invalidateStorageWrite();
 					rptr(&flash_data[write_adr],write_len);
+#ifdef HAVE_PHONE_VMU
+					phone_vmu::updateCard(bus_id * 2 + bus_port, write_adr, &flash_data[write_adr], write_len);
+#endif
 					if (Block < sizeof(accessed_blocks))
 						accessed_blocks[Block] = true;
 					last_write_tick = sh4_sched_now64();
@@ -851,7 +1130,6 @@ void maple_microphone::deserialize(Deserializer& deser)
 	deser >> gain;
 	deser >> sampling;
 	deser >> eight_khz;
-	deser.skip(480 - sizeof(u32) - sizeof(bool) * 2, Deserializer::V23);
 	if (sampling)
 		StartAudioRecording(eight_khz);
 }
@@ -1882,10 +2160,10 @@ std::shared_ptr<maple_device> maple_Create(MapleDeviceType type)
 	case MDT_SegaControllerXL:	return std::make_shared<FullController>();
 	case MDT_DreamParaParaController:	return std::make_shared<maple_dreamparapara_controller>();
 	case MDT_RFIDReaderWriter:	return RFIDReaderWriter::Create();
+	case MDT_WccfCamera:		return WccfCamera::Create();
 
 	default:
 		ERROR_LOG(MAPLE, "Invalid device type %d", type);
-		die("Invalid maple device type");
 		break;
 	}
 	return nullptr;

@@ -22,6 +22,7 @@
 #include "oslib/i18n.h"
 #include "jni_util.h"
 #include <jni.h>
+#include <unistd.h>
 
 namespace hostfs
 {
@@ -34,10 +35,13 @@ public:
 		jstorage = env->NewGlobalRef(storage);
 		jni::Class clazz(env->GetObjectClass(storage));
 		jopenFile = env->GetMethodID(clazz, "openFile", "(Ljava/lang/String;Ljava/lang/String;)I");
-		jlistContent = env->GetMethodID(clazz, "listContent", "(Ljava/lang/String;)[Lcom/flycast/emulator/FileInfo;");
+		jcreateTemporaryFile = env->GetMethodID(clazz, "createTemporaryFile", "(Ljava/lang/String;)Ljava/lang/String;");
+		jreplaceFile = env->GetMethodID(clazz, "replaceFile", "(Ljava/lang/String;Ljava/lang/String;)Z");
+		jremoveFile = env->GetMethodID(clazz, "removeFile", "(Ljava/lang/String;)Z");
+		jlistContent = env->GetMethodID(clazz, "listContent", "(Ljava/lang/String;)[Lcom/hollycast/emulator/FileInfo;");
 		jgetParentUri = env->GetMethodID(clazz, "getParentUri", "(Ljava/lang/String;)Ljava/lang/String;");
 		jgetSubPath = env->GetMethodID(clazz, "getSubPath", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
-		jgetFileInfo = env->GetMethodID(clazz, "getFileInfo", "(Ljava/lang/String;)Lcom/flycast/emulator/FileInfo;");
+		jgetFileInfo = env->GetMethodID(clazz, "getFileInfo", "(Ljava/lang/String;)Lcom/hollycast/emulator/FileInfo;");
 		jexists = env->GetMethodID(clazz, "exists", "(Ljava/lang/String;)Z");
 		jaddStorage = env->GetMethodID(clazz, "addStorage", "(ZZLjava/lang/String;Ljava/lang/String;)Z");
 		jsaveScreenshot = env->GetMethodID(clazz, "saveScreenshot", "(Ljava/lang/String;[B)V");
@@ -78,10 +82,38 @@ public:
 
 		FILE *file = fdopen(fd, mode.c_str());
 
-		if (file == nullptr)
+		if (file == nullptr) {
+			close(fd);
 			return nullptr;
+		}
 
 		return new StdFile(file);
+	}
+
+	File *createTemporaryFile(const std::string& destination, std::string& temporaryPath) override
+	{
+		jni::String jdestination(destination);
+		jni::String jtemporary(jni::env()->CallObjectMethod(jstorage, jcreateTemporaryFile, (jstring)jdestination));
+		checkException();
+		temporaryPath = jtemporary;
+		return temporaryPath.empty() ? nullptr : openFile(temporaryPath, "wb");
+	}
+
+	bool replaceFile(const std::string& temporaryPath, const std::string& destination) override
+	{
+		jni::String jtemporary(temporaryPath);
+		jni::String jdestination(destination);
+		bool result = jni::env()->CallBooleanMethod(jstorage, jreplaceFile, (jstring)jtemporary, (jstring)jdestination);
+		checkException();
+		return result;
+	}
+
+	bool removeFile(const std::string& path) override
+	{
+		jni::String jpath(path);
+		bool result = jni::env()->CallBooleanMethod(jstorage, jremoveFile, (jstring)jpath);
+		checkException();
+		return result;
 	}
 
 	std::vector<FileInfo> listContent(const std::string& uri) override
@@ -134,12 +166,8 @@ public:
 	{
 		jni::String juri(uri);
 		bool ret = jni::env()->CallBooleanMethod(jstorage, jexists, (jstring)juri);
-		try {
-			checkException();
-			return ret;
-		} catch (...) {
-			return false;
-		}
+		checkException();
+		return ret;
 	}
 
 	bool addStorage(bool isDirectory, bool writeAccess, const std::string& description,
@@ -231,6 +259,9 @@ private:
 
 	jobject jstorage;
 	jmethodID jopenFile;
+	jmethodID jcreateTemporaryFile;
+	jmethodID jreplaceFile;
+	jmethodID jremoveFile;
 	jmethodID jlistContent;
 	jmethodID jgetParentUri;
 	jmethodID jaddStorage;
@@ -274,17 +305,17 @@ void exportHomeDirectory() {
 
 }	// namespace hostfs
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_AndroidStorage_addStorageCallback(JNIEnv *env, jobject obj, jstring path)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_AndroidStorage_addStorageCallback(JNIEnv *env, jobject obj, jstring path)
 {
 	static_cast<hostfs::AndroidStorage&>(hostfs::customStorage()).doStorageCallback(path);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_AndroidStorage_init(JNIEnv *env, jobject jstorage)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_AndroidStorage_init(JNIEnv *env, jobject jstorage)
 {
 	static_cast<hostfs::AndroidStorage&>(hostfs::customStorage()).init(env, jstorage);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_AndroidStorage_reloadConfig(JNIEnv *env)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_AndroidStorage_reloadConfig(JNIEnv *env)
 {
 	if (config::open())
 	{

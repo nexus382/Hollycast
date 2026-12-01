@@ -26,7 +26,10 @@ namespace SettingsNew {
 enum class SettingsTab
 {
 	General,
+	Library,
 	Video,
+	Shader,
+	OnScreenDisplay,
 	Audio,
 	Controls,
 	Network,
@@ -48,6 +51,9 @@ extern SettingsUIState g_state;
 // Renders the full-screen settings interface with navigation rail and content area
 void renderSettingsNew();
 
+// Reserve controller navigation before ImGui consumes its default navigation keys.
+void prepareControllerNavigation();
+
 // Reset state when entering settings screen
 void resetState();
 
@@ -56,7 +62,19 @@ const char* getTabName(SettingsTab tab);
 
 // Individual tab renderers
 void renderGeneralTab();
+void renderLibraryTab();
 void renderVideoTab();
+void renderShaderTab();
+// Draws the lightweight in-game controls while normal gameplay continues.
+// The same parameter editor is shared with the Shader settings page.
+void renderShaderLiveTuneOverlay();
+// Loading work runs only after its notice has reached a preceding frame.
+void processShaderLoading();
+void renderShaderLoadingOverlay();
+// Presenters reserve the same unobscured game pane as the live editor.
+bool shaderLiveTuneActive();
+void closeShaderLiveTune();
+void renderOnScreenDisplayTab();
 void renderAudioTab();
 void renderControlsTab();
 void renderNetworkTab();
@@ -64,5 +82,11 @@ void renderAdvancedTab();
 void renderAboutTab();
 void focusBoxArtSection();
 void openTab(SettingsTab tab);
+
+// Either tuning panel owns gameplay input while its controls are open.
+bool liveTuneActive();
+bool textureFilterLiveTuneActive();
+void stopTextureFilterLiveTune();
+void renderTextureFilterLiveTuneOverlay();
 
 } // namespace SettingsNew

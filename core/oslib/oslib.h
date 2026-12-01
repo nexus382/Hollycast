@@ -1,6 +1,7 @@
 // Portions Copyright 2026 The Hollycast Authors
 #pragma once
 #include "types.h"
+#include "vmu_path.h"
 #include <string>
 #include <vector>
 #if defined(DREAMPOTATO_INTEGRATED_MODE) && !defined(_WIN32)
@@ -15,6 +16,14 @@ void os_DoEvents();
 bool os_OpenWebUrl(const std::string& url);
 bool os_CopyText(const std::string& text);
 #endif
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+void os_DispatchInputAction(void (*action)());
+#else
+inline void os_DispatchInputAction(void (*action)())
+{
+	action();
+}
+#endif
 void os_CreateWindow();
 void os_DestroyWindow();
 void os_SetupInput();
@@ -25,6 +34,9 @@ void os_UninstallFaultHandler();
 void os_RunInstance(int argc, const char *argv[]);
 void os_SetThreadName(const char *name);
 void os_notify(const char *msg, int durationMs = 2000, const char *details = nullptr);
+#ifdef __ANDROID__
+void os_CopySensitiveTextToClipboard(const char *text);
+#endif
 
 #ifdef DREAMPOTATO_INTEGRATED_MODE
 //! Get the containing directory of the current '.app'/'AppImage' bundle, if applicable, or of the current executable
@@ -85,7 +97,6 @@ u32 static inline bitscanrev(u32 v)
 
 namespace hostfs
 {
-	std::string getVmuPath(const std::string& port, bool save);
 #ifdef DREAMPOTATO_INTEGRATED_MODE
 	std::string getDreamPotatoPath();
 #endif
@@ -97,6 +108,14 @@ namespace hostfs
 	std::string findNaomiBios(const std::string& name);
 
 	std::string getSavestatePath(int index, bool writable);
+	struct SavestateFolders {
+		std::vector<std::string> custom;
+		std::vector<std::string> data;
+	};
+	SavestateFolders getSavestateFolders();
+	// Uses a decoded filename and folder snapshot, independent of the loaded game.
+	std::string getSavestatePathForGame(const std::string& contentPath, const std::string& fileName,
+			int index, const SavestateFolders& folders);
 
 	std::string getTextureLoadPath(const std::string& gameId);
 	std::string getTextureDumpPath();
@@ -135,5 +154,4 @@ static inline void freeAligned(void *p)
 #endif
 }
 
-void registerCrash(const char *directory, const char *path);
-void uploadCrashes(const std::string& directory);
+void registerCrash(const char *path);

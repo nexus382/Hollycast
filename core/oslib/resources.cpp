@@ -1,5 +1,6 @@
 /*
 	Copyright 2024 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -19,8 +20,9 @@
 #include "resources.h"
 #include "archive/ZipArchive.h"
 #include <cstring>
+#include <functional>
 #include <cmrc/cmrc.hpp>
-CMRC_DECLARE(flycast);
+CMRC_DECLARE(Hollycast);
 
 namespace resource
 {
@@ -28,7 +30,7 @@ namespace resource
 std::unique_ptr<u8[]> load(const std::string& path, size_t& size)
 {
 	try {
-		cmrc::embedded_filesystem fs = cmrc::flycast::get_filesystem();
+		cmrc::embedded_filesystem fs = cmrc::Hollycast::get_filesystem();
 		std::string zipName = path + ".zip";
 		if (fs.exists(zipName))
 		{
@@ -64,11 +66,31 @@ std::unique_ptr<u8[]> load(const std::string& path, size_t& size)
 	return nullptr;
 }
 
+std::vector<std::string> listFiles(const std::string& path)
+{
+	std::vector<std::string> files;
+	try {
+		const auto fs = cmrc::Hollycast::get_filesystem();
+		std::function<void(const std::string&)> visit = [&](const std::string& directory) {
+			for (auto entry : fs.iterate_directory(directory))
+			{
+				const std::string child = directory + "/" + entry.filename();
+				if (entry.is_directory()) visit(child);
+				else files.push_back(child);
+			}
+		};
+		visit(path);
+	} catch (const std::system_error& e) {
+		WARN_LOG(COMMON, "Embedded resource listing failed: %s", e.what());
+	}
+	return files;
+}
+
 std::vector<std::string> listDirectory(const std::string& path)
 {
 	std::vector<std::string> v;
 	try {
-		cmrc::embedded_filesystem fs = cmrc::flycast::get_filesystem();
+		cmrc::embedded_filesystem fs = cmrc::Hollycast::get_filesystem();
 		for (auto entry : fs.iterate_directory(path))
 			v.push_back(entry.filename());
 	} catch (const std::system_error& e) {

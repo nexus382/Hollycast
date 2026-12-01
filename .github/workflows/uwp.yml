@@ -1,10 +1,9 @@
+# Portions Copyright 2026 The Hollycast Authors
+
 name: Xbox, UWP
 
 on:
-  push:
-    branches-ignore:
-      - 'l10n_**'
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
@@ -16,12 +15,16 @@ jobs:
         arch: [ Win32, x64, ARM64 ]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: recursive
 
       - name: CMake
+        env:
+          HOLLYCAST_SCREENSCRAPER_DEV_ID: ${{ secrets.HOLLYCAST_SCREENSCRAPER_DEV_ID }}
+          HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD: ${{ secrets.HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD }}
+          HOLLYCAST_REQUIRE_SCREENSCRAPER: ${{ github.repository == 'nexus382/Hollycast' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release -G "Visual Studio 17 2022" -A ${{ matrix.arch }} -DCMAKE_SYSTEM_NAME=WindowsStore -DCMAKE_SYSTEM_VERSION=10.0.22000.0
           cmake --build build --config Release -- /m
@@ -32,10 +35,10 @@ jobs:
       - name: Package app
         run: |
           mkdir build\artifact
-          cd build\AppPackages\flycast\flycast_*_Test
+          cd build\AppPackages\Hollycast\Hollycast_*_Test
           mkdir tmp
           ren *.msix flycast.msix
-          makeappx.exe unpack /p .\flycast.msix /d tmp
+          makeappx unpack /p .\flycast.msix /d tmp
           copy ..\..\..\Release\*.dll tmp
           makeappx pack /d tmp /p ..\..\..\artifact\flycast.appx
 
@@ -43,7 +46,7 @@ jobs:
         run: signtool sign /f shell\uwp\sign_cert.pfx /p '${{ secrets.SIGN_CERT_PWD }}' /v /fd SHA256 build\artifact\flycast.appx
         if: github.repository == 'OrangeFox86/Hollycast' && github.event_name == 'push'
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: flycast-uwp-${{ matrix.arch }}
           path: build/artifact

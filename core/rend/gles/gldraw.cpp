@@ -3,12 +3,22 @@
 #include "gles.h"
 #include "quad.h"
 #include "rend/osd.h"
+#ifndef LIBRETRO
+#include "ui/performance_overlay.h"
+#endif
 #include "naomi2.h"
+#ifndef LIBRETRO
+#include "gl_shader_chain.h"
+#include "ui/settings_new.h"
+#include "ui/shader_preview_layout.h"
+#include "hw/pvr/Renderer_if.h"
+#endif
 #ifdef LIBRETRO
 #include "postprocess.h"
 #include "vmu_xhair.h"
 #endif
 
+#include <cstring>
 #include <memory>
 
 /*
@@ -18,27 +28,26 @@ Takes vertex, textures and renders to the currently set up target
 
 */
 
-const static u32 CullModes[] =
-{
-	GL_NONE, //0    No culling          No culling
-	GL_NONE, //1    Cull if Small       Cull if ( |det| < fpu_cull_val )
+PipelineShader* CurrentShader;
 
-	GL_FRONT, //2   Cull if Negative    Cull if ( |det| < 0 ) or ( |det| < fpu_cull_val )
-	GL_BACK,  //3   Cull if Positive    Cull if ( |det| > 0 ) or ( |det| < fpu_cull_val )
-};
-const u32 Zfunction[] =
+GLenum OpenGLRenderer::depthModeToGL(u32 depthMode)
 {
-	GL_NEVER,       //0 Never
-	GL_LESS,        //1 Less
-	GL_EQUAL,       //2 Equal
-	GL_LEQUAL,      //3 Less Or Equal
-	GL_GREATER,     //4 Greater
-	GL_NOTEQUAL,    //5 Not Equal
-	GL_GEQUAL,      //6 Greater Or Equal
-	GL_ALWAYS,      //7 Always
-};
+	static const u32 Zfunction[] =
+	{
+		GL_NEVER,       //0 Never
+		GL_LESS,        //1 Less
+		GL_EQUAL,       //2 Equal
+		GL_LEQUAL,      //3 Less Or Equal
+		GL_GREATER,     //4 Greater
+		GL_NOTEQUAL,    //5 Not Equal
+		GL_GEQUAL,      //6 Greater Or Equal
+		GL_ALWAYS,      //7 Always
+	};
+	return Zfunction[depthMode];
+}
 
 /*
+    PowerVR blend modes:
 0   Zero                  (0, 0, 0, 0)
 1   One                   (1, 1, 1, 1)
 2   Other Color           (OR, OG, OB, OA)
@@ -49,34 +58,50 @@ const u32 Zfunction[] =
 7   Inverse DST Alpha     (1-DA, 1-DA, 1-DA, 1-DA)
 */
 
-const u32 DstBlendGL[] =
+GLenum OpenGLRenderer::srcBlendToGL(u32 mode)
 {
-	GL_ZERO,
-	GL_ONE,
-	GL_SRC_COLOR,
-	GL_ONE_MINUS_SRC_COLOR,
-	GL_SRC_ALPHA,
-	GL_ONE_MINUS_SRC_ALPHA,
-	GL_DST_ALPHA,
-	GL_ONE_MINUS_DST_ALPHA
-};
+	static const u32 SrcBlendGL[] =
+	{
+		GL_ZERO,
+		GL_ONE,
+		GL_DST_COLOR,
+		GL_ONE_MINUS_DST_COLOR,
+		GL_SRC_ALPHA,
+		GL_ONE_MINUS_SRC_ALPHA,
+		GL_DST_ALPHA,
+		GL_ONE_MINUS_DST_ALPHA
+	};
+	return SrcBlendGL[mode];
+}
 
-const u32 SrcBlendGL[] =
+GLenum OpenGLRenderer::dstBlendToGL(u32 mode)
 {
-	GL_ZERO,
-	GL_ONE,
-	GL_DST_COLOR,
-	GL_ONE_MINUS_DST_COLOR,
-	GL_SRC_ALPHA,
-	GL_ONE_MINUS_SRC_ALPHA,
-	GL_DST_ALPHA,
-	GL_ONE_MINUS_DST_ALPHA
-};
+	static const u32 DstBlendGL[] =
+	{
+		GL_ZERO,
+		GL_ONE,
+		GL_SRC_COLOR,
+		GL_ONE_MINUS_SRC_COLOR,
+		GL_SRC_ALPHA,
+		GL_ONE_MINUS_SRC_ALPHA,
+		GL_DST_ALPHA,
+		GL_ONE_MINUS_DST_ALPHA
+	};
+	return DstBlendGL[mode];
+}
 
-PipelineShader* CurrentShader;
-
-void SetCull(u32 CullMode)
+void OpenGLRenderer::setCull(u32 CullMode)
 {
+	const static u32 CullModes[] =
+	{
+		GL_NONE, //0    No culling          No culling
+		GL_NONE, //1    Cull if Small       Cull if ( |det| < fpu_cull_val )
+
+		GL_FRONT, //2   Cull if Negative    Cull if ( |det| < 0 ) or ( |det| < fpu_cull_val )
+		GL_BACK,  //3   Cull if Positive    Cull if ( |det| > 0 ) or ( |det| < fpu_cull_val )
+	};
+
+
 	if (CullModes[CullMode] == GL_NONE)
 		glcache.Disable(GL_CULL_FACE);
 	else
@@ -86,7 +111,7 @@ void SetCull(u32 CullMode)
 	}
 }
 
-static void SetTextureRepeatMode(GLuint dir, u32 clamp, u32 mirror)
+static void setTextureRepeatMode(GLuint dir, u32 clamp, u32 mirror)
 {
 	if (clamp)
 		glcache.TexParameteri(GL_TEXTURE_2D, dir, GL_CLAMP_TO_EDGE);
@@ -94,7 +119,7 @@ static void SetTextureRepeatMode(GLuint dir, u32 clamp, u32 mirror)
 		glcache.TexParameteri(GL_TEXTURE_2D, dir, mirror ? GL_MIRRORED_REPEAT : GL_REPEAT);
 }
 
-static void SetBaseClipping()
+static void setBaseClipping()
 {
 	if (ShaderUniforms.base_clipping.enabled)
 	{
@@ -114,13 +139,13 @@ static TileClipping setTileClip(u32 tileclip, Rect& rect)
 		glcache.Scissor(rect.origin.x, rect.origin.y, rect.size.x, rect.size.y);
 	}
 	else {
-		SetBaseClipping();
+		setBaseClipping();
 	}
 	return clipmode;
 }
 
 template <u32 Type, bool SortingEnabled>
-void SetGPState(const PolyParam* gp,u32 cflip=0)
+void OpenGLRenderer::setGPState(const PolyParam *gp, u32 cflip)
 {
 	float trilinear_alpha;
 	if (gp->pcw.Texture && gp->tsp.FilterMode > 1 && Type != ListType_Punch_Through && gp->tcw.MipMapped == 1)
@@ -130,11 +155,37 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 			// Trilinear pass A
 			trilinear_alpha = 1.f - trilinear_alpha;
 	}
-	else
+	else {
 		trilinear_alpha = 1.f;
+	}
 
 	bool color_clamp = gp->tsp.ColorClamp && (gl.rendContext->fog_clamp_min.full != 0 || gl.rendContext->fog_clamp_max.full != 0xffffffff);
 	int fog_ctrl = config::Fog ? gp->tsp.FogCtrl : 2;
+
+	if (gp->tsp.DstSelect == 1)
+	{
+		if (!renderingToSecAccum)
+		{
+			renderingToSecAccum = true;
+			glActiveTexture(GL_TEXTURE3);
+			glBindTexture(GL_TEXTURE_2D, 0);
+			glActiveTexture(GL_TEXTURE0);
+			getSecondaryAccum()->bind();
+		}
+	}
+	else if (renderingToSecAccum)
+	{
+		renderingToSecAccum = false;
+		outputFB->bind();
+		const GlFramebuffer *sec = getSecondaryAccum();
+		glActiveTexture(GL_TEXTURE3);
+		glBindTexture(GL_TEXTURE_2D, sec->getTexture());
+		if (CurrentShader->secAccumSize != -1) {
+			float texSize[] { (float)sec->getWidth(), (float)sec->getHeight() };
+			glUniform2fv(CurrentShader->secAccumSize, 1, texSize);
+		}
+		glActiveTexture(GL_TEXTURE0);
+	}
 
 	Rect clip_rect;
 	TileClipping clipmode = setTileClip(gp->tileclip, clip_rect);
@@ -148,6 +199,9 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 		else if (config::TextureFiltering == 2)
 			gpuPalette = 2; // force linear
 	}
+	const sample_filter::Settings filter(gp->pcw.Texture && gp->tcw.PixelFmt != PixelBumpMap
+			&& strcmp(gl.gl_version, "GLES2") && strcmp(gl.gl_version, "GL2")
+			? config::SampleTextureFilter.get() : 0, config::MaxFilteredTextureSize.get());
 
 	CurrentShader = GetProgram(Type == ListType_Punch_Through ? true : false,
 								  clipmode == TileClipping::Inside,
@@ -162,8 +216,11 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 								  color_clamp,
 								  trilinear_alpha != 1.f,
 								  gpuPalette,
+								  filter.mode,
+								  filter.maxSize,
 								  gp->isNaomi2(),
-								  ShaderUniforms.dithering);
+								  ShaderUniforms.dithering,
+								  gp->tsp.SrcSelect == 1);
 	
 	glcache.UseProgram(CurrentShader->program);
 	if (CurrentShader->trilinear_alpha != -1)
@@ -199,11 +256,13 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 	{
 		glcache.BindTexture(GL_TEXTURE_2D, texture->texID);
 
-		SetTextureRepeatMode(GL_TEXTURE_WRAP_S, gp->tsp.ClampU, gp->tsp.FlipU);
-		SetTextureRepeatMode(GL_TEXTURE_WRAP_T, gp->tsp.ClampV, gp->tsp.FlipV);
+		setTextureRepeatMode(GL_TEXTURE_WRAP_S, gp->tsp.ClampU, gp->tsp.FlipU);
+		setTextureRepeatMode(GL_TEXTURE_WRAP_T, gp->tsp.ClampV, gp->tsp.FlipV);
 
 		bool nearest_filter;
 		if (gpuPalette != 0)
+			nearest_filter = true;
+		else if (filter.appliesTo(texture->uploadedWidth))
 			nearest_filter = true;
 		else if (config::TextureFiltering == 0)
 			nearest_filter = gp->tsp.FilterMode == 0;
@@ -252,24 +311,21 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 	// Apparently punch-through polys support blending, or at least some combinations
 	// Opaque polygons support blending in list continuations (wild guess)
 	glcache.Enable(GL_BLEND);
-	glcache.BlendFunc(SrcBlendGL[gp->tsp.SrcInstr],DstBlendGL[gp->tsp.DstInstr]);
+	glcache.BlendFunc(srcBlendToGL(gp->tsp.SrcInstr), dstBlendToGL(gp->tsp.DstInstr));
 
 	//set cull mode !
 	//cflip is required when exploding triangles for triangle sorting
-	SetCull(gp->isp.CullMode ^ cflip ^ 1);
+	setCull(gp->isp.CullMode ^ cflip ^ 1);
 
 	//set Z mode, only if required
 	if (Type == ListType_Punch_Through || (Type == ListType_Translucent && SortingEnabled))
-	{
-		glcache.DepthFunc(Zfunction[6]); // >=
-	}
+		glcache.DepthFunc(GL_GEQUAL);
 	else
-	{
-		glcache.DepthFunc(Zfunction[gp->isp.DepthMode]);
-	}
+		glcache.DepthFunc(depthModeToGL(gp->isp.DepthMode));
 
-	if (SortingEnabled /* && !config::PerStripSorting */) // Looks glitchy too but less missing graphics (but wrong depth order...)
+	if (SortingEnabled /* && !config::PerStripSorting */) { // Looks glitchy too but less missing graphics (but wrong depth order...)
 		glcache.DepthMask(GL_FALSE);
+	}
 	else
 	{
 		// Z Write Disable seems to be ignored for punch-through.
@@ -284,7 +340,7 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 }
 
 template <u32 Type, bool SortingEnabled>
-void DrawList(const std::vector<PolyParam>& gply, int first, int count)
+void OpenGLRenderer::drawList(const std::vector<PolyParam>& gply, int first, int count)
 {
 	if (count == 0)
 		return;
@@ -302,13 +358,13 @@ void DrawList(const std::vector<PolyParam>& gply, int first, int count)
 				&& params->isp.DepthMode == 0)
 			// depthFunc = never
 			continue;
-		SetGPState<Type,SortingEnabled>(params);
+		setGPState<Type,SortingEnabled>(params);
 		glDrawElements(GL_TRIANGLE_STRIP, params->count, gl.index_type,
 				(GLvoid*)(gl.get_index_size() * params->first)); glCheck();
 	}
 }
 
-static void drawSorted(int first, int count, bool multipass)
+void OpenGLRenderer::drawSorted(int first, int count, bool multipass)
 {
 	if (count == 0)
 		return;
@@ -320,7 +376,7 @@ static void drawSorted(int first, int count, bool multipass)
 	for (int p = first; p < end; p++)
 	{
 		const PolyParam* params = &gl.rendContext->global_param_tr[gl.rendContext->sortedTriangles[p].polyIndex];
-		SetGPState<ListType_Translucent,true>(params);
+		setGPState<ListType_Translucent,true>(params);
 		glDrawElements(GL_TRIANGLES, gl.rendContext->sortedTriangles[p].count, gl.index_type,
 				(GLvoid*)(gl.get_index_size() * gl.rendContext->sortedTriangles[p].first));
 	}
@@ -348,7 +404,7 @@ static void drawSorted(int first, int count, bool multipass)
 				// FIXME no clipping in modvol shader
 				//SetTileClip(gp->tileclip,true);
 
-				SetCull(params->isp.CullMode ^ 1);
+				setCull(params->isp.CullMode ^ 1);
 
 				glDrawElements(GL_TRIANGLES, gl.rendContext->sortedTriangles[p].count, gl.index_type,
 						(GLvoid*)(gl.get_index_size() * gl.rendContext->sortedTriangles[p].first));
@@ -382,7 +438,7 @@ static void drawSorted(int first, int count, bool multipass)
 	10 -> 00
 	11 -> 01
 */
-void SetMVS_Mode(ModifierVolumeMode mv_mode, ISP_Modvol ispc)
+void OpenGLRenderer::setModVolMode(ModifierVolumeMode mv_mode, ISP_Modvol ispc)
 {
 	if (mv_mode == Xor)
 	{
@@ -396,7 +452,7 @@ void SetMVS_Mode(ModifierVolumeMode mv_mode, ISP_Modvol ispc)
 		glcache.StencilOp(GL_KEEP, GL_KEEP, GL_INVERT);
 
 		// Cull mode needs to be set
-		SetCull(ispc.CullMode);
+		setCull(ispc.CullMode);
 	}
 	else if (mv_mode == Or)
 	{
@@ -410,7 +466,7 @@ void SetMVS_Mode(ModifierVolumeMode mv_mode, ISP_Modvol ispc)
 		glcache.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
 
 		// Cull mode needs to be set
-		SetCull(ispc.CullMode);
+		setCull(ispc.CullMode);
 	}
 	else
 	{
@@ -474,7 +530,7 @@ void MainVertexArray::defineVtxAttribs()
 	glVertexAttribPointer(VERTEX_NORM_ARRAY, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, nx));
 }
 
-void SetupMainVBO()
+static void bindMainVBO()
 {
 	gl.vbo.mainVAO.bind(gl.vbo.geometry.get(), gl.vbo.idxs.get());
 	glCheck();
@@ -490,20 +546,15 @@ void ModvolVertexArray::defineVtxAttribs()
 	glDisableVertexAttribArray(VERTEX_COL_BASE_ARRAY);
 }
 
-static void SetupModvolVBO()
-{
-	gl.vbo.modvolVAO.bind(gl.vbo.modvols.get());
-}
-
-void DrawModVols(int first, int count)
+void OpenGLRenderer::drawModVols(int first, int count)
 {
 	if (count == 0 || gl.rendContext->modtrig.empty())
 		return;
 
-	SetupModvolVBO();
+	gl.vbo.modvolVAO.bind(gl.vbo.modvols.get());
 
 	glcache.Disable(GL_BLEND);
-	SetBaseClipping();
+	setBaseClipping();
 
 	glcache.Enable(GL_DEPTH_TEST);
 	glcache.DepthMask(GL_FALSE);
@@ -551,25 +602,25 @@ void DrawModVols(int first, int count)
 			mod_base = param.first;
 
 		if (!param.isp.VolumeLast && mv_mode > 0)
-			SetMVS_Mode(Or, param.isp);		// OR'ing (open volume or quad)
+			setModVolMode(Or, param.isp);		// OR'ing (open volume or quad)
 		else
-			SetMVS_Mode(Xor, param.isp);	// XOR'ing (closed volume)
+			setModVolMode(Xor, param.isp);	// XOR'ing (closed volume)
 
 		glDrawArrays(GL_TRIANGLES, param.first * 3, param.count * 3);
 
 		if (mv_mode == 1 || mv_mode == 2)
 		{
 			// Sum the area
-			SetMVS_Mode(mv_mode == 1 ? Inclusion : Exclusion, param.isp);
+			setModVolMode(mv_mode == 1 ? Inclusion : Exclusion, param.isp);
 			glDrawArrays(GL_TRIANGLES, mod_base * 3, (param.first + param.count - mod_base) * 3);
 			mod_base = -1;
 		}
 	}
 	//disable culling
-	SetCull(0);
+	setCull(0);
 	//enable color writes
 	glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-	SetBaseClipping();
+	setBaseClipping();
 
 	//black out any stencil with '1'
 	glcache.Enable(GL_BLEND);
@@ -585,21 +636,22 @@ void DrawModVols(int first, int count)
 	//don't do depth testing
 	glcache.Disable(GL_DEPTH_TEST);
 
-	SetupMainVBO();
+	bindMainVBO();
 	glDrawArrays(GL_TRIANGLE_STRIP,0,4);
 
 	//restore states
 	glcache.Enable(GL_DEPTH_TEST);
 }
 
-void DrawStrips()
+void OpenGLRenderer::drawStrips()
 {
-	SetupMainVBO();
+	bindMainVBO();
 	//Draw the strips !
 
 	//We use sampler 0
 	glActiveTexture(GL_TEXTURE0);
 
+	renderingToSecAccum = false;
 	RenderPass previous_pass = {};
     for (int render_pass = 0; render_pass < (int)gl.rendContext->render_passes.size(); render_pass++)
     {
@@ -616,14 +668,14 @@ void DrawStrips()
 		glcache.DepthMask(GL_TRUE);
 
 		//Opaque
-		DrawList<ListType_Opaque,false>(gl.rendContext->global_param_op, previous_pass.op_count, current_pass.op_count - previous_pass.op_count);
+		drawList<ListType_Opaque,false>(gl.rendContext->global_param_op, previous_pass.op_count, current_pass.op_count - previous_pass.op_count);
 
 		//Alpha tested
-		DrawList<ListType_Punch_Through,false>(gl.rendContext->global_param_pt, previous_pass.pt_count, current_pass.pt_count - previous_pass.pt_count);
+		drawList<ListType_Punch_Through,false>(gl.rendContext->global_param_pt, previous_pass.pt_count, current_pass.pt_count - previous_pass.pt_count);
 
 		// Modifier volumes
 		if (config::ModifierVolumes)
-			DrawModVols(previous_pass.mvo_count, current_pass.mvo_count - previous_pass.mvo_count);
+			drawModVols(previous_pass.mvo_count, current_pass.mvo_count - previous_pass.mvo_count);
 
 		//Alpha blended
 		{
@@ -632,10 +684,10 @@ void DrawStrips()
 				if (!config::PerStripSorting)
 					drawSorted(previous_pass.sorted_tr_count, current_pass.sorted_tr_count - previous_pass.sorted_tr_count, render_pass < (int)gl.rendContext->render_passes.size() - 1);
 				else
-					DrawList<ListType_Translucent,true>(gl.rendContext->global_param_tr, previous_pass.tr_count, current_pass.tr_count - previous_pass.tr_count);
+					drawList<ListType_Translucent,true>(gl.rendContext->global_param_tr, previous_pass.tr_count, current_pass.tr_count - previous_pass.tr_count);
             }
 			else
-				DrawList<ListType_Translucent,false>(gl.rendContext->global_param_tr, previous_pass.tr_count, current_pass.tr_count - previous_pass.tr_count);
+				drawList<ListType_Translucent,false>(gl.rendContext->global_param_tr, previous_pass.tr_count, current_pass.tr_count - previous_pass.tr_count);
 		}
 		previous_pass = current_pass;
 	}
@@ -644,12 +696,16 @@ void DrawStrips()
 void OpenGLRenderer::RenderFramebuffer(const FramebufferInfo& info)
 {
 	gl.rendContext = nullptr;
-	glReadFramebuffer(info);
+	ReadFramebuffer(info, gl.framebufferBuffer, gl.dcfb.width, gl.dcfb.height);
+	// Decode on the CPU before timing the upload, so an idle GPU cannot
+	// count the VRAM conversion time as framebuffer GPU work.
+	OpenGLGpuTimingScope gpuTiming(this, true);
+	glUploadFramebuffer();
 	saveCurrentFramebuffer();
 	initVideoRoutingFrameBuffer();
 	getVideoShift(gl.ofbo.shiftX, gl.ofbo.shiftY);
 #ifdef LIBRETRO
-	glBindFramebuffer(GL_FRAMEBUFFER, postProcessor.getFramebuffer(gl.dcfb.width, gl.dcfb.height));
+	postProcessor.getFramebuffer(gl.dcfb.width, gl.dcfb.height)->bind();
 	glcache.BindTexture(GL_TEXTURE_2D, gl.dcfb.tex);
 #else
 	if (gl.ofbo2.framebuffer != nullptr
@@ -692,6 +748,11 @@ void OpenGLRenderer::RenderFramebuffer(const FramebufferInfo& info)
 	clearLastFrame = false;
 	renderVideoRouting();
 	restoreCurrentFramebuffer();
+#ifndef LIBRETRO
+	// Use the decoded image size (including 240p/interlace handling), rather
+	// than the PVR scene dimensions used by the normal rendering path.
+	performance_overlay::recordRenderedResolution(width, height, width, height);
+#endif
 }
 
 void writeFramebufferToVRAM()
@@ -747,10 +808,9 @@ void writeFramebufferToVRAM()
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
 	u32 linestride = gl.rendContext->fb_W_LINESTRIDE * 8;
 
-	PixelBuffer<u32> tmp_buf;
-	tmp_buf.init(width, height);
+	gl.framebufferBuffer.init(width, height);
 
-	u8 *p = (u8 *)tmp_buf.data();
+	u8 *p = (u8 *)gl.framebufferBuffer.data();
 	glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, p);
 
 	WriteFramebuffer(width, height, p, tex_addr, gl.rendContext->fb_W_CTRL, linestride, finalClip);
@@ -768,23 +828,73 @@ bool OpenGLRenderer::renderLastFrame()
 	// Adjust 'glViewport(.., height)' and 'glBlitFramebuffer(.., dstY0, ..)' arguments
 	// to avoid framebuffer overlapping with the menu bar
 	int topInset = getScaledTopInset();
+	int outwidth = settings.display.width;
 	int outheight = settings.display.height - topInset;
+#ifndef LIBRETRO
+	if (SettingsNew::shaderLiveTuneActive()) {
+		const auto layout = SettingsNew::shaderPreviewLayout(settings.display.width, settings.display.height, topInset);
+		outwidth = layout.gameWidth;
+		outheight = layout.gameHeight;
+	}
+#endif
+	const int bottomInset = settings.display.height - topInset - outheight;
 
 	int dx = 0;
 	int dy = 0;
 	glcache.Disable(GL_SCISSOR_TEST);
-	getWindowboxDimensions(settings.display.width, outheight, gl.ofbo.aspectRatio, dx, dy, config::Rotate90);
-
-	if (gl.bogusBlitFramebuffer || config::Rotate90)
+	getWindowboxDimensions(outwidth, outheight, gl.ofbo.aspectRatio, dx, dy, config::Rotate90);
+	const int sourceWidth = framebuffer->getWidth();
+	const int sourceHeight = framebuffer->getHeight();
+	float presentShiftX = gl.ofbo.shiftX;
+	float presentShiftY = gl.ofbo.shiftY;
+	bool presentationTransformApplied = false;
+#ifndef LIBRETRO
+	performance_overlay::recordOutputViewport(outwidth - dx * 2, outheight - dy * 2);
+	// GL4 shares this presentation path. During context teardown, it may reach
+	// here before the chain is recreated, so leave the unprocessed frame intact.
+	if (gl.shaderChain != nullptr)
 	{
-		glViewport(dx, dy, settings.display.width - dx * 2, outheight - dy * 2);
+		postprocess::ShaderFrameInfo shaderFrame { sourceWidth, sourceHeight,
+				outwidth - dx * 2, outheight - dy * 2, FrameCount, config::Rotate90,
+				config::Rotate90 ? 1.f / gl.ofbo.aspectRatio : gl.ofbo.aspectRatio };
+		shaderFrame.presentation = { outwidth, outheight, dx, dy,
+				shaderFrame.viewportWidth, shaderFrame.viewportHeight,
+				{ VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f } };
+		if (GlFramebuffer *processed = gl.shaderChain->render(framebuffer->getTexture(),
+				shaderFrame, presentationTransformApplied,
+				gl.ofbo2.ready ? 0 : gl.postProcessDepthTexture != 0
+						? gl.postProcessDepthTexture : framebuffer->getDepthTexture(),
+				gl.postProcessDepthWidth, gl.postProcessDepthHeight))
+		{
+			framebuffer = processed;
+			const bool fullPresentation = gl.shaderChain->startsInDisplaySpace() && shaderFrame.presentation.hasBorders();
+			// Display shifts are measured in source pixels. Scale them after a pass
+			// changes resolution so post-processing does not move the picture.
+			presentShiftX *= static_cast<float>(framebuffer->getWidth()) / sourceWidth;
+			presentShiftY *= static_cast<float>(framebuffer->getHeight()) / sourceHeight;
+			if (fullPresentation) {
+				// The final blit now spans the borders too. Keep shifts relative to
+				// the original picture rectangle, even if a pass resizes its output.
+				presentShiftX *= static_cast<float>(shaderFrame.viewportWidth) / outwidth;
+				presentShiftY *= static_cast<float>(shaderFrame.viewportHeight) / outheight;
+				dx = dy = 0;
+				performance_overlay::recordOutputViewport(outwidth, outheight);
+			}
+		}
+	}
+#endif
+
+	const bool rotateAtPresentation = config::Rotate90 && !presentationTransformApplied;
+	if (gl.bogusBlitFramebuffer || rotateAtPresentation)
+	{
+		glViewport(dx, bottomInset + dy, outwidth - dx * 2, outheight - dy * 2);
 		glBindFramebuffer(GL_FRAMEBUFFER, gl.ofbo.origFbo);
 		glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
 		glClear(GL_COLOR_BUFFER_BIT);
 		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, config::LinearInterpolation ? GL_LINEAR : GL_NEAREST);
 		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, config::LinearInterpolation ? GL_LINEAR : GL_NEAREST);
 		float *vertices = nullptr;
-		if (gl.ofbo.shiftX != 0 || gl.ofbo.shiftY != 0)
+		if (presentShiftX != 0 || presentShiftY != 0)
 		{
 			static float sverts[20] = {
 				-1.f, -1.f, 1.f, 0.f, 1.f,
@@ -792,14 +902,14 @@ bool OpenGLRenderer::renderLastFrame()
 				 1.f, -1.f, 1.f, 1.f, 1.f,
 				 1.f,  1.f, 1.f, 1.f, 0.f,
 			};
-			sverts[0] = sverts[5] = -1.f + gl.ofbo.shiftX * 2.f / framebuffer->getWidth();
+			sverts[0] = sverts[5] = -1.f + presentShiftX * 2.f / framebuffer->getWidth();
 			sverts[10] = sverts[15] = sverts[0] + 2;
-			sverts[1] = sverts[11] = -1.f - gl.ofbo.shiftY * 2.f / framebuffer->getHeight();
+			sverts[1] = sverts[11] = -1.f - presentShiftY * 2.f / framebuffer->getHeight();
 			sverts[6] = sverts[16] = sverts[1] + 2;
 			vertices = sverts;
 		}
 		glcache.Disable(GL_BLEND);
-		gl.quadDrawer->draw(framebuffer->getTexture(), config::Rotate90, true, vertices);
+		gl.quadDrawer->draw(framebuffer->getTexture(), rotateAtPresentation, true, vertices);
 	}
 	else
 	{
@@ -808,14 +918,85 @@ bool OpenGLRenderer::renderLastFrame()
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.ofbo.origFbo);
 		glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
 		glClear(GL_COLOR_BUFFER_BIT);
-		glBlitFramebuffer(-gl.ofbo.shiftX, -gl.ofbo.shiftY, framebuffer->getWidth() - gl.ofbo.shiftX, framebuffer->getHeight() - gl.ofbo.shiftY,
-				dx, outheight - dy, settings.display.width - dx, dy,
+		glBlitFramebuffer(-presentShiftX, -presentShiftY, framebuffer->getWidth() - presentShiftX, framebuffer->getHeight() - presentShiftY,
+				dx, bottomInset + outheight - dy, outwidth - dx, bottomInset + dy,
 				GL_COLOR_BUFFER_BIT, config::LinearInterpolation ? GL_LINEAR : GL_NEAREST);
     	glBindFramebuffer(GL_FRAMEBUFFER, gl.ofbo.origFbo);
 #endif
 	}
 	return true;
 }
+
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#ifdef __ANDROID__
+bool OpenGLRenderer::SubmitRemotePlaySurface(int width, const RemotePlaySurfaceSubmit& submit)
+{
+#ifndef GLES2
+	if (clearLastFrame || gl.gl_major < 3 || gl.bogusBlitFramebuffer || config::Rotate90
+			|| gl.ofbo.aspectRatio <= 0)
+		return false;
+	auto *source = gl.ofbo2.ready ? gl.ofbo2.framebuffer.get() : gl.ofbo.framebuffer.get();
+	if (!source)
+		return false;
+	const int height = static_cast<int>(width / gl.ofbo.aspectRatio) & ~1;
+	width &= ~1;
+	return submit(width, height, [&] {
+		GLint read, draw;
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+		const bool scissor = glIsEnabled(GL_SCISSOR_TEST);
+		glDisable(GL_SCISSOR_TEST);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, source->getFramebuffer());
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+		glBlitFramebuffer(0, 0, source->getWidth(), source->getHeight(),
+				0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+		if (scissor)
+			glEnable(GL_SCISSOR_TEST);
+	});
+#else
+	return false;
+#endif
+}
+#endif
+
+bool OpenGLRenderer::GetLastFrameForRemotePlay(std::vector<u8>& data, int& width, int& height)
+{
+	if (clearLastFrame)
+		return false;
+#ifndef GLES2
+	// Fence sync is core in GLES 3.0 and desktop OpenGL 3.2.
+	const bool hasFenceSync = gl.gl_major > 3 || (gl.gl_major == 3 && (gl.is_gles || gl.gl_minor >= 2));
+	if (hasFenceSync && !gl.bogusBlitFramebuffer)
+	{
+		auto *framebuffer = gl.ofbo2.ready ? gl.ofbo2.framebuffer.get() : gl.ofbo.framebuffer.get();
+		if (framebuffer == nullptr || gl.ofbo.aspectRatio <= 0)
+			return false;
+		if (width > 0) height = std::max(1, (int)(width / gl.ofbo.aspectRatio));
+		else if (height > 0) width = std::max(1, (int)(height * gl.ofbo.aspectRatio));
+		else {
+			height = framebuffer->getHeight();
+			width = std::max(1, (int)(height * gl.ofbo.aspectRatio));
+		}
+		std::vector<u8> rotated;
+		bool ready = remotePlayReadback.capture(framebuffer->getFramebuffer(), framebuffer->getWidth(),
+			framebuffer->getHeight(), config::Rotate90 ? height : width,
+			config::Rotate90 ? width : height, config::Rotate90 ? rotated : data);
+		if (ready && config::Rotate90)
+		{
+			data.resize((size_t)width * height * 3);
+			for (int y = 0; y < height; y++)
+				for (int x = 0; x < width; x++)
+					for (int c = 0; c < 3; c++)
+						data[((size_t)y * width + x) * 3 + c] = rotated[((size_t)x * height + height - 1 - y) * 3 + c];
+		}
+		return ready;
+	}
+#endif
+	return GetLastFrame(data, width, height);
+}
+#endif
 
 bool OpenGLRenderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 {
@@ -1054,7 +1235,7 @@ void drawVmusAndCrosshairs(int width, int height)
 	if (settings.platform.isConsole() && showVmus)
 	{
 		for (int i = 0; i < 8 ; i++)
-			if (vmu_lcd_status[i])
+			if (vmu_lcd_status[i] && !vmu_window::ownsScreen(i))
 				drawVmuTexture(i, width, height);
 	}
 

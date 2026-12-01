@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #pragma once
 #include "types.h"
 #include <cstring>
@@ -25,6 +26,7 @@ enum MapleDeviceType
 	MDT_Dreameye                = 17,
 	MDT_SegaControllerXL        = 18,
 	MDT_DreamParaParaController = 19,
+	MDT_WccfCamera				= 20,
 	MDT_Count
 };
 
@@ -46,6 +48,11 @@ enum PlainJoystickTriggerId
 	PJTI_L2 = 2,
 	PJTI_R2 = 3,
 	PJTI_Count = 4
+};
+
+enum class MaplePortType {
+	user_accessible,
+	built_in,
 };
 
 struct PlainJoystickState
@@ -115,6 +122,11 @@ struct MapleInputState
 extern MapleInputState mapleInputState[4];
 
 void mcfg_CreateDevices();
+// Snapshot of the created Maple device types, ordered bus * 6 + slot
+// (slot is MAPLE_MAIN_DEV_IDX for the main device). Empty slots report MDT_None.
+void mcfg_GetDeviceTypes(u8* deviceTypes);
+//! Recompute the GGPO VMU digest after device contents changed in memory
+void mcfg_UpdateVmuDigest();
 void mcfg_DestroyDevices(bool full = true);
 void mcfg_SerializeDevices(Serializer& ser);
 void mcfg_DeserializeDevices(Deserializer& deser);
@@ -134,10 +146,12 @@ void mcfg_SerializeDefaultDevice(Serializer& ser, MapleDeviceType forType, u32 b
 //! @param[in] playerNum The player number to deserialize
 void mcfg_DeserializeDiscardDevice(Deserializer& deser, MapleDeviceType forType, u32 bus, u32 port, int playerNum = -1);
 
-constexpr int maple_getPortCount(MapleDeviceType type)
+constexpr int maple_getPortCount(MapleDeviceType type, MaplePortType port)
 {
 	switch (type)
 	{
+		case MDT_FishingController:
+			return port == MaplePortType::user_accessible ? 0 : 1;
 		case MDT_SegaController:
 		case MDT_SegaControllerXL:
 			return 2;

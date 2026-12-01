@@ -24,6 +24,7 @@
 #include "stdclass.h"
 #include "emulator.h"
 
+#include <atomic>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -39,7 +40,7 @@ public:
 	const std::string& api_name() { return _api_name; }
 	const std::string& name() { return _name; }
 	int maple_port() const { return _maple_port; }
-	virtual void set_maple_port(int port) { _maple_port = port; }
+	virtual void set_maple_port(int port);
 	const std::string& unique_id() { return _unique_id; }
 	virtual const std::string& sort_id()
 	{
@@ -77,6 +78,10 @@ public:
 
 	virtual void rumble(float power, float inclination, u32 duration_ms) {}
 	virtual void update_rumble() {}
+	// Cabinet force is normalized to [-1, 1], with clockwise/right positive.
+	virtual void setForceFeedback(float force);
+	static void ApplyForceFeedback(unsigned port, float force);
+	virtual bool has_force_feedback() const { return false; }
 	bool is_rumble_enabled() const { return rumbleEnabled; }
 	int get_rumble_power() const { return rumblePower; }
 	void set_rumble_power(int power) {
@@ -131,9 +136,22 @@ public:
 	}
 
 	static void load_system_mappings();
+	static void RefreshGamepadPresets();
+	struct MappingDraft {
+		std::shared_ptr<InputMapping> mapping;
+		bool instance = false;
+		bool perGame = false;
+	};
+	MappingDraft createMappingDraft(int system, bool allowPerGame);
+	bool saveMappingDraft(int system, MappingDraft& draft);
+	void reloadEditedMappings();
+	bool deletePerGameMappingsExcept(const std::vector<std::pair<int, bool>>& preserved);
+	virtual std::shared_ptr<InputMapping> createDefaultMapping(bool arcade, bool gamepad) {
+		return getDefaultMapping();
+	}
 	virtual bool find_mapping(int system = settings.platform.system);
 	virtual void resetMappingToDefault(bool arcade, bool gamepad) {
-		input_mapper = getDefaultMapping();
+		input_mapper = createDefaultMapping(arcade, gamepad);
 	}
 	void clearButtonMapping(u32 port, DreamcastKey key);
 	void clearAxisMapping(u32 port, DreamcastKey key);
@@ -207,6 +225,10 @@ protected:
 		return _input_detected != nullptr;
 	}
 
+	// Factory gamepad layout used only by an enabled, loaded cabinet preset.
+	virtual std::shared_ptr<InputMapping> getArcadeGamepadMapping() { return {}; }
+	void setGamepadPreset(bool enabled);
+
 	virtual void registered() {}
 	virtual void refreshName() {}
 
@@ -216,10 +238,21 @@ protected:
 	bool rumbleEnabled = false;
 	bool hasAnalogStick = false;
 	int rumblePower = 100;
+	std::atomic<bool> cabinetForceActive{false};
 
 private:
+	void applyGamepadPreset();
+	std::shared_ptr<InputMapping> gameplayMapping();
+	void releaseMappedInputs();
+	void resetAxisInput(u32 port, DreamcastKey key);
+	std::shared_ptr<InputMapping> gamepadPreset;
+	std::atomic<bool> gamepadPresetRequested{false};
+	u32 pressedButtons[4]{};
+
+	void setButtonState(int port, DreamcastKey key, bool pressed);
 	bool handleButtonInput(int port, DreamcastKey key, bool pressed);
 	bool handleButtonInputDef(const InputMapping::InputDef& inputDef, bool pressed);
+	MappingDraft findMapping(int system, bool allowPerGame);
 	std::string make_mapping_filename(bool instance, int system, bool perGame = false);
 	bool detectAxis(u32 code, int value);
 	static void emuEvent(Event event, void *arg);
@@ -318,7 +351,7 @@ private:
 	input_detected_cb _input_detected = nullptr;
 	ButtonListener buttonListener = nullptr;
 	bool _remappable;
-	bool _is_registered = false;
+	std::atomic<bool> _is_registered{false};
 	u32 digitalToAnalogState[4];
 	std::unordered_map<DreamcastKey, int> lastAxisValue[4];
 	bool perGameMapping = false;

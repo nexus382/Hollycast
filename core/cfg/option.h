@@ -18,16 +18,17 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #pragma once
-#include <string>
-#include <vector>
-#include <array>
-#include <cmath>
-#include <type_traits>
 #include "cfg.h"
+#include "rend/vmu_window.h"
 #include "hw/maple/maple_cfg.h"
 #ifdef LIBRETRO
 #include <libretro.h>
 #endif
+#include <array>
+#include <cmath>
+#include <string>
+#include <type_traits>
+#include <vector>
 
 namespace config {
 
@@ -115,6 +116,7 @@ public:
 	void reset() override {
 		set(defaultValue);
 		overridden = false;
+		saveDeferred = false;
 	}
 
 	void load() override {
@@ -130,6 +132,8 @@ public:
 
 	void save() const override
 	{
+		if (saveDeferred)
+			return;
 		if (overridden) {
 			if (value == overriddenDefault)
 				return;
@@ -154,6 +158,7 @@ public:
 
 	T& get() { return value; }
 	void set(T v) { value = v; }
+	void deferSave(bool defer) { saveDeferred = defer; }
 
 	void override(T v)
 	{
@@ -212,7 +217,19 @@ protected:
 	{
 		std::string paths = loadStr(section, name);
 		if (paths.empty())
-			return value;
+		{
+			if constexpr (PerGameOption)
+			{
+				// An explicitly empty game list clears the inherited global list.
+				if (hasEntry(section, name))
+					return {};
+				if (name != this->name)
+					return doLoad(this->section, this->name);
+				return defaultValue;
+			}
+			else
+				return value;
+		}
 		std::string::size_type start = 0;
 		std::vector<std::string> newValue;
 		while (true)
@@ -342,6 +359,7 @@ protected:
 	T defaultValue;
 	T overriddenDefault = T();
 	bool overridden = false;
+	bool saveDeferred = false;
 	Settings& settings;
 };
 #endif
@@ -368,18 +386,101 @@ extern Option<bool> AutoLoadState;
 extern Option<bool> AutoSaveState;
 extern Option<bool> SaveProtection;
 extern Option<int, false> SavestateSlot;
+extern Option<bool> RewindEnable;
+extern Option<int> RewindInterval;
+extern Option<int> RewindCompression;
+extern Option<int> RewindDuration;
 extern Option<bool> ForceFreePlay;
 extern Option<bool, false> FetchBoxart;
+extern Option<int, false> ArtworkProvider; // 0 -> TheGamesDB, 1 -> ScreenScraper (then LaunchBox, TGDB), 2 -> LaunchBox.
+extern Option<std::string, false> ScreenScraperUser;
+extern Option<int, false> ScreenScraperMedia; // Shared manual media choices; legacy config key, stable artwork::mediaTypes bits.
 extern Option<bool, false> BoxartDisplayMode;
 extern Option<int, false> BoxartSourceMode; // 0 -> Scraped, 1 -> Physical Media, 2 -> Custom with scraped fallback
+enum class LibraryDisplayStyleMode
+{
+	Classic = 0,
+	List = 1,
+};
+
+enum class LibraryImageSourceMode
+{
+	CurrentArtwork = 0,
+	VmuSaveIcon = 1,
+	VmuThenCurrentArtwork = 2,
+	CurrentArtworkThenVmu = 3,
+};
+
+enum class LibraryCoverMediaMode
+{
+	CurrentArtwork = 0,
+	MixImage = 1,
+	Cover = 2,
+	Case = 3,
+	Screenshot = 4,
+	Title = 5,
+	Physical = 6,
+	FanArt = 7,
+	TitleScreen = 8,
+	Manual = 9,
+	Banner = 10,
+	BackCover = 11,
+	Spine = 12,
+	BoxTexture = 13,
+	Count = 14,
+};
+
+enum class VmuIconPlaybackMode
+{
+	Static = 0,
+	Active = 1,
+};
+
+extern Option<int, false> LibraryDisplayStyle;
+extern Option<int, false> LibraryGameInfoHoverDelay; // Seconds (1-10); 11 disables hover panels.
+extern Option<int, false> LibraryImageSource;
+extern Option<int, false> LibraryCoverMedia;
+extern Option<int, false> LibraryIconScale;
+extern Option<std::vector<std::string>, false> LibraryFavourites;
+extern Option<int, false> VmuIconMode;
 extern Option<int, false> UIScaling;
-extern Option<int, false> UITheme;          // 0 -> Dark, 1 -> Light, 2 -> Dreamcast, 3 -> High Contrast, 4 -> Nintendo, 5 -> Aqua Chill
+extern Option<int, false> UITheme;
+extern Option<std::string, false> UICustomTheme;
+extern Option<std::string, false> CustomTheme; // Library package ID; empty uses the selected UI theme.
+extern Option<std::string, false> ThemeLayout; // Layout ID; empty uses the theme's first layout.
+extern Option<int, false> ThemeIconMedia; // -1 uses the theme default; otherwise LibraryCoverMediaMode.
+enum class MenuBarMode
+{
+	Auto = 0,
+	On = 1,
+	Off = 2,
+};
+extern Option<int, false> MenuBarVisibility;
 
 // Sound
 
 constexpr bool LimitFPS = true;
 extern Option<bool> DSPEnabled;
 extern Option<int> AudioBufferSize;	//In samples ,*4 for bytes
+#ifdef USE_HIKARU
+enum class HikaruSortingMode { PerTriangle, PerStrip, PerPixel };
+extern Option<HikaruSortingMode> HikaruSorting;
+extern Option<int> HikaruMaxLayers;
+extern Option<bool> HikaruAudioPacing;
+extern Option<bool> HikaruBraveMouseAim;
+extern Option<bool> HikaruBraveGamepad;
+extern Option<bool> HikaruAirTrixDpadBoard;
+extern Option<bool> HikaruPlanetDpadStick;
+extern Option<int, false> HikaruAirTrixRegion;
+extern Option<int, false> HikaruBraveRegion;
+extern Option<int, false> HikaruPlanetRegion;
+extern Option<int, false> HikaruVirtualOn4Region;
+extern Option<int, false> HikaruNascarRegion;
+extern Option<int, false> HikaruStarWarsRacerRegion;
+extern Option<bool> HikaruStarWarsRacerGamepad;
+extern Option<bool> HikaruNascarGamepad;
+extern Option<bool> HikaruVirtualOn4TwinStick;
+#endif
 extern Option<bool> AutoLatency;
 
 extern OptionString AudioBackend;
@@ -408,6 +509,10 @@ public:
 };
 extern AudioVolumeOption AudioVolume;
 extern Option<bool> VmuSound;
+// Persistent Phone VMU pairing: a stable address lets a paired phone reconnect
+// after Hollycast restarts instead of expiring with each server session.
+extern Option<int, false> PhoneVmuPort;
+extern Option<std::string, false> PhoneVmuToken;
 
 // Rendering
 
@@ -422,13 +527,28 @@ public:
 			RenderType::DirectX11
 #elif defined(USE_DX9)
 			RenderType::DirectX9
-#elif !defined(USE_OPENGL)
+#elif !defined(USE_OPENGL) && defined(USE_VULKAN)
 			RenderType::Vulkan
+#elif !defined(USE_OPENGL) && defined(USE_METAL)
+			RenderType::Metal
 #else
 			RenderType::OpenGL
 #endif
 		) {}
 
+	void set(RenderType v) {
+#if defined(GLES2) || defined(__APPLE__)
+		// Older Hikaru settings could persist this unsupported host renderer.
+		// Normalize it only while loading Hikaru; other systems retain their
+		// existing renderer selection behavior.
+		if (::settings.platform.isHikaru() && v == RenderType::OpenGL_OIT) v = RenderType::OpenGL;
+#endif
+		Option<RenderType>::set(v);
+	}
+	void load() override {
+		Option<RenderType>::load();
+		set(value);
+	}
 	RenderType& operator=(const RenderType& v) { set(v); return value; }
 
 	void reset() override {
@@ -452,13 +572,28 @@ extern Option<int> PerPixelLayers;
 #endif
 extern Option<float> ExtraDepthScale;
 extern Option<bool> CustomTextures;
-extern Option<bool> PreloadCustomTextures;
+enum class CustomTexturePreloadMode : int
+{
+	Off = 0,
+	SystemMemory = 1,
+	VideoMemory = 2,
+};
+extern Option<int> PreloadCustomTextures;
+CustomTexturePreloadMode customTexturePreloadMode();
 extern Option<bool> DumpTextures;
 extern Option<bool> DumpUniqueTextures;
 extern Option<bool> DumpReplacedTextures;
+extern Option<bool> SplitTextureSheets;
 extern Option<int> ScreenStretching;	// in percent. 150 means stretch from 4/3 to 6/3
+extern Option<bool> StretchToFill;
 extern Option<bool> Fog;
 extern Option<bool> FloatVMUs;
+#ifdef HAVE_MOVABLE_VMUS
+extern Option<bool, false> MovableVMUs;
+extern Option<bool, false> VmuLayoutEnabled;
+extern Option<int, false> VmuWindowSize;
+extern Option<int, false> VmuWindowTransparency;
+#endif
 extern Option<bool> Rotate90;
 extern Option<bool> PerStripSorting;
 extern Option<bool> DelayFrameSwapping;	// Delay swapping frame until FB_R_SOF matches FB_W_SOF
@@ -471,11 +606,24 @@ extern Option<int> AutoSkipFrame;		// 0: none, 1: some, 2: more
 extern Option<int> RenderResolution;
 extern Option<bool> IntegerScale;
 extern Option<bool> LinearInterpolation;
+extern Option<bool> MetalFXUpscaling;
+extern Option<bool> MetalFXTemporal;
+extern OptionString PostProcessShader;
+extern Option<std::vector<std::string>> PostProcessShaders;
+extern Option<std::string, false> PostProcessShaderDirectory;
+extern OptionString PostProcessShaderParameters;
+extern OptionString PostProcessShaderTechnique;
 extern Option<bool> VSync;
 extern Option<int64_t> PixelBufferSize;
 extern Option<int> AnisotropicFiltering;
 extern Option<int> TextureFiltering; // 0: default, 1: force nearest, 2: force linear
+extern Option<int> SampleTextureFilter; // 0: disabled, 1-19: reconstruction mode (14 retired)
 extern Option<bool> ThreadedRendering;
+#ifdef LIBRETRO
+extern Option<bool> VblankPacing;
+#else
+constexpr bool VblankPacing = false;
+#endif
 extern Option<bool> DupeFrames;
 extern Option<bool> NativeDepthInterpolation;
 extern Option<bool> EmulateFramebuffer;
@@ -493,6 +641,7 @@ extern Option<int, false> VideoRoutingVRes;
 extern Option<bool> SerialConsole;
 extern Option<bool> SerialPTY;
 extern Option<bool> GDB;
+extern Option<bool> GDBRemote;
 extern Option<int> GDBPort;
 extern Option<bool> GDBWaitForConnection;
 extern Option<bool> UseReios;
@@ -504,6 +653,7 @@ extern Option<bool> OpenGlChecks;
 extern Option<std::vector<std::string>, false> ContentPath;
 extern Option<std::vector<std::string>, false> BiosPath;
 extern Option<std::string, false> VMUPath;
+extern Option<std::string, false> GameListPath;
 extern Option<std::vector<std::string>, false> SavestatePath;
 extern Option<std::string, false> SavePath;
 extern Option<std::vector<std::string>, false> TexturePath;
@@ -515,7 +665,6 @@ extern Option<std::vector<std::string>, false> CheatPath;
 extern Option<std::string, false> DreamPotatoFolderPath;
 #endif
 extern Option<bool, false> HideLegacyNaomiRoms;
-extern Option<bool, false> UploadCrashLogs;
 extern Option<bool, false> DiscordPresence;
 #if defined(__ANDROID__) && !defined(LIBRETRO)
 extern Option<bool, false> UseSafFilePicker;
@@ -540,6 +689,7 @@ extern Option<bool> EmulateBBA;
 extern Option<bool> EnableUPnP;
 extern Option<bool> GGPOEnable;
 extern Option<int> GGPODelay;
+extern Option<bool> GGPOAutoDelay;
 extern Option<bool> NetworkStats;
 extern Option<int> GGPOAnalogAxes;
 extern Option<bool> GGPOChat;
@@ -559,11 +709,29 @@ extern Option<bool> OmxAudioHdmi;
 // Maple
 
 extern Option<int> MouseSensitivity;
+extern Option<bool> VirtualGamepadEnabled;
+extern Option<bool> VirtualGamepadHapticFeedback;
+extern Option<bool> VirtualGamepadVisualFeedback;
+extern Option<bool> VirtualGamepadCircularStick;
 extern Option<int> VirtualGamepadVibration;
 extern Option<int> VirtualGamepadTransparency;
+extern Option<int> VirtualGamepadIdleTimeout;
+extern Option<int> VirtualGamepadFingerSize;
+// Remote Play (phone over Cloudflare Tunnel)
+extern Option<int> RemotePlayPort;
+extern Option<int> RemotePlayFps;
+extern Option<int> RemotePlayWidth;
+extern Option<int> RemotePlayJpegQuality;
+extern OptionString RemotePlayCloudflaredPath;
+extern Option<int> RemotePlayBitrateKbps;
+extern Option<bool> RemotePlaySendAudio;
+extern OptionString RemotePlayTurnUrl;
+extern OptionString RemotePlayTurnUsername;
+extern OptionString RemotePlayTurnPassword;
 extern std::array<Option<MapleDeviceType>, 4> MapleMainDevices;
 extern std::array<std::array<Option<MapleDeviceType>, 2>, 4> MapleExpansionDevices;
 extern std::array<std::array<Option<int>, 2>, 4> NetworkExpansionDevices;
+extern std::array<std::array<Option<std::string, false>, 2>, 4> MapleVmuSlotFileNames;
 // When true, automatically change the peripheral setting to DreamLink when a DreamLink controller attaches
 extern std::array<std::array<Option<bool>, 2>, 4> DreamLinkSelect;
 extern Option<bool> PerGameVmu;
@@ -584,6 +752,7 @@ extern Option<std::string, false> LuaFileName;
 // RetroAchievements
 
 extern Option<bool> EnableAchievements;
+extern Option<bool> ShowAchievementPopups;
 extern Option<bool> AchievementsHardcoreMode;
 extern Option<bool, false> AchievementsUseRAIntegration;
 extern OptionString AchievementsUserName;

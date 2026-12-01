@@ -26,6 +26,8 @@
 #include "hw/naomi/naomi_cart.h"
 #include "reios/reios.h"
 #include "hw/sh4/modules/mmu.h"
+#include "hw/sh4/modules/modules.h"
+#include "hw/sh4/sh4_core.h"
 #include "hw/sh4/sh4_if.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_sched.h"
@@ -33,6 +35,7 @@
 #include "cheats.h"
 #include "audio/audiostream.h"
 #include "debug/gdb_server.h"
+#include "debug/assembly_debugger.h"
 #include "hw/pvr/Renderer_if.h"
 #include "hw/arm7/arm7_rec.h"
 #include "network/ggpo.h"
@@ -40,28 +43,65 @@
 #include "hw/mem/mem_watch.h"
 #include "network/net_handshake.h"
 #include "serialize.h"
+#include "rewind.h"
 #include "hw/pvr/pvr.h"
 #include "profiler/fc_profiler.h"
 #include "oslib/storage.h"
-#include "wsi/context.h"
-#include <chrono>
+#ifdef USE_HIKARU
+#include "hw/hikaru/frontend.h"
+#include "hw/hikaru/roms.h"
+#endif
 #ifndef LIBRETRO
 #include "ui/gui.h"
+#include "ui/performance_overlay.h"
 #endif
-#include "hw/sh4/sh4_interpreter.h"
-#include "hw/sh4/dyna/ngen.h"
 #include "oslib/i18n.h"
 #ifndef LIBRETRO
 #include <thread>
 #endif
 
+#include <algorithm>
+#include <chrono>
+#include <exception>
+#include <future>
+#include <mutex>
+#include <string>
+#include <utility>
+
 settings_t settings;
 constexpr char const *BIOS_TITLE = "Dreamcast BIOS";
-static bool skipAutoSaveOnNextUnload = false;
+static std::atomic<bool> skipAutoSaveOnNextUnload{false};
+
+#ifndef LIBRETRO
+// The performance overlay keeps a native reference to the SH4 thread so it can
+// sample CPU time even when that thread is stalled before its next vblank.
+// Scope ownership guarantees the native reference is released on every exit.
+class Sh4ThreadSampleRegistration
+{
+public:
+	Sh4ThreadSampleRegistration()
+	{
+		performance_overlay::resetSh4ThreadSample();
+	}
+
+	~Sh4ThreadSampleRegistration()
+	{
+		performance_overlay::clearSh4ThreadSample();
+	}
+
+	Sh4ThreadSampleRegistration(const Sh4ThreadSampleRegistration&) = delete;
+	Sh4ThreadSampleRegistration& operator=(const Sh4ThreadSampleRegistration&) = delete;
+};
+#endif
 
 void dc_skipAutoSaveOnNextUnload()
 {
 	skipAutoSaveOnNextUnload = true;
+}
+
+bool dc_consumeAutoSaveSkipOnNextUnload()
+{
+	return skipAutoSaveOnNextUnload.exchange(false);
 }
 
 static void loadSpecialSettings()
@@ -164,7 +204,11 @@ static void loadSpecialSettings()
 				// Pro Pinball - Trilogy (EU)
 				|| prod_id == "T30701D 50"
 				// Jikkyo Powerful Pro Yakyu
-				|| prod_id == "T9507M")
+				|| prod_id == "T9507M"
+				// Pia Carrott 2
+				|| prod_id == "T20109M"
+				// Shinki Sekai Evolution
+				|| prod_id == "T38701M")
 		{
 			INFO_LOG(BOOT, "Enabling RTT Copy to VRAM for game %s", prod_id.c_str());
 			config::RenderToTextureBuffer.override(true);
@@ -248,6 +292,13 @@ static void loadSpecialSettings()
 		}
 		else
 			WARN_LOG(BOOT, "No region specified in IP.BIN");
+		// Broadcast left on Default follows the region, the way Region's own
+		// Default follows IP.BIN above: PAL for Europe, NTSC otherwise.
+		// fixUpDCFlash() skips the out-of-range Default value, which left the
+		// flash byte at the factory setting (NTSC) or at whatever the last
+		// explicit choice wrote.
+		if (config::Broadcast == 4)
+			config::Broadcast.override(config::Region == 2 ? 1 : 0);
 		if (config::Cable <= 1 && (!ip_meta.supportsVGA()
 				|| prod_id == "T-12504N"	// Caesar's Palace (NTSC)
 				|| prod_id == "12502D-50"))	// Caesar's Palace (PAL)
@@ -268,7 +319,34 @@ static void loadSpecialSettings()
 				|| prod_id == "T1208M"	 // Gigawing (JP)
 				|| prod_id == "T1235M"   // Vampire Chronicle for Matching Service
 				|| prod_id == "T22901N"  // Roadsters (US)
-				|| prod_id == "T28202M"))// Shin Nihon Pro Wrestling 4
+				|| prod_id == "T28202M"  // Shin Nihon Pro Wrestling 4
+				|| prod_id == "T9512N"	 // The Grinch (US)
+				|| prod_id == "51034"	 // Generator Vol.1
+				|| prod_id == "MK-51057" // Generator Vol.2
+				|| prod_id == "T15128N"	 // Coaster Works
+				|| prod_id == "T9505N"	 // ESPN-NBA 2 Night
+				|| prod_id == "T-9703N"  // NFL Blitz 2000
+				|| prod_id == "T-8106N"  // Shadow Man
+				|| prod_id == "T15106N"	 // Slave Zero
+				|| prod_id == "T40402N"	 // Tom Clancy's Rainbow Six - Rouge Spear
+				|| prod_id == "T15125N"	 // Unreal Tournament
+				|| prod_id == "6107140"  // Dorimaga GD Vol.1
+				|| prod_id == "T41202M"	 // Boku no tennis jinsei
+				|| prod_id == "T9503M"	 // Eisei Meijin III
+				|| prod_id == "T41201M"	 // Jet Coaster Dream
+				|| prod_id == "T40902M"	 // Jet Coaster Dream 2
+				|| prod_id == "T20105M"	 // Kanon
+				|| prod_id == "T19702M"	 // Memories Off Complete
+				|| prod_id == "T17001M"	 // Pen Pen Tri Iceron (JP)
+				|| prod_id == "T1301M"	 // Revive - Sosei
+				|| prod_id == "T15003M"	 // Seitai Heiki Expendable
+				|| prod_id == "T38805M"	 // Sengoku Turb FID
+				|| prod_id == "T20104M"	 // Sentimental Graffiti 2
+				|| prod_id == "T16601M"	 // Shin Honkaku Hanafuda
+				|| prod_id == "T1236M"	 // Super Street Fighter IIX For Matching Service
+				|| prod_id == "T36501M"	 // Vigilante 8 (JP)
+				|| prod_id == "T5301M"	 // World Neverland Plus - Olerud Kingdom Story
+				|| prod_id == "HDR-0198")) // World Series Baseball 2K2 (JP)
 		{
 			NOTICE_LOG(BOOT, "Game doesn't support RGB. Using TV Composite instead");
 			config::Cable.override(3);
@@ -288,8 +366,7 @@ static void loadSpecialSettings()
 		}
 		else if (prod_id == "T17708N"	// Stupid Invaders (US)
 			|| prod_id == "T17711D"		// Stupid Invaders (EU)
-			|| prod_id == "T46509M"		// Suika (JP)
-			|| prod_id == "T36901M")	// Cool Boarders Burrrn (JP)
+			|| prod_id == "T46509M")	// Suika (JP)
 		{
 			NOTICE_LOG(BOOT, "Forcing HLE BIOS");
 			config::UseReios.override(true);
@@ -399,10 +476,15 @@ static void loadSpecialSettings()
 			NOTICE_LOG(BOOT, "Forcing DCNet use");
 			config::UseDCNet.override(true);
 		}
+		if ((prod_id == "HDR-0164"			// Shenmue II (JP)
+				|| prod_id == "MK-5118450")	// Shenmue II (EU)
+				&& !memcmp(ip_meta.disk_num, "4/4  ", 5))
+			config::WidescreenGameHacks.override(false);
 	}
 	else if (settings.platform.isArcade())
 	{
-		if (prod_id == "COSMIC SMASH IN JAPAN")
+		if (prod_id == "COSMIC SMASH IN JAPAN"
+				|| prod_id == "MONKEY BALL JAPAN VERSION")
 		{
 			INFO_LOG(BOOT, "Enabling translucent depth multipass for game %s", prod_id.c_str());
 			config::TranslucentPolygonDepthMask.override(true);
@@ -437,6 +519,7 @@ static void loadSpecialSettings()
 
 void Emulator::dc_reset(bool hard)
 {
+	rewind_state::invalidate();
 	if (hard)
 	{
 		NetworkHandshake::term();
@@ -537,7 +620,7 @@ void Emulator::init()
 Sh4Executor *Emulator::getSh4Executor()
 {
 #if FEAT_SHREC != DYNAREC_NONE
-	if(config::DynarecEnabled)
+	if(config::DynarecEnabled && !assembly_debugger::active())
 		return recompiler;
 	else
 #endif
@@ -554,12 +637,14 @@ void Emulator::runAt(u64 sh4TimePoint, const std::function<void()>& func)
 	runner.runOnThread(sh4TimePoint, func);
 }
 
-int getGamePlatform(const std::string& filename)
+int getGamePlatform(const std::string& filename, bool *multiboard)
 {
 	if (settings.naomi.slave)
 		// Multiboard slave
 		return DC_PLATFORM_NAOMI;
 
+	if (multiboard != nullptr)
+		*multiboard = false;
 	if (filename.empty())
 		// Dreamcast BIOS
 		return DC_PLATFORM_DREAMCAST;
@@ -568,7 +653,15 @@ int getGamePlatform(const std::string& filename)
 	if (extension.empty())
 		return DC_PLATFORM_DREAMCAST;	// unknown
 	if (extension == "zip" || extension == "7z")
-		return naomi_cart_GetPlatform(filename.c_str());
+	{
+#ifdef USE_HIKARU
+		std::string basename = get_file_basename(filename);
+		string_tolower(basename);
+		if (hikaru::findGame(basename) != nullptr)
+			return DC_PLATFORM_HIKARU;
+#endif
+		return naomi_cart_GetPlatform(filename.c_str(), multiboard);
+	}
 	if (extension == "bin" || extension == "dat" || extension == "lst")
 		return DC_PLATFORM_NAOMI;
 
@@ -577,7 +670,10 @@ int getGamePlatform(const std::string& filename)
 
 void Emulator::loadGame(const char *path, LoadProgress *progress)
 {
+	rewind_state::invalidate();
+	rewind_state::releaseRequests();
 	init();
+	assembly_debugger::reset();
 	try {
 		DEBUG_LOG(BOOT, "Loading game %s", path == nullptr ? "(nil)" : path);
 
@@ -602,7 +698,43 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 			settings.content.fileName.clear();
 		}
 
-		setPlatform(getGamePlatform(settings.content.fileName));
+		// Only loading a game may change board mode. Artwork lookups also classify files.
+		const int platform = getGamePlatform(settings.content.fileName, &settings.naomi.multiboard);
+#ifdef USE_HIKARU
+		if (platform == DC_PLATFORM_HIKARU)
+		{
+			// Platform-specific settings must see the target system, not the
+			// previous game, while they load their compatibility overrides.
+			settings.platform.system = DC_PLATFORM_HIKARU;
+			config::Settings::instance().reset();
+			config::Settings::instance().load(false);
+			settings.input.lightgunGame = false;
+			settings.input.keyboardGame = false;
+			settings.input.mouseGame = false;
+			settings.input.fourPlayerGames = false;
+			settings.input.fastForwardMode = false;
+			settings.aica.muteAudio = false;
+			settings.raHardcoreMode = false;
+			setNetworkState(false);
+			memset(&settings.network.md5, 0, sizeof(settings.network.md5));
+			NaomiGameInputs = nullptr;
+			config::GGPOEnable.override(false);
+			ggpoGuestGame = false;
+#ifdef USE_RACHIEVEMENTS
+			config::EnableAchievements.override(false);
+#endif
+			try { hikaru::frontend::load(settings.content.path); }
+			catch (const std::exception& e) { throw FlycastException(e.what()); }
+			const auto* game = hikaru::findGame(get_file_basename(settings.content.fileName));
+			settings.content.gameId = game->identifier;
+			settings.content.title = std::string(game->title) + " (experimental)";
+			if (progress) { progress->progress = 1.0f; progress->label = "Starting..."; }
+			EventManager::event(Event::Start);
+			state = Loaded;
+			return;
+		}
+#endif
+		setPlatform(platform);
 		mem_map_default();
 
 		config::Settings::instance().reset();
@@ -665,6 +797,11 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 			// Reload the BIOS in case a game-specific region is set
 			naomi_cart_LoadBios(path);
 		}
+#ifdef USE_GGPO
+		// Latch save ownership before opening VMUs and keep it until the next
+		// load, including Android's deferred flash save after a stop.
+		ggpoGuestGame = settings.platform.isConsole() && config::GGPOEnable && !config::ActAsServer;
+#endif
 		mcfg_DestroyDevices();
 		mcfg_CreateDevices();
 		if (settings.platform.isNaomi())
@@ -694,7 +831,11 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 		{
 #ifndef LIBRETRO
 			if (config::GGPOEnable)
-				dc_loadstate(-1);
+			{
+				const StateLoadResult result = dc_loadstateResult(-1);
+				if (result == StateLoadResult::PartialApplyFailure)
+					throw FlycastException(i18n::Ts("Failed to restore network startup state"));
+			}
 #endif
 		}
 
@@ -717,6 +858,11 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 
 void Emulator::runInternal()
 {
+#ifndef LIBRETRO
+	// Android may resume from its UI thread. Register here, on the thread that
+	// actually executes SH4 work, including shared-thread rendering mode.
+	performance_overlay::resetSh4ThreadSample();
+#endif
 	runner.init();
 	try {
 		if (singleStep)
@@ -738,6 +884,8 @@ void Emulator::runInternal()
 				resetRequested = false;
 
 				getSh4Executor()->Run();
+				if (assembly_debugger::breakPending())
+					rend_cancel_emu_wait();
 
 				if (resetRequested)
 				{
@@ -757,16 +905,40 @@ void Emulator::runInternal()
 
 void Emulator::unloadGame(bool allowAutoSave)
 {
-	bool skipAutoSaveThisUnload = skipAutoSaveOnNextUnload;
-	skipAutoSaveOnNextUnload = false;
+	rewind_state::invalidate();
+	rewind_state::releaseRequests();
 	try {
 		stop();
+		// A failing restore can set Error before stop() reaches its thread join.
+		if (state == Error && partialRestoreFailed && config::ThreadedRendering)
+			checkStatus(true);
 	} catch (...) { }
+	const bool skipAutoSaveThisUnload = dc_consumeAutoSaveSkipOnNextUnload();
+	partialRestoreFailed = false;
 	if (state == Loaded || state == Error)
 	{
+		assembly_debugger::reset();
+#ifdef USE_HIKARU
+		if (settings.platform.isHikaru())
+		{
+#ifndef LIBRETRO
+			if (allowAutoSave && state == Loaded && config::AutoSaveState && !skipAutoSaveThisUnload
+					&& dc_savestateAllowed() && hikaru::frontend::stateReady())
+				gui_saveState(dc_getAutoSaveSlot(), false);
+#endif
+			hikaru::frontend::unload();
+			settings.platform.system = DC_PLATFORM_DREAMCAST;
+			config::Settings::instance().reset();
+			config::Settings::instance().load(false);
+			settings.content.reset();
+			state = Init;
+			EventManager::event(Event::Terminate);
+			return;
+		}
+#endif
 #ifndef LIBRETRO
 		if (allowAutoSave && state == Loaded && config::AutoSaveState && !skipAutoSaveThisUnload && !settings.content.path.empty()
-				&& !settings.naomi.multiboard && !config::GGPOEnable && !naomiNetworkSupported())
+				&& !settings.naomi.multiboard && !config::GGPOEnable && !isGgpoGuestGame() && !naomiNetworkSupported())
 			gui_saveState(dc_getAutoSaveSlot(), false);
 #endif
 		try {
@@ -782,6 +954,9 @@ void Emulator::unloadGame(bool allowAutoSave)
 		settings.platform.system = DC_PLATFORM_DREAMCAST;
 		custom_texture.terminate();
 		state = Init;
+#ifndef LIBRETRO
+		sharedRewind = false;
+#endif
 		EventManager::event(Event::Terminate);
 	}
 }
@@ -819,8 +994,24 @@ void Emulator::term()
 
 void Emulator::stop()
 {
+	rewind_state::releaseRequests();
 	if (state != Running)
 		return;
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru()) {
+		state = Loaded;
+#ifdef __ANDROID__
+		// Java may stop us while render() is still producing audio. Consume
+		// this request on the render thread, after its current frame returns.
+		stopRequested = true;
+#else
+		hikaru::frontend::pauseAudio();
+		TermAudio();
+		EventManager::event(Event::Pause);
+#endif
+		return;
+	}
+#endif
 	// Avoid race condition with GGPO restarting the sh4 for a new frame
 	if (config::GGPOEnable)
 		NetworkHandshake::term();
@@ -853,12 +1044,37 @@ void Emulator::stop()
 		nvmem::saveFiles();
 		EventManager::event(Event::Pause);
 #endif
+#ifndef LIBRETRO
+		performance_overlay::clearSh4ThreadSample();
+#endif
 	}
+}
+
+bool Emulator::resetGame()
+{
+	stop();
+	finishPendingPause();
+	if (state != Loaded)
+		return false;
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru())
+	{
+		hikaru::frontend::requestReset();
+		return true;
+	}
+#endif
+	// The CPU has stopped and joined. Drop frames queued before the reset.
+	rend_reset();
+	dc_reset(false);
+	return true;
 }
 
 // Called on the emulator thread for soft reset
 void Emulator::requestReset()
 {
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru()) { hikaru::frontend::requestReset(); return; }
+#endif
 	resetRequested = true;
 	if (config::GGPOEnable)
 		NetworkHandshake::term();
@@ -882,7 +1098,6 @@ void loadGameSpecificSettings()
 	loadSpecialSettings();
 
 	config::Settings::instance().setGameId(settings.content.gameId);
-	custom_texture.init();
 
 	// Reload per-game settings
 	config::Settings::instance().load(true);
@@ -914,11 +1129,42 @@ void Emulator::stepRange(u32 from, u32 to)
 
 void Emulator::loadstate(Deserializer& deser)
 {
-	if (!custom_texture.preloaded())
+	struct LoadFailureGuard
 	{
-		custom_texture.terminate();
-		custom_texture.init();
+		Emulator& emulator;
+		bool completed = false;
+		~LoadFailureGuard()
+		{
+			if (!completed)
+			{
+				dc_skipAutoSaveOnNextUnload();
+				emulator.partialRestoreFailed = true;
+				if (emulator.state == Emulator::Running)
+					emulator.state = Emulator::Error;
+			}
+		}
+	} failureGuard{*this};
+	auto finishRestore = [this]() {
+		if (partialRestoreFailed.exchange(false) && state == Error)
+			state = Loaded;
+	};
+
+	if (!deser.rewind())
+		rewind_state::invalidate();
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru()) {
+		// Apply on the render thread; it owns native graphics and emits LoadState
+		// only after every device has accepted the same restored frame.
+		dc_deserialize(deser);
+		finishRestore();
+		failureGuard.completed = true;
+		return;
 	}
+#endif
+	// Rewind stays in this title. LoadState already invalidates the renderer's
+	// VRAM textures, so keep the on-demand replacement pack and its file index.
+	if (!deser.rewind() && config::customTexturePreloadMode() == config::CustomTexturePreloadMode::Off)
+		custom_texture.refresh();
 #if FEAT_AREC == DYNAREC_JIT
 	aica::arm::recompiler::flush();
 #endif
@@ -934,13 +1180,15 @@ void Emulator::loadstate(Deserializer& deser)
 	mmu_set_state();
 	getSh4Executor()->ResetCache();
 	EventManager::event(Event::LoadState);
+	finishRestore();
+	failureGuard.completed = true;
 }
 
 void Emulator::setNetworkState(bool online)
 {
-	if (settings.network.online != online)
+	if (settings.network.online.exchange(online) != online)
 	{
-		settings.network.online = online;
+		rewind_state::invalidate();
 		DEBUG_LOG(NETWORK, "Network state %d", online);
 		if (online && settings.platform.isConsole()
 				&& config::Sh4Clock != 200)
@@ -998,14 +1246,24 @@ void EventManager::broadcastEvent(Event event)
 void Emulator::run()
 {
 	verify(state == Running);
-	startTime = sh4_sched_now64();
-	if (!singleStep && stepRangeTo == 0)
-		getSh4Executor()->Start();
 	try {
+		if (ggpo::reconnectFramePending())
+		{
+			ggpo::nextFrame();
+			return;
+		}
+		startTime = sh4_sched_now64();
+		if (!singleStep && stepRangeTo == 0)
+			getSh4Executor()->Start();
 		runInternal();
 		if (ggpo::active())
 			ggpo::nextFrame();
 	} catch (const std::exception& e) {
+#ifndef LIBRETRO
+		// stop() skips cleanup once state becomes Error. Release the shared
+		// emulation thread's clock/handle before notifying pause listeners.
+		performance_overlay::clearSh4ThreadSample();
+#endif
 		ERROR_LOG(COMMON, "Exception: %s", e.what());
 		setNetworkState(false);
 		state = Error;
@@ -1019,11 +1277,32 @@ void Emulator::start()
 {
 	if (state == Running)
 		return;
-	if (state != Loaded) {
-		WARN_LOG(COMMON, "Unexpected emu state %d", state);
+	if (state != Loaded || partialRestoreFailed) {
+		WARN_LOG(COMMON, "Unexpected emu state %d", state.load());
 		return;
 	}
+#ifndef LIBRETRO
+	// Network startup has finished. Select the layout before Android's render
+	// thread can observe Running on a resume from the UI thread.
+	if (rewind_state::requiresSharedThread())
+		config::ThreadedRendering.override(false);
+	sharedRewind = config::RewindEnable && !config::ThreadedRendering
+			&& !config::GGPOEnable && !settings.platform.isHikaru();
+#endif
 	state = Running;
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru()) {
+#ifndef __ANDROID__
+		stopRequested = false;
+		InitAudio();
+		hikaru::frontend::resumeAudio();
+		EventManager::event(Event::Resume);
+#endif
+		// Android starts audio on its render thread too. A rapid resume must
+		// not cancel an unconsumed stop or reopen the producer's backend.
+		return;
+	}
+#endif
 	SetMemoryHandlers();
 	if (config::GGPOEnable && config::ThreadedRendering)
 		// Not supported with GGPO
@@ -1038,6 +1317,9 @@ void Emulator::start()
 		getSh4Executor()->Start();
 		threadResult = std::async(std::launch::async, [this] {
 				ThreadName _("Flycast-emu");
+#ifndef LIBRETRO
+				const Sh4ThreadSampleRegistration sh4ThreadSampleRegistration;
+#endif
 				InitAudio();
 
 				try {
@@ -1045,6 +1327,8 @@ void Emulator::start()
 					{
 						startTime = sh4_sched_now64();
 						runInternal();
+						if (assembly_debugger::breakPending())
+							break;
 						if (!ggpo::nextFrame())
 							break;
 					}
@@ -1092,22 +1376,98 @@ bool Emulator::checkStatus(bool wait)
 	}
 }
 
+void Emulator::pollHeldNetplay()
+{
+	if (config::ThreadedRendering)
+		checkStatus();
+	else if (state == Running && ggpo::reconnectFramePending())
+	{
+		run();
+		setDefaultRoundingMode();
+	}
+}
+
+bool Emulator::finishPendingPause()
+{
+	if (!stopRequested.load(std::memory_order_relaxed) || !stopRequested.exchange(false))
+		return false;
+	if (state != Loaded && state != Running)
+		return false;
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru())
+	{
+		hikaru::frontend::pauseAudio();
+		TermAudio();
+		hikaruAudioActive = false;
+	}
+	else
+#endif
+	{
+		if (state != Loaded || config::ThreadedRendering)
+			return false;
+		TermAudio();
+		nvmem::saveFiles();
+	}
+	EventManager::event(Event::Pause);
+	return true;
+}
+
 bool Emulator::render()
 {
 	FC_PROFILE_SCOPE;
+	if (finishPendingPause())
+		return false;
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru())
+	{
+		if (state != Running) return false;
+#ifdef __ANDROID__
+		if (!hikaruAudioActive) {
+			InitAudio();
+			hikaru::frontend::resumeAudio();
+			hikaruAudioActive = true;
+			EventManager::event(Event::Resume);
+		}
+#endif
+		try {
+			const bool rendered = hikaru::frontend::render();
+			return !finishPendingPause() && rendered;
+		}
+		catch (...) { state = Error; hikaru::frontend::pauseAudio(); TermAudio(); hikaruAudioActive = false; EventManager::event(Event::Pause); throw; }
+	}
+#endif
 
 	if (!config::ThreadedRendering)
 	{
-		if (stopRequested)
-		{
-			stopRequested = false;
-			TermAudio();
-			nvmem::saveFiles();
-			EventManager::event(Event::Pause);
-			return false;
-		}
 		if (state != Running)
 			return false;
+#ifndef LIBRETRO
+		if (usesSharedRewind())
+		{
+			const auto action = rewind_state::beforeFrame();
+			if (action == rewind_state::FrameAction::Hold || state != Running)
+				return false;
+			if (action == rewind_state::FrameAction::Restore)
+			{
+				const bool previousMute = settings.aica.muteAudio;
+				settings.aica.muteAudio = true;
+				try {
+					run();
+				} catch (...) {
+					settings.aica.muteAudio = previousMute;
+					throw;
+				}
+				settings.aica.muteAudio = previousMute;
+			}
+			else
+			{
+				run();
+				if (state == Running)
+					rewind_state::afterFrame();
+			}
+			return true;
+		}
+#endif
 		run();
 		return true;
 	}
@@ -1120,6 +1480,9 @@ bool Emulator::render()
 
 void Emulator::vblank()
 {
+#ifndef LIBRETRO
+	performance_overlay::recordSh4Vblank();
+#endif
 	EventManager::event(Event::VBlank);
 	runner.execTasks(sh4_sched_now64());
 #ifndef LIBRETRO
@@ -1143,7 +1506,7 @@ void Emulator::vblank()
 	}
 #endif
 	// Time out if a frame hasn't been rendered for 50 ms
-	if (sh4_sched_now64() - startTime <= 50_sh4ms)
+	if (!config::VblankPacing && sh4_sched_now64() - startTime <= 50_sh4ms)
 		return;
 	if (ggpo::active())
 		ggpo::endOfFrame();
@@ -1178,9 +1541,9 @@ void Emulator::openGdrom()
 
 void Emulator::diskChange()
 {
+	rewind_state::invalidate();
 	config::Settings::instance().reset();
 	config::Settings::instance().load(false);
-	custom_texture.terminate();
 	if (!settings.content.path.empty())
 	{
 		hostfs::FileInfo info = hostfs::storage().getFileInfo(settings.content.path);

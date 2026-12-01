@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -440,18 +441,31 @@ public:
 		}
 	}
 
+	std::shared_ptr<InputMapping> getArcadeGamepadMapping() override
+	{
+		auto mapping = std::make_shared<DefaultIOSMapping<true, true>>();
+		mapping->set_button(DC_BTN_Y, IOS_BTN_R1);
+		mapping->set_button(DC_BTN_Z, IOS_BTN_L1);
+		mapping->set_button(DC_BTN_D, IOS_BTN_L3);
+		mapping->set_button(DC_DPAD2_DOWN, IOS_BTN_R3);
+		return mapping;
+	}
+
 	void resetMappingToDefault(bool arcade, bool gamepad) override
 	{
 		NOTICE_LOG(INPUT, "Resetting iOS gamepad to default: %d %d", arcade, gamepad);
+		GamepadDevice::resetMappingToDefault(arcade, gamepad);
+	}
+
+	std::shared_ptr<InputMapping> createDefaultMapping(bool arcade, bool gamepad) override
+	{
 		if (arcade)
 		{
 			if (gamepad)
-				input_mapper = std::make_shared<DefaultIOSMapping<true, true>>();
-			else
-				input_mapper = std::make_shared<DefaultIOSMapping<true, false>>();
+				return std::make_shared<DefaultIOSMapping<true, true>>();
+			return std::make_shared<DefaultIOSMapping<true, false>>();
 		}
-		else
-			input_mapper = std::make_shared<DefaultIOSMapping<false, false>>();
+		return std::make_shared<DefaultIOSMapping<false, false>>();
 	}
 
 	static void addController(GCController *controller)

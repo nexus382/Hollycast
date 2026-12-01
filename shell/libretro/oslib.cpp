@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -64,7 +65,7 @@ std::string getVmuPath(const std::string& port, bool save)
 		return vmuDir + std::string(content_name) + "." + port + ".bin";
 	}
 	else {
-		return std::string(game_dir_no_slash) + std::string(PATH_DEFAULT_SLASH()) + "vmu_save_" + port + ".bin";
+		return std::string(game_dir_no_slash) + std::string(PATH_DEFAULT_SLASH()) + defaultVmuFileName(port);
 	}
 }
 
@@ -119,11 +120,11 @@ std::string findNaomiBios(const std::string& name)
 {
 	std::string basepath(game_dir_no_slash);
 	basepath += PATH_DEFAULT_SLASH() + name;
-	if (!file_exists(basepath))
+	if (!path_is_valid(basepath.c_str()))
 	{
 		// File not found in system dir, try game dir instead
 		basepath = g_roms_dir + name;
-		if (!file_exists(basepath))
+		if (!path_is_valid(basepath.c_str()))
 			return "";
 	}
 	return basepath;

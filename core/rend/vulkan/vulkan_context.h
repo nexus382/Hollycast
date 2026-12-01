@@ -2,6 +2,7 @@
     Created on: Nov 29, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -23,6 +24,7 @@
 #ifdef USE_VULKAN
 #include "vulkan.h"
 
+#include <array>
 #include <stdexcept>
 
 class InvalidVulkanContext : public std::runtime_error {
@@ -93,6 +95,7 @@ public:
 #include <vector>
 
 struct ImDrawData;
+class VulkanShaderChain;
 
 class VulkanContext : public GraphicsContext, public FlightManager
 {
@@ -102,13 +105,21 @@ public:
 
 	VkInstance GetInstance() const { return static_cast<VkInstance>(instance.get()); }
 	u32 GetGraphicsQueueFamilyIndex() const { return graphicsQueueIndex; }
+	bool SupportsGraphicsCompute() const { return graphicsComputeSupported; }
 	void resize() override { resized = true; }
 	bool IsValid() { return width != 0 && height != 0; }
 	void NewFrame();
 	void BeginRenderPass();
 	void EndFrame(vk::CommandBuffer cmdBuffer = vk::CommandBuffer());
+	void BeginGpuTiming(vk::CommandBuffer commandBuffer);
+	void EndGpuTiming(vk::CommandBuffer commandBuffer);
+	// Call only after the graphics queue is idle, before discarding renderer work.
+	void ResetGpuTiming();
 	void Present() noexcept;
-	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio) noexcept;
+	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
+			vk::Image depthImage = {}, vk::ImageView depthView = {}, bool hikaru = false,
+			vk::ImageAspectFlags depthAspects = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil) noexcept;
+	bool HikaruShaderNeedsSceneDepth() const;
 	void PresentLastFrame();
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
 
@@ -122,6 +133,10 @@ public:
 	vk::SwapchainKHR GetSwapChain() const { return *swapChain; }
 	u32 GetSwapChainSize() const { return (u32)imageViews.size(); }
 	int GetCurrentImageIndex() const { return currentImage; }
+#ifdef HOLLYCAST_TEST_HARNESS
+	bool CanCaptureOutput() const { return harnessCanCapture; }
+	vk::Format GetPresentFormat() const { return presentFormat; }
+#endif
 	void WaitIdle() const;
 	bool IsRendering() const { return rendering; }
 	vk::DeviceSize GetUniformBufferAlignment() const { return uniformBufferAlignment; }
@@ -151,11 +166,15 @@ public:
 	}
 	void setSwapInterval(int interval) override;
 	vk::Format GetDepthFormat() const { return depthFormat; }
+	bool CanSampleDepth() const { return depthSamplingSupported; }
+	bool ShouldPreserveSceneDepth() const;
+	ShaderManager *GetShaderManager() const { return shaderManager.get(); }
 	static VulkanContext *Instance() { return static_cast<VulkanContext *>(GraphicsContext::Instance()); }
 	bool SupportsSamplerAnisotropy() const { return samplerAnisotropy; }
 	float GetMaxSamplerAnisotropy() const { return samplerAnisotropy ? maxSamplerAnisotropy : 1.f; }
 	bool SupportsDedicatedAllocation() const { return dedicatedAllocationSupported; }
 	bool SupportsBufferDeviceAddress() const { return bufferDeviceAddressSupported; }
+	bool supportsDynamicLocalRead() const { return dynamicLocalReadSupported; }
 	const VMAllocator& GetAllocator() const { return allocator; }
 	vk::DeviceSize GetMaxMemoryAllocationSize() const { return maxMemoryAllocationSize; }
 	u32 GetMaxStorageBufferRange() const { return maxStorageBufferRange; }
@@ -205,7 +224,9 @@ private:
 	bool InitInstance(const char** extensions, uint32_t extensions_count);
 	void InitImgui();
 	void DoSwapAutomation();
-	void DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio);
+	void DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
+			bool presentationTransformApplied, bool fullPresentation, bool precomposed);
+	void pollGpuTiming();
 	vk::SurfaceKHR GetSurface() const { return *surface; }
 
 	bool HasSurfaceDimensionChanged() const;
@@ -222,6 +243,7 @@ private:
 	vk::PhysicalDevice physicalDevice;
 
 	u32 graphicsQueueIndex = 0;
+	bool graphicsComputeSupported = false;
 	u32 presentQueueIndex = 0;
 	vk::DeviceSize uniformBufferAlignment = 0;
 	vk::DeviceSize storageBufferAlignment = 0;
@@ -236,6 +258,7 @@ private:
 	bool dedicatedAllocationSupported = false;
 	bool provokingVertexSupported = false;
 	bool bufferDeviceAddressSupported = false;
+	bool dynamicLocalReadSupported = false;
 	u32 vendorID = 0;
 	int swapInterval = 1;
 	vk::UniqueDevice device;
@@ -246,6 +269,9 @@ private:
 	std::vector<vk::UniqueImageView> imageViews;
 	u32 currentImage = 0;
 	vk::Format presentFormat = vk::Format::eUndefined;
+#ifdef HOLLYCAST_TEST_HARNESS
+	bool harnessCanCapture = false;
+#endif
 
 	vk::Queue graphicsQueue;
 	vk::Queue presentQueue;
@@ -254,6 +280,7 @@ private:
 	vk::UniqueRenderPass renderPass;
 
 	vk::Format depthFormat = vk::Format::eUndefined;
+	bool depthSamplingSupported = false;
 
 	std::vector<vk::UniqueCommandPool> commandPools;
 	std::vector<vk::UniqueCommandBuffer> commandBuffers;
@@ -267,16 +294,35 @@ private:
 
 	vk::UniquePipelineCache pipelineCache;
 
+	static constexpr std::size_t GpuTimingQueryCount = 4;
+	vk::UniqueQueryPool gpuTimingQueryPool;
+	std::array<int, GpuTimingQueryCount> gpuTimingFenceIndices { -1, -1, -1, -1 };
+	std::array<u32, GpuTimingQueryCount> gpuTimingEpochs {};
+	std::size_t gpuTimingReadIndex = 0;
+	std::size_t gpuTimingWriteIndex = 0;
+	std::size_t gpuTimingWaitingCount = 0;
+	bool gpuTimingAvailable = false;
+	vk::CommandBuffer gpuTimingCommandBuffer;
+	double gpuTimestampPeriod = 0.0;
+	u64 gpuTimestampMask = 0;
+
 	std::unique_ptr<QuadPipeline> quadPipelineWithAlpha;
 	std::unique_ptr<QuadPipeline> quadPipeline;
 	std::unique_ptr<QuadPipeline> quadRotatePipeline;
 	std::unique_ptr<QuadDrawer> quadDrawer;
 	std::unique_ptr<QuadDrawer> quadRotateDrawer;
 	std::unique_ptr<ShaderManager> shaderManager;
+	std::unique_ptr<VulkanShaderChain> shaderChain;
 
 	vk::ImageView lastFrameView;
 	vk::Extent2D lastFrameExtent;
+	vk::Extent2D lastFrameSourceExtent;
+	float lastFrameSourceAR = 0.f;
 	float lastFrameAR = 0.f;
+	bool lastFramePresentationTransformApplied = false;
+	bool lastFrameFullPresentation = false;
+	bool lastFramePrecomposed = false;
+	bool lastFramePrecomposedRotation = false;
 
 	std::unique_ptr<VulkanOverlay> overlay;
 	std::vector<std::vector<std::unique_ptr<Deletable>>> inFlightObjects;

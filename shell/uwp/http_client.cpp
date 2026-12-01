@@ -1,5 +1,6 @@
 /*
 	Copyright 2022 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -19,6 +20,8 @@
 #include "oslib/http_client.h"
 #include "stdclass.h"
 #include <windows.h>
+#include <memory>
+#include <chrono>
 
 namespace http {
 
@@ -62,8 +65,10 @@ static void getHeaders(IIterator<IKeyValuePair<String^, String^>^>^ it, Headers&
 	}
 }
 
-int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders)
+int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
 {
+	content.clear();
+	if (cancelled && cancelled->load()) return 499;
 	nowide::wstackstring wurl;
 	if (!wurl.convert(url.c_str()))
 		return 500;
@@ -83,14 +88,26 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			}
 		}
 
-		IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^ op = httpClient->SendRequestAsync(request);
-		cResetEvent asyncEvent;
+		IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^ op = httpClient->SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead);
+		// A cancelled operation can invoke its completion callback after this call returns.
+		auto asyncEvent = std::make_shared<cResetEvent>();
+		using Clock = std::chrono::steady_clock;
+		const auto headerDeadline = Clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 30000);
+		const auto wait = [&](Clock::time_point deadline) {
+			while (!asyncEvent->Wait(25)) {
+				if ((cancelled && cancelled->load()) || Clock::now() >= deadline) return false;
+			}
+			return !cancelled || !cancelled->load();
+		};
 		op->Completed = ref new AsyncOperationWithProgressCompletedHandler<HttpResponseMessage^, HttpProgress>(
-				[&asyncEvent](IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^, Windows::Foundation::AsyncStatus) {
-					asyncEvent.Set();
+				[asyncEvent](IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^, Windows::Foundation::AsyncStatus) {
+					asyncEvent->Set();
 		        });
-		if (!asyncEvent.Wait(30000))
-			return 408;
+		if (!wait(headerDeadline))
+		{
+			op->Cancel();
+			return cancelled && cancelled->load() ? 499 : 408;
+		}
 		HttpResponseMessage^ resp = op->GetResults();
 
 		if (resp->IsSuccessStatusCode)
@@ -101,26 +118,52 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 				getHeaders(resp->Headers->First(), *respHeaders);
 				getHeaders(httpContent->Headers->First(), *respHeaders);
 			}
+			auto declaredLength = httpContent->Headers->ContentLength;
+			if (maxBodyBytes != unlimitedBody && declaredLength != nullptr && declaredLength->Value > maxBodyBytes)
+				return bodyTooLarge;
 
-			IAsyncOperationWithProgress<IBuffer^, uint64_t>^ readOp = httpContent->ReadAsBufferAsync();
-			asyncEvent.Reset();
-			readOp->Completed = ref new AsyncOperationWithProgressCompletedHandler<IBuffer^, uint64_t>(
-				[&asyncEvent](IAsyncOperationWithProgress<IBuffer^, uint64_t>^, Windows::Foundation::AsyncStatus) {
-					asyncEvent.Set();
+			const auto bodyDeadline = timeoutMs > 0 ? Clock::now() + std::chrono::milliseconds(timeoutMs)
+					: Clock::time_point::max();
+			IAsyncOperationWithProgress<IInputStream^, uint64_t>^ streamOp = httpContent->ReadAsInputStreamAsync();
+			asyncEvent->Reset();
+			streamOp->Completed = ref new AsyncOperationWithProgressCompletedHandler<IInputStream^, uint64_t>(
+				[asyncEvent](IAsyncOperationWithProgress<IInputStream^, uint64_t>^, Windows::Foundation::AsyncStatus) {
+					asyncEvent->Set();
 				});
-			asyncEvent.Wait();
-			IBuffer^ buffer = readOp->GetResults();
-
-			Array<u8>^ array = ref new Array<u8>(buffer->Length);
-			DataReader::FromBuffer(buffer)->ReadBytes(array);
-			content = std::vector<u8>(array->begin(), array->end());
+			if (!wait(bodyDeadline))
+			{
+				streamOp->Cancel();
+				return cancelled && cancelled->load() ? 499 : 408;
+			}
+			IInputStream^ input = streamOp->GetResults();
+			for (;;) {
+				Buffer^ requested = ref new Buffer(4096);
+				IAsyncOperationWithProgress<IBuffer^, uint32_t>^ readOp = input->ReadAsync(requested, 4096, InputStreamOptions::None);
+				asyncEvent->Reset();
+				readOp->Completed = ref new AsyncOperationWithProgressCompletedHandler<IBuffer^, uint32_t>(
+					[asyncEvent](IAsyncOperationWithProgress<IBuffer^, uint32_t>^, Windows::Foundation::AsyncStatus) {
+						asyncEvent->Set();
+					});
+				if (!wait(bodyDeadline)) {
+					readOp->Cancel();
+					content.clear();
+					return cancelled && cancelled->load() ? 499 : 408;
+				}
+				IBuffer^ buffer = readOp->GetResults();
+				if (buffer->Length == 0) break;
+				Array<u8>^ array = ref new Array<u8>(buffer->Length);
+				DataReader::FromBuffer(buffer)->ReadBytes(array);
+				if (!appendBody(content, array->Data, buffer->Length, maxBodyBytes))
+					return bodyTooLarge;
+			}
 		}
 		return (int)resp->StatusCode;
 	}
 	catch (Exception^ e)
 	{
+		content.clear();
 		WARN_LOG(COMMON, "http::get error %.*S", e->Message->Length(), e->Message->Data());
-		return 500;
+		return cancelled && cancelled->load() ? 499 : 500;
 	}
 }
 
@@ -179,7 +222,7 @@ int post(const std::string& url, const char *payload, const char *contentType, s
 }
 
 int post(const std::string & url, const std::vector<PostField>&fields) {
-	// not implemented (used by sentry minidump upload)
+	// Not implemented on UWP.
 	return 500;
 }
 

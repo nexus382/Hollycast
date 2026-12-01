@@ -1,15 +1,17 @@
+/*
+	Portions Copyright 2026 The Hollycast Authors
+ */
 #pragma once
 #include "types.h"
 #include "maple_cfg.h"
 #include "maple_helper.h"
-#include <cmath>
 #include "input/gamepad.h"
 #include "serialize.h"
 #include "hw/hwreg.h"
 #include "hw/sh4/sh4_sched.h"
 
+#include <cmath>
 #include <memory>
-#include <vector>
 
 //! Number of ports (aka buses) on a Dreamcast
 inline constexpr int MAPLE_PORTS = 4;
@@ -244,8 +246,6 @@ void limit_joystick_magnitude(s8& joyx, s8& joyy)
 	}
 }
 
-extern u8 *EEPROM;
-
 #define SWAP32(a) ((((a) & 0xff) << 24)  | (((a) & 0xff00) << 8) | (((a) >> 8) & 0xff00) | (((a) >> 24) & 0xff))
 
 const char *GetCurrentGameButtonName(DreamcastKey key);
@@ -344,6 +344,8 @@ struct BaseMIE : public maple_base
 	u32 dma(u32 cmd) override;
 	void reply(u8 code, u8 sizew = 0);
 
+	virtual u8 getExtDeviceMap() const { return maple_GetAttachedDevices(bus_id); }
+
 	virtual void handle_86_subcommand();
 	virtual void firmwareLoaded(u32 hash) {}
 };
@@ -361,6 +363,8 @@ struct RFIDReaderWriter : public BaseMIE
 //
 // Specific Devices
 //
+
+bool buildDefaultVmuImage(u8 *buffer, size_t bufferSize);
 
 struct maple_sega_controller: maple_base
 {
@@ -424,15 +428,23 @@ struct maple_sega_vmu: maple_base
 		((48*32) - sizeof(serialize_magic) - sizeof(accessed_blocks) - sizeof(loaded_us_since_write));
 	//! When true, the entire flash_data must be written to file on next operation
 	bool fullSaveNeeded = false;
+	//! GGPO guest cards keep changes in memory for the lifetime of the device
+	bool memoryOnly = false;
 
 	MapleDeviceType get_device_type() override;
 	void serialize(Serializer& ser) const override;
 	void deserialize(Deserializer& deser) override;
 	virtual bool fullSave();
+	virtual bool isMemoryOnlySession() const;
+	// Kept virtual so migration failure paths can be exercised deterministically.
+	virtual bool writeMigrationImage(FILE *destination, const u8 *image, size_t size);
+	virtual bool publishMigrationImage(const std::string& temporary, const std::string& destination);
+	virtual FILE *reopenMigrationDestination(const std::string& path);
 	void initializeVmu();
 	void OnSetup() override;
 	~maple_sega_vmu() override;
 	u32 dma(u32 cmd) override;
+	bool linkStatus() override;
 	const void *getData(size_t& size) const override;
 	void setLcd();
 };
@@ -566,4 +578,9 @@ struct maple_dreamparapara_controller : maple_device
 	MapleDeviceType get_device_type() override;
 	u16 get_state();
 	u32 RawDma(const u32 *buffer_in, u32 buffer_in_len, u32 *buffer_out) override;
+};
+
+struct WccfCamera : public BaseMIE
+{
+	static std::shared_ptr<maple_device> Create();
 };

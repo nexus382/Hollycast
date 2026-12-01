@@ -1,4 +1,6 @@
 /*
+	Portions Copyright 2026 The Hollycast Authors
+
 	This file is part of Flycast.
 
     Flycast is free software: you can redistribute it and/or modify
@@ -25,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,6 +45,9 @@ struct vram_block
 
 bool VramLockedWriteOffset(size_t offset);
 bool VramLockedWrite(u8* address);
+// Call after an upload succeeds, including preloads, but not on texture reuse.
+void recordTextureUpload();
+u64 getTextureUploadCount();
 
 void UpscalexBRZ(int factor, u32* source, u32* dest, int width, int height, bool has_alpha);
 
@@ -72,10 +78,13 @@ public:
 		texture_hash = other.texture_hash;
 		old_vqtexture_hash = other.old_vqtexture_hash;
 		old_texture_hash = other.old_texture_hash;
-		std::swap(custom_image_data, other.custom_image_data);
-		custom_width = other.custom_width;
-		custom_height = other.custom_height;
-		custom_load_in_progress = 0;
+		std::swap(customPayload, other.customPayload);
+		std::swap(gpuPreloadedTexture, other.gpuPreloadedTexture);
+		customRequestId = other.customRequestId;
+		other.customRequestId = {};
+		is_custom_replaced = other.is_custom_replaced;
+		usingGpuPreloadedTexture = other.usingGpuPreloadedTexture;
+		customMipLevels = other.customMipLevels;
 		gpuPalette = other.gpuPalette;
 		area = other.area;
 	}
@@ -106,11 +115,12 @@ public:
 	u32 texture_hash;			// xxhash of texture data, used for custom textures
 	u32 old_vqtexture_hash;		// legacy hash for vq textures
 	u32 old_texture_hash;		// legacy hash
-	u8* custom_image_data;		// loaded custom image data
-	u32 custom_width;
-	u32 custom_height;
-	std::atomic_int custom_load_in_progress;
+	PreparedCustomTexture::Ptr customPayload;
+	GpuPreloadedTexture::Ptr gpuPreloadedTexture;
+	CustomTextureRequestId customRequestId;
 	bool is_custom_replaced;	// True if the texture currently on the GPU is the custom replacement
+	bool usingGpuPreloadedTexture = false;
+	u8 customMipLevels = 0;
 	bool gpuPalette;
 	u8 area;
 
@@ -124,6 +134,8 @@ public:
 
 	bool IsMipmapped()
 	{
+		if (is_custom_replaced && customMipLevels <= 1)
+			return false;
 		return tcw.MipMapped != 0 && tcw.ScanOrder == 0 && config::UseMipmaps;
 	}
 
@@ -144,18 +156,22 @@ public:
 
 	bool IsCustomTextureAvailable()
 	{
-		return custom_load_in_progress == 0 && custom_image_data != NULL;
+		return (gpuPreloadedTexture != nullptr && !usingGpuPreloadedTexture)
+				|| customPayload != nullptr
+				|| custom_texture.isRequestComplete(customRequestId);
 	}
 
 	void ComputeHash();
 	bool Update();
 	virtual void UploadToGPU(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded = false) = 0;
+	virtual bool uploadCustomTexture(const PreparedCustomTexture& texture, bool mipmapped);
+	virtual bool useGpuPreloadedTexture(const GpuPreloadedTexture::Ptr& texture) { return false; }
 	virtual bool Force32BitTexture(TextureType type) const { return false; }
-	void CheckCustomTexture();
+	bool CheckCustomTexture();
 	//true if : dirty or paletted texture and hashes don't match
 	bool NeedsUpdate();
 	virtual bool Delete();
-	virtual ~BaseTextureCacheData() = default;
+	virtual ~BaseTextureCacheData();
 	void protectVRam();
 	void unprotectVRam();
 	void invalidate();
@@ -176,9 +192,10 @@ public:
 				&& area == 0;
 	}
 	static void SetDirectXColorOrder(bool enabled);
+
 };
 
-template<typename Texture>
+template<typename Texture, bool UseSharedCleanup = true>
 class BaseTextureCache
 {
 public:
@@ -211,7 +228,10 @@ public:
 		}
 		else //create if not existing
 		{
-			texture = &cache.emplace(std::make_pair(key, Texture(tsp, tcw, area))).first->second;
+			it = cache.emplace(std::make_pair(key, Texture(tsp, tcw, area))).first;
+			texture = &it->second;
+			if constexpr (UseSharedCleanup)
+				cleanupOrder.push_back(key);
 		}
 
 		return texture;
@@ -243,23 +263,37 @@ public:
 
 	void CollectCleanup()
 	{
-		std::vector<u64> list;
+		static_assert(UseSharedCleanup, "This cache uses its own eviction policy");
+		constexpr size_t MaxScan = 256;
+		constexpr size_t MaxCandidates = 6;
+		const u32 targetFrame = std::max(120u, FrameCount) - 120;
+		std::array<u64, MaxCandidates> candidates;
+		size_t candidateCount = 0;
+		const size_t scanCount = std::min(MaxScan, cleanupOrder.size());
 
-		u32 TargetFrame = std::max((u32)120, FrameCount) - 120;
-
-		for (const auto& [id, texture] : cache)
+		for (size_t visited = 0; visited < scanCount && candidateCount < MaxCandidates; ++visited)
 		{
-			if (texture.dirty && texture.dirty < TargetFrame)
-				list.push_back(id);
+			const u64 id = cleanupOrder.front();
+			cleanupOrder.pop_front();
 
-			if (list.size() > 5)
-				break;
+			auto it = cache.find(id);
+			if (it == cache.end())
+				continue;
+
+			if (it->second.dirty && it->second.dirty < targetFrame)
+				candidates[candidateCount++] = id;
+			else
+				cleanupOrder.push_back(id);
 		}
 
-		for (u64 id : list)
+		for (size_t i = 0; i < candidateCount; ++i)
 		{
-			if (cache.find(id)->second.Delete())
-				cache.erase(id);
+			const u64 id = candidates[i];
+			auto it = cache.find(id);
+			if (it != cache.end() && it->second.Delete())
+				cache.erase(it);
+			else if (it != cache.end())
+				cleanupOrder.push_back(id);
 		}
 	}
 
@@ -269,11 +303,15 @@ public:
 			texture.Delete();
 
 		cache.clear();
+		if constexpr (UseSharedCleanup)
+			cleanupOrder.clear();
 		INFO_LOG(RENDERER, "Texture cache cleared");
 	}
 
 protected:
 	std::unordered_map<u64, Texture> cache;
+	// A key queue preserves scan progress without retaining rehash-invalidated iterators.
+	std::deque<u64> cleanupOrder;
 	// Only use TexU and TexV from TSP in the cache key
 	//     TexV : 7, TexU : 7
 	const TSP TSPTextureCacheMask = { { 7, 7 } };

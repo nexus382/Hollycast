@@ -430,6 +430,26 @@ static void luaRegister(lua_State *L)
 	  		.beginNamespace("emulator")
 				.addFunction("startGame", gui_start_game)	// FIXME threading!
 				.addFunction("stopGame", std::function<void()>([]() { gui_stop_game(""); }))
+				.addFunction("openGdrom", std::function<void()>([]() {
+					bool restart = false;
+					if (gui_state == GuiState::Closed) {
+						gui_open_settings();
+						restart = true;
+					}
+					emu.openGdrom();
+					if (restart)
+						gui_open_settings();
+				}))
+				.addFunction("insertGdrom", std::function<void(const std::string&)>([](const std::string& path) {
+					bool restart = false;
+					if (gui_state == GuiState::Closed) {
+						gui_open_settings();
+						restart = true;
+					}
+					emu.insertGdrom(path);
+					if (restart)
+						gui_open_settings();
+				}))
 				.addFunction("pause", std::function<void()>([]() {
 					if (gui_state == GuiState::Closed)
 						gui_open_settings();
@@ -449,14 +469,10 @@ static void luaRegister(lua_State *L)
 						gui_open_settings();
 				}))
 				.addFunction("loadState", std::function<void(int)>([](int index) {
-					bool restart = false;
-					if (gui_state == GuiState::Closed) {
-						gui_open_settings();
-						restart = true;
-					}
-					dc_loadstate(index);
-					if (restart)
-						gui_open_settings();
+					// Lua callbacks can run synchronously inside a guest VBlank.
+					// Load through the UI thread so partial-restore shutdown never
+					// tries to stop or join the emulation thread from itself.
+					gui_runOnUiThread([index] { gui_loadState(index); });
 				}))
 				.addFunction("exit", dc_exit)
 				.addFunction("displayNotification", os_notify)

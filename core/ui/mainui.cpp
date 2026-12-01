@@ -18,35 +18,100 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+#include "audio/ui_sound.h"
 #include "mainui.h"
+#include "rewind.h"
+#include "test_harness.h"
+#include "debug/assembly_debugger.h"
 #include "hw/pvr/Renderer_if.h"
+#include "hw/sh4/sh4_core.h"
 #include "gui.h"
+#include "settings.h"
+#include "gui_debugger.h"
 #include "gui_menu.h"
+#include "settings_new.h"
 #include "oslib/oslib.h"
 #include "wsi/context.h"
 #include "cfg/option.h"
 #include "emulator.h"
+#include "network/ggpo.h"
+#include "rend/CustomTexture.h"
 #include "imgui_driver.h"
+#include "rend/vmu_window.h"
 #include "profiler/fc_profiler.h"
 #include "oslib/i18n.h"
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "remoteplay/remote_play.h"
+#endif
+#ifdef USE_HIKARU
+#include "hw/hikaru/frontend.h"
+#ifdef __APPLE__
+#include "wsi/gl_context.h"
+#endif
+#endif
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 static bool mainui_enabled;
 u32 MainFrameCount;
 static bool forceReinit;
 
+static int renderApi(RenderType type)
+{
+	if (isOpenGL(type)) return 0;
+	if (isVulkan(type)) return 1;
+	if (type == RenderType::DirectX9) return 2;
+	if (isMetal(type)) return 4;
+	return 3;
+}
+
 bool mainui_rend_frame()
 {
 	FC_PROFILE_SCOPE;
 
+	// Apply the confirmed choice before the next poll of Android lifecycle events.
+	gui_apply_pending_restart();
+	SettingsNew::processShaderLoading();
 	os_DoEvents();
 	os_UpdateInputState();
+	rewind_state::poll(gui_state == GuiState::Loading && !game_started);
+	test_harness::poll();
+	gui_poll_debugger();
+#ifdef USE_HIKARU
+	// Recreate before the first frame when entering or leaving Hikaru. In
+	// particular, an ES2 context (including an EGL desktop fallback) cannot
+	// be reused by Hikaru, which requires ES3.
+	const auto* context = GraphicsContext::Instance();
+	if (context != nullptr && isOpenGL(context->renderType())
+			&& context->isHikaruContext() != settings.platform.isHikaru())
+	{
+		forceReinit = true;
+		return false;
+	}
+#endif
+#if defined(__ANDROID__) && defined(HAVE_MOVABLE_VMUS)
+	vmu_window::update(!gui_is_open());
+#endif
 
 	if (gui_is_open())
 	{
+		if (gui_has_held_netplay_session())
+		{
+			try {
+				emu.pollHeldNetplay();
+			} catch (const FlycastException& e) {
+				gui_stop_game(e.what());
+				return false;
+			}
+		}
 		try {
+#ifdef __ANDROID__
+			// A menu hotkey can open Commands before the lifecycle pause is acknowledged.
+			emu.finishPendingPause();
+#endif
 			gui_display_ui();
 		} catch (const FlycastException& e) {
 			// Assume this is a graphics API issue
@@ -60,12 +125,35 @@ bool mainui_rend_frame()
 	else
 	{
 		try {
-			if (!emu.render())
+			const int uiFrame = ImGui::GetFrameCount();
+			const bool frameRendered = emu.render();
+			// Shared-thread execution leaves the guest's rounding mode active,
+			// including when a breakpoint or no-video program ends the slice.
+			if (!config::ThreadedRendering)
+				setDefaultRoundingMode();
+			// A render wait can expire between normal 30 Hz game frames. Do not
+			// turn that timeout into an extra swap of an incomplete backbuffer.
+			// Hikaru presents its completed image and OSD together, so a wait
+			// without a frame must not request the shared PVR fallback below.
+			// The debugger and GGPO recovery need UI updates even while the
+			// guest is stopped at a frame boundary and produces no new image.
+			const bool redrawOverlay = !settings.platform.isHikaru()
+					&& (assembly_debugger::active()
+						|| ggpo::reconnectSecondsRemaining() >= 0
+						|| ggpo::reconnectUnpauseSecondsRemaining() >= 0);
+			if (!frameRendered && (!emu.running() || !redrawOverlay))
 				return false;
+			// Fresh game frames already draw their overlay. Reuse the last
+			// completed game image when no overlay was drawn this frame.
+			if (ImGui::GetFrameCount() == uiFrame && redrawOverlay)
+			{
+				gui_display_osd(true);
+				// DX/OpenGL drivers normally receive this signal from a game
+				// frame. An overlay drawn on its own must also be presented.
+				imguiDriver->setFrameRendered();
+			}
 			if (config::ProfilerEnabled && config::ProfilerDrawToGUI)
 				gui_display_profiler();
-			// OSD and menu bar are rendered together
-			gui_draw_osd();
 		} catch (const RendererException& e) {
 			gui_error(i18n::Ts("Renderer error:") + "\n" + e.what() + "\n\n"
 					+ i18n::Ts("The game has been paused but it is recommended to restart Hollycast"));
@@ -94,6 +182,15 @@ void mainui_init()
 
 void mainui_term()
 {
+	test_harness::releaseInputs();
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru()
+			|| (GraphicsContext::Instance() != nullptr && GraphicsContext::Instance()->isHikaruContext()))
+		hikaru::frontend::suspendGraphics();
+#endif
+#if defined(__ANDROID__) && defined(HAVE_MOVABLE_VMUS)
+	vmu_window::shutdown();
+#endif
 	rend_term_renderer();
 }
 
@@ -104,27 +201,71 @@ void mainui_loop(bool forceStart)
 		mainui_enabled = true;
 	mainui_init();
 	RenderType currentRenderer = config::RendererType;
+	RenderType currentHostRenderer = hostRendererType(currentRenderer, settings.platform.isHikaru());
 
 	while (mainui_enabled)
 	{
 		fc_profiler::startThread("main");
+		tickUiSound();
 
-		if (mainui_rend_frame() && imguiDriver != nullptr)
+#ifdef USE_HIKARU
+		static const bool traceHikaru = std::getenv("HIKARU_TRACE_TIMING") != nullptr;
+		const bool measure = traceHikaru && settings.platform.isHikaru() && !gui_is_open();
+		const auto frameStart = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+#endif
+		const bool rendered = mainui_rend_frame();
+#ifdef USE_HIKARU
+		const auto renderEnd = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+#endif
+		if (rendered && imguiDriver != nullptr)
 		{
 			try {
+				test_harness::beforePresent();
+#if defined(USE_HIKARU) && defined(__APPLE__)
+				// Submit the game and overlay before the macOS SDL display wait,
+				// so the GPU can work while presentation is synchronized.
+				if (settings.platform.isHikaru() && isOpenGL(config::RendererType) && !gui_is_open() && config::VSync
+					&& !settings.input.fastForwardMode)
+					glFlush();
+#endif
 				imguiDriver->present();
+#ifdef USE_HIKARU
+				if (settings.platform.isHikaru()) hikaru::frontend::framePresented();
+#endif
+				test_harness::presented();
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+				remoteplay::capturePresentedFrame();
+#endif
 			} catch (const FlycastException& e) {
 				forceReinit = true;
 			}
 		}
+#ifdef USE_HIKARU
+		if (measure && rendered && !gui_is_open())
+		{
+			static unsigned frames;
+			static double renderMs, presentMs;
+			const auto end = std::chrono::steady_clock::now();
+			renderMs += std::chrono::duration<double, std::milli>(renderEnd - frameStart).count();
+			presentMs += std::chrono::duration<double, std::milli>(end - renderEnd).count();
+			if (++frames == 60)
+			{
+				std::fprintf(stderr, "Hikaru host timing: frames=%u render_ms=%.3f present_ms=%.3f total_ms=%.3f vsync=%d fast_forward=%d\n",
+					frames, renderMs / frames, presentMs / frames, (renderMs + presentMs) / frames,
+					int(bool(config::VSync)), int(settings.input.fastForwardMode));
+				frames = 0; renderMs = presentMs = 0;
+			}
+		}
+#endif
 		if (imguiDriver == nullptr)
 			forceReinit = true;
 
-		if (config::RendererType != currentRenderer || forceReinit)
+		const auto desiredHostRenderer = hostRendererType(config::RendererType, settings.platform.isHikaru());
+		if (config::RendererType != currentRenderer || desiredHostRenderer != currentHostRenderer || forceReinit)
 		{
 			mainui_term();
-			int prevApi = isOpenGL(currentRenderer) ? 0 : isVulkan(currentRenderer) ? 1 : currentRenderer == RenderType::DirectX9 ? 2 : 3;
-			int newApi = isOpenGL(config::RendererType) ? 0 : isVulkan(config::RendererType) ? 1 : config::RendererType == RenderType::DirectX9 ? 2 : 3;
+			int prevApi = renderApi(currentRenderer);
+			int newApi = renderApi(config::RendererType);
 			if (newApi != prevApi || forceReinit)
 			{
 				try {
@@ -146,8 +287,18 @@ void mainui_loop(bool forceStart)
 				}
 			}
 			mainui_init();
+			if (!gui_is_open() && custom_texture.needsRefresh())
+			{
+				try {
+					emu.stop();
+					gui_setState(GuiState::Loading);
+				} catch (const FlycastException& e) {
+					gui_stop_game(e.what());
+				}
+			}
 			forceReinit = false;
 			currentRenderer = config::RendererType;
+			currentHostRenderer = hostRendererType(currentRenderer, settings.platform.isHikaru());
 		}
 
 		fc_profiler::endThread(config::ProfilerFrameWarningTime);

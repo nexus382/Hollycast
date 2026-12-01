@@ -2,6 +2,7 @@
     Created on: Oct 2, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -19,10 +20,16 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "vulkan_context.h"
+#include "vulkan_shader_chain.h"
 #include "vulkan_renderer.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "ui/gui.h"
+#ifndef LIBRETRO
+#include "ui/performance_overlay.h"
+#include "ui/settings_new.h"
+#include "ui/shader_preview_layout.h"
+#endif
 #ifdef USE_SDL
 #include <sdl/sdl.h>
 #include <SDL_vulkan.h>
@@ -54,8 +61,8 @@ void ReInitOSD();
 
 #ifdef VK_DEBUG
 #ifndef __ANDROID__
-VKAPI_ATTR static VkBool32 VKAPI_CALL debugUtilsMessengerCallback(VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity, VkDebugUtilsMessageTypeFlagsEXT messageTypes,
-									 VkDebugUtilsMessengerCallbackDataEXT const * pCallbackData, void * /*pUserData*/)
+static vk::Bool32 debugUtilsMessengerCallback(vk::DebugUtilsMessageSeverityFlagBitsEXT messageSeverity, vk::DebugUtilsMessageTypeFlagsEXT messageTypes,
+									 vk::DebugUtilsMessengerCallbackDataEXT const *pCallbackData, void * /*pUserData*/)
 {
 	std::string msg = vk::to_string(static_cast<vk::DebugUtilsMessageSeverityFlagBitsEXT>(messageSeverity)) + ": "
 			+ vk::to_string(static_cast<vk::DebugUtilsMessageTypeFlagsEXT>(messageTypes)) + ": ";
@@ -150,6 +157,8 @@ bool VulkanContext::InitInstance(const char** extensions, uint32_t extensions_co
 		PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 #if defined(__ANDROID__) && HOST_CPU == CPU_ARM64
 		vkGetInstanceProcAddr = loadVulkanDriver();
+#elif defined(__APPLE__) && defined(USE_SDL)
+		vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
 #else
 		static vk::detail::DynamicLoader dl;
 		vkGetInstanceProcAddr = dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
@@ -178,7 +187,6 @@ bool VulkanContext::InitInstance(const char** extensions, uint32_t extensions_co
 #ifdef VK_DEBUG
 #ifndef __ANDROID__
 		vext.push_back(vk::EXTDebugUtilsExtensionName);
-		vext.push_back(vk::EXTDebugReportExtensionName);
 		layer_names.push_back("VK_LAYER_KHRONOS_validation");
 #else
 		vext.push_back(vk::EXTDebugReportExtensionName);	// NDK <= 19?
@@ -432,6 +440,8 @@ bool VulkanContext::InitDevice()
 			ERROR_LOG(RENDERER, "Could not find a queue for graphics or present");
 			return false;
 		}
+
+		graphicsComputeSupported = static_cast<bool>(queueFamilyProperties[graphicsQueueIndex].queueFlags & vk::QueueFlagBits::eCompute);
 		if (graphicsQueueIndex == presentQueueIndex)
 			DEBUG_LOG(RENDERER, "Using Graphics+Present queue family");
 		else
@@ -508,12 +518,19 @@ bool VulkanContext::InitDevice()
 			NOTICE_LOG(RENDERER, "VK_GOOGLE_display_timing supported");
 #endif
 
+		dynamicLocalReadSupported = tryAddDeviceExtension(vk::KHRCreateRenderpass2ExtensionName)
+				&& tryAddDeviceExtension(vk::KHRDepthStencilResolveExtensionName)
+				&& tryAddDeviceExtension(vk::KHRDynamicRenderingExtensionName)
+				&& tryAddDeviceExtension(vk::KHRDynamicRenderingLocalReadExtensionName);
+
 		// Get device features
 
 		vk::StructureChain<
 			vk::PhysicalDeviceFeatures2,
 			vk::PhysicalDeviceProvokingVertexFeaturesEXT,
-			vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR
+			vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR,
+			vk::PhysicalDeviceDynamicRenderingFeaturesKHR,
+			vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR
 		> featuresChainHelper;
 
 		vk::PhysicalDeviceFeatures2& featuresChain = featuresChainHelper.get();
@@ -529,6 +546,12 @@ bool VulkanContext::InitDevice()
 		if (!bufferDeviceAddressSupported)
 		{
 			featuresChainHelper.unlink<vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR>();
+		}
+
+		auto& dynaRenderLocalReadFeatures = featuresChainHelper.get<vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR>();
+		if (!dynamicLocalReadSupported) {
+			featuresChainHelper.unlink<vk::PhysicalDeviceDynamicRenderingFeaturesKHR>();
+			featuresChainHelper.unlink<vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR>();
 		}
 
 		// Get the physical device's features
@@ -551,6 +574,13 @@ bool VulkanContext::InitDevice()
 		{
 			bufferDeviceAddressSupported &= bufferDeviceAddressFeatures.bufferDeviceAddress;
 			NOTICE_LOG(RENDERER, "bufferDeviceAddressSupported %d", bufferDeviceAddressSupported);
+		}
+		if (dynamicLocalReadSupported)
+		{
+			if (!dynaRenderLocalReadFeatures || !dynaRenderLocalReadFeatures.dynamicRenderingLocalRead)
+				dynamicLocalReadSupported = false;
+			else
+				NOTICE_LOG(RENDERER, "dynamicLocalReadSupported");
 		}
 
 		samplerAnisotropy = features.samplerAnisotropy;
@@ -584,13 +614,36 @@ bool VulkanContext::InitDevice()
 	    presentQueue = device->getQueue(presentQueueIndex, 0);
 	    swappyvk::setQueueFamilyIndex(googleTimingSupported, device.get(), presentQueue, presentQueueIndex);
 
+		const u32 timestampValidBits = queueFamilyProperties[graphicsQueueIndex].timestampValidBits;
+		gpuTimingAvailable = timestampValidBits != 0
+			&& physicalDeviceProperties.limits.timestampPeriod > 0.f;
+		gpuTimestampPeriod = gpuTimingAvailable ? physicalDeviceProperties.limits.timestampPeriod : 0.0;
+		gpuTimestampMask = timestampValidBits >= 64 ? ~u64{0} : (u64{1} << timestampValidBits) - 1;
+		if (gpuTimingAvailable)
+		{
+			vk::QueryPoolCreateInfo queryPoolInfo {};
+			queryPoolInfo.queryType = vk::QueryType::eTimestamp;
+			queryPoolInfo.queryCount = static_cast<u32>(GpuTimingQueryCount * 2);
+			try {
+				gpuTimingQueryPool = device->createQueryPoolUnique(queryPoolInfo);
+			} catch (const vk::SystemError& error) {
+				// Timestamp storage is optional. Its allocation must not prevent
+				// rendering, but a lost device still needs the normal recovery path.
+				if (error.code().value() == static_cast<int>(vk::Result::eErrorDeviceLost))
+					throw;
+				gpuTimingAvailable = false;
+				gpuTimingQueryPool.reset();
+				WARN_LOG(RENDERER, "GPU timing unavailable: %s", error.what());
+			}
+		}
+
 	    // Descriptor pool
         std::array<vk::DescriptorPoolSize, 11> pool_sizes =
         {
             vk::DescriptorPoolSize(vk::DescriptorType::eSampler, 2),
             vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, 40000),
             vk::DescriptorPoolSize(vk::DescriptorType::eSampledImage, 2),
-            vk::DescriptorPoolSize(vk::DescriptorType::eStorageImage, 12),
+            vk::DescriptorPoolSize(vk::DescriptorType::eStorageImage, 4096),
             vk::DescriptorPoolSize(vk::DescriptorType::eUniformTexelBuffer, 2),
 			vk::DescriptorPoolSize(vk::DescriptorType::eStorageTexelBuffer, 2),
             vk::DescriptorPoolSize(vk::DescriptorType::eUniformBuffer, 80000),
@@ -645,6 +698,7 @@ bool VulkanContext::InitDevice()
 	    quadDrawer = std::make_unique<QuadDrawer>();
 	    quadRotatePipeline = std::make_unique<QuadPipeline>(true, true);
 	    quadRotateDrawer = std::make_unique<QuadDrawer>();
+	    shaderChain = std::make_unique<VulkanShaderChain>();
 
 		vk::PhysicalDeviceProperties props = physicalDevice.getProperties();
 		driverName = (const char *)props.deviceName;
@@ -694,6 +748,7 @@ void VulkanContext::CreateSwapChain()
 				WARN_LOG(RENDERER, "VulkanContext::CreateSwapChain: waitForFences failed %d", (int)res);
 		}
 		inFlightObjects.clear();
+		ResetGpuTiming();
 		overlay->Term();
 		framebuffers.clear();
 		drawFences.clear();
@@ -753,33 +808,27 @@ void VulkanContext::CreateSwapChain()
 
 			// The FIFO present mode is guaranteed by the spec to be supported
 			vk::PresentModeKHR swapchainPresentMode = vk::PresentModeKHR::eFifo;
-			bool mailboxSupported = false;
-			// Use FIFO on mobile, prefer Mailbox on desktop
-			for (auto& presentMode : physicalDevice.getSurfacePresentModesKHR(GetSurface()))
+			// Use FIFO if VSync is enabled, otherwise use Immediate, or Mailbox if Immediate not available
+			if (!swapOnVSync)
 			{
-				if (presentMode == vk::PresentModeKHR::eMailbox)
-					mailboxSupported = true;
-#if HOST_CPU != CPU_ARM && HOST_CPU != CPU_ARM64 && !defined(__ANDROID__)
-				if (swapOnVSync && presentMode == vk::PresentModeKHR::eMailbox
-						&& vendorID != VENDOR_ATI && vendorID != VENDOR_AMD)
+				bool mailboxSupported = false;
+				for (auto& presentMode : physicalDevice.getSurfacePresentModesKHR(GetSurface()))
 				{
+					if (presentMode == vk::PresentModeKHR::eMailbox)
+						mailboxSupported = true;
+					if (presentMode == vk::PresentModeKHR::eImmediate)
+					{
+						INFO_LOG(RENDERER, "Using immediate present mode");
+						swapchainPresentMode = vk::PresentModeKHR::eImmediate;
+						break;
+					}
+				}
+				if (swapchainPresentMode == vk::PresentModeKHR::eFifo && mailboxSupported)
+				{
+					// prefer mailbox over FIFO if immediate isn't available
 					INFO_LOG(RENDERER, "Using mailbox present mode");
 					swapchainPresentMode = vk::PresentModeKHR::eMailbox;
-					break;
 				}
-#endif
-				if (!swapOnVSync && presentMode == vk::PresentModeKHR::eImmediate)
-				{
-					INFO_LOG(RENDERER, "Using immediate present mode");
-					swapchainPresentMode = vk::PresentModeKHR::eImmediate;
-					break;
-				}
-			}
-			if (!swapOnVSync && swapchainPresentMode == vk::PresentModeKHR::eFifo && mailboxSupported)
-			{
-				// prefer mailbox over FIFO if immediate isn't available
-				INFO_LOG(RENDERER, "Using mailbox present mode");
-				swapchainPresentMode = vk::PresentModeKHR::eMailbox;
 			}
 #ifndef SWAPPY
 			if (swapOnVSync && config::DupeFrames && settings.display.refreshRate > 60.f)
@@ -800,6 +849,12 @@ void VulkanContext::CreateSwapChain()
 			if (surfaceCapabilities.maxImageCount != 0)
 				imageCount = std::min(imageCount, surfaceCapabilities.maxImageCount);
 			vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment;
+#ifdef HOLLYCAST_TEST_HARNESS
+			// Read the composited image without depending on desktop capture.
+			harnessCanCapture = static_cast<bool>(surfaceCapabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc);
+			if (harnessCanCapture)
+				usage |= vk::ImageUsageFlagBits::eTransferSrc;
+#endif
 #if defined(TEST_AUTOMATION) || (defined(VIDEO_ROUTING) && defined(TARGET_MAC))
 			// for final screenshot or Syphon
 			usage |= vk::ImageUsageFlagBits::eTransferSrc;
@@ -859,6 +914,9 @@ void VulkanContext::CreateSwapChain()
 			throw InvalidVulkanContext();
 		}
 
+		depthSamplingSupported = static_cast<bool>(physicalDevice.getFormatProperties(depthFormat).optimalTilingFeatures
+				& vk::FormatFeatureFlagBits::eSampledImage);
+
 	    // Render pass
 	    vk::AttachmentDescription attachmentDescription = vk::AttachmentDescription(vk::AttachmentDescriptionFlags(), presentFormat, vk::SampleCountFlagBits::e1,
 	    		vk::AttachmentLoadOp::eClear, vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
@@ -881,13 +939,13 @@ void VulkanContext::CreateSwapChain()
 	    			view.get(), width, height, 1)));
 	    	drawFences.push_back(device->createFenceUnique(vk::FenceCreateInfo(vk::FenceCreateFlagBits::eSignaled)));
 	    }
-	    renderCompleteSemaphores.reserve(imageViews.size() + 1);
+	    // Reacquiring an image proves presentation has consumed its semaphore.
+	    renderCompleteSemaphores.reserve(imageViews.size());
+	    for (unsigned i = 0; i < imageViews.size(); i++)
+		renderCompleteSemaphores.push_back(device->createSemaphoreUnique(vk::SemaphoreCreateInfo()));
 	    imageAcquiredSemaphores.reserve(imageViews.size() + 1);
 	    for (unsigned i = 0; i < imageViews.size() + 1; i++)
-	    {
-	    	renderCompleteSemaphores.push_back(device->createSemaphoreUnique(vk::SemaphoreCreateInfo()));
 	    	imageAcquiredSemaphores.push_back(device->createSemaphoreUnique(vk::SemaphoreCreateInfo()));
-	    }
 	    inFlightObjects.resize(imageViews.size());
 	    currentSemaphore = 0;
 	    quadPipeline->Init(shaderManager.get(), *renderPass, 0);
@@ -1001,6 +1059,7 @@ void VulkanContext::NewFrame()
 		WARN_LOG(RENDERER, "vk:SystemError: %s", e.what());
 		throw FlycastException("Vulkan system error");
 	}
+	pollGpuTiming();
 	device->resetCommandPool(*commandPools[currentImage], vk::CommandPoolResetFlagBits::eReleaseResources);
 	inFlightObjects[currentImage].clear();
 	vk::CommandBuffer commandBuffer = *commandBuffers[currentImage];
@@ -1031,12 +1090,115 @@ void VulkanContext::EndFrame(vk::CommandBuffer overlayCmdBuffer)
 	if (overlayCmdBuffer)
 		allCmdBuffers.push_back(overlayCmdBuffer);
 	allCmdBuffers.push_back(commandBuffer);
-	vk::SubmitInfo submitInfo(*imageAcquiredSemaphores[currentSemaphore], wait_stage, allCmdBuffers, *renderCompleteSemaphores[currentSemaphore]);
+	vk::SubmitInfo submitInfo(*imageAcquiredSemaphores[currentSemaphore], wait_stage, allCmdBuffers, *renderCompleteSemaphores[currentImage]);
 	device->resetFences(*drawFences[currentImage]);
 	graphicsQueue.submit(submitInfo, *drawFences[currentImage]);
+	currentSemaphore = (currentSemaphore + 1) % imageAcquiredSemaphores.size();
+	// Both timestamps were written by earlier renderer submissions on this
+	// queue. This later fence proves those writes completed without extending
+	// the measured interval through presentation or unrelated RTT work.
+	for (std::size_t i = 0; i < gpuTimingWaitingCount; ++i)
+	{
+		const std::size_t slot = (gpuTimingReadIndex + i) % GpuTimingQueryCount;
+		if (gpuTimingFenceIndices[slot] < 0)
+			gpuTimingFenceIndices[slot] = static_cast<int>(currentImage);
+	}
 	assert(rendering);
 	rendering = false;
 	renderDone = true;
+}
+
+void VulkanContext::pollGpuTiming()
+{
+#ifndef LIBRETRO
+	if (!gpuTimingAvailable || !gpuTimingQueryPool)
+		return;
+
+	while (gpuTimingWaitingCount != 0)
+	{
+		const int fenceIndex = gpuTimingFenceIndices[gpuTimingReadIndex];
+		if (fenceIndex < 0 || device->getFenceStatus(*drawFences[fenceIndex]) != vk::Result::eSuccess)
+			break;
+
+		std::array<std::uint64_t, 2> timestamps {};
+		const vk::Result result = device->getQueryPoolResults(*gpuTimingQueryPool,
+			static_cast<std::uint32_t>(gpuTimingReadIndex * 2), 2, sizeof(timestamps), timestamps.data(), sizeof(std::uint64_t),
+			vk::QueryResultFlagBits::e64);
+		if (result == vk::Result::eNotReady)
+		{
+			// Keep the slot until its timestamps are available. Retiring it
+			// here would discard the sample and allow premature query reuse.
+			break;
+		}
+		if (result == vk::Result::eSuccess)
+		{
+			// Timestamp counters wrap at the queue's valid bit width, which may
+			// be narrower than the 64-bit query result even on a 64-bit host.
+			const u64 ticks = (timestamps[1] - timestamps[0]) & gpuTimestampMask;
+			const double nanoseconds = static_cast<double>(ticks) * gpuTimestampPeriod;
+			performance_overlay::recordGpuTimingSample(
+				static_cast<std::uint64_t>(nanoseconds), gpuTimingEpochs[gpuTimingReadIndex]);
+		}
+		else
+		{
+			gpuTimingAvailable = false;
+			performance_overlay::setGpuTimingSupported(false);
+		}
+		gpuTimingFenceIndices[gpuTimingReadIndex] = -1;
+		gpuTimingReadIndex = (gpuTimingReadIndex + 1) % GpuTimingQueryCount;
+		--gpuTimingWaitingCount;
+	}
+#endif
+}
+
+void VulkanContext::BeginGpuTiming(vk::CommandBuffer commandBuffer)
+{
+#ifndef LIBRETRO
+	if (!performance_overlay::isGpuTimingRequested())
+		return;
+	performance_overlay::setGpuTimingSupported(gpuTimingAvailable);
+	// An unfinished pair still belongs to its recorded command buffer.
+	// Renderer-error recovery discards it via ResetGpuTiming after WaitIdle;
+	// a later begin must not reset queries that those commands still reference.
+	if (!gpuTimingAvailable || !gpuTimingQueryPool || gpuTimingCommandBuffer || gpuTimingWaitingCount == GpuTimingQueryCount)
+		return;
+
+	const std::uint32_t firstQuery = static_cast<std::uint32_t>(gpuTimingWriteIndex * 2);
+	gpuTimingEpochs[gpuTimingWriteIndex] = performance_overlay::getGpuTimingEpoch();
+	commandBuffer.resetQueryPool(*gpuTimingQueryPool, firstQuery, 2);
+	commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *gpuTimingQueryPool, firstQuery);
+	gpuTimingCommandBuffer = commandBuffer;
+#endif
+}
+
+void VulkanContext::EndGpuTiming(vk::CommandBuffer commandBuffer)
+{
+#ifndef LIBRETRO
+	// Direct framebuffer uploads use a different command pool. A skipped
+	// begin there must not end a pair still owned by a screen render pass.
+	if (!gpuTimingCommandBuffer || gpuTimingCommandBuffer != commandBuffer || !gpuTimingQueryPool)
+		return;
+
+	const std::uint32_t firstQuery = static_cast<std::uint32_t>(gpuTimingWriteIndex * 2);
+	commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *gpuTimingQueryPool, firstQuery + 1);
+	// The presentation fence is assigned only after the renderer command
+	// buffer has been submitted. Never poll an old, still-signaled fence.
+	gpuTimingFenceIndices[gpuTimingWriteIndex] = -1;
+	gpuTimingWriteIndex = (gpuTimingWriteIndex + 1) % GpuTimingQueryCount;
+	++gpuTimingWaitingCount;
+	gpuTimingCommandBuffer = nullptr;
+#endif
+}
+
+void VulkanContext::ResetGpuTiming()
+{
+	gpuTimingFenceIndices.fill(-1);
+	gpuTimingEpochs.fill(0);
+	gpuTimingReadIndex = 0;
+	gpuTimingWriteIndex = 0;
+	gpuTimingWaitingCount = 0;
+	gpuTimingCommandBuffer = nullptr;
+	performance_overlay::setGpuTimingSupported(false);
 }
 
 void VulkanContext::Present() noexcept
@@ -1045,7 +1207,9 @@ void VulkanContext::Present() noexcept
 	{
 		try {
 			DoSwapAutomation();
-			vk::Result res = swappyvk::present(presentQueue, vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentSemaphore]), 1, &(*swapChain), &currentImage));
+			vk::Result res = swappyvk::present(presentQueue, vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentImage]), 1, &(*swapChain), &currentImage));
+			if (res == vk::Result::eSuccess || res == vk::Result::eSuboptimalKHR)
+				performance_overlay::recordPresentedFrame();
 #if defined(VK_USE_PLATFORM_METAL_EXT) || defined(__APPLE__)
 			// presentKHR lists eSuboptimalKHR as a success code so it is
 			// returned rather than thrown. Treat it as a request to
@@ -1058,17 +1222,21 @@ void VulkanContext::Present() noexcept
 			if (res == vk::Result::eSuboptimalKHR)
 				resized = true;
 #endif
-			currentSemaphore = (currentSemaphore + 1) % renderCompleteSemaphores.size();
 #ifndef SWAPPY
 			if (lastFrameView && IsValid() && !gui_is_open()
 					&& swapOnVSync && config::DupeFrames)
 			{
 				const int interval = swapInterval * gameSwapInterval;
-				for (int i = 1; i < interval; i++)
+				for (int i = 1; i < interval && !resized; i++)
 				{
-					PresentFrame(vk::Image(), lastFrameView, lastFrameExtent, lastFrameAR);
-					res = presentQueue.presentKHR(vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentSemaphore]), 1, &(*swapChain), &currentImage));
-					currentSemaphore = (currentSemaphore + 1) % renderCompleteSemaphores.size();
+					renderDone = false;
+					PresentFrame(vk::Image(), lastFrameView, lastFrameSourceExtent, lastFrameSourceAR);
+					// Acquisition can fail during resize, leaving no completion semaphore to wait on.
+					if (!renderDone)
+						break;
+					res = presentQueue.presentKHR(vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentImage]), 1, &(*swapChain), &currentImage));
+					if (res == vk::Result::eSuccess || res == vk::Result::eSuboptimalKHR)
+						performance_overlay::recordPresentedFrame();
 					if (res == vk::Result::eSuboptimalKHR)
 					{
 						// Stop queuing additional dupe presents into a swap
@@ -1101,44 +1269,78 @@ void VulkanContext::Present() noexcept
 		}
 }
 
-void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio)
+static vk::Rect2D getPresentRect(int outputWidth, int outputHeight, float aspectRatio, bool includeBorders = false)
 {
+	const int topInset = std::clamp(getScaledTopInset(), 0, outputHeight);
+	int drawableWidth = outputWidth;
+	int drawableHeight = outputHeight - topInset;
+	if (SettingsNew::shaderLiveTuneActive()) {
+		const auto layout = SettingsNew::shaderPreviewLayout(outputWidth, outputHeight, topInset);
+		drawableWidth = layout.gameWidth;
+		drawableHeight = layout.gameHeight;
+	}
+	int dx = 0;
+	int dy = 0;
+	if (!includeBorders)
+		getWindowboxDimensions(drawableWidth, drawableHeight, aspectRatio, dx, dy, config::Rotate90);
+	return vk::Rect2D(vk::Offset2D(dx, dy + topInset),
+			vk::Extent2D(drawableWidth - dx * 2, drawableHeight - dy * 2));
+}
+
+void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
+		bool presentationTransformApplied, bool fullPresentation, bool precomposed)
+{
+	const vk::Rect2D contentRect = getPresentRect(width, height, aspectRatio);
+	const vk::Rect2D presentRect = fullPresentation ? getPresentRect(width, height, aspectRatio, true) : contentRect;
+	if (extent.width == 0 || extent.height == 0 || presentRect.extent.width == 0 || presentRect.extent.height == 0)
+		return;
 	QuadVertex vtx[4] {
 		{ -1, -1, 0, 0, 0 },
 		{  1, -1, 0, 1, 0 },
 		{ -1,  1, 0, 0, 1 },
 		{  1,  1, 0, 1, 1 },
 	};
-	float shiftX, shiftY;
-	getVideoShift(shiftX, shiftY);
-	vtx[0].x = vtx[2].x = -1.f + shiftX * 2.f / extent.width;
-	vtx[1].x = vtx[3].x = vtx[0].x + 2;
-	vtx[0].y = vtx[1].y = -1.f + shiftY * 2.f / extent.height;
-	vtx[2].y = vtx[3].y = vtx[0].y + 2;
+	if (!precomposed) {
+		float shiftX, shiftY;
+		getVideoShift(shiftX, shiftY);
+		// The guest shift is relative to the source image and follows its rotation.
+		shiftX /= extent.width;
+		shiftY /= extent.height;
+		if (presentationTransformApplied && config::Rotate90) {
+			const float sourceShiftX = shiftX;
+			shiftX = shiftY;
+			shiftY = -sourceShiftX;
+		}
+		if (fullPresentation) {
+			shiftX *= static_cast<float>(contentRect.extent.width) / presentRect.extent.width;
+			shiftY *= static_cast<float>(contentRect.extent.height) / presentRect.extent.height;
+		}
+		vtx[0].x = vtx[2].x = -1.f + shiftX * 2.f;
+		vtx[1].x = vtx[3].x = vtx[0].x + 2;
+		vtx[0].y = vtx[1].y = -1.f + shiftY * 2.f;
+		vtx[2].y = vtx[3].y = vtx[0].y + 2;
+	}
 
 	vk::CommandBuffer commandBuffer = GetCurrentCommandBuffer();
 
 	static const float scopeColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 	CommandBufferDebugScope _(commandBuffer, "DrawFrame", scopeColor);
 
-	if (config::Rotate90)
+	const bool rotate = precomposed ? lastFramePrecomposedRotation : config::Rotate90.get();
+	const bool rotateAtPresentation = rotate && !presentationTransformApplied;
+	if (rotateAtPresentation)
 		quadRotatePipeline->BindPipeline(commandBuffer);
 	else
 		quadPipeline->BindPipeline(commandBuffer);
 
-	// Adjust 'viewport.y', 'viewport.height', 'Offset2D.y', and 'Extent2D.height'
-	// to avoid framebuffer overlapping with the menu bar
-	int topInset = getScaledTopInset();
-	int outheight = height - topInset;
-
-	int dx = 0;
-	int dy = 0;
-	getWindowboxDimensions(width, outheight, aspectRatio, dx, dy, config::Rotate90);
-
-	vk::Viewport viewport(dx, dy + topInset, width - dx * 2, outheight - dy * 2);
+#ifndef LIBRETRO
+	performance_overlay::recordOutputViewport(presentRect.extent.width, presentRect.extent.height);
+#endif
+	vk::Viewport viewport(static_cast<float>(presentRect.offset.x), static_cast<float>(presentRect.offset.y),
+			static_cast<float>(presentRect.extent.width), static_cast<float>(presentRect.extent.height));
 	commandBuffer.setViewport(0, viewport);
-	commandBuffer.setScissor(0, vk::Rect2D(vk::Offset2D(dx, dy + topInset), vk::Extent2D(width - dx * 2, outheight - dy * 2)));
-	if (config::Rotate90)
+	commandBuffer.setScissor(0, presentRect);
+	if (rotateAtPresentation)
 		quadRotateDrawer->Draw(commandBuffer, imageView, vtx, !config::LinearInterpolation);
 	else
 		quadDrawer->Draw(commandBuffer, imageView, vtx, !config::LinearInterpolation);
@@ -1166,19 +1368,70 @@ vk::CommandBuffer VulkanContext::PrepareOverlay(bool vmu, bool crosshair)
 
 extern Renderer *renderer;
 
-void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio) noexcept
+bool VulkanContext::ShouldPreserveSceneDepth() const
+{
+	return shaderChain && CanSampleDepth() && !config::EmulateFramebuffer
+			&& postprocess::hasConfiguredShaderSelection();
+}
+
+bool VulkanContext::HikaruShaderNeedsSceneDepth() const
+{
+	return shaderChain && shaderChain->needsSceneDepth();
+}
+
+void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
+		vk::Image depthImage, vk::ImageView depthView, bool hikaru, vk::ImageAspectFlags depthAspects) noexcept
 {
 	lastFrameView = imageView;
-	lastFrameExtent = extent;
-	lastFrameAR = aspectRatio;
+	lastFrameSourceExtent = extent;
+	lastFrameSourceAR = aspectRatio;
+	bool presentationTransformApplied = image ? false : lastFramePresentationTransformApplied;
+	bool fullPresentation = image ? false : lastFrameFullPresentation;
+	// With shaders or preview active, Hikaru has already composed the display canvas.
+	const bool precomposed = image
+			? hikaru && (postprocess::hasConfiguredShaderSelection() || SettingsNew::shaderLiveTuneActive())
+			: lastFramePrecomposed;
+	const bool rotate = !image && precomposed ? lastFramePrecomposedRotation : config::Rotate90.get();
+	const float displayAspectRatio = rotate ? 1.f / aspectRatio : aspectRatio;
 
 	if (imageView && IsValid())
 	{
 		try {
 			NewFrame();
+			bool processed = false;
+			vk::Extent2D drawExtent = image ? extent : lastFrameExtent;
+			if (image && shaderChain) {
+				vk::ImageView processedView;
+				const vk::Rect2D presentRect = getPresentRect(width, height, aspectRatio);
+				const vk::Rect2D fullRect = getPresentRect(width, height, aspectRatio, true);
+				postprocess::ShaderFrameInfo shaderFrame { static_cast<int>(extent.width), static_cast<int>(extent.height),
+						static_cast<int>(presentRect.extent.width), static_cast<int>(presentRect.extent.height),
+						static_cast<uint32_t>(FrameCount), rotate, displayAspectRatio };
+				shaderFrame.presentation = { static_cast<int>(fullRect.extent.width), static_cast<int>(fullRect.extent.height),
+						presentRect.offset.x - fullRect.offset.x, presentRect.offset.y - fullRect.offset.y,
+						shaderFrame.viewportWidth, shaderFrame.viewportHeight,
+						{ VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f } };
+				processed = shaderChain->render(image, imageView, extent,
+						shaderFrame, processedView,
+						presentationTransformApplied, depthImage, depthView, depthAspects);
+				fullPresentation = processed && shaderChain->startsInDisplaySpace() && shaderFrame.presentation.hasBorders();
+				if (processed)
+					imageView = processedView;
+				if (processed && presentationTransformApplied)
+					drawExtent = fullPresentation ? fullRect.extent : presentRect.extent;
+			}
+			lastFrameView = imageView;
+			lastFrameExtent = drawExtent;
+			lastFrameAR = presentationTransformApplied
+					? static_cast<float>(drawExtent.width) / drawExtent.height
+					: precomposed ? displayAspectRatio : aspectRatio;
+			lastFramePresentationTransformApplied = presentationTransformApplied;
+			lastFrameFullPresentation = fullPresentation;
+			lastFramePrecomposed = precomposed;
+			lastFramePrecomposedRotation = precomposed && rotate;
 			auto overlayCmdBuffer = PrepareOverlay(config::FloatVMUs, true);
 			gui_draw_osd();
-			if (GetVendorID() == VulkanContext::VENDOR_NVIDIA && image)
+			if (GetVendorID() == VulkanContext::VENDOR_NVIDIA && image && !processed)
 			{
 				vk::ImageMemoryBarrier barrier(
 						vk::AccessFlagBits::eColorAttachmentWrite,
@@ -1200,7 +1453,7 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 			BeginRenderPass();
 
 			if (lastFrameView) // Might have been nullified if swap chain recreated
-				DrawFrame(imageView, extent, aspectRatio);
+				DrawFrame(imageView, extent, aspectRatio, presentationTransformApplied, fullPresentation, precomposed);
 
 			DrawOverlay(settings.display.uiScale, config::FloatVMUs, true);
 			imguiDriver->renderDrawData(ImGui::GetDrawData(), false);
@@ -1217,7 +1470,8 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 void VulkanContext::PresentLastFrame()
 {
 	if (lastFrameView && IsValid())
-		DrawFrame(lastFrameView, lastFrameExtent, lastFrameAR);
+		DrawFrame(lastFrameView, lastFrameSourceExtent, lastFrameSourceAR,
+				lastFramePresentationTransformApplied, lastFrameFullPresentation, lastFramePrecomposed);
 }
 
 void VulkanContext::term()
@@ -1252,6 +1506,9 @@ void VulkanContext::term()
 		}
 	}
 	overlay.reset();
+	gpuTimingQueryPool.reset();
+	ResetGpuTiming();
+	gpuTimingAvailable = false;
 	ShaderCompiler::Term();
 	swapChain.reset();
 	imageViews.clear();
@@ -1262,6 +1519,7 @@ void VulkanContext::term()
 	quadPipelineWithAlpha.reset();
 	quadRotateDrawer.reset();
 	quadRotatePipeline.reset();
+	shaderChain.reset();
 	shaderManager.reset();
 	descriptorPool.reset();
 	commandBuffers.clear();
@@ -1405,6 +1663,7 @@ void VulkanContext::DoSwapAutomation()
 
 			device->unmapMemory(*deviceMemory);
 		}
+		rend_term_renderer();
 		dc_exit();
 		flycast_term();
 		exit(0);
@@ -1473,6 +1732,9 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 {
 	if (!lastFrameView)
 		return false;
+	// The retained shader output may already include the display rotation.
+	const bool rotate = lastFramePrecomposed ? lastFramePrecomposedRotation : config::Rotate90.get();
+	const bool rotateAtCapture = rotate && !lastFramePresentationTransformApplied;
 
 	if (width != 0) {
 		height = width / lastFrameAR;
@@ -1484,7 +1746,7 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	{
 		width = lastFrameExtent.width;
 		height = lastFrameExtent.height;
-		if (config::Rotate90)
+		if (rotateAtCapture)
 			std::swap(width, height);
 		// We need square pixels for PNG
 		int w = lastFrameAR * height;
@@ -1535,7 +1797,7 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 			vk::SubpassContents::eInline);
 
 	// Pipeline
-	QuadPipeline pipeline(true, config::Rotate90);
+	QuadPipeline pipeline(true, rotateAtCapture);
 	pipeline.Init(shaderManager.get(), *renderPass, 0);
 	pipeline.BindPipeline(*commandBuffer);
 

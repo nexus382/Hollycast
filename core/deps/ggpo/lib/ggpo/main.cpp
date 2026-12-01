@@ -1,5 +1,6 @@
 /* -----------------------------------------------------------------------
  * GGPO.net (http://ggpo.net)  -  Copyright 2009 GroundStorm Studios, LLC.
+ * Portions Copyright 2026 The Hollycast Authors
  *
  * Use of this software is governed by the MIT license that can be found
  * in the LICENSE file.
@@ -33,6 +34,15 @@ ggpo_start_session(GGPOSession **session,
 				   const void *verification,
 				   int verification_size)
 {
+   return ggpo_start_session_with_socket(session, cb, game, num_players, input_size,
+                                         localport, verification, verification_size, nullptr);
+}
+
+GGPOErrorCode
+ggpo_start_session_with_socket(GGPOSession **session, GGPOSessionCallbacks *cb,
+                    const char *game, int num_players, int input_size, unsigned short localport,
+                    const void *verification, int verification_size, uintptr_t *bound_socket)
+{
 	try {
 	   *session= (GGPOSession *)new Peer2PeerBackend(cb,
 													 game,
@@ -40,7 +50,8 @@ ggpo_start_session(GGPOSession **session,
 													 num_players,
 													 input_size,
 													 verification,
-													 verification_size);
+												 verification_size,
+												 bound_socket);
 	   return GGPO_OK;
 	} catch (const GGPOException& e) {
 	   ERROR_LOG(NETWORK, "GGPOException in ggpo_start_session: %s", e.what());
@@ -98,6 +109,14 @@ ggpo_set_frame_delay(GGPOSession *ggpo,
 }
 
 GGPOErrorCode
+ggpo_set_auto_frame_delay(GGPOSession *ggpo, bool enabled)
+{
+   if (!ggpo)
+      return GGPO_ERRORCODE_INVALID_SESSION;
+   return ggpo->SetAutoFrameDelay(enabled);
+}
+
+GGPOErrorCode
 ggpo_idle(GGPOSession *ggpo, int timeout)
 {
    if (!ggpo)
@@ -127,10 +146,7 @@ ggpo_add_local_input(GGPOSession *ggpo,
 }
 
 GGPOErrorCode
-ggpo_synchronize_input(GGPOSession *ggpo,
-                       void *values,
-                       int size,
-                       int *disconnect_flags)
+ggpo_synchronize_input(GGPOSession *ggpo, void *values, int size, int *disconnect_flags)
 {
    if (!ggpo)
       return GGPO_ERRORCODE_INVALID_SESSION;
@@ -140,6 +156,11 @@ ggpo_synchronize_input(GGPOSession *ggpo,
 	  ERROR_LOG(NETWORK, "GGPOException in ggpo_synchronize_input: %s", e.what());
       return e.ggpoError;
    }
+}
+
+int ggpo_get_last_confirmed_frame(GGPOSession *ggpo)
+{
+   return ggpo ? ggpo->GetLastConfirmedFrame() : -1;
 }
 
 GGPOErrorCode ggpo_disconnect_player(GGPOSession *ggpo,

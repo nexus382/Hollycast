@@ -25,8 +25,9 @@
 #if defined(TARGET_IPHONE)
 #include <OpenGLES/ES3/gl.h>
 #include <OpenGLES/ES3/glext.h>
+#endif
 
-#elif defined(LIBRETRO)
+#if defined(LIBRETRO)
 #include <libretro.h>
 #include <glsm/glsm.h>
 #include <glsm/glsmsym.h>
@@ -51,7 +52,7 @@
 #define GL_DEBUG_SEVERITY_LOW             0x9148
 #endif
 
-#elif defined(USE_OPENGL)
+#elif defined(USE_OPENGL) && !defined(TARGET_IPHONE)
 #include <glad/gl.h>
 #endif
 
@@ -87,9 +88,7 @@ public:
 
 	bool hasPerPixel() override
 	{
-		return isGLES()
-				? majorVersion > 3 || (majorVersion == 3 && minorVersion >= 2)	// GL ES 3.2
-				: majorVersion > 4 || (majorVersion == 4 && minorVersion >= 3); // GL 4.3
+		return perPixelSupported;
 	}
 	void setSwapInterval(int interval) override;
 
@@ -104,6 +103,7 @@ protected:
 	void postInit();
 	void preTerm();
 	void findGLVersion();
+	bool checkPerPixelSupport() const;
 
 	int gameSwapInterval = 1;
 	bool gameSwapIntervalChanged = false;
@@ -112,6 +112,7 @@ private:
 	int majorVersion = 0;
 	int minorVersion = 0;
 	bool _isGLES = false;
+	bool perPixelSupported = false;
 	std::string driverName;
 	std::string driverVersion;
 	bool amd = false;

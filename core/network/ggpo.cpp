@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -16,15 +17,25 @@
     You should have received a copy of the GNU General Public License
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
+// Portions Copyright 2026 The Hollycast Authors
 #include "ggpo.h"
 #include "hw/maple/maple_cfg.h"
 #include "hw/maple/maple_devs.h"
+#include "hw/maple/maple_if.h"
+#include "hw/sh4/sh4_mem.h"
+#include "hw/flashrom/nvmem.h"
+#include "session_state.h"
+#include <thread>
 #include "input/gamepad_device.h"
 #include "input/keyboard_device.h"
 #include "input/mouse.h"
 #include "cfg/option.h"
 #include "oslib/oslib.h"
 #include "oslib/i18n.h"
+#ifndef LIBRETRO
+#include "ui/settings_new.h"
+#endif
+#include "net_platform.h"
 #include <algorithm>
 
 namespace ggpo
@@ -36,6 +47,9 @@ static void getLocalInput(MapleInputState inputState[4])
 {
 	if (!config::ThreadedRendering)
 		os_UpdateInputState();
+#ifndef LIBRETRO
+	const bool captureInput = SettingsNew::liveTuneActive();
+#endif
 	std::lock_guard<std::mutex> lock(relPosMutex);
 	for (int player = 0; player < 4; player++)
 	{
@@ -65,6 +79,12 @@ static void getLocalInput(MapleInputState inputState[4])
 		mo_x_delta[player] -= relX;
 		mo_y_delta[player] -= relY;
 		mo_wheel_delta[player] -= wheel;
+#ifndef LIBRETRO
+		// Keep raw controls available to ImGui, but discard gameplay input and mouse
+		// deltas while tuning so they cannot leak into the game or accumulate on resume.
+		if (captureInput)
+			state = {};
+#endif
 	}
 }
 
@@ -77,19 +97,27 @@ static void getLocalInput(MapleInputState inputState[4])
 #include "ui/gui_util.h"
 #include "hw/mem/mem_watch.h"
 #include <string.h>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <mutex>
 #include <unordered_map>
 #include <numeric>
+#include <limits>
 #include "imgui.h"
 #include "miniupnp.h"
+#include "oslib/http_client.h"
 #include "hw/naomi/naomi_cart.h"
 
 //#define SYNC_TEST 1
 
-#ifdef SYNC_TEST
 #include <xxhash.h>
+#include "ggpo_adaptive_delay.h"
+#include "ggpo_resume_barrier.h"
+
+#if !defined(_WIN32) && !defined(__SWITCH__) && !defined(__HAIKU__)
+#include <ifaddrs.h>
+#include <net/if.h>
 #endif
 
 namespace ggpo
@@ -97,22 +125,168 @@ namespace ggpo
 using namespace std::chrono;
 
 constexpr int MAX_PLAYERS = 2;
-constexpr int SERVER_PORT = 19713;
+
+static bool usableInterfaceIPv4(u32 ip)
+{
+	return (ip >> 24) != 0 && (ip >> 24) != 127 && (ip >> 16) != 0xa9fe && (ip >> 28) < 14;
+}
+
+std::vector<std::string> localIPv4Addresses()
+{
+	std::vector<std::string> addresses;
+	auto add = [&](const sockaddr_in& address) {
+		const u32 interfaceIp = ntohl(address.sin_addr.s_addr);
+		// Carrier shared addresses cannot be used to join from another device.
+		if (!usableInterfaceIPv4(interfaceIp) || (interfaceIp >> 22) == (0x64400000u >> 22))
+			return;
+		char ip[INET_ADDRSTRLEN];
+		if (inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip)) != nullptr
+				&& std::find(addresses.begin(), addresses.end(), ip) == addresses.end())
+			addresses.emplace_back(ip);
+	};
+
+	const sock_t routeSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (VALID(routeSocket))
+	{
+		// An unbound UDP connect selects a source address without sending a packet.
+		sockaddr_in destination{};
+		destination.sin_family = AF_INET;
+		destination.sin_port = htons(9);
+		destination.sin_addr.s_addr = htonl(0x01010101);
+		sockaddr_in source{};
+		socklen_t size = sizeof(source);
+		const bool routeFound = connect(routeSocket, reinterpret_cast<const sockaddr *>(&destination), sizeof(destination)) == 0
+				&& getsockname(routeSocket, reinterpret_cast<sockaddr *>(&source), &size) == 0;
+		closesocket(routeSocket);
+		if (routeFound && source.sin_family == AF_INET)
+			add(source);
+	}
+
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	const sock_t interfaceSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (VALID(interfaceSocket))
+	{
+		INTERFACE_INFO interfaces[64];
+		DWORD bytes = 0;
+		const int result = WSAIoctl(interfaceSocket, SIO_GET_INTERFACE_LIST, nullptr, 0, interfaces,
+				sizeof(interfaces), &bytes, nullptr, nullptr);
+		closesocket(interfaceSocket);
+		if (result == 0)
+			for (std::size_t i = 0; i < bytes / sizeof(INTERFACE_INFO); ++i)
+				if ((interfaces[i].iiFlags & IFF_UP) && interfaces[i].iiAddress.Address.sa_family == AF_INET)
+					add(interfaces[i].iiAddress.AddressIn);
+	}
+#elif !defined(_WIN32) && !defined(__SWITCH__) && !defined(__HAIKU__)
+	ifaddrs *interfaces = nullptr;
+	if (getifaddrs(&interfaces) == 0)
+	{
+		for (const ifaddrs *it = interfaces; it != nullptr; it = it->ifa_next)
+			if (it->ifa_addr != nullptr && (it->ifa_flags & IFF_UP) && it->ifa_addr->sa_family == AF_INET)
+				add(*reinterpret_cast<const sockaddr_in *>(it->ifa_addr));
+		freeifaddrs(interfaces);
+	}
+#endif
+	return addresses;
+}
+
+static std::string publicIPv4Address(const std::string& address)
+{
+	in_addr parsed{};
+	if (inet_pton(AF_INET, address.c_str(), &parsed) != 1)
+		return {};
+	const u32 ip = ntohl(parsed.s_addr);
+	auto inNetwork = [ip](u32 first, u32 second, u32 third, unsigned prefixLength) {
+		const u32 network = (first << 24) | (second << 16) | (third << 8);
+		const unsigned hostBits = 32 - prefixLength;
+		return (ip >> hostBits) == (network >> hostBits);
+	};
+	// Exclude private, shared, protocol, documentation and benchmarking ranges.
+	if (!usableInterfaceIPv4(ip)
+			|| inNetwork(10, 0, 0, 8) || inNetwork(172, 16, 0, 12) || inNetwork(192, 168, 0, 16)
+			|| inNetwork(100, 64, 0, 10) || inNetwork(192, 0, 0, 24) || inNetwork(198, 18, 0, 15)
+			|| inNetwork(192, 0, 2, 24) || inNetwork(198, 51, 100, 24) || inNetwork(203, 0, 113, 24)
+			|| inNetwork(192, 88, 99, 24)) // Deprecated 6to4 relay space.
+		return {};
+	return address;
+}
+
+static std::atomic<bool> internetLookupRequested{ false };
+
+static std::string directPublicIPv4Address()
+{
+	for (const auto& address : localIPv4Addresses())
+		if (!publicIPv4Address(address).empty())
+			return address;
+	return {};
+}
+
+static std::string lookupObservedPublicIPv4()
+{
+	// An explicit settings check can discover the public IPv4 behind carrier NAT.
+	// This address is for peer identification. It doesn't establish inbound reachability.
+	std::vector<u8> response;
+	if (http::get("https://api.ipify.org", response, nullptr, nullptr, 5000, nullptr, 64) != 200)
+		return {};
+	const std::string body(response.begin(), response.end());
+	const auto first = body.find_first_not_of(" \t\r\n");
+	const auto last = body.find_last_not_of(" \t\r\n");
+	return first == std::string::npos ? std::string() : publicIPv4Address(body.substr(first, last - first + 1));
+}
+
+std::string internetIPv4Address()
+{
+	internetLookupRequested = true;
+	std::string address = publicIPv4Address(MiniUPnP::GetExternalIPv4Address());
+	if (address.empty())
+		address = directPublicIPv4Address();
+	return address.empty() ? lookupObservedPublicIPv4() : address;
+}
 
 constexpr u32 BTN_TRIGGER_LEFT	= DC_BTN_BITMAPPED_LAST << 1;
 constexpr u32 BTN_TRIGGER_RIGHT	= DC_BTN_BITMAPPED_LAST << 2;
 
+// Protocol 8 coordinates return to play after a GGPO interruption.
+static constexpr u32 GGPO_PROTOCOL_VERSION = 8;
+static constexpr u32 DREAMCAST_SESSION_PROTOCOL_VERSION = 10;
+static constexpr int INTERRUPT_NOTICE_MS = 1000;
+static constexpr int RECONNECT_GRACE_MS = 60000;
+
 #pragma pack(push, 1)
+// Exchanged byte-for-byte by GGPO during initial synchronization, so all
+// integer fields are fixed-width. Protocol 3 adds the input layout and the
+// created Maple device topology: incompatible peers now fail verification
+// before gameplay instead of starting a session that can only diverge.
+// Protocol 2 peers fail verification. Baseline: Flycast Dojo protocol 2
+// exchanged only the game and state digests (core/network/ggpo.cpp at
+// blueminder/flycast-dojo fa518ac574b17fbc70837f97275c019b208a8740).
 struct VerificationData
 {
-	const int protocol = 2;
+	u32 protocol = GGPO_PROTOCOL_VERSION;
 	u8 gameMD5[16] { };
 	u8 stateMD5[16] { };
-} ;
+	u16 inputSize = 0;
+	u8 analogAxes = 0;
+	u8 inputFlags = 0;	// 1: absolute pointer, 2: keyboard, 4: mouse
+	u8 mapleDevices[MAPLE_PORTS * 6] { };
+};
+static_assert(sizeof(VerificationData) == 64);
 #pragma pack(pop)
 
 static GGPOSession *ggpoSession;
 static int localPlayerNum;
+static std::atomic<int> sessionFrameDelay{ 0 };
+// Zero means idle, a positive deadline means waiting, and -1 requests cancellation.
+static std::atomic<s64> reconnectDeadlineMs{ 0 };
+static std::atomic<s64> reconnectCountdownEndMs{ 0 };
+static std::atomic<bool> reconnectInputPending{ false };
+static std::atomic<bool> sessionStopRequested{ false };
+static std::atomic<bool> canHoldSession{ false };
+static std::atomic<bool> libraryHoldRequested{ false };
+static std::atomic<bool> libraryHoldAtBoundary{ false };
+static bool libraryHoldApplied;
+static ResumeBarrier resumeBarrier;
+static time_point<steady_clock> nextResumeStatus;
+static bool startupProbeActive;
 static GGPOPlayerHandle localPlayer;
 static GGPOPlayerHandle remotePlayer;
 static bool synchronized;
@@ -123,6 +297,20 @@ static time_point<steady_clock> lastFrameTime;
 static int msPerFrameAvg;
 static bool _endOfFrame;
 static MiniUPnP miniupnp;
+static std::mutex startupAddressMutex;
+static StartupAddress selectedStartupAddress;
+
+StartupAddress startupAddress()
+{
+	std::lock_guard<std::mutex> lock(startupAddressMutex);
+	return selectedStartupAddress;
+}
+
+static void setStartupAddress(StartupAddress address)
+{
+	std::lock_guard<std::mutex> lock(startupAddressMutex);
+	selectedStartupAddress = std::move(address);
+}
 static int analogAxes;
 static bool absPointerPos;
 static bool keyboardGame;
@@ -146,6 +334,54 @@ struct MemPages
 };
 static std::unordered_map<int, MemPages> deltaStates;
 static int lastSavedFrame = -1;
+
+static u64 guestRamChecksum()
+{
+	// mem_b references guest RAM in both the mapped and allocated memory layouts.
+	const size_t size = mem_b.getSize();
+	return size != 0 ? XXH3_64bits(&mem_b[0], size) : 0;
+}
+
+struct FrameChecksums
+{
+	u64 full = 0;
+	u64 ram = 0;
+};
+static std::unordered_map<int, FrameChecksums> localChecksums;
+static std::unordered_map<int, FrameChecksums> remoteChecksums;
+static constexpr int CHECKSUM_INTERVAL = 60;
+static constexpr int CHECKSUM_HISTORY = 600;
+static int lastChecksumFrameSent;
+static bool desyncReported;
+static bool snapshotDifferenceLogged;
+
+static void compareChecksums(int frame, const FrameChecksums& local, const FrameChecksums& remote)
+{
+	if (local.ram == remote.ram)
+	{
+		// SH4 rollback snapshots include native pointers and padding.
+		if (local.full != remote.full && !snapshotDifferenceLogged)
+		{
+			snapshotDifferenceLogged = true;
+			INFO_LOG(NETWORK, "GGPO rollback snapshot bytes differ at boundary %d; guest RAM agrees", frame);
+		}
+		return;
+	}
+	if (desyncReported)
+		return;
+	desyncReported = true;
+	WARN_LOG(NETWORK, "GGPO guest RAM differs after confirmed frame %d (local %llx remote %llx)", frame - 1, local.ram, remote.ram);
+	os_notify(i18n::T("Connection desynchronized"), 3000);
+}
+
+static void resetChecksumState()
+{
+	localChecksums.clear();
+	remoteChecksums.clear();
+	lastChecksumFrameSent = 0;
+	desyncReported = false;
+	snapshotDifferenceLogged = false;
+}
 
 static int timesyncOccurred;
 
@@ -180,7 +416,10 @@ struct GameEvent
 {
 	enum : char {
 		Chat,
-		VF4Card
+		VF4Card,
+		StateSync,
+		DelayFeedback,
+		ResumeStatus
 	} type;
 	union {
 		struct {
@@ -191,11 +430,38 @@ struct GameEvent
 			u8 playerNum;
 			u8 data[128];
 		} card;
+		struct {
+			u32 frame;
+			u64 checksum;
+			u64 ramChecksum;
+		} sync;
+		struct {
+			u16 stallMs;
+			u8 episodes;
+			u8 quiet;
+		} delay;
+		struct {
+			u32 generation;
+			u32 acknowledged;
+			u8 flags;
+		} resume;
 	} u;
 
 	constexpr static int chatMessageLen(int len) { return len - sizeof(u.chat.playerNum) - sizeof(type); }
 };
 #pragma pack(pop)
+
+static struct
+{
+	AdaptiveDelayPolicy policy;
+	AdaptiveDelayWindow window;
+	time_point<steady_clock> lastFeedback;
+	int peerStallMs = 0;
+	int pendingChange = 0;
+	Inputs previousInput{};
+	bool hasPreviousInput = false;
+	bool interrupted = false;
+} adaptiveDelay;
 
 /*
  * begin_game callback - This callback has been deprecated.  You must
@@ -208,6 +474,59 @@ static bool begin_game(const char *)
 	return true;
 }
 
+static s64 monotonicMilliseconds()
+{
+	return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+int reconnectSecondsRemaining()
+{
+	const s64 deadline = reconnectDeadlineMs.load();
+	if (deadline <= 0 || reconnectCountdownEndMs.load() > 0)
+		return -1;
+	return static_cast<int>(std::max<s64>(0, deadline - monotonicMilliseconds() + 999) / 1000);
+}
+
+int reconnectUnpauseSecondsRemaining()
+{
+	const s64 countdownEnd = reconnectCountdownEndMs.load();
+	if (countdownEnd <= 0 || reconnectDeadlineMs.load() <= 0)
+		return -1;
+	return static_cast<int>(std::max<s64>(0, countdownEnd - monotonicMilliseconds() + 999) / 1000);
+}
+
+bool holdSessionForLibrary()
+{
+	if (!canHoldSession || libraryHoldRequested)
+		return false;
+	libraryHoldAtBoundary = false;
+	libraryHoldRequested = true;
+	return true;
+}
+
+bool sessionHeldForLibrary()
+{
+	return libraryHoldRequested && libraryHoldAtBoundary;
+}
+
+void returnToHeldSession()
+{
+	libraryHoldRequested = false;
+}
+
+void cancelReconnect()
+{
+	s64 deadline = reconnectDeadlineMs.load();
+	if (deadline > 0)
+		reconnectDeadlineMs.compare_exchange_strong(deadline, -1);
+}
+
+bool reconnectFramePending()
+{
+	// Network polling can call back into the emulator to replay guest frames.
+	return !inRollback && reconnectInputPending.load();
+}
+
 /*
  * on_event - Notification that something has happened.  See the GGPOEventCode
  * structure for more information.
@@ -217,6 +536,12 @@ static bool on_event(GGPOEvent *info)
 	using namespace i18n;
 	switch (info->code) {
 	case GGPO_EVENTCODE_CONNECTED_TO_PEER:
+		if (localPlayerNum != 0)
+		{
+			GGPONetworkStats stats{};
+			if (ggpo_get_network_stats(ggpoSession, info->u.connected.player, &stats) == GGPO_OK)
+				startupProbeActive = stats.network.auto_frame_delay;
+		}
 		INFO_LOG(NETWORK, "Connected to peer %d", info->u.connected.player);
 		os_notify(T("Connected to peer"), 2000);
 		break;
@@ -232,23 +557,38 @@ static bool on_event(GGPOEvent *info)
 		INFO_LOG(NETWORK, "Running");
 		os_notify(T("Running"), 2000);
 		synchronized = true;
+		canHoldSession = true;
 		break;
 	case GGPO_EVENTCODE_DISCONNECTED_FROM_PEER:
-		INFO_LOG(NETWORK, "Disconnected from peer %d", info->u.disconnected.player);
+	{
+		const s64 deadline = reconnectDeadlineMs.exchange(0);
+		NOTICE_LOG(NETWORK, "Disconnected from peer %d", info->u.disconnected.player);
+		if (deadline < 0)
+			throw FlycastException("");
+		if (deadline > 0)
+			throw FlycastException(Ts("Reconnect timed out"));
 		throw FlycastException(Ts("Disconnected from peer"));
-		break;
+	}
 	case GGPO_EVENTCODE_TIMESYNC:
 		INFO_LOG(NETWORK, "Timesync: %d frames ahead", info->u.timesync.frames_ahead);
 		timesyncOccurred += 5;
 		std::this_thread::sleep_for(std::chrono::milliseconds(1000 / (msPerFrameAvg >= 25 ? 30 : 60)));
 		break;
 	case GGPO_EVENTCODE_CONNECTION_INTERRUPTED:
-		INFO_LOG(NETWORK, "Connection interrupted with player %d", info->u.connection_interrupted.player);
-		os_notify(T("Connection interrupted"), 2000);
+		WARN_LOG(NETWORK, "Connection interrupted with player %d", info->u.connection_interrupted.player);
+		adaptiveDelay.interrupted = true;
+		adaptiveDelay.pendingChange = 0;
+		resumeBarrier.begin();
+		reconnectCountdownEndMs = 0;
+		{
+			s64 idle = 0;
+			reconnectDeadlineMs.compare_exchange_strong(idle,
+					monotonicMilliseconds() + info->u.connection_interrupted.disconnect_timeout);
+		}
 		break;
 	case GGPO_EVENTCODE_CONNECTION_RESUMED:
-		INFO_LOG(NETWORK, "Connection resumed with player %d", info->u.connection_resumed.player);
-		os_notify(T("Connection resumed"), 2000);
+		NOTICE_LOG(NETWORK, "Connection reachable again for player %d", info->u.connection_resumed.player);
+		adaptiveDelay.interrupted = false;
 		break;
 	}
 	return true;
@@ -353,9 +693,31 @@ static bool save_game_state(unsigned char **buffer, int *len, int *checksum, int
 		*len = 0;
 		return false;
 	}
+	const bool exchangeChecksum = frame > 0 && frame % CHECKSUM_INTERVAL == 0;
 #ifdef SYNC_TEST
-	*checksum = XXH3_64bits(*buffer, usedSize);
+	const u64 fullChecksum = XXH3_64bits(*buffer, *len);
+#else
+	const u64 fullChecksum = exchangeChecksum ? XXH3_64bits(*buffer, *len) : 0;
 #endif
+	*checksum = (int)fullChecksum;
+	if (exchangeChecksum)
+		localChecksums[frame] = { fullChecksum, guestRamChecksum() };
+	{
+		for (auto it = localChecksums.begin(); it != localChecksums.end();)
+		{
+			if (it->first < frame - CHECKSUM_HISTORY)
+				it = localChecksums.erase(it);
+			else
+				++it;
+		}
+		for (auto it = remoteChecksums.begin(); it != remoteChecksums.end();)
+		{
+			if (it->first < frame - CHECKSUM_HISTORY)
+				it = remoteChecksums.erase(it);
+			else
+				++it;
+		}
+	}
 	memwatch::protect();
 	if (frame > 0)
 	{
@@ -467,18 +829,264 @@ static void on_message(u8 *msg, int len)
 			chatCallback(event->u.chat.playerNum, std::string(event->u.chat.message, GameEvent::chatMessageLen(len)));
 		break;
 
+	case GameEvent::StateSync:
+		if (len == sizeof(event->type) + sizeof(event->u.sync))
+		{
+			const s64 frame = event->u.sync.frame;
+			if (frame > 0 && frame % CHECKSUM_INTERVAL == 0
+					&& frame >= (s64)lastSavedFrame - CHECKSUM_HISTORY
+					&& frame <= (s64)lastSavedFrame + CHECKSUM_HISTORY
+					&& frame <= std::numeric_limits<int>::max())
+				remoteChecksums[static_cast<int>(frame)] = { event->u.sync.checksum, event->u.sync.ramChecksum };
+		}
+		break;
+
 	case GameEvent::VF4Card:
 		setRfidCardData(event->u.card.playerNum, event->u.card.data);
 		break;
 
+	case GameEvent::DelayFeedback:
+		if (len == sizeof(event->type) + sizeof(event->u.delay) && startupProbeActive && synchronized && !mouseGame
+				&& !adaptiveDelay.interrupted
+				&& event->u.delay.stallMs <= AdaptiveDelayWindow::WindowMs && event->u.delay.quiet <= 1
+				&& (!event->u.delay.quiet || (event->u.delay.stallMs == 0 && event->u.delay.episodes == 0)))
+		{
+			adaptiveDelay.lastFeedback = steady_clock::now();
+			adaptiveDelay.peerStallMs = event->u.delay.stallMs;
+			adaptiveDelay.pendingChange = adaptiveDelay.policy.observe(adaptiveDelay.lastFeedback, event->u.delay.stallMs,
+					event->u.delay.episodes, event->u.delay.quiet != 0, sessionFrameDelay.load());
+		}
+		break;
+	case GameEvent::ResumeStatus:
+		if (synchronized && len == sizeof(event->type) + sizeof(event->u.resume))
+			resumeBarrier.receive({ event->u.resume.generation, event->u.resume.acknowledged, event->u.resume.flags },
+					steady_clock::now());
+		break;
 	default:
 		WARN_LOG(NETWORK, "Unknown app message type %d", event->type);
 		break;
 	}
 }
 
+// --- Host-to-guest session state (memory cards + console flash) ---
+// The guest adopts the host's images in memory so both sides verify and
+// emulate from the same initial state. The guest uses in-memory VMUs and
+// restores its original images in memory when the session stops.
+static bool sessionStateAdopted;
+static std::vector<std::pair<int, int>> guestAdoptedVmus;
+static std::vector<std::vector<u8>> guestVmuBackups;
+
+static std::vector<sessionstate::Item> collectSessionState()
+{
+	std::vector<sessionstate::Item> items;
+	const u8* flash = nvmem::getFlashData();
+	if (flash != nullptr)
+	{
+		sessionstate::Item item;
+		item.kind = sessionstate::KIND_FLASH;
+		item.data.assign(flash, flash + settings.platform.flash_size);
+		items.push_back(std::move(item));
+	}
+	for (int bus = 0; bus < MAPLE_PORTS; bus++)
+		for (int port = 0; port < 6; port++)
+		{
+			const auto& device = MapleDevices[bus][port];
+			if (device == nullptr || device->get_device_type() != MDT_SegaVMU)
+				continue;
+			size_t size = 0;
+			const void* data = device->getData(size);
+			if (data == nullptr || size == 0)
+				continue;
+			sessionstate::Item item;
+			item.kind = sessionstate::KIND_VMU;
+			item.bus = (u8)bus;
+			item.port = (u8)port;
+			item.data.assign((const u8*)data, (const u8*)data + size);
+			items.push_back(std::move(item));
+		}
+	return items;
+}
+
+static void configureStartupSocket(sock_t sock, [[maybe_unused]] int type)
+{
+	// Use the same bind policy for port selection and the sockets that keep those ports.
+#ifdef _WIN32
+	const int exclusive = 1;
+	setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&exclusive, sizeof(exclusive));
+#else
+	if (type == SOCK_STREAM)
+	{
+		const int reuse = 1;
+		setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+	}
+#endif
+}
+
+static u16 serveSessionState(int statePort, sock_t udp, in_addr guestAddress,
+		const sessionstate::GameDigest& game)
+{
+	// Capture the same initial state for every guest attempt while emulation is stopped.
+	const auto items = collectSessionState();
+	const sessionstate::Socket listener(socket(AF_INET, SOCK_STREAM, 0));
+	if (!VALID(listener.get()))
+		throw FlycastException(i18n::T("Could not open the GGPO starting save data socket."));
+	configureStartupSocket(listener.get(), SOCK_STREAM);
+	sockaddr_in addr{};
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(static_cast<u16>(statePort));
+	if (bind(listener.get(), (sockaddr *)&addr, sizeof(addr)) != 0 || listen(listener.get(), 1) != 0)
+		throw FlycastException(strprintf(i18n::T("Could not listen for GGPO starting save requests on TCP port %d."), statePort));
+	set_non_blocking(listener.get());
+
+	while (!sessionStopRequested)
+	{
+		if (!sessionstate::waitForReadable(listener.get(), 100))
+			continue;
+		sockaddr_in peer{};
+		socklen_t peerSize = sizeof(peer);
+		const sessionstate::Socket conn(accept(listener.get(), (sockaddr*)&peer, &peerSize));
+		if (!VALID(conn.get()) || peer.sin_addr.s_addr != guestAddress.s_addr)
+			continue;
+		const auto result = sessionstate::serveGuest(conn.get(), udp, peer, DREAMCAST_SESSION_PROTOCOL_VERSION,
+				game, items, sessionStopRequested);
+		if (result == sessionstate::TransferResult::Complete)
+		{
+			const u16 port = ntohs(peer.sin_port);
+			NOTICE_LOG(NETWORK, "Verified GGPO guest UDP port %u and served session state (%d items)", port, (int)items.size());
+			return port;
+		}
+	}
+	return 0;
+}
+
+static maple_sega_vmu* getSessionVmu(int bus, int port)
+{
+	if (bus >= MAPLE_PORTS || port >= 6 || MapleDevices[bus][port] == nullptr)
+		return nullptr;
+	return dynamic_cast<maple_sega_vmu*>(MapleDevices[bus][port].get());
+}
+
+static void applySessionState(const std::vector<sessionstate::Item>& items)
+{
+	// Validate the bundle and allocate backups before changing the guest's data.
+	const sessionstate::Item* flashItem = nullptr;
+	std::vector<std::pair<int, int>> adoptedVmus;
+	std::vector<std::vector<u8>> vmuBackups;
+	for (const sessionstate::Item& item : items)
+	{
+		if (item.kind == sessionstate::KIND_FLASH)
+		{
+			if (item.data.size() != settings.platform.flash_size)
+				throw FlycastException("The host's console settings have an unexpected size");
+			flashItem = &item;
+		}
+		else if (item.kind == sessionstate::KIND_VMU)
+		{
+			maple_sega_vmu* vmu = getSessionVmu(item.bus, item.port);
+			if (vmu == nullptr)
+				throw FlycastException("The host uses a memory card in a slot that is empty on this device. Match the host's controller setup and try again.");
+			if (item.data.size() != sizeof(vmu->flash_data))
+				throw FlycastException("The host's memory card has an unexpected size");
+			adoptedVmus.emplace_back(item.bus, item.port);
+			vmuBackups.emplace_back(vmu->flash_data, vmu->flash_data + sizeof(vmu->flash_data));
+		}
+	}
+	if (flashItem == nullptr)
+		throw FlycastException("The host did not send its console settings");
+
+	nvmem::adoptSessionFlash(flashItem->data.data());
+	guestAdoptedVmus.swap(adoptedVmus);
+	guestVmuBackups.swap(vmuBackups);
+	sessionStateAdopted = true;
+	for (const sessionstate::Item& item : items)
+	{
+		if (item.kind != sessionstate::KIND_VMU)
+			continue;
+		maple_sega_vmu* vmu = getSessionVmu(item.bus, item.port);
+		std::memcpy(vmu->flash_data, item.data.data(), item.data.size());
+	}
+	mcfg_UpdateVmuDigest();
+	NOTICE_LOG(NETWORK, "Adopted the host's memory card and console settings for this session");
+}
+
+static void restoreSessionState()
+{
+	sessionStateAdopted = false;
+	nvmem::restoreSessionFlash();
+	for (size_t i = 0; i < guestAdoptedVmus.size(); i++)
+	{
+		if (maple_sega_vmu* vmu = getSessionVmu(guestAdoptedVmus[i].first, guestAdoptedVmus[i].second))
+			std::memcpy(vmu->flash_data, guestVmuBackups[i].data(), guestVmuBackups[i].size());
+	}
+	guestAdoptedVmus.clear();
+	guestVmuBackups.clear();
+	mcfg_UpdateVmuDigest();
+}
+
+static void fetchSessionState(sock_t udp, const std::string& hostIp, const sockaddr_in& host,
+		const sessionstate::GameDigest& game)
+{
+	const int statePort = ntohs(host.sin_port) + 1;
+	NOTICE_LOG(NETWORK, "Fetching host session state from %s:%d", hostIp.c_str(), statePort);
+	sockaddr_in tcp = host;
+	tcp.sin_port = htons(static_cast<u16>(statePort));
+	const auto deadline = steady_clock::now() + seconds(60);
+	while (!sessionStopRequested && steady_clock::now() < deadline)
+	{
+		const int remainingMs = static_cast<int>(ceil<milliseconds>(deadline - steady_clock::now()).count());
+		const sessionstate::Socket sock(sessionstate::connectWithTimeout(tcp, std::clamp(remainingMs, 0, 1000), sessionStopRequested));
+		std::vector<sessionstate::Item> items;
+		const auto result = VALID(sock.get())
+				? sessionstate::fetchFromHost(sock.get(), udp, host, DREAMCAST_SESSION_PROTOCOL_VERSION,
+						game, items, sessionStopRequested, deadline)
+				: sessionstate::TransferResult::Retry;
+		if (result == sessionstate::TransferResult::IncompatibleVersion)
+			throw FlycastException(i18n::T("GGPO versions differ. Both players need the same Hollycast build."));
+		if (result == sessionstate::TransferResult::IncompatibleGame)
+			throw FlycastException(i18n::T("The host is using a different game, BIOS, or Dreamcast cable setting."));
+		if (result == sessionstate::TransferResult::Complete && !sessionStopRequested)
+		{
+			NOTICE_LOG(NETWORK, "Received host session state (%d items)", (int)items.size());
+			// A guest with a mismatched VMU layout can retry while the host stays open.
+			applySessionState(items);
+			if (sessionstate::acknowledgeHost(sock.get(), sessionStopRequested))
+				return;
+			restoreSessionState();
+		}
+		if (!sessionStopRequested)
+			std::this_thread::sleep_for(milliseconds(250));
+	}
+	if (!sessionStopRequested)
+		throw FlycastException(i18n::T("Could not receive the host's memory card and console settings. Make sure the host uses the same HollyCast version and is reachable."));
+}
+
+static void resetReconnectState()
+{
+	reconnectDeadlineMs = 0;
+	reconnectCountdownEndMs = 0;
+	reconnectInputPending = false;
+	canHoldSession = false;
+	libraryHoldRequested = false;
+	libraryHoldAtBoundary = false;
+	libraryHoldApplied = false;
+	resumeBarrier = {};
+	nextResumeStatus = {};
+}
+
 void startSession(int localPort, int localPlayerNum)
 {
+	sessionFrameDelay = config::GGPODelay.get();
+	resetReconnectState();
+	startupProbeActive = false;
+	adaptiveDelay = {};
+	resetChecksumState();
+	lastSavedFrame = -1;
+	// A previous arcade session may have used a different wire layout.
+	analogAxes = 0;
+	absPointerPos = false;
+	keyboardGame = false;
+	mouseGame = false;
+
 	GGPOSessionCallbacks cb{};
 	cb.begin_game      = begin_game;
 	cb.advance_frame   = advance_frame;
@@ -490,7 +1098,8 @@ void startSession(int localPort, int localPlayerNum)
 	cb.on_message      = on_message;
 
 #ifdef SYNC_TEST
-	GGPOErrorCode result = ggpo_start_synctest(&ggpoSession, &cb, settings.content.gameId.c_str(), MAX_PLAYERS, sizeof(kcode[0]), 1);
+	inputSize = sizeof(kcode[0]);
+	GGPOErrorCode result = ggpo_start_synctest(&ggpoSession, &cb, settings.content.gameId.c_str(), MAX_PLAYERS, inputSize, 1);
 	if (result != GGPO_OK)
 	{
 		WARN_LOG(NETWORK, "GGPO start sync session failed: %d", result);
@@ -504,17 +1113,12 @@ void startSession(int localPort, int localPlayerNum)
 	player.player_num = (1 - localPlayerNum) + 1;
 	result = ggpo_add_player(ggpoSession, &player, &remotePlayer);
 	synchronized = true;
-	analogAxes = 0;
 	NOTICE_LOG(NETWORK, "GGPO synctest session started");
 #else
 	if (settings.platform.isConsole())
 		analogAxes = config::GGPOAnalogAxes;
 	else
 	{
-		analogAxes = 0;
-		absPointerPos = false;
-		keyboardGame = false;
-		mouseGame = false;
 		if (settings.input.lightgunGame)
 			absPointerPos = true;
 		else if (settings.input.keyboardGame)
@@ -533,13 +1137,98 @@ void startSession(int localPort, int localPlayerNum)
 		}
 		NOTICE_LOG(NETWORK, "GGPO: Using %d full analog axes", analogAxes);
 	}
-	inputSize = sizeof(kcode[0]) + analogAxes + (int)absPointerPos * sizeof(Inputs::u.absPos)
+	// The wire format carries at most two analog axes (see Inputs).
+	if (analogAxes < 0 || analogAxes > 2)
+		throw FlycastException("GGPO analog axes must be between 0 and 2");
+	const size_t sessionInputSize = sizeof(kcode[0]) + analogAxes + (int)absPointerPos * sizeof(Inputs::u.absPos)
 		+ (int)keyboardGame * sizeof(Inputs::u.keys) + (int)mouseGame * sizeof(Inputs::u.relPos);
+	if (sessionInputSize > sizeof(Inputs))
+		throw FlycastException("GGPO input layout exceeds the wire buffer");
+	inputSize = static_cast<int>(sessionInputSize);
 
-	VerificationData verif;
+	size_t colon = config::NetworkServer.get().find(':');
+	std::string peerIp = config::NetworkServer.get().substr(0, colon);
+	if (peerIp.find_first_not_of(" \t\r\n") == std::string::npos)
+		throw FlycastException(i18n::T("Enter the other player's address in Network settings before starting GGPO."));
+	u32 peerPort;
+	if (colon == std::string::npos)
+	{
+		if (peerIp == "127.0.0.1")
+			peerPort = localPlayerNum == 0 ? SERVER_PORT - 1 : SERVER_PORT;
+		else
+			peerPort = SERVER_PORT;
+	}
+	else
+	{
+		peerPort = atoi(config::NetworkServer.get().substr(colon + 1).c_str());
+	}
+
+	// Resolve once so the save transfer and GGPO use the same peer address.
+	in_addr peerAddr{};
+	if (inet_pton(AF_INET, peerIp.c_str(), &peerAddr) != 1)
+	{
+		addrinfo hints {};
+		hints.ai_family = AF_INET;
+		hints.ai_socktype = SOCK_DGRAM;
+		addrinfo *result = nullptr;
+		if (getaddrinfo(peerIp.c_str(), nullptr, &hints, &result) != 0 || result == nullptr)
+			throw FlycastException(strprintf(i18n::T("GGPO: unknown peer address %s"), peerIp.c_str()));
+		peerAddr = ((sockaddr_in *)result->ai_addr)->sin_addr;
+		freeaddrinfo(result);
+		char address[INET_ADDRSTRLEN];
+		inet_ntop(AF_INET, &peerAddr, address, sizeof(address));
+		NOTICE_LOG(NETWORK, "GGPO: peer %s resolved to %s", peerIp.c_str(), address);
+		peerIp = address;
+	}
+
+	sessionstate::GameDigest gameDigest;
 	MD5Sum().add(settings.network.md5.bios)
 			.add(settings.network.md5.game)
-			.getDigest(verif.gameMD5);
+			// The Dreamcast guest can read the cable type directly.
+			.add(settings.platform.isConsole() ? static_cast<u32>(config::Cable.get()) : 0u)
+			.getDigest(gameDigest.data());
+
+	// The guest adopts the host's memory card and console flash before
+	// verification, so both sides start from the same saved state.
+	const bool exchangeSessionState = settings.platform.isConsole();
+	sessionstate::Socket startupSocket;
+	if (exchangeSessionState)
+	{
+		if (localPlayerNum != 0 && (peerPort == 0 || peerPort >= 65535))
+			throw FlycastException("Invalid GGPO host port. Enter a port between 1 and 65534.");
+		startupSocket.handle = static_cast<uintptr_t>(socket(AF_INET, SOCK_DGRAM, 0));
+		if (!VALID(startupSocket.get()))
+			throw FlycastException("Could not open the GGPO gameplay socket");
+		configureStartupSocket(startupSocket.get(), SOCK_DGRAM);
+		sockaddr_in local{};
+		local.sin_family = AF_INET;
+		local.sin_port = htons(static_cast<u16>(localPort));
+		if (bind(startupSocket.get(), (const sockaddr*)&local, sizeof(local)) != 0)
+			throw FlycastException(strprintf("Could not bind GGPO UDP port %d", localPort));
+		set_non_blocking(startupSocket.get());
+
+		if (localPlayerNum == 0)
+			peerPort = serveSessionState(localPort + 1, startupSocket.get(), peerAddr, gameDigest);
+		else
+		{
+			sockaddr_in host{};
+			host.sin_family = AF_INET;
+			host.sin_addr = peerAddr;
+			host.sin_port = htons(static_cast<u16>(peerPort));
+			fetchSessionState(startupSocket.get(), peerIp, host, gameDigest);
+		}
+		if (sessionStopRequested)
+			return;
+	}
+
+	VerificationData verif;
+	if (exchangeSessionState)
+		verif.protocol = DREAMCAST_SESSION_PROTOCOL_VERSION;
+	verif.inputSize = static_cast<u16>(inputSize);
+	verif.analogAxes = static_cast<u8>(analogAxes);
+	verif.inputFlags = static_cast<u8>((absPointerPos ? 1 : 0) | (keyboardGame ? 2 : 0) | (mouseGame ? 4 : 0));
+	mcfg_GetDeviceTypes(verif.mapleDevices);
+	std::copy(gameDigest.begin(), gameDigest.end(), verif.gameMD5);
 	auto& digest = settings.network.md5.savestate;
 	if (std::find_if(std::begin(digest), std::end(digest), [](u8 b) { return b != 0; }) != std::end(digest))
 		memcpy(verif.stateMD5, digest, sizeof(digest));
@@ -552,8 +1241,8 @@ void startSession(int localPort, int localPlayerNum)
 				.getDigest(verif.stateMD5);
 	}
 
-	GGPOErrorCode result = ggpo_start_session(&ggpoSession, &cb, settings.content.gameId.c_str(), MAX_PLAYERS, inputSize, localPort,
-			&verif, sizeof(verif));
+	GGPOErrorCode result = ggpo_start_session_with_socket(&ggpoSession, &cb, settings.content.gameId.c_str(), MAX_PLAYERS,
+			inputSize, localPort, &verif, sizeof(verif), exchangeSessionState ? &startupSocket.handle : nullptr);
 	if (result != GGPO_OK)
 	{
 		WARN_LOG(NETWORK, "GGPO start session failed: %d", result);
@@ -564,10 +1253,16 @@ void startSession(int localPort, int localPlayerNum)
 	// automatically disconnect clients after 3000 ms and start our count-down timer
 	// for disconnects after 1000 ms.   To completely disable disconnects, simply use
 	// a value of 0 for ggpo_set_disconnect_timeout.
-	ggpo_set_disconnect_timeout(ggpoSession, 3000);
-	ggpo_set_disconnect_notify_start(ggpoSession, 1000);
+	ggpo_set_disconnect_timeout(ggpoSession, INTERRUPT_NOTICE_MS + RECONNECT_GRACE_MS);
+	ggpo_set_disconnect_notify_start(ggpoSession, INTERRUPT_NOTICE_MS);
 
 	ggpo::localPlayerNum = localPlayerNum;
+	startupProbeActive = localPlayerNum == 0 && config::GGPOAutoDelay;
+	if (startupProbeActive && ggpo_set_auto_frame_delay(ggpoSession, true) != GGPO_OK)
+	{
+		stopSession();
+		throw FlycastException("GGPO network test initialization failed");
+	}
 	GGPOPlayer player{ sizeof(GGPOPlayer), GGPO_PLAYERTYPE_LOCAL, localPlayerNum + 1 };
 	result = ggpo_add_player(ggpoSession, &player, &localPlayer);
 	if (result != GGPO_OK)
@@ -576,24 +1271,8 @@ void startSession(int localPort, int localPlayerNum)
 		stopSession();
 		throw FlycastException("GGPO cannot add local player");
 	}
-	ggpo_set_frame_delay(ggpoSession, localPlayer, config::GGPODelay.get());
+	ggpo_set_frame_delay(ggpoSession, localPlayer, sessionFrameDelay.load());
 
-	size_t colon = config::NetworkServer.get().find(':');
-	std::string peerIp = config::NetworkServer.get().substr(0, colon);
-	if (peerIp.empty())
-		peerIp = "127.0.0.1";
-	u32 peerPort;
-	if (colon == std::string::npos)
-	{
-		if (peerIp == "127.0.0.1")
-			peerPort = localPort ^ 1;
-		else
-			peerPort = SERVER_PORT;
-	}
-	else
-	{
-		peerPort = atoi(config::NetworkServer.get().substr(colon + 1).c_str());
-	}
 	player.type = GGPO_PLAYERTYPE_REMOTE;
 	strcpy(player.u.remote.ip_address, peerIp.c_str());
 	player.u.remote.port = peerPort;
@@ -611,12 +1290,20 @@ void startSession(int localPort, int localPlayerNum)
 
 void stopSession()
 {
+	sessionStopRequested = true;
+	canHoldSession = false;
 	std::lock_guard<std::recursive_mutex> lock(ggpoMutex);
+	setStartupAddress({});
+	resetReconnectState();
+	resetChecksumState();
+	lastSavedFrame = -1;
+	if (sessionStateAdopted)
+		restoreSessionState();
+	miniupnp.Term();
 	if (ggpoSession == nullptr)
 		return;
 	ggpo_close_session(ggpoSession);
 	ggpoSession = nullptr;
-	miniupnp.Term();
 	emu.setNetworkState(false);
 	memwatch::unprotect();
 	memwatch::reset();
@@ -625,7 +1312,7 @@ void stopSession()
 void getInput(MapleInputState inputState[4])
 {
 	std::lock_guard<std::recursive_mutex> lock(ggpoMutex);
-	if (ggpoSession == nullptr)
+	if (!active())
 	{
 		getLocalInput(inputState);
 		return;
@@ -633,9 +1320,10 @@ void getInput(MapleInputState inputState[4])
 	for (int player = 0; player < 4; player++)
 		inputState[player] = {};
 
-	std::vector<u8> inputData(inputSize * MAX_PLAYERS);
+	std::array<u8, sizeof(Inputs) * MAX_PLAYERS> inputData{};
+	const int wireSize = inputSize * MAX_PLAYERS;
 	// should not call any callback
-	GGPOErrorCode error = ggpo_synchronize_input(ggpoSession, (void *)&inputData[0], inputData.size(), nullptr);
+	const GGPOErrorCode error = ggpo_synchronize_input(ggpoSession, inputData.data(), wireSize, nullptr);
 	if (error != GGPO_OK)
 	{
 		stopSession();
@@ -675,15 +1363,111 @@ void getInput(MapleInputState inputState[4])
 	}
 }
 
+static void sampleAdaptiveDelay(time_point<steady_clock> now, int predicted, steady_clock::duration waited, bool newStall)
+{
+	const auto report = adaptiveDelay.window.observe(now, waited, newStall, predicted >= GGPO_MAX_PREDICTION_FRAMES - 3);
+	if (!report || adaptiveDelay.interrupted)
+		return;
+
+	// The peer owns the input stream that can arrive earlier when delayed.
+	GameEvent event;
+	event.type = GameEvent::DelayFeedback;
+	event.u.delay.stallMs = static_cast<u16>(report->stallMs);
+	event.u.delay.episodes = static_cast<u8>(std::min(report->episodes, 255));
+	event.u.delay.quiet = report->quiet;
+	ggpo_send_message(ggpoSession, &event, sizeof(event.type) + sizeof(event.u.delay), false);
+}
+
+static void updateReconnect()
+{
+	const auto now = steady_clock::now();
+	const s64 nowMs = duration_cast<milliseconds>(now.time_since_epoch()).count();
+	const bool holdInLibrary = libraryHoldRequested;
+	if (holdInLibrary && !libraryHoldApplied)
+	{
+		resumeBarrier.begin();
+		NOTICE_LOG(NETWORK, "GGPO match held for return from library");
+	}
+	libraryHoldApplied = holdInLibrary;
+
+	// Check expiry before allowing a newly received packet to finish recovery.
+	const s64 waitDeadline = reconnectDeadlineMs.load();
+	const s64 previousCountdown = reconnectCountdownEndMs.load();
+	if (waitDeadline > 0 && nowMs >= std::max(waitDeadline, previousCountdown > 0 ? previousCountdown + 2000 : 0))
+		throw FlycastException(i18n::Ts("Reconnect timed out"));
+
+	resumeBarrier.update(now, !holdInLibrary && !adaptiveDelay.interrupted);
+	if (resumeBarrier.waiting())
+	{
+		s64 idle = 0;
+		reconnectDeadlineMs.compare_exchange_strong(idle, nowMs + RECONNECT_GRACE_MS);
+		const s64 countdown = duration_cast<milliseconds>(resumeBarrier.countdownEnd().time_since_epoch()).count();
+		if (countdown > 0 && previousCountdown == 0)
+			NOTICE_LOG(NETWORK, "GGPO reconnected, starting five-second countdown");
+		reconnectCountdownEndMs = countdown;
+	}
+	else if (waitDeadline > 0)
+	{
+		s64 waiting = waitDeadline;
+		if (reconnectDeadlineMs.compare_exchange_strong(waiting, 0))
+			NOTICE_LOG(NETWORK, "GGPO resuming play after reconnect countdown");
+		reconnectCountdownEndMs = 0;
+	}
+
+	if (resumeBarrier.shouldSend(now) && now >= nextResumeStatus)
+	{
+		const auto status = resumeBarrier.status();
+		GameEvent event{};
+		event.type = GameEvent::ResumeStatus;
+		event.u.resume = { status.generation, status.acknowledged, status.flags };
+		ggpo_send_message(ggpoSession, &event, sizeof(event.type) + sizeof(event.u.resume), false);
+		nextResumeStatus = now + milliseconds(100);
+	}
+}
+
+static bool readyAfterReconnect()
+{
+	for (;;)
+	{
+		if (sessionStopRequested)
+			return false;
+		updateReconnect();
+		const s64 deadline = reconnectDeadlineMs.load();
+		if (deadline == 0)
+		{
+			libraryHoldAtBoundary = false;
+			return true;
+		}
+		if (deadline < 0)
+		{
+			NOTICE_LOG(NETWORK, "Reconnect canceled");
+			// Let the UI unload and close the session after the emulation thread exits.
+			throw FlycastException("");
+		}
+		if (libraryHoldApplied)
+			libraryHoldAtBoundary = true;
+		if (!config::ThreadedRendering)
+			return false;
+
+		std::this_thread::sleep_for(milliseconds(5));
+		if (ggpo_idle(ggpoSession, 0) != GGPO_OK)
+		{
+			stopSession();
+			throw FlycastException("GGPO error");
+		}
+	}
+}
+
 bool nextFrame()
 {
-	if (!_endOfFrame)
+	const bool pendingInput = reconnectInputPending.load();
+	if (!_endOfFrame && !pendingInput)
 		return false;
 	_endOfFrame = false;
 	if (inRollback)
 		return true;
 	auto now = std::chrono::steady_clock::now();
-	if (lastFrameTime != time_point<steady_clock>())
+	if (!pendingInput && lastFrameTime != time_point<steady_clock>())
 	{
 		msPerFrame[msPerFrameIndex++] = duration_cast<milliseconds>(now - lastFrameTime).count();
 		if (msPerFrameIndex >= (int)msPerFrame.size())
@@ -696,7 +1480,9 @@ bool nextFrame()
 	if (ggpoSession == nullptr)
 		return false;
 	// will call save_game_state
-	GGPOErrorCode error = ggpo_advance_frame(ggpoSession);
+	// Shared-thread rendering may return to the UI with this frame's input
+	// still pending. Poll again on the next pass without advancing twice.
+	GGPOErrorCode error = pendingInput ? GGPO_OK : ggpo_advance_frame(ggpoSession);
 
 	// may rollback
 	if (error == GGPO_OK)
@@ -710,11 +1496,53 @@ bool nextFrame()
 			throw FlycastException("GGPO error");
 	}
 
+	// Snapshot N is the state before input N. Poll has completed any replay
+	// before publishing the latest confirmed input frame.
+	const int confirmedSnapshot = std::min(lastSavedFrame, ggpo_get_last_confirmed_frame(ggpoSession) + 1);
+	for (auto remote = remoteChecksums.begin(); remote != remoteChecksums.end();)
+	{
+		if (remote->first > confirmedSnapshot)
+		{
+			++remote;
+			continue;
+		}
+		const auto local = localChecksums.find(remote->first);
+		if (local != localChecksums.end())
+			compareChecksums(remote->first, local->second, remote->second);
+		remote = remoteChecksums.erase(remote);
+	}
+	const int frame = confirmedSnapshot / CHECKSUM_INTERVAL * CHECKSUM_INTERVAL;
+	if (frame > lastChecksumFrameSent)
+	{
+		auto local = localChecksums.find(frame);
+		if (local != localChecksums.end())
+		{
+			GameEvent event;
+			event.type = GameEvent::StateSync;
+			event.u.sync.frame = frame;
+			event.u.sync.checksum = local->second.full;
+			event.u.sync.ramChecksum = local->second.ram;
+			if (ggpo_send_message(ggpoSession, &event, sizeof(event.type) + sizeof(event.u.sync), true) == GGPO_OK)
+				lastChecksumFrameSent = frame;
+		}
+	}
+
+	// Relative mouse samples are movement deltas. Repeating a prior sample to
+	// bridge an increase would inject extra movement.
+	const bool adaptDelay = startupProbeActive && !mouseGame;
+	bool retriedInput = false;
 	// may call save_game_state
 	do {
+		if (!readyAfterReconnect())
+		{
+			if (sessionStopRequested)
+				return false;
+			reconnectInputPending = true;
+			return true;
+		}
 		if (!config::ThreadedRendering)
 			os_UpdateInputState();
-		Inputs inputs;
+		Inputs inputs{};
 		inputs.kcode = ~kcode[0];
 		if (rt[0] >= 0x4000)
 			inputs.kcode |= BTN_TRIGGER_RIGHT;
@@ -753,9 +1581,45 @@ bool nextFrame()
 			mo_y_delta[0] -= inputs.u.relPos.y;
 			mo_wheel_delta[0] -= inputs.u.relPos.wheel;
 		}
+		int delayChange = 0;
+		if (adaptDelay && !adaptiveDelay.interrupted)
+		{
+			const auto sampleTime = steady_clock::now();
+			GGPONetworkStats stats{};
+			if (ggpo_get_network_stats(ggpoSession, remotePlayer, &stats) == GGPO_OK)
+			{
+				sampleAdaptiveDelay(sampleTime, stats.sync.predicted_frames, {}, false);
+				const int pending = adaptiveDelay.pendingChange;
+				// Reduce only at a forward input boundary with a duplicate sample.
+				// GGPO skips that duplicate to close the one-frame gap.
+				if (pending != 0 && adaptiveDelay.hasPreviousInput
+						&& sampleTime - adaptiveDelay.lastFeedback <= 2 * AdaptiveDelayWindow::SamplePeriod
+						&& stats.sync.predicted_frames < GGPO_MAX_PREDICTION_FRAMES
+						&& (pending > 0 || memcmp(&inputs, &adaptiveDelay.previousInput, inputSize) == 0)
+						&& ggpo_set_frame_delay(ggpoSession, localPlayer, sessionFrameDelay.load() + pending) == GGPO_OK)
+					delayChange = pending;
+			}
+		}
 		error = ggpo_add_local_input(ggpoSession, localPlayer, &inputs, inputSize);
 		if (error == GGPO_OK)
+		{
+			reconnectInputPending = false;
+			if (adaptDelay)
+			{
+				adaptiveDelay.previousInput = inputs;
+				adaptiveDelay.hasPreviousInput = true;
+				if (delayChange != 0)
+				{
+					const int nextDelay = sessionFrameDelay.load() + delayChange;
+					sessionFrameDelay = nextDelay;
+					adaptiveDelay.policy.applied(steady_clock::now(), delayChange, adaptiveDelay.peerStallMs);
+					adaptiveDelay.pendingChange = 0;
+					NOTICE_LOG(NETWORK, "GGPO adaptive delay: local delay %d -> %d frames (peer waited %d ms in 5 s)",
+							nextDelay - delayChange, nextDelay, adaptiveDelay.peerStallMs);
+				}
+			}
 			break;
+		}
 		if (error != GGPO_ERRORCODE_PREDICTION_THRESHOLD)
 		{
 			WARN_LOG(NETWORK, "ggpo_add_local_input failed %d", error);
@@ -763,12 +1627,22 @@ bool nextFrame()
 			throw FlycastException("GGPO error");
 		}
 		DEBUG_LOG(NETWORK, "ggpo_add_local_input prediction barrier reached");
+		const auto beforeWait = adaptDelay ? steady_clock::now() : time_point<steady_clock>{};
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		const auto afterWait = adaptDelay ? steady_clock::now() : time_point<steady_clock>{};
 		error = ggpo_idle(ggpoSession, 0);
 		if (error != GGPO_OK)
 		{
 			stopSession();
 			throw FlycastException("GGPO error");
+		}
+		if (adaptDelay && active())
+		{
+			// Measure the time spent waiting beyond the prediction limit.
+			// Polling can run rollback work, so exclude it and cap sleep overshoot.
+			const auto waited = std::min(afterWait - beforeWait, duration_cast<steady_clock::duration>(milliseconds(25)));
+			sampleAdaptiveDelay(steady_clock::now(), GGPO_MAX_PREDICTION_FRAMES, waited, !retriedInput);
+			retriedInput = true;
 		}
 	} while (active());
 #ifdef SYNC_TEST
@@ -789,9 +1663,116 @@ bool active()
 	return ggpoSession != nullptr;
 }
 
+#ifndef SYNC_TEST
+static constexpr int FALLBACK_PORT = 19716;
+
+static bool canBindPort(int port, int type)
+{
+	const sessionstate::Socket sock(socket(AF_INET, type, 0));
+	if (!VALID(sock.get()))
+		return false;
+	configureStartupSocket(sock.get(), type);
+	sockaddr_in address{};
+	address.sin_family = AF_INET;
+	address.sin_port = htons(static_cast<u16>(port));
+	return bind(sock.get(), (const sockaddr *)&address, sizeof(address)) == 0
+			&& (type != SOCK_STREAM || listen(sock.get(), 1) == 0);
+}
+
+static bool mapStartupPorts(int port, bool serveState)
+{
+	if (!miniupnp.AddPortMapping(port, false, true))
+		return false;
+	if (!serveState || miniupnp.AddPortMapping(port + 1, true, true))
+		return true;
+	miniupnp.RemovePortMapping(port, false);
+	return false;
+}
+
+static int selectStartupPort(bool host)
+{
+	const bool dreamcast = settings.platform.isConsole();
+	const bool serveState = dreamcast && host;
+	// The Dreamcast host learns the guest's source port, including a port chosen by NAT.
+	const bool advertisePort = !dreamcast || host;
+	const bool primaryAvailable = canBindPort(SERVER_PORT, SOCK_DGRAM)
+			&& (!serveState || canBindPort(SERVER_PORT + 1, SOCK_STREAM));
+	const bool routerAvailable = advertisePort && config::EnableUPnP && miniupnp.Init() && miniupnp.isInitialized();
+	int port = SERVER_PORT;
+	bool mapped = primaryAvailable && routerAvailable && mapStartupPorts(SERVER_PORT, serveState);
+	if (!primaryAvailable || (routerAvailable && !mapped))
+	{
+		const bool fallbackAvailable = canBindPort(FALLBACK_PORT, SOCK_DGRAM)
+				&& (!serveState || canBindPort(FALLBACK_PORT + 1, SOCK_STREAM));
+		if (!primaryAvailable && !fallbackAvailable)
+			throw FlycastException(i18n::T("GGPO could not bind its default or alternate ports."));
+		mapped = fallbackAvailable && routerAvailable && mapStartupPorts(FALLBACK_PORT, serveState);
+		if (mapped || !primaryAvailable)
+			port = FALLBACK_PORT;
+	}
+	if (!advertisePort)
+		return port;
+
+	StartupAddress share;
+	if (serveState)
+		share.status = strprintf(i18n::T("Hosting with UDP %d and TCP %d. Keep this screen open while Player 2 joins."), port, port + 1);
+	if (!mapped && (host || routerAvailable || port == FALLBACK_PORT))
+	{
+		if (routerAvailable && port == SERVER_PORT)
+			NOTICE_LOG(NETWORK, "GGPO: keeping default UDP port %d (automatic forwarding unavailable)", port);
+		if (!share.status.empty())
+			share.status += "\n";
+		share.status += serveState
+				? strprintf(i18n::T("For internet play, make sure UDP %d and TCP %d are forwarded on the host's router."), port, port + 1)
+				: strprintf(i18n::T("For internet play, forward UDP %d on your router."), port);
+	}
+	if (port == FALLBACK_PORT)
+	{
+		NOTICE_LOG(NETWORK, "GGPO: selected alternate UDP port %d (automatic forwarding %s)",
+				port, mapped ? "succeeded" : "unavailable");
+		if (!serveState)
+		{
+			if (!share.status.empty())
+				share.status += "\n";
+			share.status += strprintf(i18n::T("Using alternate GGPO port %d."), port);
+		}
+		const auto addresses = localIPv4Addresses();
+		if (!addresses.empty())
+		{
+			share.status += "\n";
+			share.status += i18n::T("Local address to share");
+			for (const auto& address : addresses)
+				share.status += "\n" + address + ":" + std::to_string(port);
+		}
+	}
+	// Advertise the selected port, including a fallback, for this running host only.
+	if (host || port == FALLBACK_PORT)
+	{
+		std::string address = routerAvailable ? publicIPv4Address(miniupnp.externalIPv4Address()) : std::string{};
+		if (address.empty())
+			address = directPublicIPv4Address();
+		// Refresh a lookup the player previously requested instead of advertising a cached IP.
+		if (address.empty() && internetLookupRequested && !sessionStopRequested)
+			address = lookupObservedPublicIPv4();
+		if (!address.empty())
+			share.internetEndpoint = address + ":" + std::to_string(port);
+		else if (host)
+		{
+			if (!share.status.empty())
+				share.status += "\n";
+			share.status += i18n::T("No public IPv4 found. For internet play, cancel, open Network settings, select Check public IPv4, then start the game again.");
+		}
+	}
+	setStartupAddress(std::move(share));
+	return port;
+}
+#endif
+
 std::future<bool> startNetwork()
 {
 	synchronized = false;
+	sessionStopRequested = false;
+	setStartupAddress({});
 	return std::async(std::launch::async, []{
 		{
 			ThreadName _("GGPO-start");
@@ -799,20 +1780,24 @@ std::future<bool> startNetwork()
 #ifdef SYNC_TEST
 			startSession(0, 0);
 #else
-			if (config::EnableUPnP)
-			{
-				miniupnp.Init();
-				miniupnp.AddPortMapping(SERVER_PORT, false);
-			}
-
+			// The Dreamcast role must match the save ownership chosen at load.
+			const bool host = settings.platform.isConsole() ? !emu.isGgpoGuestGame() : config::ActAsServer.get();
 			try {
-				if (config::ActAsServer)
-					startSession(SERVER_PORT, 0);
-				else
-					// Use SERVER_PORT-1 as local port if connecting to ourselves
-					startSession(config::NetworkServer.get().empty() || config::NetworkServer.get() == "127.0.0.1" ? SERVER_PORT - 1 : SERVER_PORT, 1);
+				const std::string& peer = config::NetworkServer.get();
+				const std::string peerAddress = peer.substr(0, peer.find(':'));
+				if (peerAddress.find_first_not_of(" \t\r\n") == std::string::npos)
+					throw FlycastException(i18n::T("Enter the other player's address in Network settings before starting GGPO."));
+				const bool loopback = peerAddress == "127.0.0.1";
+				// The loopback guest must use a different local port from its host.
+				const int port = loopback ? (host ? SERVER_PORT : SERVER_PORT - 1) : selectStartupPort(host);
+				if (sessionStopRequested)
+				{
+					miniupnp.Term();
+					return false;
+				}
+				startSession(port, host ? 0 : 1);
 			} catch (...) {
-				miniupnp.Term();
+				stopSession();
 				throw;
 			}
 #endif
@@ -825,15 +1810,38 @@ std::future<bool> startNetwork()
 					break;
 				GGPOErrorCode result = ggpo_idle(ggpoSession, 0);
 				if (result == GGPO_ERRORCODE_VERIFICATION_ERROR)
-					throw FlycastException("Peer verification failed");
+				{
+					WARN_LOG(NETWORK, "Peer verification failed. Local profile: input %d bytes, %d analog axes, pointer %d keyboard %d mouse %d", inputSize, analogAxes, (int)absPointerPos, (int)keyboardGame, (int)mouseGame);
+					throw FlycastException("Peer verification failed: incompatible game, saved state, controller or input settings");
+				}
 				else if (result != GGPO_OK)
 				{
 					WARN_LOG(NETWORK, "ggpo_idle failed %d", result);
 					throw FlycastException("GGPO error");
 				}
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			if (!synchronized)
+				std::this_thread::sleep_for(std::chrono::milliseconds(startupProbeActive ? 2 : 20));
 		}
+#ifndef SYNC_TEST
+		{
+			std::lock_guard<std::recursive_mutex> lock(ggpoMutex);
+			GGPONetworkStats stats{};
+			if (synchronized && startupProbeActive && ggpoSession != nullptr
+					&& ggpo_get_network_stats(ggpoSession, remotePlayer, &stats) == GGPO_OK
+					&& stats.network.auto_frame_delay && stats.network.startup_rtt_ms >= 0)
+			{
+				const int rtt = stats.network.startup_rtt_ms;
+				// Estimate one-way latency, rounded to a 60 Hz frame and capped at eight frames.
+				const int delay = std::min((std::min(rtt, 1000) * 60 + 1000) / 2000, AdaptiveDelayPolicy::MaxDelay);
+				if (ggpo_set_frame_delay(ggpoSession, localPlayer, delay) == GGPO_OK)
+				{
+					sessionFrameDelay = delay;
+					NOTICE_LOG(NETWORK, "GGPO connection test: RTT %d ms, local delay %d frames", rtt, delay);
+				}
+			}
+		}
+#endif
 #ifdef SYNC_TEST
 		// save initial state (frame 0)
 		if (active())
@@ -864,10 +1872,11 @@ std::future<bool> startNetwork()
 
 void displayStats()
 {
-	if (!active())
+	if (ggpoSession == nullptr || reconnectDeadlineMs.load() != 0)
 		return;
-	GGPONetworkStats stats;
-	ggpo_get_network_stats(ggpoSession, remotePlayer, &stats);
+	GGPONetworkStats stats{};
+	if (ggpo_get_network_stats(ggpoSession, remotePlayer, &stats) != GGPO_OK)
+		return;
 
 	ImguiStyleVar _(ImGuiStyleVar_WindowRounding, 0);
 	ImguiStyleVar _1(ImGuiStyleVar_WindowBorderSize, 0);
@@ -883,7 +1892,7 @@ void displayStats()
 
 	// Frame Delay
 	ImGui::Text("Delay");
-	std::string delay = std::to_string(config::GGPODelay.get());
+	std::string delay = std::to_string(sessionFrameDelay.load());
 	ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(delay.c_str()).x);
 	ImGui::Text("%s", delay.c_str());
 
@@ -930,7 +1939,7 @@ void endOfFrame()
 }
 
 void sendChatMessage(int playerNum, const std::string& msg) {
-	if (!active())
+	if (ggpoSession == nullptr)
 		return;
 	GameEvent event;
 	event.type = GameEvent::Chat;
@@ -968,8 +1977,38 @@ bool active() {
 	return false;
 }
 
+int reconnectSecondsRemaining() {
+	return -1;
+}
+
+int reconnectUnpauseSecondsRemaining() {
+	return -1;
+}
+
+void cancelReconnect() {
+}
+
+bool reconnectFramePending() {
+	return false;
+}
+
+bool holdSessionForLibrary() {
+	return false;
+}
+
+bool sessionHeldForLibrary() {
+	return false;
+}
+
+void returnToHeldSession() {
+}
+
 std::future<bool> startNetwork() {
 	return std::async(std::launch::deferred, []{ return false; });
+}
+
+StartupAddress startupAddress() {
+	return {};
 }
 
 void displayStats() {

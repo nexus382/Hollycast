@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -32,33 +33,7 @@ public:
 	};
 	
 	enum Version : int32_t {
-		V16 = 811,
-		V17,
-		V18,
-		V19,
-		V20,
-		V21,
-		V22,
-		V23,
-		V24,
-		V25,
-		V26,
-		V27,
-		V28,
-		V29,
-		V30,
-		V31,
-		V32,
-		V33,
-		V34,
-		V35,
-		V36,
-		V37,
-		V38,
-		V39,
-		V40,
-		V41,
-		V42,
+		V42 = 837,
 		V43,
 		V44,
 		V45,
@@ -76,12 +51,19 @@ public:
 		V57,
 		V58,
 		V59,
-		Current = V59,
+		V60,
+		V61,
+		V62,
+		V63,
+		V64, // Platform-tagged Hikaru state headers.
+		V65, // Platform-tagged state with BBA configured but no adapter payload.
+		Current = V65,
 
 		Next = Current + 1,
 	};
 
 	size_t size() const { return _size; }
+	size_t remaining() const { return limit - _size; }
 	bool rollback() const { return _rollback; }
 
 protected:
@@ -96,7 +78,9 @@ protected:
 class Deserializer : public SerializeBase
 {
 public:
-	Deserializer(const void *data, size_t limit, bool rollback = false);
+	Deserializer(const void *data, size_t limit, bool rollback = false, bool rewind = false);
+	// Full-format, in-memory restores keep live Maple devices open. This is not serialized.
+	bool rewind() const { return _rewind; }
 
 	template<typename T>
 	void deserialize(T& obj)
@@ -118,7 +102,7 @@ public:
 	{
 		if (_version >= minVersion)
 			return;
-		if (this->_size + size > limit)
+		if (this->_size > limit || size > limit - this->_size)
 		{
 			WARN_LOG(SAVESTATE, "Savestate overflow: current %d limit %d sz %d", (int)this->_size, (int)limit, (int)size);
 			throw Exception("Invalid savestate");
@@ -132,7 +116,7 @@ public:
 private:
 	void doDeserialize(void *dest, size_t size)
 	{
-		if (this->_size + size > limit)	// FIXME one more test vs. current
+		if (this->_size > limit || size > limit - this->_size)
 		{
 			WARN_LOG(SAVESTATE, "Savestate overflow: current %d limit %d sz %d", (int)this->_size, (int)limit, (int)size);
 			throw Exception("Invalid savestate");
@@ -144,6 +128,7 @@ private:
 
 	Version _version;
 	const u8 *data;
+	bool _rewind;
 };
 
 class Serializer : public SerializeBase
@@ -172,16 +157,18 @@ public:
 	}
 	void skip(size_t size)
 	{
+		if (_size > limit || size > limit - _size) throw Exception("Serializer buffer overflow");
 		if (data != nullptr)
 			data += size;
 		this->_size += size;
 	}
 	bool dryrun() const { return data == nullptr; }
+	Version version() const { return _version; }
 
 private:
 	void doSerialize(const void *src, size_t size)
 	{
-		if (this->_size + size > limit)
+		if (this->_size > limit || size > limit - this->_size)
 		{
 			WARN_LOG(SAVESTATE, "Serializer overflow: current %d limit %d sz %d", (int)this->_size, (int)limit, (int)size);
 			throw Exception("Serializer buffer overflow");
@@ -195,6 +182,7 @@ private:
 	}
 
 	u8 *data;
+	Version _version;
 };
 
 template<typename T>

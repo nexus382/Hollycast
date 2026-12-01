@@ -1,8 +1,10 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "glcache.h"
 #include "gles.h"
 #include "quad.h"
 #include "hw/pvr/ta.h"
 #ifndef LIBRETRO
+#include "gl_shader_chain.h"
 #include "ui/gui.h"
 #else
 #include "rend/gles/postprocess.h"
@@ -12,6 +14,9 @@
 #include "emulator.h"
 #include "naomi2.h"
 #include "oslib/i18n.h"
+#ifndef LIBRETRO
+#include "ui/performance_overlay.h"
+#endif
 
 #ifdef TEST_AUTOMATION
 #include "cfg/cfg.h"
@@ -19,6 +24,7 @@
 
 #include <cmath>
 #include <memory>
+#include <string>
 
 #ifdef GLES
 #ifndef GL_RED
@@ -31,6 +37,115 @@
 #define GL_MINOR_VERSION                  0x821C
 #endif
 #endif
+
+namespace
+{
+#if defined(_WIN32)
+using TextureStorage2DProc = void (__stdcall *)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+using CompressedTextureSubImage2DProc = void (__stdcall *)(GLenum, GLint, GLint, GLint,
+		GLsizei, GLsizei, GLenum, GLsizei, const void *);
+#else
+using TextureStorage2DProc = void (*)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+using CompressedTextureSubImage2DProc = void (*)(GLenum, GLint, GLint, GLint,
+		GLsizei, GLsizei, GLenum, GLsizei, const void *);
+#endif
+
+#if !defined(TARGET_IPHONE)
+TextureStorage2DProc textureStorage2DProc = nullptr;
+CompressedTextureSubImage2DProc compressedTextureSubImage2DProc = nullptr;
+#endif
+}
+
+bool hasGlExtension(const char *wanted)
+{
+#if !defined(GLES2)
+	if (gl.gl_major >= 3)
+	{
+		GLint count = 0;
+		glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+		for (GLint i = 0; i < count; ++i)
+		{
+			const char *extension = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, i));
+			if (extension != nullptr && !strcmp(extension, wanted))
+				return true;
+		}
+		return false;
+	}
+#endif
+	const char *extensions = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+	if (extensions == nullptr)
+		return false;
+	const std::string allExtensions = std::string(" ") + extensions + " ";
+	return allExtensions.find(std::string(" ") + wanted + " ") != std::string::npos;
+}
+
+namespace
+{
+void findTextureStorageSupport()
+{
+	gl.textureStorageSupported = false;
+#if !defined(TARGET_IPHONE)
+	textureStorage2DProc = nullptr;
+	compressedTextureSubImage2DProc = nullptr;
+#endif
+	const bool core = gl.is_gles
+			? gl.gl_major >= 3
+			: gl.gl_major > 4 || (gl.gl_major == 4 && gl.gl_minor >= 2);
+	const bool arb = !gl.is_gles && hasGlExtension("GL_ARB_texture_storage");
+	const bool ext = hasGlExtension("GL_EXT_texture_storage");
+	if (!core && !arb && !ext)
+		return;
+
+#if defined(TARGET_IPHONE)
+	gl.textureStorageSupported = core;
+#else
+#if defined(LIBRETRO)
+	const char *procName = core || arb ? "glTexStorage2D" : "glTexStorage2DEXT";
+	glsm_ctx_proc_address_t procAddress{};
+	if (glsm_ctl(GLSM_CTL_PROC_ADDRESS_GET, &procAddress) && procAddress.addr != nullptr)
+	{
+		textureStorage2DProc = reinterpret_cast<TextureStorage2DProc>(procAddress.addr(procName));
+		compressedTextureSubImage2DProc = reinterpret_cast<CompressedTextureSubImage2DProc>(
+				procAddress.addr("glCompressedTexSubImage2D"));
+	}
+#else
+	if (core || arb)
+		textureStorage2DProc = reinterpret_cast<TextureStorage2DProc>(glTexStorage2D);
+	else
+		textureStorage2DProc = reinterpret_cast<TextureStorage2DProc>(glTexStorage2DEXT);
+	compressedTextureSubImage2DProc = reinterpret_cast<CompressedTextureSubImage2DProc>(
+			glCompressedTexSubImage2D);
+#endif
+	gl.textureStorageSupported = textureStorage2DProc != nullptr
+			&& compressedTextureSubImage2DProc != nullptr;
+#endif
+}
+}
+
+bool allocateImmutableTextureStorage(GLsizei levels, GLenum internalFormat,
+		GLsizei width, GLsizei height)
+{
+	if (!gl.textureStorageSupported)
+		return false;
+#if defined(TARGET_IPHONE)
+	glTexStorage2D(GL_TEXTURE_2D, levels, internalFormat, width, height);
+#else
+	textureStorage2DProc(GL_TEXTURE_2D, levels, internalFormat, width, height);
+#endif
+	return true;
+}
+
+void uploadCompressedTextureSubImage2D(GLint level, GLsizei width, GLsizei height,
+		GLenum format, GLsizei imageSize, const void *data)
+{
+#if defined(TARGET_IPHONE)
+	glCompressedTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, width, height,
+			format, imageSize, data);
+#else
+	compressedTextureSubImage2DProc(GL_TEXTURE_2D, level, 0, 0, width, height,
+			format, imageSize, data);
+#endif
+}
 
 //Fragment and vertex shaders code
 
@@ -135,12 +250,22 @@ uniform highp float cp_AlphaTestValue;
 uniform lowp vec4 pp_ClipTest;
 uniform lowp vec3 sp_FOG_COL_RAM,sp_FOG_COL_VERT;
 uniform highp float sp_FOG_DENSITY;
-uniform sampler2D tex,fog_table;
+#if TARGET_GL == GLES3 && pp_SampleTextureFilter >= 5 && pp_SampleTextureFilter <= 7
+// MMPX compares RGBA8 bytes, so GLES reads must retain all eight bits.
+uniform highp sampler2D tex;
+#else
+uniform sampler2D tex;
+#endif
+uniform sampler2D fog_table;
 uniform lowp float trilinear_alpha;
 uniform lowp vec4 fog_clamp_min;
 uniform lowp vec4 fog_clamp_max;
 #if pp_Palette != 0
+#if TARGET_GL == GLES3 && pp_SampleTextureFilter >= 5 && pp_SampleTextureFilter <= 7
+uniform highp sampler2D palette;
+#else
 uniform sampler2D palette;
+#endif
 uniform mediump int palette_index;
 #if TARGET_GL == GLES2 || TARGET_GL == GL2
 uniform lowp vec2 texSize;
@@ -148,6 +273,12 @@ uniform lowp vec2 texSize;
 #endif
 #if DITHERING == 1
 uniform lowp vec4 ditherDivisor;
+#endif
+#if SECACCUM == 1
+uniform sampler2D secAccum;
+#if TARGET_GL == GLES2 || TARGET_GL == GL2
+uniform lowp vec2 secAccumSize;
+#endif
 #endif
 
 /* Vertex input*/
@@ -184,7 +315,11 @@ highp vec4 fog_clamp(lowp vec4 col)
 
 #if pp_Palette != 0
 
+#if TARGET_GL == GLES3 && pp_SampleTextureFilter >= 5 && pp_SampleTextureFilter <= 7
+highp vec4 getPaletteEntry(highp float colorIndex)
+#else
 lowp vec4 getPaletteEntry(highp float colorIndex)
+#endif
 {
 	highp int color_idx = int(floor(colorIndex * 255.0 + 0.5)) + palette_index;
 #if TARGET_GL == GLES2 || TARGET_GL == GL2
@@ -250,6 +385,369 @@ lowp vec4 palettePixelBilinear(highp vec3 coords)
 
 #endif
 
+#if pp_Texture == 1 && pp_SampleTextureFilter != 0 && TARGET_GL != GLES2 && TARGET_GL != GL2
+
+highp vec2 projectTextureCoords(highp vec3 coords)
+{
+#if DIV_POS_Z == 0
+	return coords.xy / coords.z;
+#else
+	return coords.xy;
+#endif
+}
+
+// Decoding and effective alpha belong to the sampled area, not the whole polygon.
+struct TextureSampleState
+{
+	bool palette;
+	bool ignoreAlpha;
+};
+
+highp vec4 sampleSourceTexel(TextureSampleState state, highp vec2 uv)
+{
+	// Reconstruction coordinates and tap spacing are defined against mip level zero.
+	highp vec4 color = textureLod(tex, uv, 0.0);
+#if pp_Palette != 0
+	if (state.palette)
+		color = getPaletteEntry(color.FOG_CHANNEL);
+#endif
+	// IgnoreTexA must take effect before any alpha-weighted reconstruction.
+	if (state.ignoreAlpha)
+		color.a = 1.0;
+	return color;
+}
+
+lowp vec4 legacyTextureSample(TextureSampleState state, highp vec3 coords)
+{
+#if pp_Palette != 0
+	if (state.palette)
+	{
+#if pp_Palette == 1
+		return palettePixel(coords);
+#else
+		return palettePixelBilinear(coords);
+#endif
+	}
+#endif
+#if DIV_POS_Z == 1
+	return texture(tex, coords.xy);
+#else
+	return textureProj(tex, coords);
+#endif
+}
+
+bool sampleTextureFilterEligible()
+{
+#if pp_MaxFilteredTextureSize >= 1024
+	return true;
+#else
+	highp vec2 sourceTexSize = vec2(textureSize(tex, 0));
+	// Match the xBRZ width buckets: 8x16 matches 8x8, while 16x8 matches 16x16.
+	return sourceTexSize.x <= float(pp_MaxFilteredTextureSize);
+#endif
+}
+
+highp float jincDistance(highp vec2 a, highp vec2 b)
+{
+	highp vec2 v = b - a;
+	return sqrt(dot(v, v));
+}
+
+highp vec4 jincResampler(highp vec4 x)
+{
+	const highp float wa = 1.382300768;
+	const highp float wb = 2.576105976;
+	const highp float wawb = wa * wb;
+	highp vec4 a = sin(x * wa) * sin(x * wb) / (x * x);
+	bvec4 zero = equal(x, vec4(0.0));
+	return vec4(zero.x ? wawb : a.x, zero.y ? wawb : a.y, zero.z ? wawb : a.z, zero.w ? wawb : a.w);
+}
+
+lowp vec4 alphaWeightedBilinear(TextureSampleState state, highp vec2 uv, bool noEdgeBlend)
+{
+	highp vec2 sourceTexSize = vec2(textureSize(tex, 0));
+	highp vec2 pixCoord = uv * sourceTexSize - 0.5;
+	highp vec2 originPixCoord = floor(pixCoord);
+	highp vec2 sampleUV = (originPixCoord + 0.5) / sourceTexSize;
+	highp vec2 texelStep = vec2(1.0) / sourceTexSize;
+
+	lowp vec4 c00 = sampleSourceTexel(state, sampleUV);
+	lowp vec4 c10 = sampleSourceTexel(state, sampleUV + vec2(texelStep.x, 0.0));
+	lowp vec4 c01 = sampleSourceTexel(state, sampleUV + vec2(0.0, texelStep.y));
+	lowp vec4 c11 = sampleSourceTexel(state, sampleUV + texelStep);
+
+	highp vec2 weight = pixCoord - originPixCoord;
+	highp vec4 color = mix(mix(vec4(c00.rgb * c00.a, c00.a), vec4(c10.rgb * c10.a, c10.a), weight.x),
+			mix(vec4(c01.rgb * c01.a, c01.a), vec4(c11.rgb * c11.a, c11.a), weight.x), weight.y);
+
+	if (color.a > 0.0)
+		color.rgb /= color.a;
+	if (noEdgeBlend)
+		color.a = color.a >= 0.5 ? 1.0 : 0.0;
+	return color;
+}
+
+lowp vec4 jinc2Sample(TextureSampleState state, highp vec2 uv, bool noEdgeBlend)
+{
+	const highp float arStrength = 0.8;
+	highp vec2 sourceTexSize = vec2(textureSize(tex, 0));
+	highp vec2 pc = uv * sourceTexSize;
+	highp vec2 tc = floor(pc - vec2(0.5)) + vec2(0.5);
+	highp vec2 dx = vec2(1.0, 0.0);
+	highp vec2 dy = vec2(0.0, 1.0);
+
+	highp vec4 w0 = jincResampler(vec4(jincDistance(pc, tc - dx - dy), jincDistance(pc, tc - dy), jincDistance(pc, tc + dx - dy), jincDistance(pc, tc + dx * 2.0 - dy)));
+	highp vec4 w1 = jincResampler(vec4(jincDistance(pc, tc - dx), jincDistance(pc, tc), jincDistance(pc, tc + dx), jincDistance(pc, tc + dx * 2.0)));
+	highp vec4 w2 = jincResampler(vec4(jincDistance(pc, tc - dx + dy), jincDistance(pc, tc + dy), jincDistance(pc, tc + dx + dy), jincDistance(pc, tc + dx * 2.0 + dy)));
+	highp vec4 w3 = jincResampler(vec4(jincDistance(pc, tc - dx + dy * 2.0), jincDistance(pc, tc + dy * 2.0), jincDistance(pc, tc + dx + dy * 2.0), jincDistance(pc, tc + dx * 2.0 + dy * 2.0)));
+
+	highp vec2 baseUV = tc / sourceTexSize;
+	dx /= sourceTexSize;
+	dy /= sourceTexSize;
+
+	highp vec4 c00 = sampleSourceTexel(state, baseUV - dx - dy);
+	highp vec4 c10 = sampleSourceTexel(state, baseUV - dy);
+	highp vec4 c20 = sampleSourceTexel(state, baseUV + dx - dy);
+	highp vec4 c30 = sampleSourceTexel(state, baseUV + dx * 2.0 - dy);
+	highp vec4 c01 = sampleSourceTexel(state, baseUV - dx);
+	highp vec4 c11 = sampleSourceTexel(state, baseUV);
+	highp vec4 c21 = sampleSourceTexel(state, baseUV + dx);
+	highp vec4 c31 = sampleSourceTexel(state, baseUV + dx * 2.0);
+	highp vec4 c02 = sampleSourceTexel(state, baseUV - dx + dy);
+	highp vec4 c12 = sampleSourceTexel(state, baseUV + dy);
+	highp vec4 c22 = sampleSourceTexel(state, baseUV + dx + dy);
+	highp vec4 c32 = sampleSourceTexel(state, baseUV + dx * 2.0 + dy);
+	highp vec4 c03 = sampleSourceTexel(state, baseUV - dx + dy * 2.0);
+	highp vec4 c13 = sampleSourceTexel(state, baseUV + dy * 2.0);
+	highp vec4 c23 = sampleSourceTexel(state, baseUV + dx + dy * 2.0);
+	highp vec4 c33 = sampleSourceTexel(state, baseUV + dx * 2.0 + dy * 2.0);
+
+	c00.rgb *= c00.a; c10.rgb *= c10.a; c20.rgb *= c20.a; c30.rgb *= c30.a;
+	c01.rgb *= c01.a; c11.rgb *= c11.a; c21.rgb *= c21.a; c31.rgb *= c31.a;
+	c02.rgb *= c02.a; c12.rgb *= c12.a; c22.rgb *= c22.a; c32.rgb *= c32.a;
+	c03.rgb *= c03.a; c13.rgb *= c13.a; c23.rgb *= c23.a; c33.rgb *= c33.a;
+
+	highp float wsum = max(dot(w0, vec4(1.0)) + dot(w1, vec4(1.0)) + dot(w2, vec4(1.0)) + dot(w3, vec4(1.0)), 0.000001);
+	highp vec4 color = vec4(
+		dot(w0, vec4(c00.r, c10.r, c20.r, c30.r)) + dot(w1, vec4(c01.r, c11.r, c21.r, c31.r)) + dot(w2, vec4(c02.r, c12.r, c22.r, c32.r)) + dot(w3, vec4(c03.r, c13.r, c23.r, c33.r)),
+		dot(w0, vec4(c00.g, c10.g, c20.g, c30.g)) + dot(w1, vec4(c01.g, c11.g, c21.g, c31.g)) + dot(w2, vec4(c02.g, c12.g, c22.g, c32.g)) + dot(w3, vec4(c03.g, c13.g, c23.g, c33.g)),
+		dot(w0, vec4(c00.b, c10.b, c20.b, c30.b)) + dot(w1, vec4(c01.b, c11.b, c21.b, c31.b)) + dot(w2, vec4(c02.b, c12.b, c22.b, c32.b)) + dot(w3, vec4(c03.b, c13.b, c23.b, c33.b)),
+		dot(w0, vec4(c00.a, c10.a, c20.a, c30.a)) + dot(w1, vec4(c01.a, c11.a, c21.a, c31.a)) + dot(w2, vec4(c02.a, c12.a, c22.a, c32.a)) + dot(w3, vec4(c03.a, c13.a, c23.a, c33.a))) / wsum;
+
+	color = mix(color, clamp(color, min(min(c11, c21), min(c12, c22)), max(max(c11, c21), max(c12, c22))), arStrength);
+	if (color.a > 0.0)
+		color.rgb /= color.a;
+	if (noEdgeBlend)
+		color.a = color.a >= 0.5 ? 1.0 : 0.0;
+	return color;
+}
+
+// MMPX compares decoded RGBA8 values, including adjacent byte values.
+bool colorEq(highp vec4 a, highp vec4 b) { return all(equal(floor(clamp(a, 0.0, 1.0) * 255.0 + 0.5), floor(clamp(b, 0.0, 1.0) * 255.0 + 0.5))); }
+bool mmpxAllEq2(highp vec4 value, highp vec4 a, highp vec4 b) { return colorEq(value, a) && colorEq(value, b); }
+bool mmpxAllEq4(highp vec4 value, highp vec4 a, highp vec4 b, highp vec4 c, highp vec4 d) { return colorEq(value, a) && colorEq(value, b) && colorEq(value, c) && colorEq(value, d); }
+bool mmpxAnyEq3(highp vec4 value, highp vec4 a, highp vec4 b, highp vec4 c) { return colorEq(value, a) || colorEq(value, b) || colorEq(value, c); }
+bool mmpxNoneEq4(highp vec4 value, highp vec4 a, highp vec4 b, highp vec4 c, highp vec4 d) { return !colorEq(value, a) && !colorEq(value, b) && !colorEq(value, c) && !colorEq(value, d); }
+highp float mmpxLuma(highp vec4 color)
+{
+	// Match the packed RGBA8 rule, including nonzero luma for opaque texels.
+	highp vec4 bytes = floor(clamp(color, 0.0, 1.0) * 255.0 + 0.5);
+	return (bytes.r + bytes.g + bytes.b + 1.0) * (256.0 - bytes.a);
+}
+highp vec4 mmpxResultColor(highp vec4 result, highp vec4 center) { return pp_SampleTextureFilter == 6 && !colorEq(result, center) ? mix(result, center, 0.25) : result; }
+
+highp vec4 mmpxSample(TextureSampleState state, highp vec2 uv)
+{
+	highp vec2 sourceTexSize = vec2(textureSize(tex, 0));
+	highp vec2 bcoords = floor(uv * sourceTexSize);
+	highp vec2 baseUV = (bcoords + 0.5) / sourceTexSize;
+	highp vec2 invTexSize = vec2(1.0) / sourceTexSize;
+
+	// MMPX is a MIT-licensed style-preserving pixel-art magnifier by Morgan McGuire and Mara Gagiu.
+	highp vec4 A = sampleSourceTexel(state, baseUV + vec2(-1.0, -1.0) * invTexSize);
+	highp vec4 B = sampleSourceTexel(state, baseUV + vec2( 0.0, -1.0) * invTexSize);
+	highp vec4 C = sampleSourceTexel(state, baseUV + vec2( 1.0, -1.0) * invTexSize);
+	highp vec4 D = sampleSourceTexel(state, baseUV + vec2(-1.0,  0.0) * invTexSize);
+	highp vec4 E = sampleSourceTexel(state, baseUV);
+	highp vec4 F = sampleSourceTexel(state, baseUV + vec2( 1.0,  0.0) * invTexSize);
+	highp vec4 G = sampleSourceTexel(state, baseUV + vec2(-1.0,  1.0) * invTexSize);
+	highp vec4 H = sampleSourceTexel(state, baseUV + vec2( 0.0,  1.0) * invTexSize);
+	highp vec4 I = sampleSourceTexel(state, baseUV + vec2( 1.0,  1.0) * invTexSize);
+	highp vec4 J = E, K = E, L = E, M = E;
+
+	if (!mmpxAllEq4(E, A, B, C, D) || !mmpxAllEq4(E, F, G, H, I))
+	{
+		highp vec4 P = sampleSourceTexel(state, baseUV + vec2( 0.0, -2.0) * invTexSize);
+		highp vec4 Q = sampleSourceTexel(state, baseUV + vec2(-2.0,  0.0) * invTexSize);
+		highp vec4 R = sampleSourceTexel(state, baseUV + vec2( 2.0,  0.0) * invTexSize);
+		highp vec4 S = sampleSourceTexel(state, baseUV + vec2( 0.0,  2.0) * invTexSize);
+		highp float Bl = mmpxLuma(B), Dl = mmpxLuma(D), El = mmpxLuma(E), Fl = mmpxLuma(F), Hl = mmpxLuma(H);
+
+		if ((colorEq(D, B) && !colorEq(D, H) && !colorEq(D, F)) && (El >= Dl || colorEq(E, A)) && mmpxAnyEq3(E, A, C, G) && ((El < Dl) || !colorEq(A, D) || !colorEq(E, P) || !colorEq(E, Q))) J = D;
+		if ((colorEq(B, F) && !colorEq(B, D) && !colorEq(B, H)) && (El >= Bl || colorEq(E, C)) && mmpxAnyEq3(E, A, C, I) && ((El < Bl) || !colorEq(C, B) || !colorEq(E, P) || !colorEq(E, R))) K = B;
+		if ((colorEq(H, D) && !colorEq(H, F) && !colorEq(H, B)) && (El >= Hl || colorEq(E, G)) && mmpxAnyEq3(E, A, G, I) && ((El < Hl) || !colorEq(G, H) || !colorEq(E, S) || !colorEq(E, Q))) L = H;
+		if ((colorEq(F, H) && !colorEq(F, B) && !colorEq(F, D)) && (El >= Fl || colorEq(E, I)) && mmpxAnyEq3(E, C, G, I) && ((El < Fl) || !colorEq(I, H) || !colorEq(E, R) || !colorEq(E, S))) M = F;
+
+		if (pp_SampleTextureFilter == 7)
+		{
+			if ((!colorEq(E, F) && mmpxAllEq4(E, C, I, D, Q) && mmpxAllEq2(F, B, H)) && !colorEq(F, sampleSourceTexel(state, baseUV + vec2( 3.0,  0.0) * invTexSize))) K = M = F;
+			if ((!colorEq(E, D) && mmpxAllEq4(E, A, G, F, R) && mmpxAllEq2(D, B, H)) && !colorEq(D, sampleSourceTexel(state, baseUV + vec2(-3.0,  0.0) * invTexSize))) J = L = D;
+			if ((!colorEq(E, H) && mmpxAllEq4(E, G, I, B, P) && mmpxAllEq2(H, D, F)) && !colorEq(H, sampleSourceTexel(state, baseUV + vec2( 0.0,  3.0) * invTexSize))) L = M = H;
+			if ((!colorEq(E, B) && mmpxAllEq4(E, A, C, H, S) && mmpxAllEq2(B, D, F)) && !colorEq(B, sampleSourceTexel(state, baseUV + vec2( 0.0, -3.0) * invTexSize))) J = K = B;
+			if (Bl < El && mmpxAllEq4(E, G, H, I, S) && mmpxNoneEq4(E, A, D, C, F)) J = K = B;
+			if (Hl < El && mmpxAllEq4(E, A, B, C, P) && mmpxNoneEq4(E, D, G, I, F)) L = M = H;
+			if (Fl < El && mmpxAllEq4(E, A, D, G, Q) && mmpxNoneEq4(E, B, C, I, H)) K = M = F;
+			if (Dl < El && mmpxAllEq4(E, C, F, I, R) && mmpxNoneEq4(E, B, A, G, H)) J = L = D;
+		}
+	}
+
+	highp vec2 fpart = fract(uv * sourceTexSize);
+	highp vec4 result = (fpart.x < 0.5) ? ((fpart.y < 0.5) ? J : L) : ((fpart.y < 0.5) ? K : M);
+	return mmpxResultColor(result, E);
+}
+
+)" R"(
+
+lowp vec4 clampToSourceNeighborhood(TextureSampleState state, highp vec2 uv, lowp vec4 color)
+{
+	highp vec2 sourceTexSize = vec2(textureSize(tex, 0));
+	highp vec2 base = floor(uv * sourceTexSize);
+	highp vec2 invTexSize = vec2(1.0) / sourceTexSize;
+	lowp vec4 minColor = vec4(1.0);
+	lowp vec4 maxColor = vec4(0.0);
+
+	for (int y = -1; y <= 1; y++)
+		for (int x = -1; x <= 1; x++)
+		{
+			lowp vec4 sampleColor = sampleSourceTexel(state, (base + vec2(x, y) + 0.5) * invTexSize);
+			minColor = min(minColor, sampleColor);
+			maxColor = max(maxColor, sampleColor);
+		}
+	return clamp(color, minColor, maxColor);
+}
+
+lowp vec4 sharpenAgainstCenter(TextureSampleState state, highp vec2 uv, lowp vec4 color, highp float strength)
+{
+	highp vec2 sourceTexSize = vec2(textureSize(tex, 0));
+	highp vec2 centerUV = (floor(uv * sourceTexSize) + 0.5) / sourceTexSize;
+	lowp vec4 center = sampleSourceTexel(state, centerUV);
+	color.rgb += (color.rgb - center.rgb) * strength;
+	return color;
+}
+
+lowp vec4 jinc2AntiRingSample(TextureSampleState state, highp vec2 uv, highp float sharpness)
+{
+	lowp vec4 color = jinc2Sample(state, uv, false);
+	if (sharpness > 0.0)
+		color = sharpenAgainstCenter(state, uv, color, sharpness);
+	return clampToSourceNeighborhood(state, uv, color);
+}
+
+highp float sincWeight(highp float x)
+{
+	x = abs(x);
+	if (x < 0.00001)
+		return 1.0;
+	highp float pix = PI * x;
+	return sin(pix) / pix;
+}
+
+highp float lanczosWeight(highp float x, highp float radius)
+{
+	x = abs(x);
+	if (x >= radius)
+		return 0.0;
+	return sincWeight(x) * sincWeight(x / radius);
+}
+
+highp float cubicWeight(highp float x, highp float b, highp float c)
+{
+	x = abs(x);
+	if (x < 1.0)
+		return ((12.0 - 9.0 * b - 6.0 * c) * x * x * x + (-18.0 + 12.0 * b + 6.0 * c) * x * x + (6.0 - 2.0 * b)) / 6.0;
+	if (x < 2.0)
+		return ((-b - 6.0 * c) * x * x * x + (6.0 * b + 30.0 * c) * x * x + (-12.0 * b - 48.0 * c) * x + (8.0 * b + 24.0 * c)) / 6.0;
+	return 0.0;
+}
+
+highp float reconstructionWeight(highp float x, int filterMode)
+{
+	if (filterMode == 0) return lanczosWeight(x, 2.0);
+	if (filterMode == 1) return lanczosWeight(x, 3.0);
+	if (filterMode == 2) return cubicWeight(x, 0.378215755, 0.310892122);
+	if (filterMode == 3) return cubicWeight(x, 0.262014512, 0.368992744);
+	if (filterMode == 4) return cubicWeight(x, 0.0, 0.5);
+	return cubicWeight(x, 1.0 / 3.0, 1.0 / 3.0);
+}
+
+lowp vec4 separableReconstructionSample(TextureSampleState state, highp vec2 uv, int filterMode, bool antiRing)
+{
+	highp vec2 sourceTexSize = vec2(textureSize(tex, 0));
+	highp vec2 pc = uv * sourceTexSize - 0.5;
+	highp vec2 base = floor(pc);
+	highp vec2 f = pc - base;
+	highp vec2 invTexSize = vec2(1.0) / sourceTexSize;
+	highp vec4 color = vec4(0.0);
+	highp float weightSum = 0.0;
+
+	// Only Lanczos3 needs six taps per axis; the other kernels have radius two.
+	int radius = filterMode == 1 ? 3 : 2;
+	for (int y = 1 - radius; y <= radius; y++)
+	{
+		highp float wy = reconstructionWeight(float(y) - f.y, filterMode);
+		for (int x = 1 - radius; x <= radius; x++)
+		{
+			highp float weight = reconstructionWeight(float(x) - f.x, filterMode) * wy;
+			lowp vec4 sampleColor = sampleSourceTexel(state, (base + vec2(x, y) + 0.5) * invTexSize);
+			sampleColor.rgb *= sampleColor.a;
+			color += sampleColor * weight;
+			weightSum += weight;
+		}
+	}
+
+	if (abs(weightSum) > 0.00001)
+		color /= weightSum;
+	if (color.a > 0.0)
+		color.rgb /= color.a;
+	color = clamp(color, 0.0, 1.0);
+	if (antiRing)
+		color = clampToSourceNeighborhood(state, uv, color);
+	return color;
+}
+
+#if TARGET_GL == GLES3 && pp_SampleTextureFilter >= 5 && pp_SampleTextureFilter <= 7
+highp vec4 filteredTextureSample(TextureSampleState state, highp vec3 coords)
+#else
+lowp vec4 filteredTextureSample(TextureSampleState state, highp vec3 coords)
+#endif
+{
+	// Bump-map channels encode angles, not color or coverage.
+	if (pp_BumpMap != 0 || !sampleTextureFilterEligible())
+		return legacyTextureSample(state, coords);
+
+	highp vec2 uv = projectTextureCoords(coords);
+	if (pp_SampleTextureFilter == 19)
+		return sampleSourceTexel(state, uv);
+	if (pp_SampleTextureFilter == 1) return alphaWeightedBilinear(state, uv, false);
+	if (pp_SampleTextureFilter == 2) return alphaWeightedBilinear(state, uv, true);
+	if (pp_SampleTextureFilter == 3) return jinc2Sample(state, uv, false);
+	if (pp_SampleTextureFilter == 4) return jinc2Sample(state, uv, true);
+	if (pp_SampleTextureFilter == 5 || pp_SampleTextureFilter == 6 || pp_SampleTextureFilter == 7) return mmpxSample(state, uv);
+	if (pp_SampleTextureFilter == 8) return jinc2AntiRingSample(state, uv, 0.0);
+	if (pp_SampleTextureFilter == 9) return jinc2AntiRingSample(state, uv, 0.18);
+	if (pp_SampleTextureFilter == 10) return jinc2AntiRingSample(state, uv, 0.08);
+	if (pp_SampleTextureFilter == 11) return jinc2AntiRingSample(state, uv, 0.22);
+	if (pp_SampleTextureFilter == 12) return separableReconstructionSample(state, uv, 0, true);
+	if (pp_SampleTextureFilter == 13) return separableReconstructionSample(state, uv, 1, true);
+	if (pp_SampleTextureFilter == 15) return separableReconstructionSample(state, uv, 2, false);
+	if (pp_SampleTextureFilter == 16) return separableReconstructionSample(state, uv, 3, false);
+	if (pp_SampleTextureFilter == 17) return separableReconstructionSample(state, uv, 4, false);
+	if (pp_SampleTextureFilter == 18) return separableReconstructionSample(state, uv, 5, false);
+	return legacyTextureSample(state, coords);
+}
+
+#endif
+
 #if TARGET_GL == GLES2
 #define depth gl_FragCoord.w
 #else
@@ -265,6 +763,7 @@ void main()
 			discard;
 	#endif
 	
+#if SECACCUM == 0
 	highp vec4 color = vtx_base;
 	highp vec4 offset = vtx_offs;
 	#if pp_Gouraud == 1 && TARGET_GL != GLES2 && DIV_POS_Z != 1
@@ -279,7 +778,16 @@ void main()
 	#endif
 	#if pp_Texture==1
 	{
-		#if pp_Palette == 0
+		#if pp_SampleTextureFilter != 0 && TARGET_GL != GLES2 && TARGET_GL != GL2
+			TextureSampleState sampleState;
+			sampleState.palette = pp_Palette != 0;
+			sampleState.ignoreAlpha = pp_IgnoreTexA != 0;
+			#if TARGET_GL == GLES3 && pp_SampleTextureFilter >= 5 && pp_SampleTextureFilter <= 7
+				highp vec4 texcol = filteredTextureSample(sampleState, vtx_uv);
+			#else
+				lowp vec4 texcol = filteredTextureSample(sampleState, vtx_uv);
+			#endif
+		#elif pp_Palette == 0
 		  #if TARGET_GL == GLES2 || TARGET_GL == GL2 || DIV_POS_Z == 1
 			lowp vec4 texcol = texture(tex, vtx_uv.xy);
 		  #else
@@ -347,9 +855,16 @@ void main()
 		if (cp_AlphaTestValue > color.a)
 			discard;
 		color.a = 1.0;
-	#endif 
-
+	#endif
 	//color.rgb = vec3(vtx_uv.z * sp_FOG_DENSITY / 128.0);
+#else
+	// SECACCUM == 1
+	#if TARGET_GL != GLES2 && TARGET_GL != GL2
+		mediump vec2 secAccumSize = vec2(textureSize(secAccum, 0));
+	#endif
+	highp vec4 color = texture(secAccum, gl_FragCoord.xy / secAccumSize);
+#endif
+
 #if TARGET_GL != GLES2
 #if DIV_POS_Z == 1
 	highp float w = 100000.0 / vtx_uv.z;
@@ -461,6 +976,11 @@ void termGLCommon()
 #ifdef VIDEO_ROUTING
 	os_VideoRoutingTermGL();
 #endif
+#ifndef LIBRETRO
+	gl.shaderChain.reset();
+	gl.postProcessDepthTexture = 0;
+	gl.postProcessDepthWidth = gl.postProcessDepthHeight = 0;
+#endif
 	gl.quadDrawer.reset();
 
 	// palette, fog
@@ -477,6 +997,7 @@ void termGLCommon()
 	gl.ofbo2.framebuffer.reset();
 	gl.fbscaling.framebuffer.reset();
 	gl.videorouting.framebuffer.reset();
+	gl.secondaryBuffer.reset();
 	termVmuLightgun();
 #ifdef LIBRETRO
 	postProcessor.term();
@@ -570,6 +1091,7 @@ void findGLVersion()
     	gl.highp_float_supported = true;
     	gl.border_clamp_supported = true;
 	}
+	findTextureStorageSupport();
 	gl.max_anisotropy = 1.f;
 #if !defined(GLES2)
 	if (gl.gl_major >= 3)
@@ -622,7 +1144,28 @@ void findGLVersion()
 
 struct ShaderUniforms_t ShaderUniforms;
 
-GLuint gl_CompileShader(const char* shader,GLuint type)
+static void appendShaderDiagnostic(std::string *diagnostics, const char *stage, const std::string& message)
+{
+	if (diagnostics == nullptr || diagnostics->size() >= 4096)
+		return;
+	std::string entry;
+	if (!diagnostics->empty())
+		entry.push_back('\n');
+	entry.append(stage).append(": ").append(message);
+	const size_t remaining = 4096 - diagnostics->size();
+	diagnostics->append(entry, 0, entry.size() < remaining ? entry.size() : remaining);
+}
+
+static void logShaderExcerpt(const char *label, const char *source)
+{
+	constexpr size_t MaxLoggedShaderBytes = 2048;
+	const size_t length = std::char_traits<char>::length(source);
+	INFO_LOG(RENDERER, "// %s (%zu bytes)\n%.*s%s\n// END", label, length,
+			static_cast<int>(std::min(length, MaxLoggedShaderBytes)), source,
+			length > MaxLoggedShaderBytes ? "\n// SOURCE TRUNCATED" : "");
+}
+
+GLuint gl_CompileShader(const char* shader, GLuint type, std::string *diagnostics)
 {
 	GLint result;
 	GLint compile_log_len;
@@ -634,25 +1177,28 @@ GLuint gl_CompileShader(const char* shader,GLuint type)
 	glGetShaderiv(rv, GL_COMPILE_STATUS, &result);
 	glGetShaderiv(rv, GL_INFO_LOG_LENGTH, &compile_log_len);
 
-	if (!result && compile_log_len>0)
+	if (!result)
 	{
-		char* compile_log=(char*)malloc(compile_log_len);
-		*compile_log=0;
-
-		glGetShaderInfoLog(rv, compile_log_len, &compile_log_len, compile_log);
-		WARN_LOG(RENDERER, "Shader: %s \n%s", result ? "compiled!" : "failed to compile", compile_log);
-
-		free(compile_log);
+		std::string compileLog;
+		if (compile_log_len > 0) {
+			compileLog.resize(static_cast<size_t>(compile_log_len), '\0');
+			glGetShaderInfoLog(rv, compile_log_len, &compile_log_len, compileLog.data());
+			compileLog.resize(static_cast<size_t>(compile_log_len));
+		}
+		if (compileLog.empty())
+			compileLog = "compilation failed without a driver diagnostic";
+		WARN_LOG(RENDERER, "Shader failed to compile:\n%s", compileLog.c_str());
+		appendShaderDiagnostic(diagnostics, type == GL_VERTEX_SHADER ? "Vertex shader" : "Fragment shader", compileLog);
 	}
 
 	return rv;
 }
 
-GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader)
+GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader, std::string *diagnostics)
 {
 	//create shaders
-	GLuint vs = gl_CompileShader(vertexShader, GL_VERTEX_SHADER);
-	GLuint ps = gl_CompileShader(fragmentShader, GL_FRAGMENT_SHADER);
+	GLuint vs = gl_CompileShader(vertexShader, GL_VERTEX_SHADER, diagnostics);
+	GLuint ps = gl_CompileShader(fragmentShader, GL_FRAGMENT_SHADER, diagnostics);
 
 	GLuint program = glCreateProgram();
 	glAttachShader(program, vs);
@@ -683,20 +1229,27 @@ GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader)
 	GLint compile_log_len;
 	glGetProgramiv(program, GL_INFO_LOG_LENGTH, &compile_log_len);
 
-	if (!result && compile_log_len>0)
+	if (!result)
 	{
-		compile_log_len+= 1024;
-		char* compile_log=(char*)malloc(compile_log_len);
-		*compile_log=0;
-
-		glGetProgramInfoLog(program, compile_log_len, &compile_log_len, compile_log);
-		WARN_LOG(RENDERER, "Shader linking: %s \n (%d bytes), - %s -", result ? "linked" : "failed to link", compile_log_len, compile_log);
-
-		free(compile_log);
+		std::string linkLog;
+		if (compile_log_len > 0) {
+			linkLog.resize(static_cast<size_t>(compile_log_len), '\0');
+			glGetProgramInfoLog(program, compile_log_len, &compile_log_len, linkLog.data());
+			linkLog.resize(static_cast<size_t>(compile_log_len));
+		}
+		if (linkLog.empty())
+			linkLog = "linking failed without a driver diagnostic";
+		WARN_LOG(RENDERER, "Shader linking failed:\n%s", linkLog.c_str());
+		appendShaderDiagnostic(diagnostics, "Shader link", linkLog);
 
 		// Dump the shaders source for troubleshooting
-		INFO_LOG(RENDERER, "// VERTEX SHADER\n%s\n// END", vertexShader);
-		INFO_LOG(RENDERER, "// FRAGMENT SHADER\n%s\n// END", fragmentShader);
+		logShaderExcerpt("VERTEX SHADER", vertexShader);
+		logShaderExcerpt("FRAGMENT SHADER", fragmentShader);
+		// Candidate shader chains may fail during import. Release the failed
+		// program here so a rejected candidate cannot leak GL objects.
+		glDeleteProgram(program);
+		glDeleteShader(vs);
+		glDeleteShader(ps);
 		throw RendererException(i18n::T("OpenGL shader compilation failed"));
 		// FIXME MINIDUMP-8A1, MINIDUMP-8A2, MINIDUMP-7YE
 	}
@@ -713,7 +1266,7 @@ GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader)
 PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
 		bool pp_Texture, bool pp_UseAlpha, bool pp_IgnoreTexA, u32 pp_ShadInstr, bool pp_Offset,
 		u32 pp_FogCtrl, bool pp_Gouraud, bool pp_BumpMap, bool fog_clamping, bool trilinear,
-		int palette, bool naomi2, bool dithering)
+		int palette, int sampleTextureFilter, int maxFilteredTextureSize, bool naomi2, bool dithering, bool secAccum)
 {
 	u32 rv=0;
 
@@ -730,9 +1283,11 @@ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
 	rv <<= 1; rv |= fog_clamping;
 	rv <<= 1; rv |= trilinear;
 	rv <<= 2; rv |= palette;
+	rv <<= 9; rv |= sample_filter::Settings(sampleTextureFilter, maxFilteredTextureSize).key();
 	rv <<= 1; rv |= naomi2;
 	rv <<= 1, rv |= !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
 	rv <<= 1; rv |= dithering;
+	rv <<= 1; rv |= secAccum;
 
 	PipelineShader *shader = &gl.shaders[rv];
 	if (shader->program == 0)
@@ -750,9 +1305,12 @@ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
 		shader->fog_clamping = fog_clamping;
 		shader->trilinear = trilinear;
 		shader->palette = palette;
+		shader->sampleTextureFilter = sampleTextureFilter;
+		shader->maxFilteredTextureSize = maxFilteredTextureSize;
 		shader->naomi2 = naomi2;
 		shader->divPosZ = !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
 		shader->dithering = dithering;
+		shader->secAccum = secAccum;
 		CompilePipelineShader(shader);
 	}
 
@@ -790,8 +1348,11 @@ public:
 		addConstant("FogClamping", s->fog_clamping);
 		addConstant("pp_TriLinear", s->trilinear);
 		addConstant("pp_Palette", s->palette);
+		addConstant("pp_SampleTextureFilter", s->sampleTextureFilter);
+		addConstant("pp_MaxFilteredTextureSize", s->maxFilteredTextureSize);
 		addConstant("DIV_POS_Z", s->divPosZ);
 		addConstant("DITHERING", s->dithering);
+		addConstant("SECACCUM", s->secAccum);
 
 		addSource(PixelCompatShader);
 		addSource(GouraudSource);
@@ -863,6 +1424,12 @@ bool CompilePipelineShader(PipelineShader* s)
 	s->ditherDivisor = glGetUniformLocation(s->program, "ditherDivisor");
 	s->texSize = glGetUniformLocation(s->program, "texSize");
 
+	// Set secAccum uniform to texture slot 3
+	gu = glGetUniformLocation(s->program, "secAccum");
+	if (gu != -1)
+		glUniform1i(gu, 3);
+	s->secAccumSize = glGetUniformLocation(s->program, "secAccumSize");
+
 	if (s->naomi2)
 		initN2Uniforms(s);
 
@@ -926,9 +1493,11 @@ static void gl_create_resources()
 	gl.vbo.idxs = std::make_unique<GlBuffer>(GL_ELEMENT_ARRAY_BUFFER);
 
 	gl.quadDrawer = std::make_unique<GlQuadDrawer>();
+#ifndef LIBRETRO
+	gl.shaderChain = std::make_unique<GlShaderChain>();
+#endif
 }
 
-GLuint gl_CompileShader(const char* shader,GLuint type);
 
 //setup
 
@@ -965,6 +1534,7 @@ bool OpenGLRenderer::Init()
 	glcache.EnableCache();
 
 	gl_create_resources();
+	initGpuTiming();
 
 #if 0
 	glEnable(GL_DEBUG_OUTPUT);
@@ -993,6 +1563,7 @@ bool OpenGLRenderer::Init()
 	updateFogTable = true;
 	TextureCacheData::SetDirectXColorOrder(false);
 	TextureCacheData::setUploadToGPUFlavor();
+	custom_texture.setCapabilities(TextureCacheData::getCustomTextureCapabilities());
 
 	return true;
 }
@@ -1003,14 +1574,14 @@ static void updateFogTexture(u8 *fog_table, GLenum texture_slot, GLint fog_image
 	if (fogTextureId == 0)
 	{
 		fogTextureId = glcache.GenTexture();
-		glcache.BindTexture(GL_TEXTURE_2D, fogTextureId);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_2D, fogTextureId);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	}
 	else {
-		glcache.BindTexture(GL_TEXTURE_2D, fogTextureId);
+		glBindTexture(GL_TEXTURE_2D, fogTextureId);
 	}
 
 	u8 temp_tex_buffer[256];
@@ -1034,14 +1605,14 @@ static void updatePaletteTexture(GLenum texture_slot)
 	if (paletteTextureId == 0)
 	{
 		paletteTextureId = glcache.GenTexture();
-		glcache.BindTexture(GL_TEXTURE_2D, paletteTextureId);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_2D, paletteTextureId);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	}
 	else {
-		glcache.BindTexture(GL_TEXTURE_2D, paletteTextureId);
+		glBindTexture(GL_TEXTURE_2D, paletteTextureId);
 	}
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -1078,6 +1649,18 @@ void OpenGLRenderer::Process(TA_context* ctx)
 		updatePaletteTexture(getPaletteTextureSlot());
 		updatePalette = false;
 	}
+	// Presentation shaders reuse texture units, including the fog and palette
+	// slots. Restore these bindings even when the lookup tables did not change;
+	// sampling a shader's image as the fog table corrupts the next game frame.
+	if (config::Fog && fogTextureId != 0) {
+		glActiveTexture(getFogTextureSlot());
+		glBindTexture(GL_TEXTURE_2D, fogTextureId);
+	}
+	if (paletteTextureId != 0) {
+		glActiveTexture(getPaletteTextureSlot());
+		glBindTexture(GL_TEXTURE_2D, paletteTextureId);
+	}
+	glActiveTexture(GL_TEXTURE0);
 	if (!ctx->rend.isRTT && ctx->rend.swapInterval > 0)
 		GraphicsContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
 	ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
@@ -1195,10 +1778,8 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 #endif
 #endif
 	//setup render target first
-	if (is_rtt)
-	{
-		if (BindRTT() == 0)
-			return false;
+	if (is_rtt) {
+		outputFB = BindRTT();
 	}
 	else
 	{
@@ -1206,21 +1787,22 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		this->height = height;
 		getVideoShift(gl.ofbo.shiftX, gl.ofbo.shiftY);
 #ifdef LIBRETRO
-		if (config::EmulateFramebuffer)
-		{
-			if (init_output_framebuffer(width, height) == 0)
-				return false;
+		if (config::EmulateFramebuffer) {
+			outputFB = init_output_framebuffer(width, height);
 		}
 		else
 		{
-			glBindFramebuffer(GL_FRAMEBUFFER, postProcessor.getFramebuffer(width, height));
+			outputFB = postProcessor.getFramebuffer(width, height);
+			if (outputFB != nullptr)
+				outputFB->bind();
 			glViewport(0, 0, width, height);
 		}
 #else
-		if (init_output_framebuffer(width, height) == 0)
-			return false;
+		outputFB = init_output_framebuffer(width, height);
 #endif
 	}
+	if (outputFB == nullptr)
+		return false;
 
 	//Color is cleared by the background plane
 
@@ -1273,7 +1855,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		glcache.Enable(GL_SCISSOR_TEST);
 	}
 
-	DrawStrips();
+	drawStrips();
 #ifdef LIBRETRO
 	if (!is_rtt && !config::EmulateFramebuffer)
 		postProcessor.render(glsm_get_current_framebuffer());
@@ -1306,36 +1888,202 @@ void OpenGLRenderer::initVideoRoutingFrameBuffer()
 			&& (gl.videorouting.framebuffer->getWidth() != targetWidth || gl.videorouting.framebuffer->getHeight() != targetHeight))
 			gl.videorouting.framebuffer.reset();
 		if (gl.videorouting.framebuffer == nullptr)
-			gl.videorouting.framebuffer = std::make_unique<GlFramebuffer>(targetWidth, targetHeight, true, true);
+		{
+			// No alpha channel: receivers that blend with alpha must get an opaque frame
+			gl.videorouting.framebuffer = std::make_unique<GlFramebuffer>(targetWidth, targetHeight, true, 0,
+					GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE);
+		}
 	}
 #endif
 }
 
 void OpenGLRenderer::Term()
 {
+#if defined(HOLLYCAST_HAVE_REMOTE_PLAY) && !defined(GLES2)
+	remotePlayReadback.reset();
+#endif
+	termGpuTiming();
 	TexCache.Clear();
+	clearGpuPreloadedTextures();
 	gles_term();
+}
+
+void OpenGLRenderer::processCustomTexturePreloads()
+{
+	custom_texture.processGpuPreloads([this](u32 hash,
+			const PreparedCustomTexture& texture) {
+		GpuPreloadedTexture::Ptr gpuTexture = TextureCacheData::createGpuPreloadedTexture(texture);
+		if (!gpuTexture)
+			return false;
+		addGpuPreloadedTexture(hash, std::move(gpuTexture));
+		return true;
+	});
 }
 
 bool OpenGLRenderer::Render()
 {
 	saveCurrentFramebuffer();
-	renderFrame(gl.rendContext->framebufferWidth, gl.rendContext->framebufferHeight);
-	if (gl.rendContext->isRTT) {
-		restoreCurrentFramebuffer();
-		return false;
-	}
-
-	if (!config::EmulateFramebuffer)
+	const bool is_rtt = gl.rendContext->isRTT;
+	// The destructor closes the query when renderFrame, drawOSD, or
+	// renderVideoRouting throws, so later frames keep sampling.
 	{
-		frameRendered = true;
-		clearLastFrame = false;
-		drawOSD();
-		renderVideoRouting();
+		OpenGLGpuTimingScope gpuTiming(this, !is_rtt);
+		renderFrame(gl.rendContext->framebufferWidth, gl.rendContext->framebufferHeight);
+		if (is_rtt) {
+			restoreCurrentFramebuffer();
+			return false;
+		}
+
+		if (!config::EmulateFramebuffer)
+		{
+			frameRendered = true;
+			clearLastFrame = false;
+			drawOSD();
+			renderVideoRouting();
+		}
 	}
 	restoreCurrentFramebuffer();
 
 	return true;
+}
+
+void OpenGLRenderer::initGpuTiming()
+{
+#if !defined(LIBRETRO) && !defined(TARGET_IPHONE)
+	gpuTimingAvailable = gl.is_gles ? GLAD_GL_EXT_disjoint_timer_query : GLAD_GL_ARB_timer_query;
+	if (!gpuTimingAvailable)
+		return;
+	if (gl.is_gles)
+		glGenQueriesEXT(static_cast<GLsizei>(gpuTimingQueries.size()), gpuTimingQueries.data());
+	else
+		glGenQueries(static_cast<GLsizei>(gpuTimingQueries.size()), gpuTimingQueries.data());
+	for (const GLuint query : gpuTimingQueries)
+	{
+		if (query == 0)
+		{
+			termGpuTiming();
+			return;
+		}
+	}
+#elif !defined(LIBRETRO)
+	// iOS uses the native OpenGLES headers rather than GLAD. Keep GPU timing
+	// explicitly unavailable until a native timer-query implementation exists.
+	performance_overlay::setGpuTimingSupported(false);
+#endif
+}
+
+void OpenGLRenderer::termGpuTiming()
+{
+#if !defined(LIBRETRO) && !defined(TARGET_IPHONE)
+	if (gpuTimingQueries[0] != 0)
+	{
+		if (gl.is_gles)
+			glDeleteQueriesEXT(static_cast<GLsizei>(gpuTimingQueries.size()), gpuTimingQueries.data());
+		else
+			glDeleteQueries(static_cast<GLsizei>(gpuTimingQueries.size()), gpuTimingQueries.data());
+	}
+#endif
+#ifndef LIBRETRO
+	performance_overlay::setGpuTimingSupported(false);
+#endif
+	gpuTimingQueries = {};
+	gpuTimingEpochs = {};
+	gpuTimingDiscarded = {};
+	gpuTimingReadIndex = 0;
+	gpuTimingWriteIndex = 0;
+	gpuTimingWaitingCount = 0;
+	gpuTimingAvailable = false;
+	gpuTimingActive = false;
+}
+
+void OpenGLRenderer::pollGpuTiming()
+{
+#if !defined(LIBRETRO) && !defined(TARGET_IPHONE)
+	if (!gpuTimingAvailable || gpuTimingWaitingCount == 0)
+		return;
+
+	std::array<GLuint64, GpuTimingQueryCount> results {};
+	std::size_t readyCount = 0;
+	while (readyCount < gpuTimingWaitingCount)
+	{
+		const std::size_t slot = (gpuTimingReadIndex + readyCount) % GpuTimingQueryCount;
+		const GLuint query = gpuTimingQueries[slot];
+		GLuint ready = GL_FALSE;
+		if (gl.is_gles)
+			glGetQueryObjectuivEXT(query, GL_QUERY_RESULT_AVAILABLE_EXT, &ready);
+		else
+			glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &ready);
+		if (ready == GL_FALSE)
+			break;
+
+		if (!gpuTimingDiscarded[slot])
+		{
+			if (gl.is_gles)
+				glGetQueryObjectui64vEXT(query, GL_QUERY_RESULT_EXT, &results[slot]);
+			else
+				glGetQueryObjectui64v(query, GL_QUERY_RESULT, &results[slot]);
+		}
+		++readyCount;
+	}
+	if (gl.is_gles)
+	{
+		GLint disjoint = GL_FALSE;
+		glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
+		// Check after fetching results: disjoint can occur while polling. This
+		// read clears the flag, so invalidate every outstanding query, including
+		// those not ready yet, and retire them before reusing their slots.
+		if (disjoint != GL_FALSE)
+			gpuTimingDiscarded.fill(true);
+	}
+	for (std::size_t i = 0; i < readyCount; ++i)
+	{
+		if (!gpuTimingDiscarded[gpuTimingReadIndex])
+			performance_overlay::recordGpuTimingSample(
+				static_cast<std::uint64_t>(results[gpuTimingReadIndex]), gpuTimingEpochs[gpuTimingReadIndex]);
+		gpuTimingReadIndex = (gpuTimingReadIndex + 1) % GpuTimingQueryCount;
+		--gpuTimingWaitingCount;
+	}
+#endif
+}
+
+void OpenGLRenderer::beginGpuTiming()
+{
+#if !defined(LIBRETRO) && !defined(TARGET_IPHONE)
+	// Retire completed queries even while timing is disabled so samples from a
+	// previous enabled interval cannot leak into a later one.
+	pollGpuTiming();
+	if (!performance_overlay::isGpuTimingRequested())
+		return;
+	performance_overlay::setGpuTimingSupported(gpuTimingAvailable);
+	if (!gpuTimingAvailable)
+		return;
+
+	if (gpuTimingActive || gpuTimingWaitingCount == GpuTimingQueryCount)
+		return;
+	const GLuint query = gpuTimingQueries[gpuTimingWriteIndex];
+	gpuTimingEpochs[gpuTimingWriteIndex] = performance_overlay::getGpuTimingEpoch();
+	gpuTimingDiscarded[gpuTimingWriteIndex] = false;
+	if (gl.is_gles)
+		glBeginQueryEXT(GL_TIME_ELAPSED_EXT, query);
+	else
+		glBeginQuery(GL_TIME_ELAPSED, query);
+	gpuTimingActive = true;
+#endif
+}
+
+void OpenGLRenderer::endGpuTiming()
+{
+#if !defined(LIBRETRO) && !defined(TARGET_IPHONE)
+	if (!gpuTimingActive)
+		return;
+	if (gl.is_gles)
+		glEndQueryEXT(GL_TIME_ELAPSED_EXT);
+	else
+		glEndQuery(GL_TIME_ELAPSED);
+	gpuTimingWriteIndex = (gpuTimingWriteIndex + 1) % GpuTimingQueryCount;
+	++gpuTimingWaitingCount;
+	gpuTimingActive = false;
+#endif
 }
 
 void OpenGLRenderer::renderVideoRouting()

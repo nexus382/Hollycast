@@ -13,6 +13,7 @@
 #include "cfg/option.h"
 #include "stdclass.h"
 #include "oslib/oslib.h"
+#include "frontend_input_queue.h"
 #ifdef USE_BREAKPAD
 #include "client/linux/handler/exception_handler.h"
 #endif
@@ -31,10 +32,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <jni.h>
+#include <mutex>
 #include <unistd.h>
 #include <exception>
 #include <limits>
-#include <mutex>
+#include <stdexcept>
+#include <atomic>
 
 JavaVM* g_jvm;
 namespace jni
@@ -42,13 +45,13 @@ namespace jni
 	thread_local JVMAttacher jvm_attacher;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_screenCharacteristics(JNIEnv *env, jobject obj, jfloat screenDpi, jfloat refreshRate)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_screenCharacteristics(JNIEnv *env, jobject obj, jfloat screenDpi, jfloat refreshRate)
 {
 	settings.display.dpi = screenDpi;
 	settings.display.refreshRate = std::max(std::round(refreshRate), 60.f);
 }
 
-static bool game_started;
+static std::atomic<bool> game_started{false};
 
 //stuff for saving prefs
 jobject g_emulator;
@@ -57,13 +60,14 @@ static ANativeWindow *g_window = nullptr;
 
 // Activity
 jobject g_activity;
-static std::mutex activityMutex;
 static jmethodID openWebUrlMid;
 static jmethodID copyTextMid;
 extern jmethodID showScreenKeyboardMid;
 static jmethodID onGameStateChangeMid;
 extern jmethodID setVGamepadEditModeMid;
 static jmethodID showAlertDialogMid;
+static jmethodID copySensitiveTextToClipboardMid;
+static std::mutex activityRegistrationMutex;
 
 static void emuEventCallback(Event event, void *)
 {
@@ -84,8 +88,20 @@ static void emuEventCallback(Event event, void *)
 	}
 }
 
+static FrontendInputQueue inputActions;
+
+void os_DispatchInputAction(void (*action)())
+{
+	if (emu.usesSharedRewind())
+		inputActions.post(action);
+	else
+		action();
+}
+
 void os_DoEvents()
 {
+	// Java input callbacks can arrive while this thread is running the guest CPU.
+	inputActions.drain();
 }
 
 void common_linux_setup();
@@ -95,24 +111,21 @@ static bool dumpCallback(const google_breakpad::MinidumpDescriptor& descriptor, 
 {
     if (succeeded)
     {
-    	__android_log_print(ANDROID_LOG_ERROR, "Flycast", "Minidump saved to '%s'\n", descriptor.path());
-    	registerCrash(descriptor.directory().c_str(), descriptor.path());
+        __android_log_print(ANDROID_LOG_ERROR, "Flycast", "Minidump saved to '%s'\n", descriptor.path());
+        registerCrash(descriptor.path());
     }
 	return succeeded;
-}
-
-static void *uploadCrashThread(void *p)
-{
-	uploadCrashes(*(std::string *)p);
-
-	return nullptr;
 }
 
 static google_breakpad::ExceptionHandler *exceptionHandler;
 
 #endif
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_flycast_emulator_emu_JNIdc_initEnvironment(JNIEnv *env, jobject obj, jobject emulator, jstring filesDirectory, jstring homeDirectory, jstring jlocale)
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "ui/remoteplay/cloudflare_tunnel.h"
+#endif
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initEnvironment(JNIEnv *env, jobject obj, jobject emulator, jstring filesDirectory, jstring homeDirectory, jstring jlocale, jstring nativeLibraryDirectory)
 {
     bool first_init = false;
 
@@ -129,6 +142,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_flycast_emulator_emu_JNIdc_initEnv
     {
     	LogManager::Init();
     	i18n::init(env);
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+        remoteplay::setAndroidCloudflaredDirectory(jni::String(nativeLibraryDirectory, false).to_string());
+#endif
     }
 
 #if defined(USE_BREAKPAD)
@@ -177,16 +193,6 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_flycast_emulator_emu_JNIdc_initEnv
         int rc = flycast_init(0, nullptr);
         if (rc == -1)
             msg = env->NewStringUTF(i18n::T("Memory initialization failed"));
-#ifdef USE_BREAKPAD
-        else
-        {
-			static std::string crashPath;
-			static cThread uploadThread(uploadCrashThread, &crashPath, "SentryUpload");
-			crashPath = get_writable_config_path("");
-			uploadThread.Start();
-        }
-#endif
-
         return msg;
     }
     else {
@@ -194,7 +200,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_flycast_emulator_emu_JNIdc_initEnv
 	}
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_setExternalStorageDirectories(JNIEnv *env, jobject obj, jobjectArray jpathList)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setExternalStorageDirectories(JNIEnv *env, jobject obj, jobjectArray jpathList, jboolean refreshArtwork)
 {
 	jni::ObjectArray<jni::String> pathList(jpathList, false);
     std::string paths;
@@ -206,11 +212,34 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_setExterna
         paths += pathList[i].to_string();
     }
     setenv("FLYCAST_HOME", paths.c_str(), 1);
-    gui_refresh_files();
+    gui_refresh_files(refreshArtwork == JNI_TRUE);
 }
 
-static bool stopEmu()
+static bool stopEmu(bool* wasRunning = nullptr)
 {
+	if (emu.usesSharedRewind())
+	{
+		try {
+			// A queued save/load can temporarily leave the emulator in Loaded.
+			// Check whether to resume only after those actions have completed.
+			auto paused = inputActions.postPause([] {
+				const bool running = emu.running();
+				emu.stop();
+				emu.finishPendingPause();
+				return running;
+			});
+			if (!paused.valid() && emu.running())
+				return false;
+			const bool running = paused.valid() && paused.get();
+			game_started = false;
+			if (wasRunning != nullptr)
+				*wasRunning = running;
+			return true;
+		} catch (const std::exception& e) {
+			WARN_LOG(COMMON, "Could not acknowledge Android pause: %s", e.what());
+			return false;
+		}
+	}
 	if (!emu.running())
 	{
 		game_started = false;
@@ -230,15 +259,17 @@ static bool stopEmu()
 	return true;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_setGameUri(JNIEnv *env, jobject obj, jstring jfileName)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setGameUri(JNIEnv *env, jobject obj, jstring jfileName)
 {
     std::string fileName = jni::String(jfileName, false).to_string();
 	if (!fileName.empty())
 	{
 		NOTICE_LOG(BOOT, "Game Disk URI: '%s'", fileName.c_str());
-		if (game_started)
+		const bool sharedRewind = emu.usesSharedRewind();
+		if (game_started || sharedRewind)
 		{
-			stopEmu();
+			if (!stopEmu() && sharedRewind)
+				return;
 			gui_stop_game();
 		}
 		std::string path = fileName.substr(0, 7) == "file://" ? fileName.substr(7) : fileName;
@@ -252,14 +283,13 @@ jmethodID getmicdata;
 jmethodID startRecordingMid;
 jmethodID stopRecordingMid;
 
-//stuff for audio
 jni::ShortArray jsamples;
 jmethodID writeBufferMid;
 jmethodID audioInitMid;
 jmethodID audioTermMid;
 static jobject g_audioBackend;
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_setupMic(JNIEnv *env,jobject obj,jobject sip)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setupMic(JNIEnv *env,jobject obj,jobject sip)
 {
     sipemu = env->NewGlobalRef(sip);
     getmicdata = env->GetMethodID(env->GetObjectClass(sipemu),"getData","(I)[B");
@@ -275,14 +305,17 @@ static void *savestateThreadFunc(void *)
 
 static cThread savestateThread(savestateThreadFunc, nullptr, "Flycast-save");
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_pause(JNIEnv *env,jobject obj)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_pause(JNIEnv *env,jobject obj)
 {
+	// A confirmed menu restart must not resume the guest during activity suspension.
+	gui_set_restart_suspended(true);
+	bool wasRunning = true;
 	if (config::GGPOEnable)
 	{
 		stopEmu();
 		gui_stop_game();
 	}
-	else if (game_started && stopEmu())
+	else if ((game_started || emu.usesSharedRewind()) && stopEmu(&wasRunning) && wasRunning)
 	{
 		game_started = true; // restart when resumed
 		if (config::AutoSaveState) {
@@ -292,21 +325,37 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_pause(JNIE
 	}
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_resume(JNIEnv *env,jobject obj)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_resume(JNIEnv *env,jobject obj)
 {
-    if (game_started)
-    {
-    	game_started = false;
-		savestateThread.WaitToEnd();
-        emu.start();
-    }
+	if (!game_started)
+	{
+		gui_set_restart_suspended(false);
+		return;
+	}
+	// Keep Restart suspended until the background state writer releases the guest.
+	savestateThread.WaitToEnd();
+	if (emu.usesSharedRewind())
+	{
+		inputActions.post([] {
+			// Keep the resume marker until the render thread can consume it.
+			if (!emu.running() && game_started.exchange(false))
+				emu.start();
+		});
+		gui_set_restart_suspended(false);
+		return;
+	}
+	game_started = false;
+	emu.start();
+	gui_set_restart_suspended(false);
 }
 
 void input_term();
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_stop(JNIEnv *env,jobject obj)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_stop(JNIEnv *env,jobject obj)
 {
-	stopEmu();
+	const bool sharedRewind = emu.usesSharedRewind();
+	if (!stopEmu() && sharedRewind)
+		return;
 	savestateThread.WaitToEnd();
 	gui_stop_game();
 	input_term();
@@ -319,13 +368,18 @@ static void *render_thread_func(void *)
 
 		mainui_loop(false);
 	} catch (const std::exception& e) {
+		inputActions.setActive(false);
 		ANativeWindow_release(g_window);
 	    g_window = nullptr;
 	    jni::String message(e.what());
 	    jni::env()->CallVoidMethod(g_activity, showAlertDialogMid, (jstring)message);
 	    return nullptr;
+	} catch (...) {
+		inputActions.setActive(false);
+		throw;
 	}
 
+	inputActions.setActive(false);
 	termRenderApi();
 	ANativeWindow_release(g_window);
     g_window = nullptr;
@@ -335,7 +389,7 @@ static void *render_thread_func(void *)
 
 static cThread render_thread(render_thread_func, nullptr, "Flycast-rend");
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_rendinitNative(JNIEnv * env, jobject obj, jobject surface, jint width, jint height)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_rendinitNative(JNIEnv * env, jobject obj, jobject surface, jint width, jint height)
 {
 	if (render_thread.thread.joinable())
 	{
@@ -346,8 +400,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_rendinitNa
 		}
 		else
 		{
-			settings.display.width = width;
-			settings.display.height = height;
+			settings.display.width = std::max(width, 1);
+			settings.display.height = std::max(height, 1);
 		    mainui_reinit();
 		}
 	}
@@ -355,31 +409,43 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_rendinitNa
 	{
         g_window = ANativeWindow_fromSurface(env, surface);
         mainui_start();
-        render_thread.Start();
+		inputActions.setActive(true);
+		try {
+			render_thread.Start();
+		} catch (...) {
+			inputActions.setActive(false);
+			throw;
+		}
 	}
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_guiOpenSettings(JNIEnv *env, jobject obj)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_guiOpenSettings(JNIEnv *env, jobject obj)
 {
-    gui_open_settings();
+	os_DispatchInputAction(gui_open_settings);
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_com_flycast_emulator_emu_JNIdc_guiIsOpen(JNIEnv *env, jobject obj)
+extern "C" JNIEXPORT jboolean JNICALL Java_com_hollycast_emulator_emu_JNIdc_guiIsOpen(JNIEnv *env, jobject obj)
 {
     return gui_is_open();
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_com_flycast_emulator_emu_JNIdc_guiIsContentBrowser(JNIEnv *env,jobject obj)
+extern "C" JNIEXPORT jboolean JNICALL Java_com_hollycast_emulator_emu_JNIdc_guiShouldCaptureMenuTouch(JNIEnv *env, jobject obj,
+		jfloat x, jfloat y)
+{
+	return gui_is_menu_touch_target(x, y);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_hollycast_emulator_emu_JNIdc_guiIsContentBrowser(JNIEnv *env,jobject obj)
 {
     return gui_is_content_browser();
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_guiSetInsets(JNIEnv *env, jobject obj, jint left, jint right, jint top, jint bottom)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_guiSetInsets(JNIEnv *env, jobject obj, jint left, jint right, jint top, jint bottom)
 {
 	gui_set_insets(left, right, top, bottom);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_postRestore(JNIEnv *env, jobject obj, jobject jfilesPath)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_postRestore(JNIEnv *env, jobject obj, jobject jfilesPath)
 {
     if (g_jvm == NULL)
         env->GetJavaVM(&g_jvm);
@@ -411,7 +477,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_postRestor
 	}
 }
 
-// Audio Stuff
 class AndroidAudioBackend : AudioBackend
 {
 public:
@@ -427,7 +492,7 @@ public:
 	bool init() override
 	{
 		jint bufferSize = config::AutoLatency ? 0 : config::AudioBufferSize;
-		return jni::env()->CallBooleanMethod(g_audioBackend, audioInitMid, bufferSize);
+		return jni::env()->CallBooleanMethod(g_audioBackend, audioInitMid, bufferSize, audio::OutputSampleRate);
 	}
 
 	void term() override
@@ -461,7 +526,7 @@ public:
 };
 static AndroidAudioBackend androidAudioBackend;
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_AudioBackend_setInstance(JNIEnv *env, jobject obj, jobject instance)
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_AudioBackend_setInstance(JNIEnv *env, jobject obj, jobject instance)
 {
     if (g_audioBackend != nullptr)
         env->DeleteGlobalRef(g_audioBackend);
@@ -472,7 +537,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_AudioBackend_set
     else {
         g_audioBackend = env->NewGlobalRef(instance);
         writeBufferMid = env->GetMethodID(env->GetObjectClass(g_audioBackend), "writeBuffer", "([SZ)I");
-        audioInitMid = env->GetMethodID(env->GetObjectClass(g_audioBackend), "init", "(I)Z");
+        audioInitMid = env->GetMethodID(env->GetObjectClass(g_audioBackend), "init", "(II)Z");
         audioTermMid = env->GetMethodID(env->GetObjectClass(g_audioBackend), "term", "()V");
         if (jsamples.isNull())
             jsamples = jni::ShortArray(SAMPLE_COUNT * 2).globalRef<jni::ShortArray>();
@@ -490,6 +555,66 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_AudioBackend_set
     for(;;) ;
 }
 
+static std::atomic<bool> appUpdateSnapshotDirty{true};
+
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_BaseGLActivity_appUpdateSnapshotChanged(JNIEnv *, jclass)
+{
+    appUpdateSnapshotDirty.store(true, std::memory_order_release);
+}
+
+bool androidAppUpdatesChanged()
+{
+    return appUpdateSnapshotDirty.load(std::memory_order_acquire)
+        && appUpdateSnapshotDirty.exchange(false, std::memory_order_acquire);
+}
+
+// Java publishes the snapshot before signalling. Consume the signal before reading
+// so a concurrent publication remains pending for the next frame.
+std::string androidAppUpdates(const std::string& action)
+{
+    if (g_activity == nullptr) throw std::runtime_error("The Android activity is not available.");
+    JNIEnv* env = jni::env();
+    jclass cls = env->GetObjectClass(g_activity);
+    if (cls == nullptr) { env->ExceptionClear(); throw std::runtime_error("Cannot access Android updates."); }
+    jmethodID method = env->GetMethodID(cls, "appUpdates", "(Ljava/lang/String;)Ljava/lang/String;");
+    env->DeleteLocalRef(cls);
+    if (method == nullptr) { env->ExceptionClear(); throw std::runtime_error("Android update support is unavailable."); }
+    jni::String command(action);
+    jstring result = static_cast<jstring>(env->CallObjectMethod(g_activity, method, (jstring)command));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); throw std::runtime_error("Cannot query Android updates."); }
+    if (result == nullptr) throw std::runtime_error("Android returned no update information.");
+    const char* bytes = env->GetStringUTFChars(result, nullptr);
+    if (bytes == nullptr) { env->DeleteLocalRef(result); env->ExceptionClear(); throw std::runtime_error("Cannot read Android update information."); }
+    std::string snapshot(bytes);
+    env->ReleaseStringUTFChars(result, bytes);
+    env->DeleteLocalRef(result);
+    return snapshot;
+}
+
+void installAndroidUpdate(const std::string& url, const std::string& checksum,
+        const std::string& directory, uint64_t size)
+{
+    if (g_activity == nullptr) throw std::runtime_error("The Android activity is not available.");
+    JNIEnv* env = jni::env();
+    jclass activityClass = env->GetObjectClass(g_activity);
+    if (activityClass == nullptr) {
+        env->ExceptionClear();
+        throw std::runtime_error("Cannot access the Android update installer.");
+    }
+    const auto method = env->GetMethodID(activityClass, "installUpdate", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V");
+    env->DeleteLocalRef(activityClass);
+    if (method == nullptr) {
+        env->ExceptionClear();
+        throw std::runtime_error("The Android update installer is not available in this build.");
+    }
+    jni::String jurl(url), jchecksum(checksum), jdirectory(directory);
+    env->CallVoidMethod(g_activity, method, (jstring)jurl, (jstring)jchecksum, (jstring)jdirectory, static_cast<jlong>(size));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        throw std::runtime_error("Android could not start the update installer.");
+    }
+}
+
 void SaveAndroidSettings()
 {
     jni::String homeDirectory(get_writable_config_path(""));
@@ -497,9 +622,30 @@ void SaveAndroidSettings()
     jni::env()->CallVoidMethod(g_emulator, saveAndroidSettingsMid, (jstring)homeDirectory);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_BaseGLActivity_register(JNIEnv *env, jobject obj, jobject activity)
+void os_CopySensitiveTextToClipboard(const char *text)
 {
-    const std::lock_guard<std::mutex> lock(activityMutex);
+    JNIEnv *env = jni::env();
+    jobject activity;
+    jmethodID copyMethod;
+    {
+        // Hold a local reference so unregistering the activity cannot invalidate this call.
+        std::lock_guard lock(activityRegistrationMutex);
+        if (g_activity == nullptr || copySensitiveTextToClipboardMid == nullptr)
+            return;
+        activity = env->NewLocalRef(g_activity);
+        copyMethod = copySensitiveTextToClipboardMid;
+    }
+    const jni::Object activityRef(activity);
+    if (activity == nullptr)
+        return;
+    jni::String value(text);
+    if (jstring clipboardText = static_cast<jstring>(value))
+        env->CallVoidMethod(activity, copyMethod, clipboardText);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_BaseGLActivity_register(JNIEnv *env, jobject obj, jobject activity)
+{
+    std::lock_guard lock(activityRegistrationMutex);
     if (activity == nullptr && !env->IsSameObject(g_activity, obj))
         return;
     if (g_activity != nullptr) {
@@ -516,6 +662,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_BaseGLActivity_regis
         showAlertDialogMid = env->GetMethodID(actClass, "showAlertDialog", "(Ljava/lang/String;)V");
         openWebUrlMid = env->GetMethodID(actClass, "openWebUrl", "([B)Z");
         copyTextMid = env->GetMethodID(actClass, "copyText", "([B)Z");
+        copySensitiveTextToClipboardMid = env->GetMethodID(actClass, "copySensitiveTextToClipboard", "(Ljava/lang/String;)V");
     }
 }
 
@@ -527,7 +674,7 @@ static bool callAndroidUiAction(const jmethodID& method, const std::string& text
 	jobject activityRef;
 	jmethodID action;
 	{
-		const std::lock_guard<std::mutex> lock(activityMutex);
+		std::lock_guard lock(activityRegistrationMutex);
 		if (g_activity == nullptr || method == nullptr)
 			return false;
 		action = method;
@@ -617,7 +764,7 @@ void dc_exit()
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_flycast_emulator_RetroAchievementsHostOverrideReceiver_nativeSetHostOverride(JNIEnv* env, jclass, jstring jhost)
+Java_com_hollycast_emulator_RetroAchievementsHostOverrideReceiver_nativeSetHostOverride(JNIEnv* env, jclass, jstring jhost)
 {
 	const char* host = jhost ? env->GetStringUTFChars(jhost, nullptr) : nullptr;
 	achievements::setHostOverride(host ? std::string(host) : std::string());

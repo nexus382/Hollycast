@@ -8,11 +8,18 @@
 #include <SDL.h>
 #include "SDLApplicationDelegate.h"
 #include "emulator.h"
+#ifdef USE_HIKARU
+#include "hw/hikaru/frontend.h"
+#endif
 #include <sys/param.h> /* for MAXPATHLEN */
 #include <unistd.h>
 #include "ui/gui.h"
+#include "ui/gui_debugger.h"
 #include "ui/gui_menu.h"
+#include "debug/assembly_debugger.h"
+#include "ui/app_updater.h"
 #include "oslib/oslib.h"
+#include "sdl/sdl.h"
 #include <functional>
 #include <string>
 
@@ -58,6 +65,41 @@ static NSString *getApplicationName(void)
         appName = [[NSProcessInfo processInfo] processName];
     
     return appName;
+}
+
+static bool eventIsFKeyWithoutFunction(NSEvent *event)
+{
+    if (event == nil || [event type] != NSEventTypeKeyDown)
+        return false;
+
+    NSString *characters = [event charactersIgnoringModifiers];
+    return [characters length] == 1
+        && [characters caseInsensitiveCompare:@"f"] == NSOrderedSame
+        && ([event modifierFlags] & NSEventModifierFlagFunction) == 0;
+}
+
+static void restoreFunctionFullScreenShortcut(NSMenuItem *menuItem)
+{
+    [menuItem setKeyEquivalent:@"f"];
+    [menuItem setKeyEquivalentModifierMask:NSEventModifierFlagFunction];
+}
+
+static void installFunctionFullScreenShortcutGuard(NSMenuItem *menuItem)
+{
+    static id monitor = nil;
+    if (monitor != nil)
+        return;
+
+    monitor = [[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        if (eventIsFKeyWithoutFunction(event))
+        {
+            [menuItem setKeyEquivalent:@""];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                restoreFunctionFullScreenShortcut(menuItem);
+            });
+        }
+        return event;
+    }] retain];
 }
 
 @interface NSApplication (SDLApplication)
@@ -229,6 +271,14 @@ static void addMenuSeparator(NSMenu *menu)
 	runMenuAction([]() { GuiMenu::pauseOrResume(); });
 }
 
+#ifdef USE_HIKARU
+- (void)insertCredit:(id)sender
+{
+	if (GuiMenu::isGameRunning() && settings.platform.isHikaru())
+		hikaru::frontend::insertCredit();
+}
+#endif
+
 - (void)restartGame:(id)sender
 {
 	runMenuAction([]() { GuiMenu::restartGame(); });
@@ -254,14 +304,34 @@ static void addMenuSeparator(NSMenu *menu)
 	runMenuAction([]() { GuiMenu::openCustomBoxartSettings(); });
 }
 
+- (void)openAssemblyDebugger:(id)sender
+{
+	runMenuAction([]() { gui_open_debugger(); });
+}
+
 - (void)openGeneralSettings:(id)sender
 {
 	runMenuAction([]() { GuiMenu::openGeneralSettings(); });
 }
 
+- (void)openLibrarySettings:(id)sender
+{
+	runMenuAction([]() { GuiMenu::openLibrarySettings(); });
+}
+
 - (void)openVideoSettings:(id)sender
 {
 	runMenuAction([]() { GuiMenu::openVideoSettings(); });
+}
+
+- (void)openShaderSettings:(id)sender
+{
+	runMenuAction([]() { GuiMenu::openShaderSettings(); });
+}
+
+- (void)openOnScreenDisplaySettings:(id)sender
+{
+	runMenuAction([]() { GuiMenu::openOnScreenDisplaySettings(); });
 }
 
 - (void)openAudioSettings:(id)sender
@@ -291,17 +361,17 @@ static void addMenuSeparator(NSMenu *menu)
 
 - (void)openDiscord:(id)sender
 {
-	[[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://discord.gg/X8YWP8w"]];
+	[[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://discord.gg/8s8Ecc2BxR"]];
 }
 
 - (void)reportBug:(id)sender
 {
-	[[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://github.com/flyinghead/flycast/issues/new/choose"]];
+	[[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://github.com/nexus382/Hollycast/issues/new/choose"]];
 }
 
 - (void)checkForUpdates:(id)sender
 {
-	[[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://flyinghead.github.io/flycast-builds/"]];
+	runMenuAction([]() { app_updates::open(); });
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem
@@ -313,8 +383,15 @@ static void addMenuSeparator(NSMenu *menu)
 	case MENU_TAG_PAUSE_RESUME:
 		[menuItem setTitle:(gui_state == GuiState::Closed) ? @"Pause" : @"Resume"];
 		return GuiMenu::isGameRunning();
+#ifdef USE_HIKARU
+	case MENU_TAG_HIKARU_GAME_REQUIRED:
+		return GuiMenu::isGameRunning() && settings.platform.isHikaru();
+#endif
 	case MENU_TAG_DISABLED:
 		return NO;
+	case MENU_TAG_ASSEMBLY_DEBUGGER:
+		[menuItem setState:assembly_debugger::active() ? NSControlStateValueOn : NSControlStateValueOff];
+		return assembly_debugger::available();
 	default:
 		return YES;
 	}
@@ -415,6 +492,9 @@ static void setupHollycastMenus(void)
 	NSMenu *systemMenu = [[NSMenu alloc] initWithTitle:@"System"];
 	addMenuItem(systemMenu, @"Pause", @selector(pauseResume:), @"", MENU_TAG_PAUSE_RESUME);
 	addMenuItem(systemMenu, @"Restart", @selector(restartGame:), @"", MENU_TAG_GAME_REQUIRED);
+#ifdef USE_HIKARU
+	addMenuItem(systemMenu, @"Insert Credit", @selector(insertCredit:), @"", MENU_TAG_HIKARU_GAME_REQUIRED);
+#endif
 	addMenuSeparator(systemMenu);
 	addMenuItem(systemMenu, @"Fast Forward", @selector(toggleFastForward:), @"", MENU_TAG_GAME_REQUIRED);
 	addMenuItem(systemMenu, @"Screenshot", @selector(takeScreenshot:), @"", MENU_TAG_GAME_REQUIRED);
@@ -428,6 +508,7 @@ static void setupHollycastMenus(void)
 	NSMenuItem *toolsMenuItem = [[NSMenuItem alloc] initWithTitle:@"Tools" action:nil keyEquivalent:@""];
 	NSMenu *toolsMenu = [[NSMenu alloc] initWithTitle:@"Tools"];
 	addMenuItem(toolsMenu, @"CHD Convert", nil, @"", MENU_TAG_DISABLED);
+	addMenuItem(toolsMenu, @"Assembly Debugger", @selector(openAssemblyDebugger:), @"", MENU_TAG_ASSEMBLY_DEBUGGER);
 	addMenuItem(toolsMenu, @"Custom Boxart", @selector(openCustomBoxart:), @"", 0);
 	[toolsMenuItem setSubmenu:toolsMenu];
 	[[NSApp mainMenu] addItem:toolsMenuItem];
@@ -437,7 +518,10 @@ static void setupHollycastMenus(void)
 	NSMenuItem *settingsMenuItem = [[NSMenuItem alloc] initWithTitle:@"Settings" action:nil keyEquivalent:@""];
 	NSMenu *settingsMenu = [[NSMenu alloc] initWithTitle:@"Settings"];
 	addMenuItem(settingsMenu, @"General", @selector(openGeneralSettings:), @"", 0);
+	addMenuItem(settingsMenu, @"Library", @selector(openLibrarySettings:), @"", 0);
 	addMenuItem(settingsMenu, @"Video", @selector(openVideoSettings:), @"", 0);
+	addMenuItem(settingsMenu, @"Shader", @selector(openShaderSettings:), @"", 0);
+	addMenuItem(settingsMenu, @"On Screen Display", @selector(openOnScreenDisplaySettings:), @"", 0);
 	addMenuItem(settingsMenu, @"Audio", @selector(openAudioSettings:), @"", 0);
 	addMenuItem(settingsMenu, @"Controls", @selector(openControlsSettings:), @"", 0);
 	addMenuItem(settingsMenu, @"Network", @selector(openNetworkSettings:), @"", 0);
@@ -465,6 +549,7 @@ static void setupWindowMenu(void)
     menuItem = [[NSMenuItem alloc] initWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
     [menuItem setKeyEquivalentModifierMask:NSEventModifierFlagFunction];
     [windowMenu addItem:menuItem];
+    installFunctionFullScreenShortcutGuard(menuItem);
     [menuItem release];
     
     /* "Ctrl + Cmd + F" was the standard Full Screen shortcut from OS X 10.7 Lion through macOS 11 Big Sur.
@@ -562,35 +647,17 @@ static bool dumpCallback(const char *dump_dir, const char *minidump_id, void *co
 	    char path[512];
 	    sprintf(path, "%s/%s.dmp", dump_dir, minidump_id);
 	    printf("Minidump saved to '%s'\n", path);
-	    registerCrash(dump_dir, path);
+	    registerCrash(path);
 	}
     return succeeded;
 }
 #endif
-/*
- * Catch document open requests...this lets us notice files when the app
- *  was launched by double-clicking a document, or when a document was
- *  dragged/dropped on the app's icon. You need to have a
- *  CFBundleDocumentsType section in your Info.plist to get this message,
- *  apparently.
- *
- * Files are added to gArgv, so to the app, they'll look like command line
- *  arguments. Previously, apps launched from the finder had nothing but
- *  an argv[0].
- *
- * This message may be received multiple times to open several docs on launch.
- *
- * This message is ignored once the app's mainline has been called.
- */
+// Queue document opens until the main loop can safely load the game.
 - (BOOL)application:(NSApplication *)theApplication openFile:(NSString *)filename
 {
-	dispatch_async(dispatch_get_main_queue(), ^(){
-		gui_start_game([filename cStringUsingEncoding:NSUTF8StringEncoding]);
-	});
-
-    return TRUE;
+	// AppKit may deliver a document before SDL initializes the video subsystem.
+	return sdl_queue_open_file([filename UTF8String]) ? YES : NO;
 }
-
 
 /* Called when the internal event loop has just started running */
 - (void) applicationDidFinishLaunching: (NSNotification *) note

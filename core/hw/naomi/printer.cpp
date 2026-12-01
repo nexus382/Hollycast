@@ -1,5 +1,6 @@
 /*
 	Copyright 2023 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -35,6 +36,7 @@
 #define ERROR_LOG INFO_LOG
 #else
 #include "oslib/resources.h"
+#include "rewind.h"
 #endif
 #include "oslib/i18n.h"
 #include <stb/stb_image.h>
@@ -342,6 +344,10 @@ public:
 	{
 		if (page.empty())
 			return false;
+#ifndef STANDALONE_TEST
+		// Once a printout is exported, replaying the guest command would print it twice.
+		rewind_state::invalidate();
+#endif
 		const auto& appendData = [](void *context, void *data, int size) {
 			std::vector<u8>& v = *(std::vector<u8> *)context;
 			v.insert(v.end(), (u8 *)data, (u8 *)data + size);
@@ -854,7 +860,7 @@ private:
 				const bool success = bitmapWriter->save(s);
 				bitmapWriter.reset();
 				if (success) {
-					os_notify(i18n::T("Print out saved"), 5000, s.c_str());
+					os_notify(i18n::T("Printout saved"), 5000, s.c_str());
 					NOTICE_LOG(NAOMI, "%s", s.c_str());
 				}
 			}
@@ -1203,12 +1209,7 @@ void serialize(Serializer& ser)
 void deserialize(Deserializer& deser)
 {
 	if (printer != nullptr)
-	{
-		 if (deser.version() >= Deserializer::V35)
-			 printer->deserialize(deser);
-		 else
-			 init();
-	}
+		 printer->deserialize(deser);
 }
 #endif
 

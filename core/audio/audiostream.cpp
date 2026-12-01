@@ -22,6 +22,10 @@
 #include "audiostream.h"
 #include "cfg/option.h"
 #include "emulator.h"
+#include <chrono>
+#include <limits>
+
+#include <cstring>
 
 static void registerForEvents();
 
@@ -29,12 +33,30 @@ struct SoundFrame { s16 l; s16 r; };
 
 static SoundFrame Buffer[SAMPLE_COUNT];
 static u32 writePtr;  // next sample index
+#ifdef HOLLYCAST_HAVE_WEBRTC
+static std::atomic<AudioOutputTap> outputTap { nullptr };
+
+void SetAudioOutputTap(AudioOutputTap tap) { outputTap.store(tap); }
+#endif
 
 static AudioBackend *currentBackend;
+static std::atomic<u64> requestedFrames, silentFrames, underruns, droppedFrames, blockedNanoseconds;
+
+AudioOutputDiagnostics audioOutputDiagnostics()
+{
+	return {requestedFrames.load(), silentFrames.load(), underruns.load(), droppedFrames.load()};
+}
+const char* audioOutputBackend() { return currentBackend ? currentBackend->slug.c_str() : "none"; }
+void audioOutputRequested(u32 frames) { requestedFrames.fetch_add(frames, std::memory_order_relaxed); }
+void audioOutputUnderrun(u32 frames) { silentFrames.fetch_add(frames, std::memory_order_relaxed); underruns.fetch_add(1, std::memory_order_relaxed); }
+void audioOutputDropped(u32 frames) { droppedFrames.fetch_add(frames, std::memory_order_relaxed); }
+void audioOutputWaited(u64 ns) { blockedNanoseconds.fetch_add(ns, std::memory_order_relaxed); }
+double audioOutputBlockedSeconds() { return blockedNanoseconds.load(std::memory_order_relaxed) / 1000000000.0; }
 std::vector<AudioBackend *> *AudioBackend::backends;
 
 static bool audio_recording_started;
 static bool eight_khz;
+static bool uiAudioOpen; // The backend was opened for interface sounds, not a game.
 
 AudioBackend *AudioBackend::getBackend(const std::string& slug)
 {
@@ -71,21 +93,81 @@ AudioBackend *AudioBackend::getBackend(const std::string& slug)
 
 void WriteSample(s16 r, s16 l)
 {
+#ifdef HOLLYCAST_HAVE_WEBRTC
+	Buffer[writePtr].r = r;
+	Buffer[writePtr].l = l;
+#else
 	Buffer[writePtr].r = r * config::AudioVolume.dbPower();
 	Buffer[writePtr].l = l * config::AudioVolume.dbPower();
+#endif
 
 	if (++writePtr == SAMPLE_COUNT)
 	{
+#ifdef HOLLYCAST_HAVE_WEBRTC
+		if (auto tap = outputTap.load())
+			tap(Buffer, SAMPLE_COUNT);
+#endif
 		if (currentBackend != nullptr)
-			currentBackend->push(Buffer, SAMPLE_COUNT, config::LimitFPS && !settings.input.fastForwardMode);
+		{
+#ifdef HOLLYCAST_HAVE_WEBRTC
+			SoundFrame output[SAMPLE_COUNT];
+			const float volume = config::AudioVolume.dbPower();
+			for (u32 i = 0; i < SAMPLE_COUNT; i++) {
+				output[i].l = Buffer[i].l * volume;
+				output[i].r = Buffer[i].r * volume;
+			}
+#else
+			const auto& output = Buffer;
+#endif
+			const bool wait = config::LimitFPS && !settings.input.fastForwardMode;
+			if (settings.platform.isHikaru() && wait && !currentBackend->hasQueueControl()) {
+				const auto start = std::chrono::steady_clock::now();
+				currentBackend->push(output, SAMPLE_COUNT, wait);
+				audioOutputWaited(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+			} else
+				currentBackend->push(output, SAMPLE_COUNT, wait);
+		}
 		writePtr = 0;
 	}
+}
+
+void PushUiAudio(const s16 *frames, u32 count)
+{
+	if (emu.running())
+		return;
+	if (currentBackend == nullptr)
+	{
+		InitAudio();
+		uiAudioOpen = currentBackend != nullptr;
+	}
+	if (currentBackend == nullptr)
+		return;
+	const float volume = config::AudioVolume.dbPower();
+	SoundFrame chunk[SAMPLE_COUNT];
+	for (u32 offset = 0; offset < count; offset += SAMPLE_COUNT)
+	{
+		std::memset(chunk, 0, sizeof(chunk));
+		for (u32 i = 0; i < SAMPLE_COUNT && offset + i < count; ++i)
+		{
+			chunk[i].l = frames[(offset + i) * 2] * volume;
+			chunk[i].r = frames[(offset + i) * 2 + 1] * volume;
+		}
+		// Never wait: a full buffer drops the end of a sound rather than stalling the interface.
+		currentBackend->push(chunk, SAMPLE_COUNT, false);
+	}
+}
+
+void StopUiAudio()
+{
+	if (uiAudioOpen)
+		TermAudio();
 }
 
 void InitAudio()
 {
 	registerForEvents();
 	TermAudio();
+	requestedFrames = 0; silentFrames = 0; underruns = 0; droppedFrames = 0;
 
 	std::string slug = config::AudioBackend;
 	currentBackend = AudioBackend::getBackend(slug);
@@ -127,6 +209,7 @@ void InitAudio()
 
 void TermAudio()
 {
+	uiAudioOpen = false;
 	if (currentBackend == nullptr)
 		return;
 
@@ -137,6 +220,27 @@ void TermAudio()
 	currentBackend->term();
 	INFO_LOG(AUDIO, "Terminating audio backend \"%s\" (%s)...", currentBackend->slug.c_str(), currentBackend->getName().c_str());
 	currentBackend = nullptr;
+}
+
+void ClearAudioOutput()
+{
+	writePtr = 0;
+	if (currentBackend != nullptr) {
+		if (currentBackend->hasQueueControl())
+			currentBackend->clear();
+		else {
+			// Backends without a queue API must be reopened to discard old PCM.
+			TermAudio();
+			InitAudio();
+		}
+	}
+}
+
+u32 AudioOutputQueuedFrames()
+{
+	if (!currentBackend || !currentBackend->hasQueueControl())
+		return std::numeric_limits<u32>::max();
+	return writePtr + currentBackend->queuedFrames();
 }
 
 void StartAudioRecording(bool eight_khz)

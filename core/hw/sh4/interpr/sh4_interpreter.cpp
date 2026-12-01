@@ -1,4 +1,5 @@
 /*
+	Portions Copyright 2026 The Hollycast Authors
 	Highly inefficient and boring interpreter. Nothing special here
 */
 
@@ -12,6 +13,7 @@
 #include "../sh4_sched.h"
 #include "../sh4_cache.h"
 #include "debug/gdb_server.h"
+#include "debug/assembly_debugger.h"
 #include "../sh4_cycles.h"
 
 Sh4ICache icache;
@@ -50,6 +52,12 @@ void Sh4Interpreter::Run()
 				do
 				{
 					u32 op = ReadNexOp();
+					if (assembly_debugger::active()
+							&& assembly_debugger::checkBreakpoint(ctx->pc - 2, op, ctx->sr.T != 0))
+					{
+						ctx->pc -= 2;
+						throw debugger::Stop();
+					}
 
 					ExecuteOpcode(op);
 				} while (ctx->cycle_counter > 0);
@@ -98,10 +106,14 @@ void Sh4Interpreter::Step()
 
 void Sh4Interpreter::Reset(bool hard)
 {
+	ctx = &p_sh4rcb->cntx;
 	verify(!ctx->CpuRunning);
 
 	if (hard)
 	{
+		sh4cycles.init(ctx);
+		icache.init(ctx);
+		ocache.init(ctx);
 		int schedNext = ctx->sh4_sched_next;
 		memset(ctx, 0, sizeof(*ctx));
 		ctx->sh4_sched_next = schedNext;

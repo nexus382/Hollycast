@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -19,18 +20,38 @@
 #pragma once
 #include <future>
 #include <string>
+#include <vector>
 
 struct MapleInputState;
 
 namespace ggpo
 {
 
+inline constexpr int SERVER_PORT = 19713;
+
+std::vector<std::string> localIPv4Addresses();
+std::string internetIPv4Address();
+
+struct StartupAddress
+{
+	std::string status;
+	std::string internetEndpoint;
+};
+
+StartupAddress startupAddress();
 std::future<bool> startNetwork();
 void startSession(int localPort, int localPlayerNum);
 void stopSession();
 void getInput(MapleInputState inputState[4]);
 bool nextFrame();
 bool active();
+int reconnectSecondsRemaining();
+int reconnectUnpauseSecondsRemaining();
+void cancelReconnect();
+bool reconnectFramePending();
+bool holdSessionForLibrary();
+bool sessionHeldForLibrary();
+void returnToHeldSession();
 void displayStats();
 void endOfFrame();
 void sendChatMessage(int playerNum, const std::string& msg);
