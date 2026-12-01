@@ -262,22 +262,35 @@ TEST_F(AicaInterpreterTest, BoardSnapshotsKeepRegistersTimersAndCpuSeparate)
 	original.load();
 }
 
-TEST_F(AicaInterpreterTest, InterpreterUsesFullAttachedSoundRam)
+TEST_F(AicaInterpreterTest, InterpreterStoreHonorsSoundRamAperture)
 {
-	RamRegion previousRam = aica_ram;
-	std::vector<u32> ram(0x800000 / sizeof(u32));
-	ram[0x1000 / 4] = 0xe5810000; // str r0, [r1]
-	aica_ram.setRegion(reinterpret_cast<u8*>(ram.data()), ram.size() * sizeof(u32));
-	resetInterpreter();
-	Arm7Enabled = true;
-	arm7ClockTicks = 0;
-	arm_Reg[R15_ARM_NEXT].I = 0x1000;
-	arm_Reg[0].I = 0x60006000;
-	arm_Reg[1].I = 0x7e0000;
-	runInterpreterCycles(1);
-	EXPECT_EQ(ram[0x7e0000 / 4], 0x60006000u);
-	EXPECT_EQ(ram[0x1e0000 / 4], 0u);
-	aica_ram = previousRam;
+	const RamRegion previousRam = aica_ram;
+	const struct {
+		u32 aperture;
+		u32 writtenAddress;
+		u32 untouchedAddress;
+	} cases[] = {
+		{2_MB, 0x1e0000, 0x7e0000},
+#ifdef USE_HIKARU
+		{8_MB, 0x7e0000, 0x1e0000},
+#endif
+	};
+	for (const auto& [aperture, writtenAddress, untouchedAddress] : cases)
+	{
+		SCOPED_TRACE(aperture);
+		std::vector<u32> ram(8_MB / sizeof(u32));
+		ram[0x1000 / 4] = 0xe5810000; // str r0, [r1]
+		aica_ram.setRegion(reinterpret_cast<u8*>(ram.data()), aperture);
+		resetInterpreter();
+		Arm7Enabled = true;
+		arm_Reg[R15_ARM_NEXT].I = 0x1000;
+		arm_Reg[0].I = 0x60006000;
+		arm_Reg[1].I = 0x7e0000;
+		runInterpreterCycles(1);
+		EXPECT_EQ(ram[writtenAddress / 4], 0x60006000u);
+		EXPECT_EQ(ram[untouchedAddress / 4], 0u);
+		aica_ram = previousRam;
+	}
 }
 
 TEST_F(AicaInterpreterTest, BoardSampleInterruptIsLevelSensitiveAndIsolated)
@@ -438,24 +451,41 @@ TEST_F(AicaInterpreterTest, HikaruBatchedSamplesMatchSingleSampleSlices)
 }
 #endif
 
-TEST_F(AicaInterpreterTest, BoardDmaDoesNotWritePastWaveRam)
+TEST_F(AicaInterpreterTest, DmaDoesNotWritePastWaveRamAperture)
 {
-	RamRegion previousRam = aica_ram;
+	const RamRegion previousRam = aica_ram;
 	BoardState previous, board;
 	previous.save();
 	const bool oldHost = setBoardHost(true);
-	std::vector<u8> ram(0x800000 + 16, 0xaa);
-	aica_ram.setRegion(ram.data(), 0x800000);
-	board.initialize();
-	CommonData->DMEA_hi = 0x7f;
-	CommonData->DMEA_lo = 0x3fff;
-	CommonData->DGATE = 1;
-	writeTimerAndIntReg<u16>(0x288c, 0x8011); // clear 4 words to wave RAM
-	for (size_t i = 0x7ffffc; i < 0x800000; ++i) EXPECT_EQ(ram[i], 0);
-	for (size_t i = 0x800000; i < ram.size(); ++i) EXPECT_EQ(ram[i], 0xaa);
+	const u32 apertures[] = {
+		2_MB,
+#ifdef USE_HIKARU
+		8_MB,
+#endif
+	};
+	for (const u32 aperture : apertures)
+	{
+		SCOPED_TRACE(aperture);
+		std::vector<u8> ram(aperture + 16, 0xaa);
+		aica_ram.setRegion(ram.data(), aperture);
+		board.initialize();
+		CommonData->DMEA_hi = 0x7f;
+		CommonData->DMEA_lo = 0x3fff;
+		CommonData->DGATE = 1;
+		writeTimerAndIntReg<u16>(0x288c, 0x8011); // clear 4 words to wave RAM
+		// The starting address aliases to the last word of either aperture.
+		// DMA must stop there without wrapping to address zero.
+		EXPECT_EQ(ram[aperture - 5], 0xaa);
+		for (u32 i = aperture - 4; i < aperture; ++i)
+			EXPECT_EQ(ram[i], 0);
+		for (u32 i = aperture; i < ram.size(); ++i)
+			EXPECT_EQ(ram[i], 0xaa);
+		for (u32 i = 0; i < 12; ++i)
+			EXPECT_EQ(ram[i], 0xaa);
+		aica_ram = previousRam;
+	}
 	setBoardHost(oldHost);
 	previous.load();
-	aica_ram = previousRam;
 }
 
 TEST_F(AicaInterpreterTest, BoardDmaArmResetDoesNotTouchDreamcastReset)
