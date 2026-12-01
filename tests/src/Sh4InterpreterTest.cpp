@@ -29,6 +29,7 @@
 #include "reios/gdrom_hle.h"
 #include "reios/reios.h"
 
+#include <algorithm>
 #include <array>
 #include <cfenv>
 #include <cstring>
@@ -350,23 +351,31 @@ protected:
 
 	void TearDown() override
 	{
-		sh4_sched_unregister(event);
+		if (event != -1)
+			sh4_sched_unregister(event);
 		config::DynarecEnabled = savedDynarecEnabled;
 	}
 
-	void RunUntilScheduledStop(bool raiseInterrupt = false)
+	void RunUntilScheduledStop(bool raiseInterrupt = false, void (*betweenSlices)() = nullptr)
 	{
+		ticks = 0;
 		interruptOnFirstTick = raiseInterrupt;
+		firstTickAction = betweenSlices;
 		event = sh4_sched_register(0, [](int, int cycles, int jitter, void *arg) {
 			auto& test = *static_cast<Sh4InterpreterRunTest*>(arg);
 			EXPECT_EQ(cycles, 1);
 			EXPECT_EQ(jitter, SH4_TIMESLICE - 1);
 			EXPECT_TRUE(test.cpu->IsCpuRunning());
-			if (++test.ticks == 1 && test.interruptOnFirstTick)
+			if (++test.ticks == 1)
 			{
-				SetInterruptPend(sh4_IRL_9);
-				return SH4_TIMESLICE;
+				if (test.interruptOnFirstTick)
+					SetInterruptPend(sh4_IRL_9);
+				if (test.firstTickAction)
+					test.firstTickAction();
+				if (test.interruptOnFirstTick || test.firstTickAction)
+					return SH4_TIMESLICE;
 			}
+			test.cyclesAtStop = Sh4cntx.cycle_counter;
 			test.cpu->Stop();
 			return 0;
 		}, this);
@@ -375,15 +384,19 @@ protected:
 		cpu->Run();
 		EXPECT_FALSE(cpu->IsCpuRunning());
 		EXPECT_FALSE(sh4_sched_is_scheduled(event));
+		sh4_sched_unregister(event);
+		event = -1;
 	}
 
 	int ticks = 0;
+	int cyclesAtStop = 0;
 
 private:
 	const bool savedDynarecEnabled = config::DynarecEnabled;
 	Sh4Executor *cpu = nullptr;
 	int event = -1;
 	bool interruptOnFirstTick = false;
+	void (*firstTickAction)() = nullptr;
 };
 
 TEST_F(Sh4InterpreterRunTest, DelayedBranchCompletesBeforeSchedulerStop)
@@ -456,3 +469,227 @@ TEST_F(Sh4InterpreterRunTest, DelaySlotFpuExceptionSavesBranchPc)
 	EXPECT_EQ(Sh4cntx.r[8], 0u);
 	EXPECT_EQ(Sh4cntx.r[9], 43u);
 }
+
+#if defined(HOLLYCAST_JITLESS) && !defined(STRICT_MODE)
+class Sh4GroupedInterpreterTest : public Sh4InterpreterRunTest {
+protected:
+	static constexpr u32 Data = StartPc + 0x8000;
+
+	static u16 DYNACALL ScalarFetch(u32 address)
+	{
+		return addrspace::read16(address);
+	}
+
+	struct Result {
+		std::array<u32, 16> registers;
+		u32 pc;
+		u32 sr;
+		int cyclesAtStop;
+		int ticks;
+		unsigned handlerReads;
+		bool operator==(const Result&) const = default;
+	};
+
+	Result Execute(bool scalar, void (*prepare)(), int sliceCycles = 64,
+			void (*betweenSlices)() = nullptr)
+	{
+		mem_map_default();
+		emu.dc_reset(true);
+		Sh4cntx.pc = StartPc;
+		Sh4cntx.vbr = VectorBase;
+		Sh4cntx.cycle_counter = sliceCycles;
+		Sh4cntx.r[1] = Data;
+		handlerReads = 0;
+		prepare();
+
+		// Recompile neither implementation. An equivalent indirect read
+		// selects the scalar path through the production fetch fallback.
+		const auto fetch = IReadMem16;
+		EXPECT_EQ(fetch, &addrspace::read16);
+		if (scalar)
+			IReadMem16 = &ScalarFetch;
+		RunUntilScheduledStop(false, betweenSlices);
+		IReadMem16 = fetch;
+
+		Result result{};
+		std::copy_n(Sh4cntx.r, result.registers.size(), result.registers.begin());
+		result.pc = Sh4cntx.pc;
+		result.sr = Sh4cntx.sr.getFull();
+		result.cyclesAtStop = cyclesAtStop;
+		result.ticks = ticks;
+		result.handlerReads = handlerReads;
+		return result;
+	}
+
+	static void WarmUp(u32 destination)
+	{
+		addrspace::write32(Data, 0);
+		for (unsigned i = 0; i < 3; ++i)
+			addrspace::write16(StartPc + i * 2, 0x5210); // mov.l @(0,r1),r2
+		const u32 branch = StartPc + 6;
+		addrspace::write16(branch, 0xa000 | (((destination - branch - 4) >> 1) & 0xfff));
+		addrspace::write16(branch + 2, 0x0009);
+	}
+
+	template<size_t N>
+	static void WriteCode(u32 address, const std::array<u16, N>& opcodes)
+	{
+		for (u16 opcode : opcodes)
+		{
+			addrspace::write16(address, opcode);
+			address += 2;
+		}
+	}
+
+	static u8 DYNACALL HandlerRead8(u32)
+	{
+		++handlerReads;
+		return 0xf2;
+	}
+
+	static u32 DYNACALL HandlerRead32(u32)
+	{
+		++handlerReads;
+		return 0x12345678;
+	}
+
+	static u16 DYNACALL HandlerRead16(u32 address)
+	{
+		++handlerReads;
+		switch (address & 0x00ffffff)
+		{
+		case 0: return 0xe8fe; // mov #-2,r8
+		case 2: return 0xaffe; // bra here
+		default: return 0x0009;
+		}
+	}
+
+	inline static unsigned handlerReads = 0;
+};
+
+TEST_F(Sh4GroupedInterpreterTest, LoadsTestsAndBothBranchOutcomesMatchScalar)
+{
+	constexpr u32 code = StartPc + 0x100;
+	auto prepare = +[] {
+		WarmUp(code);
+		addrspace::write32(Data, Data + 0x20);
+		addrspace::write8(Data + 0x20, 0x80);
+		addrspace::write8(Data + 0x21, 0xf5);
+		Sh4cntx.r[9] = 0x80000000;
+		Sh4cntx.r[10] = 0x7fffffff;
+		// Code and literal are kept apart so no normal execution reads a
+		// literal as an instruction. Branch -2 lands on the halt loop.
+		constexpr std::array<u16, 20> words = {
+			0xd33f, // mov.l @(0x3f,PC),r3; literal at code + 0x100
+			0x6430, // mov.b @r3,r4 (signed)
+			0xe001, // mov #1,r0
+			0x053c, // mov.b @(r0,r3),r5 (signed)
+			0xe6f0, // mov #-16,r6
+			0x5710, // mov.l @(0,r1),r7
+			0x2778, // tst r7,r7 => false
+			0x8901, // bt not taken
+			0xe811, // mov #17,r8
+			0x39a2, // cmp/hs r10,r9 => true, unsigned
+			0x8b01, // bf not taken
+			0xeb22, // mov #34,r11
+			0x2008, // tst r0,r0 => false
+			0x8b00, // bf taken to code + 30, skipping the bad move
+			0xeb00,
+			0x2cc8, // tst r12,r12 => true
+			0x8900, // bt taken, skipping the bad move
+			0xeb00,
+			0xaffe, 0x0009, // bra here; nop
+		};
+		WriteCode(code, words);
+		addrspace::write32(code + 0x100, Data + 0x20);
+	};
+	const Result scalar = Execute(true, prepare);
+	const Result grouped = Execute(false, prepare);
+	EXPECT_EQ(grouped, scalar);
+	EXPECT_EQ(grouped.registers[3], Data + 0x20);
+	EXPECT_EQ(grouped.registers[4], 0xffffff80u);
+	EXPECT_EQ(grouped.registers[5], 0xfffffff5u);
+	EXPECT_EQ(grouped.registers[6], 0xfffffff0u);
+	EXPECT_EQ(grouped.registers[8], 17u);
+	EXPECT_EQ(grouped.registers[11], 34u);
+	EXPECT_EQ(grouped.pc, code + 36);
+}
+
+TEST_F(Sh4GroupedInterpreterTest, HandlerLoadsAndPageCrossingMatchScalar)
+{
+	constexpr u32 code = StartPc + 0xffc;
+	constexpr u32 handler = 0x07000000;
+	auto prepare = +[] {
+		WarmUp(code);
+		const auto id = addrspace::registerHandler(
+				&HandlerRead8, nullptr, &HandlerRead32, nullptr, nullptr, nullptr);
+		addrspace::mapHandler(id, handler >> 24, handler >> 24);
+		Sh4cntx.r[7] = handler;
+		Sh4cntx.r[12] = Data;
+		addrspace::write32(Data, handler);
+		WriteCode(code, std::array<u16, 7>{
+			0x53c0, // mov.l @(0,r12),r3, last instruction pair on the first page
+			0x6430, // mov.b @r3,r4, handler fallback
+			0x5670, // mov.l @(0,r7),r6, handler fallback on the next page
+			0xe000, // mov #0,r0
+			0x057c, // mov.b @(r0,r7),r5, handler fallback after MOV
+			0xaffe, 0x0009,
+		});
+	};
+	const Result scalar = Execute(true, prepare);
+	const Result grouped = Execute(false, prepare);
+	EXPECT_EQ(grouped, scalar);
+	EXPECT_EQ(grouped.handlerReads, 3u);
+	EXPECT_EQ(grouped.registers[4], 0xfffffff2u);
+	EXPECT_EQ(grouped.registers[5], 0xfffffff2u);
+	EXPECT_EQ(grouped.registers[6], 0x12345678u);
+	EXPECT_EQ(grouped.pc, code + 10);
+}
+
+TEST_F(Sh4GroupedInterpreterTest, InstructionHandlerHasNoSpeculativeReads)
+{
+	constexpr u32 handler = 0x07000000;
+	auto prepare = +[] {
+		const auto id = addrspace::registerHandler(
+				nullptr, &HandlerRead16, nullptr, nullptr, nullptr, nullptr);
+		addrspace::mapHandler(id, handler >> 24, handler >> 24);
+		Sh4cntx.r[7] = handler;
+		WriteCode(StartPc, std::array<u16, 5>{0x5210, 0x5210, 0x5210, 0x472b, 0x0009});
+	};
+	const Result scalar = Execute(true, prepare);
+	const Result grouped = Execute(false, prepare);
+	EXPECT_EQ(grouped, scalar);
+	EXPECT_GT(grouped.handlerReads, 4u);
+	EXPECT_EQ(grouped.registers[8], 0xfffffffeu);
+	EXPECT_EQ(grouped.pc, handler + 2);
+}
+
+TEST_F(Sh4GroupedInterpreterTest, FetchesCpuAndDmaWritesThroughAliasesOnNextSlice)
+{
+	constexpr u32 code = StartPc + 0x100;
+	constexpr u32 dmaSource = Data + 4;
+	constexpr u32 dmac = 0xffa00000;
+	auto prepare = +[] {
+		WarmUp(code);
+		WriteCode(code, std::array<u16, 4>{0xe401, 0xe502, 0xaffc, 0x0009});
+	};
+	auto patchCode = +[] {
+		EXPECT_EQ(Sh4cntx.r[4], 1u);
+		EXPECT_EQ(Sh4cntx.r[6], 0u);
+		WriteMem16(code - 0x20000000, 0xe463); // mov #99,r4 through P1 alias
+		addrspace::write32(dmaSource, 0xe609affcu); // branch with new delay slot: mov #9,r6
+		WriteMem32(dmac, dmaSource & 0x1fffffffu);
+		WriteMem32(dmac + 4, (code + 4) & 0x1fffffffu);
+		WriteMem32(dmac + 8, 1);
+		WriteMem32(dmac + 0x40, 1);
+		WriteMem32(dmac + 12, 0x5431);
+		EXPECT_EQ(addrspace::read16(code + 6), 0xe609);
+	};
+	const Result scalar = Execute(true, prepare, 64, patchCode);
+	const Result grouped = Execute(false, prepare, 64, patchCode);
+	EXPECT_EQ(grouped, scalar);
+	EXPECT_EQ(grouped.ticks, 2);
+	EXPECT_EQ(grouped.registers[4], 99u);
+	EXPECT_EQ(grouped.registers[6], 9u);
+}
+#endif

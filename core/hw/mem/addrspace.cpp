@@ -1,5 +1,6 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "addrspace.h"
+#include "direct_read.h"
 #include "hw/aica/aica_if.h"
 #include "hw/pvr/pvr_mem.h"
 #include "hw/pvr/elan.h"
@@ -12,8 +13,8 @@
 namespace addrspace
 {
 
-#define HANDLER_MAX 0x1F
-#define HANDLER_COUNT (HANDLER_MAX+1)
+static constexpr auto HANDLER_MAX = detail::handlerMask;
+static constexpr auto HANDLER_COUNT = HANDLER_MAX + 1;
 
 //top registered handler
 static handler lastRegisteredHandler;
@@ -29,7 +30,8 @@ static ReadMem32FP*  RF32[HANDLER_COUNT];
 static WriteMem32FP* WF32[HANDLER_COUNT];
 
 //upper 8b of the address
-static void* memInfo_ptr[0x100];
+void* detail::memInfo_ptr[0x100];
+using detail::memInfo_ptr;
 
 #define MAP_RAM_START_OFFSET  0
 #define MAP_VRAM_START_OFFSET (MAP_RAM_START_OFFSET+RAM_SIZE)

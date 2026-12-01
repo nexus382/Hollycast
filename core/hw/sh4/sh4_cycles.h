@@ -53,6 +53,23 @@ public:
 
 	int countCycles(u16 op);
 
+#if defined(HOLLYCAST_JITLESS) && !defined(STRICT_MODE)
+	bool initialMemoryCostsCharged() const { return memOps == 3; }
+
+	// The grouped integer instructions each have one issue cycle. Keep the
+	// same ordered dual-issue transitions as individual instructions. Callers
+	// use this only after the three initial memory penalties have been paid.
+	template<sh4_eu... Units>
+	void issueGroup()
+	{
+		auto previous = lastUnit;
+		int charged = 0;
+		((charged += issue(previous, Units, 1)), ...);
+		lastUnit = previous;
+		ctx->cycle_counter -= charged * cpuRatio;
+	}
+#endif
+
 	void reset()
 	{
 		lastUnit = CO;
@@ -72,6 +89,13 @@ public:
 	}
 
 private:
+	static int issue(sh4_eu& previous, sh4_eu unit, int issueCycles)
+	{
+		const bool serial = previous == CO || unit == CO || (previous == unit && unit != MT);
+		previous = serial ? unit : CO;
+		return serial ? issueCycles : 0;
+	}
+
 	// Returns the number of external cycles (100 MHz) needed for a sized read at the given address
 	static int readExternalAccessCycles(u32 addr, u32 size);
 	// Returns the number of external cycles (100 MHz) needed for a sized write at the given address

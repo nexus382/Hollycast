@@ -15,6 +15,9 @@
 #include "debug/gdb_server.h"
 #include "debug/assembly_debugger.h"
 #include "../sh4_cycles.h"
+#if defined(HOLLYCAST_JITLESS) && !defined(STRICT_MODE)
+#include "sh4_integer_groups.h"
+#endif
 
 Sh4ICache icache;
 Sh4OCache ocache;
@@ -51,6 +54,10 @@ void Sh4Interpreter::Run()
 			try {
 				do
 				{
+#if defined(HOLLYCAST_JITLESS) && !defined(STRICT_MODE)
+					if (executeIntegerGroups(*ctx, sh4cycles))
+						continue;
+#endif
 					u32 op = ReadNexOp();
 					if (assembly_debugger::active()
 							&& assembly_debugger::checkBreakpoint(ctx->pc - 2, op, ctx->sr.T != 0))

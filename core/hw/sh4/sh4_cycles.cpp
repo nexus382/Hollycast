@@ -72,19 +72,7 @@ int Sh4Cycles::countCycles(u16 op)
 	// TODO only for mem read?
 #endif
 
-	if (lastUnit == CO
-			|| opcode->unit == CO
-			|| (lastUnit == opcode->unit && lastUnit != MT))
-	{
-		// cannot run in parallel
-		lastUnit = opcode->unit;
-		cycles += opcode->IssueCycles;
-	}
-	else
-	{
-		// can run in parallel
-		lastUnit = CO;
-	}
+	cycles += issue(lastUnit, opcode->unit, opcode->IssueCycles);
 	return cycles * cpuRatio;
 }
 
