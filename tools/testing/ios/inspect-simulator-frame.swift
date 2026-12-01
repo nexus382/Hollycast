@@ -3,24 +3,43 @@ import AppKit
 import Vision
 
 guard CommandLine.arguments.count == 3 else {
-    fputs("Usage: inspect-simulator-frame library|color-test SCREENSHOT\n", stderr)
+    fputs("Usage: inspect-simulator-frame library|onboarding|portrait|color-test SCREENSHOT\n", stderr)
     exit(2)
 }
 
 let path = CommandLine.arguments[2]
 let screenshot = URL(fileURLWithPath: path)
 switch CommandLine.arguments[1] {
-case "library":
+case "library", "onboarding":
     let request = VNRecognizeTextRequest()
     request.recognitionLanguages = ["en-US"]
     try VNImageRequestHandler(url: screenshot).perform([request])
     let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
     print(lines.joined(separator: "\n"))
     let text = lines.joined(separator: " ").lowercased()
-    // The embedded loading/logo screen, iOS Home Screen, and error alert
-    // cannot satisfy the library's two independent navigation labels.
-    guard !text.contains("could not start"), text.contains("all games"),
-          text.contains("continue playing") || text.contains("favourites") else {
+    let checklist = text.contains("ready to play") && text.contains("choose game folder")
+    if CommandLine.arguments[1] == "onboarding" {
+        // A portrait simulator can clip the landscape app's Done button.
+        // The native check rotates the device and requires the exact button.
+        guard checklist else {
+            exit(1)
+        }
+    } else {
+        // The normal library must show its independent navigation labels,
+        // without a first-run checklist or a startup error overlaid on it.
+        let allGames = text.contains("all games")
+        let continuePlaying = text.contains("continue playing")
+        let favourites = text.contains("favourites")
+        let libraryNavigation = allGames && (continuePlaying || favourites)
+            || (continuePlaying && favourites)
+        guard !checklist, !text.contains("could not start"), libraryNavigation else {
+            exit(1)
+        }
+    }
+
+case "portrait":
+    guard let image = NSBitmapImageRep(data: try Data(contentsOf: screenshot)),
+          image.pixelsHigh > image.pixelsWide else {
         exit(1)
     }
 

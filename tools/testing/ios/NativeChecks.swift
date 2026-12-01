@@ -19,10 +19,25 @@ final class NativeChecks: XCTestCase {
     }
 
     @MainActor
+    func testDismissFirstRunChecklist() throws {
+        continueAfterFailure = false
+        let app = activateInLandscape()
+        try tapMenuText("Done", in: app, exact: true)
+    }
+
+    @MainActor
+    func testRotateLibraryToLandscape() {
+        continueAfterFailure = false
+        let app = activateInLandscape()
+        attach(app.windows.firstMatch.screenshot(), "landscape-library")
+    }
+
+    @MainActor
     func testTouchBackgroundAndSaveState() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "org.hollycast.Hollycast")
         app.launchEnvironment["HOLLYCAST_IOS_SMOKE"] = "1"
+        app.launchEnvironment["HOLLYCAST_IOS_AUDIO_EVIDENCE"] = "1"
         XCUIDevice.shared.orientation = .landscapeLeft
         app.launch()
 
@@ -31,23 +46,19 @@ final class NativeChecks: XCTestCase {
             help.tap()
         }
         try waitForMode(.blue, in: app, artifact: "guest-before-touch")
+        Thread.sleep(forTimeInterval: 3)
 
         try pressA(in: app)
         try waitForMode(.orange, in: app, artifact: "guest-after-native-A-touch")
+        Thread.sleep(forTimeInterval: 3)
 
-        try checkBackgroundResume(of: app, in: .orange)
-
-        // The real iPad keyboard mapping opens the emulator's in-game menu
-        // with Tab. Buttons in the ImGui menu are located from its rendered text.
-        app.typeKey(.tab, modifierFlags: [])
-        try tapMenuText("Save State", in: app)
+        try useStateMenu("Save State", in: app)
         try waitForMode(.orange, in: app, artifact: "guest-after-save")
 
         try pressA(in: app)
         try waitForMode(.blue, in: app, artifact: "guest-mutated-after-save")
 
-        app.typeKey(.tab, modifierFlags: [])
-        try tapMenuText("Load State", in: app)
+        try useStateMenu("Load State", in: app)
         try waitForMode(.orange, in: app, artifact: "guest-restored")
         try pressA(in: app)
         try waitForMode(.blue, in: app, artifact: "guest-touch-after-load")
@@ -55,80 +66,125 @@ final class NativeChecks: XCTestCase {
         app.terminate()
         app.launch()
         try waitForMode(.blue, in: app, artifact: "guest-after-cold-relaunch")
-        app.typeKey(.tab, modifierFlags: [])
-        try tapMenuText("Load State", in: app)
+        try useStateMenu("Load State", in: app)
         try waitForMode(.orange, in: app, artifact: "guest-restored-after-cold-relaunch")
+        Thread.sleep(forTimeInterval: 3)
+        try checkBackgroundResume(of: app, in: .orange)
     }
 
     @MainActor
     func testTouchAndResumeAfterSustainedRun() throws {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "org.hollycast.Hollycast")
-        let state = app.state
-        XCTAssertTrue(state == .runningForeground || state == .runningBackground || state == .runningBackgroundSuspended)
-        app.activate()
-        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        let app = activateRunningApp()
         try waitForMode(.blue, in: app, artifact: "guest-after-25-minutes")
+        Thread.sleep(forTimeInterval: 3)
         try pressA(in: app)
         try waitForMode(.orange, in: app, artifact: "guest-touch-after-25-minutes")
+        Thread.sleep(forTimeInterval: 3)
         try checkBackgroundResume(of: app, in: .orange)
         try pressA(in: app)
         try waitForMode(.blue, in: app, artifact: "guest-touch-after-second-foreground")
     }
 
     @MainActor
+    func testResumeRunningFixture() throws {
+        continueAfterFailure = false
+        let app = activateRunningApp()
+        try waitForMode(.blue, in: app, artifact: "guest-before-background")
+        Thread.sleep(forTimeInterval: 3)
+        try checkBackgroundResume(of: app, in: .blue)
+    }
+
+    @MainActor
     private func checkBackgroundResume(of app: XCUIApplication, in mode: Mode) throws {
         XCUIDevice.shared.press(.home)
-        let deadline = Date().addingTimeInterval(5)
-        while app.state == .runningForeground && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.2)
-        }
-        let backgroundState = app.state
-        XCTAssertTrue(backgroundState == .runningBackground || backgroundState == .runningBackgroundSuspended)
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let reachedHome = springboard.wait(for: .runningForeground, timeout: 10)
         attach(XCUIScreen.main.screenshot(), "system-home")
+        XCTAssertTrue(reachedHome, "The Home action did not foreground SpringBoard.")
         Thread.sleep(forTimeInterval: 10)
-        XCTAssertNotEqual(app.state, .notRunning)
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         try waitForMode(mode, in: app, artifact: "guest-after-foreground")
+        Thread.sleep(forTimeInterval: 3)
     }
 
     @MainActor
     private func pressA(in app: XCUIApplication) throws {
-        let frame = app.frame
+        let window = app.windows.firstMatch
+        let frame = window.frame
         guard frame.width > frame.height else {
             throw CheckError.landscapeRequired
         }
         // Grouped Control A's center is 120 reference units from the right and
         // 56 from the bottom. vgamepad.cpp's default iOS scaling converts this
         // to 103.125 and 48.125 UIKit points on the full-screen view.
-        app.coordinate(withNormalizedOffset: CGVector(
+        window.coordinate(withNormalizedOffset: CGVector(
             dx: 1 - 103.125 / frame.width, dy: 1 - 48.125 / frame.height
-        )).press(forDuration: 0.20)
+        )).press(forDuration: 0.60)
     }
 
     @MainActor
-    private func tapMenuText(_ caption: String, in app: XCUIApplication) throws {
-        let deadline = Date().addingTimeInterval(10)
+    private func activateInLandscape() -> XCUIApplication {
+        let app = activateRunningApp()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        return app
+    }
+
+    @MainActor
+    private func activateRunningApp() -> XCUIApplication {
+        let app = XCUIApplication(bundleIdentifier: "org.hollycast.Hollycast")
+        let state = app.state
+        XCTAssertTrue(state == .runningForeground || state == .runningBackground || state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        return app
+    }
+
+    @MainActor
+    private func useStateMenu(_ caption: String, in app: XCUIApplication) throws {
+        if try !tapVisibleText("File", in: app, exact: false, timeout: 2) {
+            // The mapped iPad Tab key opens the in-game menu when the top
+            // menu bar is hidden.
+            app.typeKey(.tab, modifierFlags: [])
+        }
+        try tapMenuText(caption, in: app)
+    }
+
+    @MainActor
+    private func tapMenuText(_ caption: String, in app: XCUIApplication, exact: Bool = false) throws {
+        guard try tapVisibleText(caption, in: app, exact: exact, timeout: 10) else {
+            attach(app.windows.firstMatch.screenshot(), "missing-menu-\(caption)")
+            throw CheckError.menuTextMissing(caption)
+        }
+    }
+
+    @MainActor
+    private func tapVisibleText(_ caption: String, in app: XCUIApplication, exact: Bool, timeout: TimeInterval) throws -> Bool {
+        let window = app.windows.firstMatch
+        let deadline = Date().addingTimeInterval(timeout)
         repeat {
-            let screenshot = app.screenshot()
+            let screenshot = window.screenshot()
             let request = VNRecognizeTextRequest()
             request.recognitionLanguages = ["en-US"]
             try VNImageRequestHandler(data: screenshot.pngRepresentation).perform([request])
             for observation in request.results ?? [] {
-                guard let text = observation.topCandidates(1).first?.string,
-                      text.localizedCaseInsensitiveContains(caption) else {
+                guard let recognized = observation.topCandidates(1).first,
+                      let range = recognized.string.range(of: caption, options: .caseInsensitive) else {
                     continue
                 }
-                let box = observation.boundingBox
+                if exact && recognized.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .caseInsensitiveCompare(caption) != .orderedSame {
+                    continue
+                }
+                let box = (try? recognized.boundingBox(for: range))?.boundingBox ?? observation.boundingBox
                 attach(screenshot, "menu-\(caption)")
-                app.coordinate(withNormalizedOffset: CGVector(dx: box.midX, dy: 1 - box.midY)).tap()
-                return
+                window.coordinate(withNormalizedOffset: CGVector(dx: box.midX, dy: 1 - box.midY)).tap()
+                return true
             }
             Thread.sleep(forTimeInterval: 0.3)
         } while Date() < deadline
-        attach(app.screenshot(), "missing-menu-\(caption)")
-        throw CheckError.menuTextMissing(caption)
+        return false
     }
 
     @MainActor

@@ -35,16 +35,47 @@ capture_failures() {
 }
 trap capture_failures EXIT
 
-# A normal first launch proves that the app can display its library.
+# Start normally and clear the actual first-run checklist when it is shown.
 "$script_dir/simulator-smoke.sh" "$simulator" "$app" "$evidence/startup"
 library_visible=0
-if "$inspector" library "$evidence/startup/launch-6s.png" >"$evidence/library-text.txt" 2>&1; then
+startup_frame="$evidence/startup/launch-6s.png"
+if "$inspector" library "$startup_frame" >"$evidence/library-text.txt" 2>&1; then
     library_visible=1
 else
     sleep 3
-    xcrun simctl io "$simulator" screenshot "$evidence/startup/launch-9s.png"
-    if "$inspector" library "$evidence/startup/launch-9s.png" >>"$evidence/library-text.txt" 2>&1; then
+    startup_frame="$evidence/startup/launch-9s.png"
+    xcrun simctl io "$simulator" screenshot "$startup_frame"
+    if "$inspector" library "$startup_frame" >>"$evidence/library-text.txt" 2>&1; then
         library_visible=1
+    fi
+fi
+startup_test=
+if [[ "$library_visible" == 0 ]]; then
+    if "$inspector" onboarding "$startup_frame" >"$evidence/onboarding-text.txt" 2>&1; then
+        startup_test=testDismissFirstRunChecklist
+    elif "$inspector" portrait "$startup_frame"; then
+        startup_test=testRotateLibraryToLandscape
+    fi
+fi
+if [[ -n "$startup_test" ]]; then
+    startup_pid="$(cat "$evidence/startup/launch-pid.txt")"
+    startup_process="$(/bin/ps -p "$startup_pid" -o lstart=)"
+    if xcodebuild test -project "$script_dir/NativeChecks.xcodeproj" \
+            -scheme NativeChecks -destination "platform=iOS Simulator,id=$simulator" \
+            -parallel-testing-enabled NO -derivedDataPath "$helper_dir/startup-interaction" \
+            -only-testing:"NativeChecks/NativeChecks/$startup_test" \
+            -resultBundlePath "$evidence/startup-interaction.xcresult" \
+            2>&1 | tee "$evidence/startup-interaction.log"; then
+        if [[ -n "$startup_process" &&
+                "$(/bin/ps -p "$startup_pid" -o lstart=)" == "$startup_process" ]]; then
+            xcrun simctl io "$simulator" screenshot "$evidence/startup/library-after-interaction.png"
+            if "$inspector" library "$evidence/startup/library-after-interaction.png" \
+                    >>"$evidence/library-text.txt" 2>&1; then
+                library_visible=1
+            fi
+        else
+            echo "Startup interaction did not preserve the original cold-launch process." >&2
+        fi
     fi
 fi
 

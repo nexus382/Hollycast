@@ -79,7 +79,7 @@
         IPHONEOS_DEPLOYMENT_TARGET = 15.0;
         SDKROOT = iphonesimulator;
         SUPPORTED_PLATFORMS = iphonesimulator;
-        TARGETED_DEVICE_FAMILY = 2;
+        TARGETED_DEVICE_FAMILY = "1,2";
       };
       name = Debug;
     };
