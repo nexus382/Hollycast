@@ -44,7 +44,9 @@ std::string discField(const char (&field)[N])
 	return trim_ws(value);
 }
 
-GameIdentity currentRelease()
+} // namespace
+
+GameIdentity currentInspectorRelease()
 {
 	GameIdentity game;
 	// fileName can contain the original path when the storage provider has no display name.
@@ -115,6 +117,8 @@ GameIdentity currentRelease()
 	return game;
 }
 
+namespace {
+
 void showRelease(const GameIdentity& game)
 {
 	ImGui::TextWrapped("%s", game.title.c_str());
@@ -135,13 +139,14 @@ struct Catalog
 {
 	std::vector<CommunityCheatEntry> entries;
 	std::vector<CommunityCodeNote> notes;
+	CommunityGameGroups gameGroups;
 	std::string error;
 };
 
 Catalog readCatalog(const std::string& text)
 {
 	Catalog catalog;
-	parseCommunityCatalog(text, catalog.entries, catalog.error, &catalog.notes);
+	parseCommunityCatalog(text, catalog.entries, catalog.error, &catalog.notes, &catalog.gameGroups);
 	return catalog;
 }
 
@@ -204,10 +209,17 @@ SharedCatalog& communityCatalog(bool requestRefresh)
 	return state;
 }
 
+enum class CatalogScope { Release, Title, AllGames };
+
 void browseCatalog(const GameIdentity& release)
 {
-	static bool allGames = false;
+	static CatalogScope scope = CatalogScope::Release;
 	static std::string actionStatus;
+	if (ImGui::IsWindowAppearing())
+	{
+		scope = CatalogScope::Release;
+		actionStatus.clear();
+	}
 	auto& state = communityCatalog(false);
 	auto& catalog = state.catalog;
 	{
@@ -218,8 +230,12 @@ void browseCatalog(const GameIdentity& release)
 			communityCatalog(true);
 		}
 	}
-	ImGui::SameLine();
-	ImGui::Checkbox(T("Show all games"), &allGames);
+	if (ImGui::RadioButton(T("Current release"), scope == CatalogScope::Release))
+		scope = CatalogScope::Release;
+	if (ImGui::RadioButton(T("All releases of this game"), scope == CatalogScope::Title))
+		scope = CatalogScope::Title;
+	if (ImGui::RadioButton(T("All games"), scope == CatalogScope::AllGames))
+		scope = CatalogScope::AllGames;
 	if (!catalog.error.empty())
 		ImGui::TextWrapped("%s", catalog.error.c_str());
 	if (!actionStatus.empty())
@@ -227,8 +243,9 @@ void browseCatalog(const GameIdentity& release)
 	bool any = false;
 	for (const auto& entry : catalog.entries)
 	{
-		const bool related = cheatIsForGame(entry, release);
-		if (!related && !allGames)
+		const bool related = cheatIsForGame(entry, release, &catalog.gameGroups);
+		if ((scope == CatalogScope::Release && !cheatIsForRelease(entry, release))
+				|| (scope == CatalogScope::Title && !related))
 			continue;
 		any = true;
 		ImGui::PushID(entry.id.c_str());
@@ -338,7 +355,7 @@ const InspectorNotes& inspectCodeNotes(unsigned generation, bool refresh)
 	const bool changed = loadedGeneration != generation;
 	if (changed)
 	{
-		notesRelease = currentRelease();
+		notesRelease = currentInspectorRelease();
 		loadedGeneration = generation;
 		view = {};
 	}
@@ -392,7 +409,7 @@ const InspectorNotes& inspectCodeNotes(unsigned generation, bool refresh)
 
 bool submitInspectorNote(const CommunityCodeNote& note)
 {
-	if (!identityMatchesExact(note.identity, currentRelease()))
+	if (!identityMatchesExact(note.identity, currentInspectorRelease()))
 	{
 		gui_error(T("The release has changed or could not be identified."));
 		return false;
@@ -424,7 +441,7 @@ void drawCommunityCheats()
 	static bool userTested = false;
 	if (ImGui::Button(T("Community cheats")))
 	{
-		release = currentRelease();
+		release = currentInspectorRelease();
 		ImGui::OpenPopup("communityCatalog");
 	}
 	centerNextWindow();
@@ -445,7 +462,7 @@ void drawCommunityCheats()
 	{
 		submission = {};
 		userTested = false;
-		submission.identity = currentRelease();
+		submission.identity = currentInspectorRelease();
 		std::vector<Cheat> operations;
 		operations.reserve(cheatManager.cheatCount());
 		for (size_t i = 0; i < cheatManager.cheatCount(); ++i)

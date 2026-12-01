@@ -482,3 +482,87 @@ TEST(CommunityCheatTest, MaintainerCanVerifyIdenticalOperationsOnMultipleRelease
 	entry.testedReleases[0].gameId.clear();
 	EXPECT_TRUE(serializeCommunityCheat(entry).empty());
 }
+
+TEST(CommunityCheatTest, ReleaseEligibilityIsIndependentOfGameGroupingAndVerification)
+{
+	CommunityCheatEntry entry;
+	entry.identity.system = "Dreamcast";
+	entry.identity.gameId = "MK-100";
+	entry.identity.title = "Example Game";
+	entry.identity.region = "USA";
+	entry.identity.version = "Rev A";
+	entry.identity.fingerprint = "original-header";
+	entry.identity.fingerprintAlgo = "ip-header-md5";
+	EXPECT_TRUE(cheatIsForRelease(entry, entry.identity));
+	EXPECT_FALSE(cheatWorksOnRelease(entry, entry.identity));
+
+	auto revision = entry.identity;
+	revision.version = "V1.004";
+	revision.fingerprint = "v1.004-header";
+	EXPECT_FALSE(cheatIsForRelease(entry, revision));
+	EXPECT_TRUE(cheatIsForGame(entry, revision));
+
+	auto european = revision;
+	european.gameId = "MK-200";
+	european.region = "EUR";
+	EXPECT_FALSE(cheatIsForRelease(entry, european));
+	EXPECT_TRUE(cheatIsForGame(entry, european));
+
+	auto japanese = european;
+	japanese.gameId = "T-300";
+	japanese.title = "Localized Title";
+	japanese.region = "JPN";
+	CommunityGameGroups groups;
+	std::vector<CommunityCheatEntry> parsed;
+	std::string error;
+	ASSERT_TRUE(parseCommunityCatalog(R"({"formatVersion":1,"cheats":[],"game_groups":[
+		{"system":" dreamcast ","game_ids":[" mk-100 ","t-300"]}]})", parsed, error, nullptr, &groups)) << error;
+	EXPECT_FALSE(cheatIsForGame(entry, japanese));
+	EXPECT_TRUE(cheatIsForGame(entry, japanese, &groups));
+	EXPECT_FALSE(cheatIsForRelease(entry, japanese));
+	EXPECT_FALSE(cheatWorksOnRelease(entry, japanese));
+
+	auto unrelated = japanese;
+	unrelated.gameId = "T-301";
+	EXPECT_FALSE(cheatIsForGame(entry, unrelated, &groups));
+	unrelated.gameId = japanese.gameId;
+	unrelated.system = "naomi";
+	EXPECT_FALSE(cheatIsForGame(entry, unrelated, &groups));
+
+	entry.testedReleases.push_back(japanese);
+	EXPECT_TRUE(cheatIsForRelease(entry, japanese));
+	EXPECT_TRUE(cheatWorksOnRelease(entry, japanese));
+	EXPECT_FALSE(cheatIsForRelease(entry, revision));
+}
+
+TEST(CommunityCheatTest, AmbiguousOrInvalidGameGroupsKeepThePreviousCatalog)
+{
+	std::vector<CommunityCheatEntry> entries;
+	std::vector<CommunityCodeNote> notes{codeNote()};
+	CommunityGameGroups groups;
+	std::string error;
+	std::string catalog = catalogWith(R"({"type":"freeze","width":16,"offset":1,"value":65535})");
+	catalog.pop_back();
+	catalog += R"(,"game_groups":[{"system":"dreamcast","game_ids":["T-100","T-200"]},
+		{"system":"naomi","game_ids":["T-100","T-300"]}]})";
+	ASSERT_TRUE(parseCommunityCatalog(catalog, entries, error, nullptr, &groups)) << error;
+	for (const char* invalid : {
+			R"([{"system":"dreamcast","game_ids":["T-100","T-200"]},{"system":"Dreamcast","game_ids":[" t-100 ","T-300"]}])",
+			R"([{"system":"dreamcast","game_ids":["T-100","t-100"]}])",
+			R"([{"system":"unknown","game_ids":["T-100","T-200"]}])",
+			R"([{"system":"dreamcast","game_ids":["T-100"," "]}])",
+			R"([{"system":"dreamcast","game_ids":["T-100"]}])"})
+	{
+		EXPECT_FALSE(parseCommunityCatalog(std::string(R"({"formatVersion":1,"cheats":[],"game_groups":)")
+				+ invalid + "}", entries, error, &notes, &groups)) << invalid;
+		ASSERT_EQ(entries.size(), 1u);
+		EXPECT_EQ(entries[0].id, "rings");
+		ASSERT_EQ(notes.size(), 1u);
+		EXPECT_EQ(notes[0].id, "ring-counter");
+		ASSERT_EQ(groups.size(), 2u);
+		EXPECT_EQ(groups.at("dreamcast").count("t-200"), 1u);
+		EXPECT_EQ(groups.at("naomi").count("t-300"), 1u);
+	}
+	ASSERT_TRUE(parseCommunityCatalog(R"({"formatVersion":1,"cheats":[]})", entries, error, &notes, &groups)) << error;
+	EXPECT_TRUE(groups.empty());
+}

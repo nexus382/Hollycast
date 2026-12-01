@@ -5,9 +5,11 @@
 #include "gui_util.h"
 #include "gui.h"
 #include "cheats.h"
+#include "inspector_bookmarks.h"
 #include "inspector_notes.h"
 #include "cfg/option.h"
 #include "emulator.h"
+#include "hw/sh4/dyna/ngen.h"
 #include "hw/sh4/sh4_mem.h"
 #include "oslib/i18n.h"
 
@@ -16,15 +18,20 @@
 #include <atomic>
 #include <charconv>
 #include <cstdio>
-#include <cstring>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
 
 constexpr size_t resultsPerPage = 200;
+constexpr size_t maxSearchStates = 8;
+constexpr size_t searchHistoryBudget = 40 * 1024 * 1024;
+constexpr size_t continuousCandidateLimit = 4096;
 constexpr u32 ramBase = 0x8c000000;
 constexpr u32 browsePageBytes = 4096;
 constexpr u32 bytesPerRow = 16;
@@ -61,6 +68,13 @@ u32 readValue(const u8 *bytes, u32 width)
 	return value;
 }
 
+s64 asNumber(u32 value, u64 range, bool signedValues)
+{
+	if (signedValues && value >= range / 2)
+		return static_cast<s64>(value) - static_cast<s64>(range);
+	return value;
+}
+
 bool matches(Comparison comparison, s64 current, s64 entered, s64 previous, u32 amount)
 {
 	switch (comparison)
@@ -82,25 +96,112 @@ bool matches(Comparison comparison, s64 current, s64 entered, s64 previous, u32 
 	return false;
 }
 
+struct SearchRange
+{
+	u32 first = 0;
+	u32 stride = 1;
+	u32 slots = 0;
+
+	u32 offset(u32 slot) const { return first + slot * stride; }
+};
+
+struct SearchState
+{
+	std::vector<u64> candidates;
+	std::shared_ptr<const std::vector<u8>> snapshot;
+	// One slot per page keeps every result reachable without storing each address.
+	std::vector<u32> pageStarts;
+	size_t count = 0;
+
+	void addMatch(u32 slot)
+	{
+		if (count % resultsPerPage == 0)
+			pageStarts.push_back(slot);
+		++count;
+	}
+
+	template<typename F>
+	void forEachCandidate(F&& visit) const
+	{
+		for (size_t index = 0; index < candidates.size(); ++index)
+		{
+			u32 slot = static_cast<u32>(index * 64);
+			for (u64 word = candidates[index]; word != 0; word >>= 1, ++slot)
+				if ((word & 1) != 0)
+					visit(slot);
+		}
+	}
+};
+
+struct ContinuousOptions
+{
+	Comparison comparison;
+	u32 value;
+	u32 interval;
+};
+
+struct ContinuousSearch
+{
+	struct Candidate
+	{
+		u32 slot;
+		u32 previous;
+	};
+
+	SearchRange range;
+	std::array<Candidate, continuousCandidateLimit> candidates {};
+	size_t count = 0;
+	u32 width = 0;
+	bool signedValues = false;
+	Comparison comparison = Comparison::Equal;
+	u32 value = 0;
+	u32 interval = 1;
+	u32 frames = 0;
+	u64 samples = 0;
+
+	void sample(const u8 *ram)
+	{
+		if (count == 0 || ++frames < interval)
+			return;
+		frames = 0;
+		++samples;
+		const u64 valueRange = u64{1} << (width * 8);
+		const s64 entered = asNumber(value, valueRange, signedValues);
+		const bool comparePrevious = comparison >= Comparison::Changed;
+		size_t kept = 0;
+		for (size_t i = 0; i < count; ++i)
+		{
+			const Candidate& candidate = candidates[i];
+			const u32 current = readValue(ram + range.offset(candidate.slot), width);
+			const s64 previous = comparePrevious ? asNumber(candidate.previous, valueRange, signedValues) : 0;
+			if (matches(comparison, asNumber(current, valueRange, signedValues), entered, previous, value))
+				candidates[kept++] = { candidate.slot, current };
+		}
+		count = kept;
+	}
+};
+
 struct CheatSearch
 {
 	u32 ramSize = 0;
 	int widthIndex = 0;
 	int valueFormat = 0;
 	bool signedValues = false;
+	bool unaligned = false;
 	int initialMode = 0;
 	int refinement = 0;
+	int continuousInterval = 1;
 	char searchText[16] {};
 	char amountText[16] {};
+	char rangeStart[16] {};
+	char rangeEnd[16] {};
 	char addressText[16] {};
 	char name[64] {};
 	char writeText[16] {};
 	std::optional<u32> selected;
-	std::vector<u64> candidates;
-	std::vector<u8> snapshot;
-	// Store just the first slot per page so any page is reachable without storing every match.
-	std::vector<u32> pageStarts;
-	size_t count = 0;
+	SearchRange activeRange;
+	std::vector<SearchState> history;
+	size_t historyIndex = 0;
 	size_t resultPage = 0;
 	std::optional<size_t> displayedPage;
 	std::array<u32, resultsPerPage> displayedOffsets {};
@@ -116,10 +217,7 @@ struct CheatSearch
 
 	s64 numericValue(u32 value) const
 	{
-		const u64 range = valueRange();
-		if (signedValues && value >= range / 2)
-			return static_cast<s64>(value) - static_cast<s64>(range);
-		return value;
+		return asNumber(value, valueRange(), signedValues);
 	}
 
 	std::optional<u32> parseValue(const char *input, bool amount = false) const
@@ -152,21 +250,29 @@ struct CheatSearch
 
 	void clearMatches()
 	{
-		std::vector<u8>().swap(snapshot);
-		std::vector<u64>().swap(candidates);
-		std::vector<u32>().swap(pageStarts);
-		count = 0;
-		resultPage = 0;
+		history.clear();
+		historyIndex = 0;
+		resetResultView();
+	}
+
+	void resetResultView(size_t page = 0)
+	{
+		resultPage = page;
 		displayedPage.reset();
 		selected.reset();
 		error.clear();
+	}
+
+	bool fitsInRam(u32 offset) const
+	{
+		return offset < ramSize && width() <= ramSize - offset;
 	}
 
 	void select(u32 offset, const u8 *ram)
 	{
 		selected = offset;
 		error.clear();
-		if (offset % width() == 0 && width() <= ramSize - offset)
+		if (fitsInRam(offset))
 			formatValue(writeText, readValue(ram + offset, width()));
 		else
 			writeText[0] = '\0';
@@ -180,102 +286,294 @@ struct CheatSearch
 		select(offset, ram);
 	}
 
-	void scan(const u8 *ram, Comparison comparison, u32 value, bool refine)
+	std::optional<SearchRange> searchRange() const
 	{
-		const u32 slots = ramSize / width();
-		if (!refine && snapshot.empty())
-		{
-			// Allocate first so an out-of-memory error leaves any existing search usable.
-			std::vector<u64> nextCandidates((slots + 63) / 64, ~u64{0});
-			std::vector<u8> nextSnapshot(ramSize);
-			std::vector<u32> nextPages;
-			nextPages.reserve((slots + resultsPerPage - 1) / resultsPerPage);
-			candidates.swap(nextCandidates);
-			snapshot.swap(nextSnapshot);
-			pageStarts.swap(nextPages);
-		}
-		else if (!refine)
-			std::fill(candidates.begin(), candidates.end(), ~u64{0});
-		pageStarts.clear();
-		count = 0;
-		resultPage = 0;
-		displayedPage.reset();
-		selected.reset();
-		error.clear();
+		if (ramSize == 0)
+			return std::nullopt;
+		const u32 lastAddress = ramBase + ramSize - 1;
+		const auto start = rangeStart[0] == '\0' ? std::optional<u32>(ramBase) : parseUnsigned(rangeStart, true);
+		const auto end = rangeEnd[0] == '\0' ? std::optional<u32>(lastAddress) : parseUnsigned(rangeEnd, true);
+		if (!start || !end || *start < ramBase || *end > lastAddress || *start > *end)
+			return std::nullopt;
+		const u32 stride = unaligned ? 1 : width();
+		const u32 first = (*start - ramBase + stride - 1) & ~(stride - 1);
+		const u32 endOffset = *end - ramBase + 1;
+		if (first >= endOffset || width() > endOffset - first)
+			return std::nullopt;
+		return SearchRange{first, stride, (endOffset - first - width()) / stride + 1};
+	}
 
-		if (comparison == Comparison::Unknown)
+	SearchState buildSearch(const u8 *ram, Comparison comparison, u32 value, SearchRange range,
+			const SearchState *previous = nullptr) const
+	{
+		SearchState next;
+		if (previous != nullptr)
+			next.candidates = previous->candidates;
+		else
 		{
-			count = slots;
-			for (u32 slot = 0; slot < slots; slot += resultsPerPage)
-				pageStarts.push_back(slot);
+			next.candidates.assign((range.slots + 63) / 64, ~u64{0});
+			if (const u32 tail = range.slots % 64; tail != 0)
+				next.candidates.back() = (u64{1} << tail) - 1;
+		}
+		if (previous == nullptr && comparison == Comparison::Unknown)
+		{
+			next.count = range.slots;
+			next.pageStarts.reserve((range.slots + resultsPerPage - 1) / resultsPerPage);
+			for (u32 slot = 0; slot < range.slots; slot += resultsPerPage)
+				next.pageStarts.push_back(slot);
 		}
 		else
 		{
 			const s64 entered = numericValue(value);
-			const bool comparePrevious = comparison >= Comparison::Changed;
-			const u32 stride = width();
-			for (size_t index = 0; index < candidates.size(); ++index)
-			{
-				u64& word = candidates[index];
-				if (word == 0)
-					continue;
-				for (unsigned bit = 0; bit < 64; ++bit)
-				{
-					const u64 mask = u64{1} << bit;
-					if ((word & mask) == 0)
-						continue;
-					const u32 slot = static_cast<u32>(index * 64 + bit);
-					if (slot >= slots)
-						break;
-					const u32 offset = slot * stride;
-					const s64 current = numericValue(readValue(ram + offset, stride));
-					const s64 previous = comparePrevious ? numericValue(readValue(snapshot.data() + offset, stride)) : 0;
-					if (matches(comparison, current, entered, previous, value))
-					{
-						if (count % resultsPerPage == 0)
-							pageStarts.push_back(slot);
-						++count;
-					}
-					else
-						word &= ~mask;
-				}
-			}
+			const bool comparePrevious = previous != nullptr && comparison >= Comparison::Changed;
+			next.forEachCandidate([&](u32 slot) {
+				const u32 offset = range.offset(slot);
+				const s64 current = numericValue(readValue(ram + offset, width()));
+				const s64 baseline = comparePrevious
+						? numericValue(readValue(previous->snapshot->data() + (offset - range.first), width())) : 0;
+				if (matches(comparison, current, entered, baseline, value))
+					next.addMatch(slot);
+				else
+					next.candidates[slot / 64] &= ~(u64{1} << (slot % 64));
+			});
 		}
-		// Comparison uses the previous paused frame. Replace it only after the scan completes.
-		std::memcpy(snapshot.data(), ram, ramSize);
+		// A state with zero matches can be restored without keeping a comparison baseline.
+		if (next.count != 0)
+			next.snapshot = std::make_shared<const std::vector<u8>>(
+					ram + range.first, ram + range.offset(range.slots - 1) + width());
+		return next;
 	}
 
-	void drawCreateCheat(const u8 *ram)
+	void scan(const u8 *ram, Comparison comparison, u32 value, SearchRange range)
+	{
+		// Stage the new search before replacing a valid search or its history.
+		history.reserve(maxSearchStates + 1);
+		SearchState next = buildSearch(ram, comparison, value, range);
+		history.clear();
+		history.push_back(std::move(next));
+		historyIndex = 0;
+		activeRange = range;
+		resetResultView();
+	}
+
+	void pushSearchState(SearchState next)
+	{
+		history.erase(history.begin() + historyIndex + 1, history.end());
+		history.push_back(std::move(next));
+		size_t bytes = 0;
+		size_t keepFrom = history.size() - 1;
+		while (keepFrom > 0 && history.size() - keepFrom < maxSearchStates)
+		{
+			const SearchState& state = history[keepFrom - 1];
+			const size_t stateBytes = state.candidates.capacity() * sizeof(u64)
+					+ state.pageStarts.capacity() * sizeof(u32)
+					+ (state.snapshot && state.snapshot != history[keepFrom].snapshot ? state.snapshot->capacity() : 0);
+			if (stateBytes > searchHistoryBudget - bytes)
+				break;
+			bytes += stateBytes;
+			--keepFrom;
+		}
+		history.erase(history.begin(), history.begin() + keepFrom);
+		historyIndex = history.size() - 1;
+	}
+
+	void refine(const u8 *ram, Comparison comparison, u32 value)
+	{
+		if (history.empty() || history[historyIndex].count == 0)
+			return;
+		pushSearchState(buildSearch(ram, comparison, value, activeRange, &history[historyIndex]));
+		resetResultView();
+	}
+
+	void undoSearch()
+	{
+		if (historyIndex != 0)
+		{
+			--historyIndex;
+			resetResultView();
+		}
+	}
+
+	void redoSearch()
+	{
+		if (historyIndex + 1 < history.size())
+		{
+			++historyIndex;
+			resetResultView();
+		}
+	}
+
+	std::optional<u32> selectedCandidateSlot() const
+	{
+		if (!selected || history.empty() || *selected < activeRange.first)
+			return std::nullopt;
+		const u32 relative = *selected - activeRange.first;
+		const u32 slot = relative / activeRange.stride;
+		if (relative % activeRange.stride != 0 || slot >= activeRange.slots
+				|| (history[historyIndex].candidates[slot / 64] & (u64{1} << (slot % 64))) == 0)
+			return std::nullopt;
+		return slot;
+	}
+
+	void removeSelectedCandidate()
+	{
+		const auto slot = selectedCandidateSlot();
+		if (!slot)
+			return;
+		const SearchState& current = history[historyIndex];
+		SearchState next;
+		next.candidates = current.candidates;
+		next.snapshot = current.snapshot;
+		next.candidates[*slot / 64] &= ~(u64{1} << (*slot % 64));
+		next.pageStarts.reserve(current.pageStarts.size());
+		next.forEachCandidate([&](u32 slot) { next.addMatch(slot); });
+		const size_t page = next.pageStarts.empty() ? 0 : std::min(resultPage, next.pageStarts.size() - 1);
+		pushSearchState(std::move(next));
+		resetResultView(page);
+	}
+
+	bool prepareContinuous(ContinuousSearch& job, const u8 *ram, Comparison comparison, u32 value, u32 interval) const
+	{
+		if (history.empty() || comparison == Comparison::Unknown || interval == 0)
+			return false;
+		const SearchState& current = history[historyIndex];
+		if (current.count == 0 || current.count > continuousCandidateLimit)
+			return false;
+		job.range = activeRange;
+		job.width = width();
+		job.signedValues = signedValues;
+		job.comparison = comparison;
+		job.value = value;
+		job.interval = interval;
+		job.frames = 0;
+		job.samples = 0;
+		job.count = 0;
+		current.forEachCandidate([&](u32 slot) {
+			job.candidates[job.count++] = { slot, readValue(ram + activeRange.offset(slot), job.width) };
+		});
+		return true;
+	}
+
+	SearchState buildContinuousResult(const ContinuousSearch& job) const
+	{
+		const SearchState& current = history[historyIndex];
+		SearchState next;
+		next.candidates.resize(current.candidates.size());
+		if (job.count == 0)
+			return next;
+		auto snapshot = std::make_shared<std::vector<u8>>(current.snapshot->size());
+		for (size_t i = 0; i < job.count; ++i)
+		{
+			const auto& candidate = job.candidates[i];
+			next.candidates[candidate.slot / 64] |= u64{1} << (candidate.slot % 64);
+			next.addMatch(candidate.slot);
+			const u32 offset = job.range.offset(candidate.slot) - job.range.first;
+			// Only retained candidates read this baseline. Overlapping lanes were sampled on the same frame.
+			for (u32 byte = 0; byte < job.width; ++byte)
+				(*snapshot)[offset + byte] = static_cast<u8>(candidate.previous >> (byte * 8));
+		}
+		next.snapshot = std::move(snapshot);
+		return next;
+	}
+
+	void placeAction(const char *label) const
+	{
+		const ImGuiStyle& style = ImGui::GetStyle();
+		const float width = ImGui::CalcTextSize(label, nullptr, true).x + style.FramePadding.x * 2;
+		const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+		if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right)
+			ImGui::SameLine();
+	}
+
+	void drawCreateCheat(const u8 *ram, bool fromSearch = false)
 	{
 		using namespace i18n;
 		if (!selected)
 			return;
 		const u32 offset = *selected;
 		ImGui::Text("%s 0x%08X", T("Selected address"), static_cast<unsigned>(ramBase + offset));
-		if (offset % width() != 0 || width() > ramSize - offset)
+		if (!fitsInRam(offset))
 		{
-			ImGui::TextWrapped("%s", T("Select an address aligned to the value size."));
+			ImGui::TextWrapped("%s", T("The selected value would extend past the end of RAM."));
 			return;
 		}
 		char shown[16];
 		formatValue(shown, readValue(ram + offset, width()));
 		ImGui::Text("%s %s", T("Current value"), shown);
-		InputText(T("Cheat name"), name, sizeof(name));
-		InputText(T("Write value"), writeText, sizeof(writeText));
-		const auto writeValue = parseValue(writeText);
-		const auto cheatName = trim_ws(name);
-		DisabledScope disabled { !writeValue || cheatName.empty() };
-		if (ImGui::Button(T("Create cheat")) && writeValue && !cheatName.empty())
+		InputText(T("Value to write"), writeText, sizeof(writeText));
+		const auto value = parseValue(writeText);
+		const bool aligned = offset % width() == 0;
+		if (aligned)
+			InputText(T("Cheat or bookmark name"), name, sizeof(name));
 		{
+			DisabledScope disabled { !value };
+			if (ImGui::Button(T("Write value")) && value && emu.paused() && inspectorMemoryAllowed())
+			{
+				try {
+					// Invalidate compiled code even if the interpreter is currently active.
+					// Byte writes use the physical RAM mapping and its write barriers.
+#if FEAT_SHREC != DYNAREC_NONE
+					Sh4Recompiler::Instance->ResetCache();
+#endif
+					if (!emu.paused() || !inspectorMemoryAllowed())
+						return;
+					for (u32 byte = 0; byte < width(); ++byte)
+						WriteMem8_nommu(ramBase + offset + byte, static_cast<u8>(*value >> (byte * 8)));
+					error = T("Value written to RAM.");
+				} catch (const std::bad_alloc&) {
+					error = T("Not enough memory to write the value.");
+				}
+			}
+		}
+		if (aligned)
+		{
+			const auto cheatName = trim_ws(name);
+			placeAction(T("Create cheat"));
+			{
+				DisabledScope disabled { !value || cheatName.empty() };
+				if (ImGui::Button(T("Create cheat")) && value && !cheatName.empty())
+				{
+					try {
+						cheatManager.addLocalCheats(cheatName, { { Cheat::Type::setValue, cheatName, false, bits(), offset, *value } });
+						name[0] = '\0';
+						error.clear();
+						ImGui::CloseCurrentPopup();
+					} catch (const FlycastException& e) {
+						error = e.what();
+					} catch (const std::bad_alloc&) {
+						error = T("Not enough memory to create a cheat.");
+					}
+				}
+			}
+			placeAction(T("Bookmark"));
+			if (ImGui::Button(T("Bookmark")))
+			{
+				try {
+					if (addInspectorBookmark(offset, width(), cheatName))
+					{
+						name[0] = '\0';
+						error = T("Bookmark added.");
+					}
+					else
+						error = T("Could not add this bookmark.");
+				} catch (const std::bad_alloc&) {
+					error = T("Not enough memory to add a bookmark.");
+				}
+			}
+		}
+		else
+			ImGui::TextWrapped("%s", T("Cheats and bookmarks require an address aligned to the value size."));
+
+		if (fromSearch && selectedCandidateSlot())
+		{
+			if (aligned)
+				placeAction(T("Remove candidate"));
+			if (!ImGui::Button(T("Remove candidate")))
+				return;
 			try {
-				cheatManager.addLocalCheats(cheatName, { { Cheat::Type::setValue, cheatName, false, bits(), offset, *writeValue } });
-				name[0] = '\0';
-				error.clear();
-				ImGui::CloseCurrentPopup();
-			} catch (const FlycastException& e) {
-				error = e.what();
+				removeSelectedCandidate();
 			} catch (const std::bad_alloc&) {
-				error = T("Not enough memory to create a cheat.");
+				error = T("Not enough memory to remove the candidate.");
 			}
 		}
 	}
@@ -283,9 +581,31 @@ struct CheatSearch
 	void drawResults(const u8 *ram)
 	{
 		using namespace i18n;
-		if (snapshot.empty())
+		if (history.empty())
 			return;
-		ImGui::Text("%s %zu", T("Matches"), count);
+		if (history.size() > 1)
+		{
+			{
+				DisabledScope disabled { historyIndex == 0 };
+				if (ImGui::Button(T("Undo search")))
+					undoSearch();
+			}
+			placeAction(T("Redo search"));
+			{
+				DisabledScope disabled { historyIndex + 1 >= history.size() };
+				if (ImGui::Button(T("Redo search")))
+					redoSearch();
+			}
+		}
+		const SearchState& current = history[historyIndex];
+		const auto& candidates = current.candidates;
+		const auto& pageStarts = current.pageStarts;
+		const size_t count = current.count;
+		char matchCount[128];
+		std::snprintf(matchCount, sizeof(matchCount), "%s %zu", T("Matches"), count);
+		if (history.size() > 1)
+			placeAction(matchCount);
+		ImGui::TextUnformatted(matchCount);
 		if (count == 0)
 			return;
 		{
@@ -293,7 +613,7 @@ struct CheatSearch
 			if (ImGui::Button(T("Previous page")))
 				--resultPage;
 		}
-		ImGui::SameLine();
+		placeAction(T("Next page"));
 		{
 			DisabledScope disabled { resultPage + 1 >= pageStarts.size() };
 			if (ImGui::Button(T("Next page")))
@@ -312,8 +632,7 @@ struct CheatSearch
 		if (pageChanged)
 		{
 			size_t filled = 0;
-			const u32 slots = ramSize / width();
-			for (u32 slot = pageStarts[resultPage]; slot < slots && filled < visible;)
+			for (u32 slot = pageStarts[resultPage]; slot < activeRange.slots && filled < visible;)
 			{
 				const u64 word = candidates[slot / 64];
 				if (word == 0)
@@ -322,33 +641,39 @@ struct CheatSearch
 					continue;
 				}
 				if ((word & (u64{1} << (slot % 64))) != 0)
-					displayedOffsets[filled++] = slot * width();
+					displayedOffsets[filled++] = activeRange.offset(slot);
 				++slot;
 			}
 			displayedPage = resultPage;
 		}
 		ImGui::PushID(static_cast<int>(resultPage));
-		if (ImGui::BeginChild("addresses", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_DragScrolling))
+		const float resultHeight = std::max(ImGui::GetContentRegionAvail().y, uiScaled(112));
+		if (ImGui::BeginChild("addresses", ImVec2(0, resultHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_DragScrolling))
 		{
 			if (pageChanged)
 				ImGui::SetScrollY(0);
-			for (size_t row = 0; row < visible; ++row)
-			{
-				const u32 offset = displayedOffsets[row];
-				char value[16];
-				formatValue(value, readValue(ram + offset, width()));
-				char label[32];
-				std::snprintf(label, sizeof(label), "0x%08X   %s", static_cast<unsigned>(ramBase + offset), value);
-				if (ImGui::Selectable(label, selected == offset, ImGuiSelectableFlags_NoAutoClosePopups))
-					select(offset, ram);
-			}
+			ImGuiListClipper clipper;
+			clipper.Begin(static_cast<int>(visible));
+			while (clipper.Step())
+				for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+				{
+					const u32 offset = displayedOffsets[row];
+					char value[16];
+					formatValue(value, readValue(ram + offset, width()));
+					char label[48];
+					std::snprintf(label, sizeof(label), "0x%08X   %s###candidate", static_cast<unsigned>(ramBase + offset), value);
+					ImGui::PushID(static_cast<int>(offset));
+					if (ImGui::Selectable(label, selected == offset, ImGuiSelectableFlags_NoAutoClosePopups))
+						select(offset, ram);
+					ImGui::PopID();
+				}
 			windowDragScroll();
 		}
 		ImGui::EndChild();
 		ImGui::PopID();
 	}
 
-	void drawSearch(const u8 *ram)
+	std::optional<ContinuousOptions> drawSearch(const u8 *ram)
 	{
 		using namespace i18n;
 		const char *initialModes[] = { T("Exact value"), T("Unknown initial value") };
@@ -357,46 +682,81 @@ struct CheatSearch
 			T("Less than or equal to value"), T("Greater than value"), T("Greater than or equal to value"),
 			T("Changed"), T("Unchanged"), T("Increased"), T("Decreased"), T("Increased by"), T("Decreased by")
 		};
+		const bool hasMatches = !history.empty() && history[historyIndex].count != 0;
 		ImGui::SetNextItemWidth(-1);
 		ImGui::Combo("##initialSearch", &initialMode, initialModes, IM_ARRAYSIZE(initialModes));
-		if (count != 0)
+		if (hasMatches)
 		{
 			ImGui::SetNextItemWidth(-1);
 			ImGui::Combo("##refineSearch", &refinement, refinements, IM_ARRAYSIZE(refinements));
 		}
 		const auto comparison = static_cast<Comparison>(refinement);
 		const bool amountNeeded = comparison == Comparison::IncreasedBy || comparison == Comparison::DecreasedBy;
-		const bool inputNeeded = initialMode == 0 || (count != 0 && comparison <= Comparison::GreaterOrEqual);
+		const bool inputNeeded = initialMode == 0 || (hasMatches && comparison <= Comparison::GreaterOrEqual);
 		if (inputNeeded)
 			InputText(T("Search value"), searchText, sizeof(searchText));
-		if (count != 0 && amountNeeded)
+		if (hasMatches && amountNeeded)
 			InputText(T("Search amount"), amountText, sizeof(amountText));
+		const bool advancedOpen = ImGui::CollapsingHeader(T("Advanced search"), ImGuiTreeNodeFlags_None);
+		if (advancedOpen)
+		{
+			if (width() > 1)
+				ImGui::Checkbox(T("Include unaligned addresses"), &unaligned);
+			ImGui::SetNextItemWidth(uiScaled(140));
+			InputText(T("Start address (hex)"), rangeStart, sizeof(rangeStart));
+			ImGui::SetNextItemWidth(uiScaled(140));
+			InputText(T("End address (hex)"), rangeEnd, sizeof(rangeEnd));
+			ImGui::TextWrapped("%s", T("Bounds are inclusive. Leave either blank to use that end of RAM."));
+			if (!history.empty())
+				ImGui::TextWrapped("%s", T("These settings apply to the next new search."));
+		}
+		const auto range = searchRange();
+		if (!range)
+			ImGui::TextWrapped("%s", T("Enter a main RAM range that fits the selected value size."));
 		const auto value = parseValue(searchText);
 		const auto refineValue = amountNeeded ? parseValue(amountText, true) : value;
-		const bool canRefine = count != 0
+		const bool canRefine = hasMatches
 				&& (comparison <= Comparison::GreaterOrEqual ? value.has_value()
 					: !amountNeeded || (refineValue && *refineValue != 0));
 		try {
 			{
-				DisabledScope disabled { initialMode == 0 && !value };
-				if (ImGui::Button(T("New search")))
-					scan(ram, initialMode == 0 ? Comparison::Equal : Comparison::Unknown, value.value_or(0), false);
+				DisabledScope disabled { !range || (initialMode == 0 && !value) };
+				if (ImGui::Button(T("New search")) && range)
+					scan(ram, initialMode == 0 ? Comparison::Equal : Comparison::Unknown, value.value_or(0), *range);
 			}
-			ImGui::SameLine();
+			placeAction(T("Refine search"));
 			{
 				DisabledScope disabled { !canRefine };
 				if (ImGui::Button(T("Refine search")))
-					scan(ram, comparison, refineValue.value_or(0), true);
+					refine(ram, comparison, refineValue.value_or(0));
 			}
 		} catch (const std::bad_alloc&) {
 			error = T("Not enough memory to search RAM.");
 		}
 
-		ImGui::TextWrapped("%s", T("Resume the game, then pause again to compare with the previous search."));
-		drawCreateCheat(ram);
+		if (ImGui::CollapsingHeader(T("Filter while playing")))
+		{
+			const char *intervalNames[] = { T("Every frame"), T("Every 15 frames"), T("Every 60 frames") };
+			constexpr u32 intervals[] = { 1, 15, 60 };
+			ImGui::Combo(T("Sample interval"), &continuousInterval, intervalNames, IM_ARRAYSIZE(intervalNames));
+			ImGui::TextWrapped("%s", T("Candidates must pass the selected refinement at each sample. Pause and reopen the inspector to apply the results."));
+			if (comparison >= Comparison::Changed)
+				ImGui::TextWrapped("%s", T("Relative comparisons use the previous sample, starting with the paused value."));
+			const size_t currentCount = history.empty() ? 0 : history[historyIndex].count;
+			const bool narrowed = currentCount != 0 && currentCount <= continuousCandidateLimit;
+			if (!narrowed)
+				ImGui::TextWrapped(T("Search manually until there are 1 to %zu matches."), continuousCandidateLimit);
+			DisabledScope disabled { !canRefine || !narrowed };
+			if (ImGui::Button(T("Resume and filter")) && canRefine && narrowed)
+				return ContinuousOptions{comparison, refineValue.value_or(0), intervals[continuousInterval]};
+		}
+		else
+			ImGui::TextWrapped("%s", T("Resume the game, then pause again to compare with the previous search."));
+		drawCreateCheat(ram, true);
 		if (!error.empty())
 			ImGui::TextWrapped("%s", error.c_str());
 		drawResults(ram);
+		return std::nullopt;
 	}
 
 	void drawBrowse(const u8 *ram)
@@ -405,7 +765,7 @@ struct CheatSearch
 		ImGui::Text("0x%08X - 0x%08X", static_cast<unsigned>(ramBase), static_cast<unsigned>(ramBase + ramSize - 1));
 		ImGui::SetNextItemWidth(uiScaled(140));
 		const bool enter = InputText("##ramAddress", addressText, sizeof(addressText), ImGuiInputTextFlags_EnterReturnsTrue);
-		ImGui::SameLine();
+		placeAction(T("Go to address"));
 		if (ImGui::Button(T("Go to address")) || enter)
 		{
 			const auto address = parseUnsigned(addressText, true);
@@ -421,7 +781,7 @@ struct CheatSearch
 				browseScroll = 0;
 			}
 		}
-		ImGui::SameLine();
+		placeAction(T("Next page"));
 		{
 			DisabledScope disabled { browsePage + browsePageBytes >= ramSize };
 			if (ImGui::Button(T("Next page")))
@@ -481,7 +841,130 @@ struct CheatSearch
 	}
 };
 
+constexpr Event inspectorSearchEvents[] = { Event::Start, Event::Terminate, Event::DiskChange,
+		Event::Reset, Event::LoadState, Event::Network, Event::Pause, Event::VBlank };
+
+std::atomic<unsigned> generation { 0 };
+CheatSearch search;
+unsigned lastGeneration = 0;
+
+struct ContinuousSession
+{
+	std::mutex mutex;
+	// The flag avoids taking the lock on ordinary VBlanks. The job and its metadata use the mutex.
+	std::atomic<bool> available { false };
+	ContinuousSearch job;
+	unsigned armedGeneration = 0;
+	u32 ramSize = 0;
+	bool sealed = false;
+} continuousSession;
+
+bool startContinuous(const u8 *ram, const ContinuousOptions& options, unsigned currentGeneration)
+{
+	std::lock_guard lock(continuousSession.mutex);
+	if (currentGeneration != generation || !inspectorMemoryAllowed() || !emu.paused()
+			|| !search.prepareContinuous(continuousSession.job, ram, options.comparison, options.value, options.interval))
+		return false;
+	continuousSession.armedGeneration = currentGeneration;
+	continuousSession.ramSize = search.ramSize;
+	continuousSession.sealed = false;
+	continuousSession.available = true;
+	return true;
+}
+
+void cancelContinuous()
+{
+	std::lock_guard lock(continuousSession.mutex);
+	continuousSession.available = false;
+}
+
+void applyFinishedContinuous(unsigned currentGeneration)
+{
+	using namespace i18n;
+	if (!continuousSession.available)
+		return;
+	ContinuousSearch job;
+	{
+		std::lock_guard lock(continuousSession.mutex);
+		if (!continuousSession.available || currentGeneration != continuousSession.armedGeneration
+				|| currentGeneration != generation || !inspectorMemoryAllowed() || !emu.paused())
+			return;
+		continuousSession.available = false;
+		if (search.history.empty() || continuousSession.ramSize != search.ramSize)
+			return;
+		job = continuousSession.job;
+	}
+	if (job.samples == 0)
+	{
+		search.error = T("The filter stopped before the first sample.");
+		return;
+	}
+
+	try {
+		SearchState next = search.buildContinuousResult(job);
+		std::lock_guard lock(continuousSession.mutex);
+		if (currentGeneration != generation || !inspectorMemoryAllowed() || !emu.paused())
+			return;
+		search.pushSearchState(std::move(next));
+		search.resetResultView();
+		search.error = T("Continuous filter applied.");
+	} catch (const std::bad_alloc&) {
+		search.error = T("Not enough memory to apply the continuous filter.");
+	}
+}
+
+void inspectorSearchEvent(Event event, void *)
+{
+	if (event == Event::VBlank || event == Event::Pause)
+	{
+		if (!continuousSession.available)
+			return;
+		std::lock_guard lock(continuousSession.mutex);
+		if (!continuousSession.available)
+			return;
+		if (!inspectorMemoryAllowed() || RAM_SIZE != continuousSession.ramSize
+				|| mem_b.getSize() != continuousSession.ramSize)
+		{
+			continuousSession.available = false;
+			return;
+		}
+		if (event == Event::Pause)
+			continuousSession.sealed = true;
+		else if (!continuousSession.sealed && emu.running())
+			continuousSession.job.sample(&mem_b[0]);
+		return;
+	}
+
+	{
+		std::lock_guard lock(continuousSession.mutex);
+		++generation;
+		continuousSession.available = false;
+	}
+	if (event == Event::Terminate)
+		gui_runOnUiThread([] {
+			// Release paused snapshots even when the inspector stays closed.
+			if (lastGeneration != generation)
+				search = CheatSearch{};
+		});
+}
+
 } // namespace
+
+void initInspectorSearch()
+{
+	for (Event event : inspectorSearchEvents)
+		EventManager::listen(event, inspectorSearchEvent);
+}
+
+void termInspectorSearch()
+{
+	for (Event event : inspectorSearchEvents)
+		EventManager::unlisten(event, inspectorSearchEvent);
+	cancelContinuous();
+	openRequested = false;
+	search = CheatSearch{};
+	lastGeneration = generation;
+}
 
 void gui_request_memory_inspector()
 {
@@ -491,28 +974,8 @@ void gui_request_memory_inspector()
 void drawCheatSearch()
 {
 	using namespace i18n;
-	static std::atomic<unsigned> generation { 0 };
-	static CheatSearch search;
-	static unsigned lastGeneration = 0;
-	static const auto eventsRegistered = [] {
-		const auto invalidate = [](Event event, void *) {
-			generation.fetch_add(1, std::memory_order_relaxed);
-			if (event == Event::Terminate)
-				gui_runOnUiThread([] {
-					// Release the RAM snapshot at game exit, even if Cheats is never reopened.
-					if (lastGeneration != generation.load(std::memory_order_relaxed))
-						search = CheatSearch{};
-				});
-		};
-		for (Event event : { Event::Start, Event::Terminate, Event::DiskChange, Event::Reset, Event::LoadState, Event::Network })
-			EventManager::listen(event, invalidate);
-		return true;
-	}();
-	(void)eventsRegistered;
-	const unsigned currentGeneration = generation.load(std::memory_order_relaxed);
-	const bool eligible = EventManager::isGameRunning() && !settings.platform.isHikaru()
-			&& !settings.raHardcoreMode && !settings.network.online
-			&& !config::GGPOEnable && !config::BattleCableEnable && !settings.naomi.multiboard;
+	const unsigned currentGeneration = generation;
+	const bool eligible = inspectorMemoryAllowed();
 	// Commands opens after the SH-4 worker stops; Android completes a pending
 	// shared-thread pause in mainui before drawing this menu on the render thread.
 	const bool paused = eligible && emu.paused();
@@ -523,6 +986,8 @@ void drawCheatSearch()
 		search = CheatSearch{};
 		search.ramSize = ramSize;
 		lastGeneration = currentGeneration;
+		if (!eligible)
+			cancelContinuous();
 	}
 	const bool requested = openRequested.exchange(false, std::memory_order_relaxed);
 	if (ramSize != 0)
@@ -551,6 +1016,7 @@ void drawCheatSearch()
 		gui_resume_game();
 		return;
 	}
+	applyFinishedContinuous(currentGeneration);
 	ImGui::TextUnformatted(T("Memory Inspector"));
 	ImGui::Separator();
 	const char *widthNames[] = { T("8-bit"), T("16-bit"), T("32-bit") };
@@ -568,11 +1034,12 @@ void drawCheatSearch()
 			search.select(*search.selected, ram);
 	}
 
+	std::optional<ContinuousOptions> continuousOptions;
 	if (ImGui::BeginTabBar("memoryInspectorTabs"))
 	{
 		if (ImGui::BeginTabItem(T("Search")))
 		{
-			search.drawSearch(ram);
+			continuousOptions = search.drawSearch(ram);
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem(T("Browse RAM"), nullptr, search.browseRequested ? ImGuiTabItemFlags_SetSelected : 0))
@@ -581,19 +1048,34 @@ void drawCheatSearch()
 			search.drawBrowse(ram);
 			ImGui::EndTabItem();
 		}
+		std::optional<u32> browseOffset;
 		if (ImGui::BeginTabItem(T("Code Notes")))
 		{
-			if (const auto offset = drawInspectorNotes(currentGeneration, search.selected, ramSize);
-					offset && *offset < ramSize)
-			{
-				search.selectBrowseAddress(*offset, ram);
-				std::snprintf(search.addressText, sizeof(search.addressText), "0x%08X",
-						static_cast<unsigned>(ramBase + *offset));
-				search.browseRequested = true;
-			}
+			browseOffset = drawInspectorNotes(currentGeneration, search.selected, ramSize);
 			ImGui::EndTabItem();
 		}
+		if (ImGui::BeginTabItem(T("Bookmarks")))
+		{
+			browseOffset = drawInspectorBookmarks();
+			ImGui::EndTabItem();
+		}
+		if (browseOffset && *browseOffset < ramSize)
+		{
+			search.selectBrowseAddress(*browseOffset, ram);
+			std::snprintf(search.addressText, sizeof(search.addressText), "0x%08X",
+					static_cast<unsigned>(ramBase + *browseOffset));
+			search.browseRequested = true;
+		}
 		ImGui::EndTabBar();
+	}
+	if (continuousOptions && startContinuous(ram, *continuousOptions, currentGeneration))
+	{
+		ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+		// A texture refresh briefly enters Loading before gameplay resumes.
+		if (!gui_resume_game() && gui_state != GuiState::Loading)
+			cancelContinuous();
+		return;
 	}
 	ImGui::EndPopup();
 }

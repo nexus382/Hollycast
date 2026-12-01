@@ -15,6 +15,7 @@ struct InspectorNotes
 };
 
 const InspectorNotes& inspectCodeNotes(unsigned generation, bool refresh);
+GameIdentity currentInspectorRelease();
 const GameIdentity& inspectorNotesRelease();
 bool submitInspectorNote(const CommunityCodeNote& note);
 std::optional<u32> drawInspectorNotes(unsigned generation, std::optional<u32> selected, u32 ramSize);

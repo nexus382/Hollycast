@@ -19,6 +19,7 @@ constexpr size_t MaxCatalogSize = 2 * 1024 * 1024;
 constexpr size_t MaxEntries = 1024;
 constexpr size_t MaxOperations = 256;
 constexpr size_t MaxTestedReleases = 32;
+constexpr size_t MaxGameGroupIds = 32;
 constexpr size_t MaxNoteTextSize = 1024;
 constexpr u32 MaxDelayCycles = 0xfffff;
 constexpr std::string_view ContinuationSuffix = " (cont'd)";
@@ -78,6 +79,58 @@ std::string normalized(const std::string& value)
 		if (c >= 'A' && c <= 'Z')
 			c += 'a' - 'A';
 	return result;
+}
+
+bool parseGameGroups(const json& groups, CommunityGameGroups& parsed, std::string& error)
+{
+	if (!groups.is_array() || groups.size() > MaxEntries)
+	{
+		error = "Expected a game_groups array of up to 1024 entries";
+		return false;
+	}
+	for (size_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex)
+	{
+		const auto& group = groups[groupIndex];
+		std::string system;
+		if (!readString(group, "system", system, 32, error))
+			return false;
+		system = normalized(system);
+		if (system != "dreamcast" && system != "naomi" && system != "naomi2"
+				&& system != "atomiswave" && system != "systemsp")
+		{
+			error = "Game group must name a supported system";
+			return false;
+		}
+		const json* ids = field(group, "game_ids");
+		if (ids == nullptr || !ids->is_array() || ids->size() < 2 || ids->size() > MaxGameGroupIds)
+		{
+			error = "Expected 2 to 32 game_ids in each game group";
+			return false;
+		}
+		auto& systemGroups = parsed[system];
+		for (const auto& value : *ids)
+		{
+			if (!value.is_string())
+			{
+				error = "Expected a product ID string in game group";
+				return false;
+			}
+			const auto& id = value.get_ref<const std::string&>();
+			if (id.size() > 64 || std::any_of(id.begin(), id.end(), [](unsigned char c) {
+					return c < 32 || c == 127;
+				}) || normalized(id).empty())
+			{
+				error = "Invalid product ID in game group";
+				return false;
+			}
+			if (!systemGroups.emplace(normalized(id), groupIndex).second)
+			{
+				error = "Duplicate product ID in game groups for the same system";
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 u32 operationRamSize(const GameIdentity& identity)
@@ -528,16 +581,39 @@ bool cheatWorksOnRelease(const CommunityCheatEntry& entry, const GameIdentity& g
 		});
 }
 
-bool cheatIsForGame(const CommunityCheatEntry& entry, const GameIdentity& game)
+bool cheatIsForRelease(const CommunityCheatEntry& entry, const GameIdentity& game)
 {
-	return identityMatchesGame(entry.identity, game)
+	return identityMatchesExact(entry.identity, game)
 		|| std::any_of(entry.testedReleases.begin(), entry.testedReleases.end(), [&](const GameIdentity& tested) {
-			return identityMatchesGame(tested, game);
+			return identityMatchesExact(tested, game);
 		});
 }
 
+bool cheatIsForGame(const CommunityCheatEntry& entry, const GameIdentity& game, const CommunityGameGroups* groups)
+{
+	const std::string system = normalized(game.system);
+	const CommunityGameGroups::mapped_type* systemGroups = nullptr;
+	if (groups != nullptr)
+	{
+		const auto it = groups->find(system);
+		if (it != groups->end())
+			systemGroups = &it->second;
+	}
+	const auto gameGroup = systemGroups == nullptr ? CommunityGameGroups::mapped_type::const_iterator{}
+			: systemGroups->find(normalized(game.gameId));
+	const auto matches = [&](const GameIdentity& identity) {
+		if (identityMatchesGame(identity, game))
+			return true;
+		if (systemGroups == nullptr || gameGroup == systemGroups->end() || normalized(identity.system) != system)
+			return false;
+		const auto identityGroup = systemGroups->find(normalized(identity.gameId));
+		return identityGroup != systemGroups->end() && identityGroup->second == gameGroup->second;
+	};
+	return matches(entry.identity) || std::any_of(entry.testedReleases.begin(), entry.testedReleases.end(), matches);
+}
+
 bool parseCommunityCatalog(const std::string& text, std::vector<CommunityCheatEntry>& out, std::string& error,
-		std::vector<CommunityCodeNote>* notes)
+		std::vector<CommunityCodeNote>* notes, CommunityGameGroups* groups)
 {
 	if (text.size() > MaxCatalogSize)
 	{
@@ -592,9 +668,14 @@ bool parseCommunityCatalog(const std::string& text, std::vector<CommunityCheatEn
 		std::vector<CommunityCodeNote> parsedNotes;
 		if (const json* list = field(document, "notes"); list != nullptr && !parseNoteList(*list, parsedNotes, error))
 			return false;
+		CommunityGameGroups parsedGroups;
+		if (const json* list = field(document, "game_groups"); list != nullptr && !parseGameGroups(*list, parsedGroups, error))
+			return false;
 		out = std::move(parsed);
 		if (notes != nullptr)
 			*notes = std::move(parsedNotes);
+		if (groups != nullptr)
+			*groups = std::move(parsedGroups);
 		error.clear();
 		return true;
 	}
