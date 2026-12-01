@@ -5709,6 +5709,16 @@ void gui_error(const std::string& what) {
 	error_msg = what;
 }
 
+static void pauseForQuickState()
+{
+	emu.stop(/*preserveFastForwardHold=*/true);
+#ifdef __ANDROID__
+	// Complete render-thread pauses before serializing guest state.
+	if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRendering()))
+		emu.finishPendingPause();
+#endif
+}
+
 void gui_loadState(int slot, const std::string& statePath)
 {
 	const LockGuard lock(guiMutex);
@@ -5722,11 +5732,7 @@ void gui_loadState(int slot, const std::string& statePath)
 				gui_setState(GuiState::Closed);
 			}
 
-			emu.stop(/*preserveFastForwardHold=*/true);
-#ifdef __ANDROID__
-			if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
-				emu.finishPendingPause();
-#endif
+			pauseForQuickState();
 			const StateLoadResult result = statePath.empty()
 					? dc_loadstateResult(slot) : dc_loadstateForPathResult(statePath);
 			if (result == StateLoadResult::PartialApplyFailure)
@@ -5758,13 +5764,7 @@ void gui_saveState(int slot, bool stopRestart)
 	{
 		try {
 			if (stopRestart)
-			{
-				emu.stop(/*preserveFastForwardHold=*/true);
-#ifdef __ANDROID__
-				if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
-					emu.finishPendingPause();
-#endif
-			}
+			pauseForQuickState();
 
 			savestate(slot);
 
@@ -5788,7 +5788,7 @@ void gui_saveState(bool stopRestart, bool inRam)
 		{
 			try {
 				if (stopRestart)
-					emu.stop(/*preserveFastForwardHold=*/true);
+					pauseForQuickState();
 				dc_savestate(-2);
 				if (stopRestart)
 					emu.start();
