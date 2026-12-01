@@ -51,6 +51,14 @@ public:
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height) override {
 		return GetContext()->GetLastFrame(data, width, height);
 	}
+#if defined(HOLLYCAST_HAVE_REMOTE_PLAY) && !defined(LIBRETRO)
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+	bool SubmitRemotePlaySurface(int width, const RemotePlaySurfaceSubmit& submit) override;
+#endif
+	bool GetLastFrameForRemotePlay(std::vector<u8>& data, int& width, int& height) override {
+		return !clearLastFrame && GetContext()->GetLastFrameForRemotePlay(data, width, height);
+	}
+#endif
 
 protected:
 	BaseVulkanRenderer() : viewport(640, 480) {}

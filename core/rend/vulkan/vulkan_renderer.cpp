@@ -28,6 +28,23 @@
 #include "ui/performance_overlay.h"
 #endif
 
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_REMOTE_PLAY) && defined(HOLLYCAST_HAVE_WEBRTC) && !defined(LIBRETRO)
+#include "ui/remoteplay/h264_encoder.h"
+
+bool BaseVulkanRenderer::SubmitRemotePlaySurface(int width, const RemotePlaySurfaceSubmit& submit)
+{
+	auto *ctx = GetContext();
+	auto extent = ctx->RemotePlayExtent(width);
+	extent.width &= ~1u;
+	extent.height &= ~1u;
+	if (clearLastFrame || !extent.width || !extent.height)
+		return false;
+	return submit(extent.width, extent.height, [&](remoteplay::H264Encoder& encoder) {
+		return ctx->DrawRemotePlaySurface(encoder.inputWindow(), extent);
+	});
+}
+#endif
+
 bool BaseVulkanRenderer::BaseInit(vk::RenderPass renderPass, int subpass)
 {
 	custom_texture.setCapabilities(Texture::getCustomTextureCapabilities());
@@ -45,6 +62,9 @@ void BaseVulkanRenderer::Term()
 {
 	GetContext()->WaitIdle();
 	GetContext()->ResetGpuTiming();
+#if defined(HOLLYCAST_HAVE_REMOTE_PLAY) && !defined(LIBRETRO)
+	GetContext()->ResetRemotePlayCapture();
+#endif
 	GetContext()->PresentFrame(nullptr, nullptr, vk::Extent2D(), 0);
 #if defined(VIDEO_ROUTING) && defined(TARGET_MAC)
 	os_VideoRoutingTermVk();

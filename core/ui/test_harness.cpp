@@ -82,6 +82,18 @@ static void reply(const std::string& id, const Json& value, bool ok = true)
 
 bool controllerInputOwned() { return ownsControllerInput.load(std::memory_order_relaxed); }
 
+bool acceptsGamepadInput(std::string_view apiName)
+{
+	if (!controllerInputOwned() || apiName == ControllerApiName)
+		return true;
+	// Explicit opt-in for testing the real browser-to-guest input path.
+	static const bool allowRemotePlay = [] {
+		const char *value = std::getenv("HOLLYCAST_HARNESS_ALLOW_REMOTE_PLAY");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return allowRemotePlay && apiName == "remoteplay";
+}
+
 class HarnessGamepad final : public GamepadDevice {
 public:
 	explicit HarnessGamepad(int port) : GamepadDevice(port, ControllerApiName, false)

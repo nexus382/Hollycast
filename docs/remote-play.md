@@ -7,7 +7,7 @@ netplay, each player runs the same compatible game in Hollycast.
 
 ## Quick start
 
-1. Use OpenGL in Hollycast's Video settings.
+1. Use OpenGL or Vulkan in Hollycast's Video settings.
 2. Open **Settings → Network → Remote Play (browser)**. Choose **Local (this PC or home network)**
    and start the session on a trusted local network. This mode uses HTTP.
 3. To invite someone on another network, choose **Internet via Cloudflare (experimental)**.
@@ -59,8 +59,11 @@ sound button controls its own playback. JPEG fallback has no game audio.
   video capture, decoding and the game's own processing add further delay.
 - If WebRTC is unavailable, video falls back to motion JPEG and input uses
   WebSocket. This fallback has more delay and no phone audio.
-- Desktop OpenGL 3.2+ and OpenGL ES 3+ capture use bounded asynchronous GPU readback, preserving the
-  game's rendering state and dropping captures while the GPU is busy.
+- Keep the renderer that runs the game best on your device. Android WebRTC hosting
+  can send OpenGL ES or Vulkan frames directly to the H.264 encoder when the device
+  supports it. If the encoder surface is unavailable or a guest needs JPEG, Hollycast
+  captures pixels from the selected renderer. Vulkan, desktop OpenGL 3.2+ and
+  OpenGL ES 3+ support asynchronous readback.
 - Direct WebRTC may require a TURN relay on restrictive networks. Configure
   the TURN URL and credentials below if the connection repeatedly falls back.
 - The guest's sound button mutes or enables its game audio. If its browser
@@ -74,8 +77,8 @@ sound button controls its own playback. JPEG fallback has no game audio.
   if Hollycast crashes or is force-quit, `cloudflared` is killed with it
   instead of being left running.
 - Remote Play hosting is available in standalone Windows desktop, Android, macOS and
-  Linux builds with OpenGL. The standard Windows MinGW build and Linux builds
-  use the video-only fallback. The guest's browser may restrict gamepad
+  Linux builds with OpenGL or Vulkan. The Windows release builds enable WebRTC for
+  both renderers. Linux uses the video-only fallback. The guest's browser may restrict gamepad
   access over local HTTP. Touch controls remain available.
 
 ## Settings (`[remoteplay]` in the config file)
@@ -95,10 +98,14 @@ sound button controls its own playback. JPEG fallback has no game audio.
 
 ## Developer checks
 
-For a Windows desktop MSVC build with WebRTC, initialize the submodules
+For a Windows desktop MSVC or MinGW-w64 build with WebRTC, initialize the submodules
 recursively and configure with `-DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON`.
 CMake must be able to find OpenSSL for the target architecture. The Windows
-encoder uses Media Foundation, and game video capture uses OpenGL.
+encoder uses Media Foundation, and game video capture uses OpenGL or Vulkan.
+To embed the Internet hosting helper, pass `-DHOLLYCAST_CLOUDFLARED=<path-to-cloudflared.exe>`
+with `cloudflared-LICENSE.txt` beside the build input. The HTTPS invite carries the
+join page and WebRTC signaling. Once connected, WebRTC carries game video, audio
+and controller input over the negotiated peer connection.
 
 `RemotePlayCaptureTest.*` opens a hidden OpenGL context and verifies that
 repeated captures preserve rendering state and return the expected pixels.
