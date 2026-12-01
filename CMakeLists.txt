@@ -1529,6 +1529,7 @@ if(NOT LIBRETRO)
 			target_link_libraries(${PROJECT_NAME} PRIVATE
 				"-framework AudioToolbox"
 				"-framework AVFoundation"
+				"-framework CoreGraphics"
 				"-framework CoreHaptics"
 				"-framework Foundation"
 				"-framework GameController"
