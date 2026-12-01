@@ -113,6 +113,7 @@ static void getLocalInput(MapleInputState inputState[4])
 
 #include <xxhash.h>
 #include "ggpo_adaptive_delay.h"
+#include "ggpo_input.h"
 #include "ggpo_resume_barrier.h"
 
 #if !defined(_WIN32) && !defined(__SWITCH__) && !defined(__HAIKU__)
@@ -247,7 +248,6 @@ constexpr u32 BTN_TRIGGER_RIGHT	= DC_BTN_BITMAPPED_LAST << 2;
 
 // Protocol 8 coordinates return to play after a GGPO interruption.
 static constexpr u32 GGPO_PROTOCOL_VERSION = 8;
-static constexpr u32 DREAMCAST_SESSION_PROTOCOL_VERSION = 10;
 static constexpr int INTERRUPT_NOTICE_MS = 1000;
 static constexpr int RECONNECT_GRACE_MS = 60000;
 
@@ -386,30 +386,6 @@ static void resetChecksumState()
 static int timesyncOccurred;
 
 #pragma pack(push, 1)
-struct Inputs
-{
-	u32 kcode:20;
-	u32 mouseButtons:4;
-	u32 kbModifiers:8;
-
-	union {
-		struct {
-			u8 x;
-			u8 y;
-		} analog;
-		struct {
-			s16 x;
-			s16 y;
-		} absPos;
-		struct {
-			s16 x;
-			s16 y;
-			s16 wheel;
-		} relPos;
-		u8 keys[6];
-	} u;
-};
-static_assert(sizeof(Inputs) == 10, "wrong Inputs size");
 static_assert(BTN_TRIGGER_RIGHT < (1 << 20));
 
 struct GameEvent
@@ -744,13 +720,13 @@ static bool save_game_state(unsigned char **buffer, int *len, int *checksum, int
 			for (const auto& pair : memPages.ram)
 			{
 				verify(savedPages.ram.count(pair.first) == 1);
-				verify(memcmp(&pair.second[0], &savedPages.ram.find(pair.first)->second[0], PAGE_SIZE) == 0);
+				verify(memcmp(pair.second.data.get(), savedPages.ram.at(pair.first).data.get(), PAGE_SIZE) == 0);
 			}
 			verify(memPages.vram.size() == savedPages.vram.size());
 			for (const auto& pair : memPages.vram)
 			{
 				verify(savedPages.vram.count(pair.first) == 1);
-				verify(memcmp(&pair.second[0], &savedPages.vram.find(pair.first)->second[0], PAGE_SIZE) == 0);
+				verify(memcmp(pair.second.data.get(), savedPages.vram.at(pair.first).data.get(), PAGE_SIZE) == 0);
 			}
 			//verify(memPages.aram.size() == savedPages.aram.size());
 			if (memPages.aram.size() != savedPages.aram.size())
@@ -761,7 +737,7 @@ static bool save_game_state(unsigned char **buffer, int *len, int *checksum, int
 			for (const auto& pair : memPages.aram)
 			{
 				verify(savedPages.aram.count(pair.first) == 1);
-				verify(memcmp(&pair.second[0], &savedPages.aram.find(pair.first)->second[0], PAGE_SIZE) == 0);
+				verify(memcmp(pair.second.data.get(), savedPages.aram.at(pair.first).data.get(), PAGE_SIZE) == 0);
 			}
 		}
 #endif
@@ -1098,7 +1074,7 @@ void startSession(int localPort, int localPlayerNum)
 	cb.on_message      = on_message;
 
 #ifdef SYNC_TEST
-	inputSize = sizeof(kcode[0]);
+	inputSize = settings.platform.isConsole() ? DreamcastInputSize : sizeof(kcode[0]);
 	GGPOErrorCode result = ggpo_start_synctest(&ggpoSession, &cb, settings.content.gameId.c_str(), MAX_PLAYERS, inputSize, 1);
 	if (result != GGPO_OK)
 	{
@@ -1140,7 +1116,8 @@ void startSession(int localPort, int localPlayerNum)
 	// The wire format carries at most two analog axes (see Inputs).
 	if (analogAxes < 0 || analogAxes > 2)
 		throw FlycastException("GGPO analog axes must be between 0 and 2");
-	const size_t sessionInputSize = sizeof(kcode[0]) + analogAxes + (int)absPointerPos * sizeof(Inputs::u.absPos)
+	const size_t sessionInputSize = settings.platform.isConsole() ? DreamcastInputSize
+		: sizeof(kcode[0]) + analogAxes + (int)absPointerPos * sizeof(Inputs::u.absPos)
 		+ (int)keyboardGame * sizeof(Inputs::u.keys) + (int)mouseGame * sizeof(Inputs::u.relPos);
 	if (sessionInputSize > sizeof(Inputs))
 		throw FlycastException("GGPO input layout exceeds the wire buffer");
@@ -1333,33 +1310,39 @@ void getInput(MapleInputState inputState[4])
 	for (int player = 0; player < MAX_PLAYERS; player++)
 	{
 		MapleInputState& state = inputState[player];
-		const Inputs *inputs = (Inputs *)&inputData[player * inputSize];
-		state.kcode = ~inputs->kcode;
+		Inputs inputs{};
+		memcpy(&inputs, inputData.data() + player * inputSize, inputSize);
+		state.kcode = ~inputs.kcode;
 		if (analogAxes > 0)
 		{
-			state.fullAxes[PJAI_X1] = inputs->u.analog.x << 8;
+			state.fullAxes[PJAI_X1] = inputs.u.analog.x << 8;
 			if (analogAxes >= 2)
-				state.fullAxes[PJAI_Y1] = inputs->u.analog.y << 8;
+				state.fullAxes[PJAI_Y1] = inputs.u.analog.y << 8;
 		}
 		else if (absPointerPos)
 		{
-			state.absPos.x = inputs->u.absPos.x;
-			state.absPos.y = inputs->u.absPos.y;
+			state.absPos.x = inputs.u.absPos.x;
+			state.absPos.y = inputs.u.absPos.y;
 		}
 		else if (keyboardGame)
 		{
-			memcpy(state.keyboard.key, inputs->u.keys, sizeof(state.keyboard.key));
-			state.keyboard.shift = inputs->kbModifiers;
+			memcpy(state.keyboard.key, inputs.u.keys, sizeof(state.keyboard.key));
+			state.keyboard.shift = inputs.kbModifiers;
 		}
 		else if (mouseGame)
 		{
-			state.relPos.x = inputs->u.relPos.x;
-			state.relPos.y = inputs->u.relPos.y;
-			state.relPos.wheel = inputs->u.relPos.wheel;
-			state.mouseButtons = ~inputs->mouseButtons;
+			state.relPos.x = inputs.u.relPos.x;
+			state.relPos.y = inputs.u.relPos.y;
+			state.relPos.wheel = inputs.u.relPos.wheel;
+			state.mouseButtons = ~inputs.mouseButtons;
 		}
-		state.halfAxes[PJTI_R] = (state.kcode & BTN_TRIGGER_RIGHT) == 0 ? 0xffff : 0;
-		state.halfAxes[PJTI_L] = (state.kcode & BTN_TRIGGER_LEFT) == 0 ? 0xffff : 0;
+		if (settings.platform.isConsole())
+			inputs.getDreamcastTriggers(state.halfAxes[PJTI_L], state.halfAxes[PJTI_R]);
+		else
+		{
+			state.halfAxes[PJTI_R] = (state.kcode & BTN_TRIGGER_RIGHT) == 0 ? 0xffff : 0;
+			state.halfAxes[PJTI_L] = (state.kcode & BTN_TRIGGER_LEFT) == 0 ? 0xffff : 0;
+		}
 	}
 }
 
@@ -1544,16 +1527,19 @@ bool nextFrame()
 			os_UpdateInputState();
 		Inputs inputs{};
 		inputs.kcode = ~kcode[0];
-		if (rt[0] >= 0x4000)
-			inputs.kcode |= BTN_TRIGGER_RIGHT;
+		if (settings.platform.isConsole())
+			inputs.setDreamcastTriggers(lt[0], rt[0]);
 		else
-			inputs.kcode &= ~BTN_TRIGGER_RIGHT;
-		if (lt[0] >= 0x4000)
-			inputs.kcode |= BTN_TRIGGER_LEFT;
-		else
-			inputs.kcode &= ~BTN_TRIGGER_LEFT;
-		inputs.mouseButtons = 0;
-		inputs.kbModifiers = 0;
+		{
+			if (rt[0] >= 0x4000)
+				inputs.kcode |= BTN_TRIGGER_RIGHT;
+			else
+				inputs.kcode &= ~BTN_TRIGGER_RIGHT;
+			if (lt[0] >= 0x4000)
+				inputs.kcode |= BTN_TRIGGER_LEFT;
+			else
+				inputs.kcode &= ~BTN_TRIGGER_LEFT;
+		}
 		if (analogAxes > 0)
 		{
 			inputs.u.analog.x = joyx[0] >> 8;
@@ -1646,8 +1632,12 @@ bool nextFrame()
 		}
 	} while (active());
 #ifdef SYNC_TEST
-	u32 input = ~kcode[1 - localPlayerNum];
-	GGPOErrorCode result = ggpo_add_local_input(ggpoSession, remotePlayer, &input, sizeof(input));
+	const int port = 1 - localPlayerNum;
+	Inputs input{};
+	input.kcode = ~kcode[port];
+	if (settings.platform.isConsole())
+		input.setDreamcastTriggers(lt[port], rt[port]);
+	GGPOErrorCode result = ggpo_add_local_input(ggpoSession, remotePlayer, &input, inputSize);
 	if (result != GGPO_OK)
 		WARN_LOG(NETWORK, "ggpo_add_local_input(2) failed %d", result);
 #endif
