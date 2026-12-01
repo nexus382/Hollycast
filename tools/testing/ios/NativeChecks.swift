@@ -73,6 +73,167 @@ final class NativeChecks: XCTestCase {
     }
 
     @MainActor
+    func testGravityWaveFlight() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "org.hollycast.Hollycast")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        app.launch()
+
+        // The runner stages Gravity Wave as the only library title.
+        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-library", timeout: 40) {
+            $0.contains("GRAVITY WAVE")
+        }
+        try tapMenuText("Play", in: app, exact: true)
+        let help = app.alerts["Help Tip"].buttons["OK"]
+        if help.waitForExistence(timeout: 5) {
+            help.tap()
+        }
+        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-title", timeout: 45) {
+            $0.isTitle
+        }
+
+        try pressA(in: app)
+        let first = try waitForFlightFrame(in: app, artifact: "gravity-wave-first-flight", timeout: 35) {
+            $0.activeHUD != nil
+        }.activeHUD!
+        let progress = try waitForFlightFrame(in: app, artifact: "gravity-wave-progress", timeout: 35) {
+            guard let hud = $0.activeHUD else { return false }
+            return hud.score > first.score && hud.distance > first.distance && hud.distance >= 2
+        }.activeHUD!
+
+        try pressFlightControl(in: app, fromBottom: 48.125)
+        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-native-start-pauses", timeout: 15) {
+            $0.isPaused
+        }
+        try pressFlightControl(in: app, fromBottom: 48.125)
+        let resumed = try waitForFlightFrame(in: app, artifact: "gravity-wave-native-start-resumes", timeout: 25) {
+            guard let hud = $0.activeHUD else { return false }
+            return hud.score > progress.score && hud.distance > progress.distance
+        }.activeHUD!
+
+        try pressFlightControl(in: app, fromBottom: 48.125)
+        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-before-abort", timeout: 15) {
+            $0.isPaused
+        }
+        // B sits one button width to the right and above A in the grouped layout.
+        try pressFlightControl(in: app, fromRight: 48.125, fromBottom: 103.125)
+        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-native-b-returns-to-title", timeout: 20) {
+            $0.isTitle
+        }
+        try pressA(in: app)
+        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-native-a-restarts", timeout: 30) {
+            guard let hud = $0.activeHUD else { return false }
+            return hud.score < resumed.score && hud.distance < resumed.distance
+        }
+    }
+
+    private struct FlightFrame {
+        struct Text {
+            let value: String
+            let bounds: CGRect
+        }
+
+        struct HUD {
+            let score: Int
+            // The game displays kilometres to one decimal place.
+            let distance: Int
+        }
+
+        let text: [Text]
+
+        func contains(_ caption: String) -> Bool {
+            allText.contains(caption)
+        }
+
+        private var allText: String {
+            text.map(\.value).joined(separator: " ")
+        }
+
+        var isTitle: Bool {
+            contains("START FLIGHT") && (contains("GRAVITY WAVE")
+                || contains("ONE PILOT ENDLESS SKY") || contains("SOUND TEST"))
+        }
+
+        var isPaused: Bool {
+            contains("PAUSED") && contains("START RESUME")
+        }
+
+        var activeHUD: HUD? {
+            guard !contains("START FLIGHT"), !contains("SOUND TEST"),
+                  !contains("PAUSED"), !contains("START RESUME"),
+                  !contains("FLIGHT LOST"), !contains("FINAL SCORE"),
+                  !contains("START OR A RETRY") else { return nil }
+            let header = text.filter { $0.bounds.midY > 0.70 }
+            let left = header.filter { $0.bounds.midX < 0.5 }.sorted { $0.bounds.midX < $1.bounds.midX }
+                .map(\.value).joined(separator: " ")
+            let right = header.filter { $0.bounds.midX >= 0.5 }.sorted { $0.bounds.midX < $1.bounds.midX }
+                .map(\.value).joined(separator: " ")
+            guard let score = numbers(in: left, using: Self.scorePattern)?.first,
+                  let km = numbers(in: right, using: Self.distancePattern), km.count == 2 else { return nil }
+            let (points, whole, tenth) = (score, km[0], km[1])
+            return HUD(score: points, distance: whole * 10 + tenth)
+        }
+
+        private static let scorePattern = try! NSRegularExpression(pattern: #"\bSCORE\s+([0-9]{7})\b"#)
+        private static let distancePattern = try! NSRegularExpression(
+            pattern: #"\b([0-9]{1,3})\s*[.,]\s*([0-9])\s*K\s*M\b"#)
+
+        private func numbers(in body: String, using pattern: NSRegularExpression) -> [Int]? {
+            guard let match = pattern.firstMatch(in: body, range: NSRange(body.startIndex..., in: body))
+            else { return nil }
+            let values = (1..<match.numberOfRanges).compactMap { index in
+                Range(match.range(at: index), in: body).flatMap { Int(body[$0]) }
+            }
+            return values.count == match.numberOfRanges - 1 ? values : nil
+        }
+
+        var evidence: String {
+            allText
+        }
+    }
+
+    @MainActor
+    private func waitForFlightFrame(in app: XCUIApplication, artifact: String, timeout: TimeInterval,
+                                    matching: (FlightFrame) -> Bool) throws -> FlightFrame {
+        let window = app.windows.firstMatch
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            let screenshot = window.screenshot()
+            let request = VNRecognizeTextRequest()
+            request.recognitionLanguages = ["en-US"]
+            request.usesLanguageCorrection = false
+            try VNImageRequestHandler(data: screenshot.pngRepresentation).perform([request])
+            let frame = FlightFrame(text: (request.results ?? []).compactMap { observation in
+                observation.topCandidates(1).first.map {
+                    FlightFrame.Text(value: $0.string.uppercased(), bounds: observation.boundingBox)
+                }
+            })
+            if matching(frame) {
+                attach(screenshot, artifact)
+                print("\(artifact): \(frame.evidence)")
+                return frame
+            }
+            if Date() >= deadline {
+                attach(screenshot, "failed-\(artifact)")
+                print("failed-\(artifact): \(frame.evidence)")
+                throw CheckError.missingFlightFrame(artifact)
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        } while true
+    }
+
+    @MainActor
+    private func pressFlightControl(in app: XCUIApplication, fromRight: CGFloat? = nil,
+                                    fromBottom: CGFloat) throws {
+        let window = app.windows.firstMatch
+        let frame = window.frame
+        guard frame.width > frame.height else { throw CheckError.landscapeRequired }
+        let x = fromRight.map { 1 - $0 / frame.width } ?? 0.5
+        window.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 1 - fromBottom / frame.height))
+            .press(forDuration: 0.40)
+    }
+
+    @MainActor
     func testTouchAndResumeAfterSustainedRun() throws {
         continueAfterFailure = false
         let app = activateRunningApp()
@@ -256,5 +417,6 @@ final class NativeChecks: XCTestCase {
         case landscapeRequired
         case menuTextMissing(String)
         case missingFixtureMode(String)
+        case missingFlightFrame(String)
     }
 }
