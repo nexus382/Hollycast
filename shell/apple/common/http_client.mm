@@ -24,7 +24,7 @@
 #include <memory>
 #include <mutex>
 
-struct BoundedGetResult {
+struct BoundedResponse {
 	std::mutex mutex;
 	std::condition_variable changed;
 	bool done = false;
@@ -35,14 +35,29 @@ struct BoundedGetResult {
 	http::Headers headers;
 };
 
-@interface BoundedGetDelegate : NSObject<NSURLSessionDataDelegate> {
+@interface BoundedResponseDelegate : NSObject<NSURLSessionDataDelegate> {
 @public
-	std::shared_ptr<BoundedGetResult> result;
+	std::shared_ptr<BoundedResponse> result;
 	size_t limit;
+	bool anonymous;
 }
 @end
 
-@implementation BoundedGetDelegate
+@implementation BoundedResponseDelegate
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+	willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+	completionHandler:(void (^)(NSURLRequest *))completionHandler
+{
+	completionHandler(anonymous ? nil : request);
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+	didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+	completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler
+{
+	const bool needsCredential = ![challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust];
+	completionHandler(anonymous && needsCredential ? NSURLSessionAuthChallengeCancelAuthenticationChallenge
+			: NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
 	didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler
 {
@@ -90,6 +105,47 @@ struct BoundedGetResult {
 
 namespace http {
 
+static int boundedRequest(NSURLRequest *request, std::vector<u8>& content, Headers *respHeaders,
+		int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes, bool anonymous = false)
+{
+	auto result = std::make_shared<BoundedResponse>();
+	BoundedResponseDelegate *delegate = [BoundedResponseDelegate new];
+	delegate->result = result;
+	delegate->limit = maxBodyBytes;
+	delegate->anonymous = anonymous;
+	NSURLSessionConfiguration *config = anonymous ? [NSURLSessionConfiguration ephemeralSessionConfiguration]
+			: [NSURLSessionConfiguration defaultSessionConfiguration];
+	if (anonymous) {
+		config.HTTPCookieStorage = nil;
+		config.HTTPShouldSetCookies = NO;
+		config.URLCredentialStorage = nil;
+	}
+	NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
+	NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
+	[task resume];
+	const auto deadline = timeoutMs > 0 ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
+			: std::chrono::steady_clock::time_point::max();
+	std::unique_lock<std::mutex> lock(result->mutex);
+	while (!result->done) {
+		result->changed.wait_for(lock, std::chrono::milliseconds(25));
+		const bool stopped = cancelled && cancelled->load();
+		if (stopped || std::chrono::steady_clock::now() >= deadline) {
+			lock.unlock();
+			// The session delegate owns the result until its last callback.
+			[session invalidateAndCancel];
+			return stopped ? 499 : 408;
+		}
+	}
+	if (!result->transportFailed && !result->tooLarge)
+		content = std::move(result->bytes);
+	if (respHeaders && !result->tooLarge)
+		*respHeaders = std::move(result->headers);
+	const int status = result->tooLarge ? bodyTooLarge : result->status;
+	lock.unlock();
+	[session finishTasksAndInvalidate];
+	return status;
+}
+
 int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
 {
 	content.clear();
@@ -113,40 +169,8 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
     }
     if (timeoutMs > 0)
         [urlRequest setTimeoutInterval:timeoutMs / 1000.0];
-	if (maxBodyBytes != unlimitedBody) {
-		auto result = std::make_shared<BoundedGetResult>();
-		BoundedGetDelegate *delegate = [BoundedGetDelegate new];
-		delegate->result = result;
-		delegate->limit = maxBodyBytes;
-		NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]
-			delegate:delegate delegateQueue:nil];
-		NSURLSessionDataTask *task = [session dataTaskWithRequest:urlRequest];
-		[task resume];
-		const auto deadline = timeoutMs > 0 ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
-			: std::chrono::steady_clock::time_point::max();
-		std::unique_lock<std::mutex> lock(result->mutex);
-		bool timedOut = false;
-		while (!result->done) {
-			result->changed.wait_for(lock, std::chrono::milliseconds(25));
-			if ((cancelled && cancelled->load()) || std::chrono::steady_clock::now() >= deadline) {
-				timedOut = !(cancelled && cancelled->load());
-				lock.unlock();
-				[task cancel];
-				lock.lock();
-				while (!result->done) result->changed.wait(lock);
-				break;
-			}
-		}
-		if (result->tooLarge) { content.clear(); lock.unlock(); [session invalidateAndCancel]; return bodyTooLarge; }
-		if (cancelled && cancelled->load()) { lock.unlock(); [session finishTasksAndInvalidate]; return 499; }
-		if (timedOut) { lock.unlock(); [session finishTasksAndInvalidate]; return 408; }
-		if (!result->transportFailed) content = std::move(result->bytes);
-		if (respHeaders) *respHeaders = std::move(result->headers);
-		const int status = result->status;
-		lock.unlock();
-		[session finishTasksAndInvalidate];
-		return status;
-	}
+	if (maxBodyBytes != unlimitedBody)
+		return boundedRequest(urlRequest, content, respHeaders, timeoutMs, cancelled, maxBodyBytes);
 	if (cancelled != nullptr) {
 		struct Result {
 			std::mutex mutex;
@@ -216,7 +240,7 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	return [httpResponse statusCode];
 }
 
-int post(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply)
+static NSMutableURLRequest *formRequest(const std::string& url, const char *payload, const char *contentType)
 {
 	NSString *nsurl = [NSString stringWithCString:url.c_str() 
                                          encoding:[NSString defaultCStringEncoding]];
@@ -236,6 +260,12 @@ int post(const std::string& url, const char *payload, const char *contentType, s
     	: @"application/x-www-form-urlencoded";
     [request setValue:nscontentType forHTTPHeaderField:@"Content-Type"];
 	[request setValue:userAgent forHTTPHeaderField:@"User-Agent"];
+	return request;
+}
+
+int post(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply)
+{
+	NSMutableURLRequest *request = formRequest(url, payload, contentType);
     
 	NSURLResponse *response = nil;
 	NSError *error = nil;
@@ -251,6 +281,16 @@ int post(const std::string& url, const char *payload, const char *contentType, s
 	reply.insert(reply.begin(), (const u8 *)[data bytes], (const u8 *)[data bytes] + [data length]);
 
 	return [httpResponse statusCode];
+}
+
+int postAnonymous(const std::string& url, const char *payload, const char *contentType,
+		std::vector<u8>& reply, int timeoutMs, size_t maxBodyBytes)
+{
+	reply.clear();
+	NSMutableURLRequest *request = formRequest(url, payload, contentType);
+	if (timeoutMs > 0)
+		[request setTimeoutInterval:timeoutMs / 1000.0];
+	return boundedRequest(request, reply, nullptr, timeoutMs, nullptr, maxBodyBytes, true);
 }
 
 int post(const std::string& url, const std::vector<PostField>& fields)

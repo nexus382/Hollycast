@@ -19,6 +19,7 @@ constexpr size_t MaxCatalogSize = 2 * 1024 * 1024;
 constexpr size_t MaxEntries = 1024;
 constexpr size_t MaxOperations = 256;
 constexpr size_t MaxTestedReleases = 32;
+constexpr size_t MaxNoteTextSize = 1024;
 constexpr u32 MaxDelayCycles = 0xfffff;
 constexpr std::string_view ContinuationSuffix = " (cont'd)";
 
@@ -230,6 +231,80 @@ json serializeIdentity(const GameIdentity& game)
 	if (!game.releaseDate.empty())
 		identity["release_date"] = game.releaseDate;
 	return identity;
+}
+
+bool parseNote(const json& node, CommunityCodeNote& note, std::string& error)
+{
+	if (!readString(node, "id", note.id, 128, error))
+		return false;
+	if (normalized(note.id).empty())
+	{
+		error = "Note ID is required";
+		return false;
+	}
+	const json* identity = field(node, "identity");
+	if (identity == nullptr)
+	{
+		error = "Expected an identity object";
+		return false;
+	}
+	if (!parseIdentity(*identity, note.identity, error))
+		return false;
+	if (!identityMatchesExact(note.identity, note.identity))
+	{
+		error = "Note identity must identify a specific release";
+		return false;
+	}
+	if (!readU32(node, "address", note.address, error))
+		return false;
+	if (note.address >= operationRamSize(note.identity))
+	{
+		error = "Note address exceeds the RAM range for its release";
+		return false;
+	}
+	const json* value = field(node, "text");
+	if (value != nullptr && value->is_string())
+	{
+		const auto& text = value->get_ref<const std::string&>();
+		// Notes are displayed as multiline text, independent of local cheat file formatting.
+		if (text.size() <= MaxNoteTextSize && text.find_first_not_of(" \t\r\n") != std::string::npos
+				&& std::none_of(text.begin(), text.end(), [](unsigned char c) {
+					return (c < 32 && c != '\t' && c != '\r' && c != '\n') || c == 127;
+				}))
+		{
+			note.text = text;
+			return true;
+		}
+	}
+	error = "Expected nonempty note text of up to 1024 UTF-8 bytes";
+	return false;
+}
+
+bool parseNoteList(const json& notes, std::vector<CommunityCodeNote>& parsed, std::string& error)
+{
+	if (!notes.is_array() || notes.size() > MaxEntries)
+	{
+		error = "Expected a notes array of up to 1024 entries";
+		return false;
+	}
+	std::unordered_set<std::string> ids;
+	parsed.reserve(notes.size());
+	for (const auto& node : notes)
+	{
+		CommunityCodeNote note;
+		if (!parseNote(node, note, error))
+		{
+			error = "Catalog note " + std::to_string(parsed.size() + 1) + ": " + error;
+			return false;
+		}
+		if (!ids.insert(normalized(note.id)).second)
+		{
+			error = "Duplicate note ID in catalog";
+			return false;
+		}
+		parsed.push_back(std::move(note));
+	}
+	return true;
 }
 
 bool parseEntry(const json& node, CommunityCheatEntry& entry, std::string& error)
@@ -461,7 +536,8 @@ bool cheatIsForGame(const CommunityCheatEntry& entry, const GameIdentity& game)
 		});
 }
 
-bool parseCommunityCatalog(const std::string& text, std::vector<CommunityCheatEntry>& out, std::string& error)
+bool parseCommunityCatalog(const std::string& text, std::vector<CommunityCheatEntry>& out, std::string& error,
+		std::vector<CommunityCodeNote>* notes)
 {
 	if (text.size() > MaxCatalogSize)
 	{
@@ -513,7 +589,12 @@ bool parseCommunityCatalog(const std::string& text, std::vector<CommunityCheatEn
 			}
 			parsed.push_back(std::move(entry));
 		}
+		std::vector<CommunityCodeNote> parsedNotes;
+		if (const json* list = field(document, "notes"); list != nullptr && !parseNoteList(*list, parsedNotes, error))
+			return false;
 		out = std::move(parsed);
+		if (notes != nullptr)
+			*notes = std::move(parsedNotes);
 		error.clear();
 		return true;
 	}
@@ -526,6 +607,26 @@ bool parseCommunityCatalog(const std::string& text, std::vector<CommunityCheatEn
 	{
 		error = e.what();
 		return false;
+	}
+}
+
+std::string serializeCommunityNote(const CommunityCodeNote& note)
+{
+	const json document = {
+		{"id", note.id}, {"identity", serializeIdentity(note.identity)},
+		{"address", note.address}, {"text", note.text},
+	};
+	CommunityCodeNote checked;
+	std::string error;
+	if (!parseNote(document, checked, error))
+		return {};
+	try
+	{
+		return document.dump();
+	}
+	catch (const json::exception&)
+	{
+		return {};
 	}
 }
 

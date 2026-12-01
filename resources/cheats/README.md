@@ -16,3 +16,11 @@ The Dreamcast fingerprint identifies the disc header, including its disc number 
 To enter an existing Dreamcast CodeBreaker or GameShark code, choose **Cheats → Add** and paste the whole sequence. The inspector creates 8-, 16-, or 32-bit set/freeze cheats. The importer also understands the supported master-code form (`0710`), delay (`0B0`), global enable condition (`0C`), and 16-bit write-once (`0F`). These prefixes describe decoded codes. Encrypted codes can begin with other digits.
 
 The catalog keeps write-once operations, global conditions and delays distinct from regular writes. A global condition or delay affects all enabled local cheats. Submit the complete sequence together so the maintainer can reproduce it.
+
+## Code notes
+
+Open **Memory Inspector → Code Notes** to look up an address. For recognized Dreamcast disc images, the inspector loads the current RetroAchievements notes and shows their original text and author. HollyCast notes apply to the loaded release and are also available for supported arcade games. Select a note and choose **Browse RAM** to inspect its bytes and create a cheat.
+
+New notes, corrections to RetroAchievements notes, and edits to HollyCast notes open a submission for HollyCast maintainers. Review the release details and note text before posting. The inspector only reads from RetroAchievements. A HollyCast correction appears alongside the upstream note and survives a refresh.
+
+To publish a reviewed submission, add its JSON object to the catalog's `notes` array or replace the entry with the same `id` for an edit. The `address` field is a byte offset into main RAM. Players receive reviewed changes when the catalog refreshes.

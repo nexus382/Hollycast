@@ -5,6 +5,7 @@
 #include "gui_util.h"
 #include "gui.h"
 #include "cheats.h"
+#include "inspector_notes.h"
 #include "cfg/option.h"
 #include "emulator.h"
 #include "hw/sh4/sh4_mem.h"
@@ -105,6 +106,7 @@ struct CheatSearch
 	std::array<u32, resultsPerPage> displayedOffsets {};
 	u32 browsePage = 0;
 	std::optional<u32> browseScroll;
+	bool browseRequested = false;
 	bool addressError = false;
 	std::string error;
 
@@ -168,6 +170,14 @@ struct CheatSearch
 			formatValue(writeText, readValue(ram + offset, width()));
 		else
 			writeText[0] = '\0';
+	}
+
+	void selectBrowseAddress(u32 offset, const u8 *ram)
+	{
+		browsePage = offset / browsePageBytes * browsePageBytes;
+		browseScroll = offset - browsePage;
+		addressError = false;
+		select(offset, ram);
 	}
 
 	void scan(const u8 *ram, Comparison comparison, u32 value, bool refine)
@@ -401,12 +411,7 @@ struct CheatSearch
 			const auto address = parseUnsigned(addressText, true);
 			addressError = !address || *address < ramBase || *address - ramBase >= ramSize;
 			if (!addressError)
-			{
-				const u32 offset = *address - ramBase;
-				browsePage = offset / browsePageBytes * browsePageBytes;
-				browseScroll = offset - browsePage;
-				select(offset, ram);
-			}
+				selectBrowseAddress(*address - ramBase, ram);
 		}
 		{
 			DisabledScope disabled { browsePage == 0 };
@@ -570,9 +575,22 @@ void drawCheatSearch()
 			search.drawSearch(ram);
 			ImGui::EndTabItem();
 		}
-		if (ImGui::BeginTabItem(T("Browse RAM")))
+		if (ImGui::BeginTabItem(T("Browse RAM"), nullptr, search.browseRequested ? ImGuiTabItemFlags_SetSelected : 0))
 		{
+			search.browseRequested = false;
 			search.drawBrowse(ram);
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(T("Code Notes")))
+		{
+			if (const auto offset = drawInspectorNotes(currentGeneration, search.selected, ramSize);
+					offset && *offset < ramSize)
+			{
+				search.selectBrowseAddress(*offset, ram);
+				std::snprintf(search.addressText, sizeof(search.addressText), "0x%08X",
+						static_cast<unsigned>(ramBase + *offset));
+				search.browseRequested = true;
+			}
 			ImGui::EndTabItem();
 		}
 		ImGui::EndTabBar();

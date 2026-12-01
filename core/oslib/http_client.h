@@ -117,6 +117,11 @@ struct PostField
 int post(const std::string& url, const std::vector<PostField>& fields);
 int post(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply);
 
+// Bounded POST for public lookups. Supply a positive timeout and a response byte limit.
+// Sends no application credentials and disables cookies and redirects.
+int postAnonymous(const std::string& url, const char *payload, const char *contentType,
+		std::vector<u8>& reply, int timeoutMs, size_t maxBodyBytes);
+
 static inline bool success(int status) {
 	return status >= 200 && status < 300;
 }

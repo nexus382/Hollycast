@@ -42,7 +42,11 @@ HWND getNativeHwnd();
 #endif
 #include <cassert>
 #include <chrono>
+#include <limits>
+#include <memory>
 #include <mutex>
+#include <rc_api_editor.h>
+#include <rc_api_runtime.h>
 #include <rc_client.h>
 #include <rc_hash.h>
 #include <unordered_map>
@@ -882,36 +886,52 @@ void Achievements::handleUpdateAchievementProgress(const rc_client_event_t *even
 	});
 }
 
+// The pinned rcheevos version uses global CD callbacks. Serialize all hash calls
+// so a guest lookup and the achievement client cannot change each other's reader.
+static std::mutex hashMutex;
 static Disc *hashDisk;
-static bool add150;
+static bool readFromLba;
+static bool hashReadError;
 
 static void *cdreader_open_track(const char* path, u32 track)
 {
 	DEBUG_LOG(COMMON, "RA: cdreader_open_track %s track %d", path, track);
+	if (hashDisk == nullptr || hashDisk->tracks.empty())
+		return nullptr;
 	if (track == RC_HASH_CDTRACK_FIRST_DATA)
 	{
-		for (const Track& track : hashDisk->tracks)
+		for (Track& track : hashDisk->tracks)
 			if (track.isDataTrack())
-				return const_cast<Track *>(&track);
+				return &track;
 		return nullptr;
 	}
-	if (track <= hashDisk->tracks.size())
-		return const_cast<Track *>(&hashDisk->tracks[track - 1]);
+	if (track == RC_HASH_CDTRACK_LAST)
+		return &hashDisk->tracks.back();
+	if (track != 0 && track <= hashDisk->tracks.size())
+		return &hashDisk->tracks[track - 1];
 	else
 		return nullptr;
 }
 
 static size_t cdreader_read_sector(void* track_handle, u32 sector, void* buffer, size_t requested_bytes)
 {
+	// rcheevos uses FAD for the track header and volume descriptor, then
+	// passes ISO logical block addresses starting with the full directory sector.
 	if (requested_bytes == 2048)
-		// add 150 sectors to FAD corresponding to files
-		// FIXME get rid of this
-		add150 = true;
-	//DEBUG_LOG(COMMON, "RA: cdreader_read_sector track %p sec %d+%d num %zd", track_handle, sector, add150 ? 150 : 0, requested_bytes);
-	if (add150)
+		readFromLba = true;
+	if (readFromLba)
+	{
+		if (sector > std::numeric_limits<u32>::max() - 150)
+		{
+			hashReadError = true;
+			return 0;
+		}
 		sector += 150;
-	u8 locbuf[2048];
-	hashDisk->ReadSectors(sector, 1, locbuf, 2048);
+	}
+	u8 locbuf[2048] {};
+	bool readError;
+	hashDisk->ReadSectors(sector, 1, locbuf, 2048, false, nullptr, &readError, false);
+	hashReadError |= readError && readFromLba;
 	requested_bytes = std::min<size_t>(requested_bytes, 2048);
 	memcpy(buffer, locbuf, requested_bytes);
 
@@ -929,19 +949,24 @@ static u32 cdreader_first_track_sector(void* track_handle)
 	return track.StartFAD;
 }
 
-std::string Achievements::getGameHash()
+static std::string hashGameMedia(const std::string& path, const char *hashPath, bool dreamcast, bool verifyReads = false)
 {
-	if (settings.platform.isConsole())
+	std::unique_ptr<Disc> disk;
+	if (dreamcast)
 	{
-		if (!gdr::isLoaded())
-			return {};
-		// Reopen the disk locally to avoid threading issues (CHD)
+		// Keep the CHD handle and track file positions independent of the drive.
 		try {
-			hashDisk = OpenDisc(settings.content.path);
-		} catch (const FlycastException& e) {
+			disk.reset(OpenDisc(path));
+		} catch (const FlycastException&) {
 			return {};
 		}
-		add150 = false;
+	}
+	std::lock_guard<std::mutex> lock(hashMutex);
+	hashDisk = disk.get();
+	readFromLba = false;
+	hashReadError = false;
+	if (dreamcast)
+	{
 		rc_hash_cdreader hooks = {
 				cdreader_open_track,
 				cdreader_read_sector,
@@ -959,12 +984,83 @@ std::string Achievements::getGameHash()
 #endif
 	}
 	char hash[33] {};
-	rc_hash_generate_from_file(hash, settings.platform.isConsole() ? RC_CONSOLE_DREAMCAST : RC_CONSOLE_ARCADE,
-			settings.content.fileName.c_str());	// fileName is only used for arcade
-	delete hashDisk;
+	const bool hashed = rc_hash_generate_from_file(hash, dreamcast ? RC_CONSOLE_DREAMCAST : RC_CONSOLE_ARCADE, hashPath);
 	hashDisk = nullptr;
 
+	if (verifyReads && (!hashed || hashReadError))
+		return {};
 	return hash;
+}
+
+std::string Achievements::getGameHash()
+{
+	const bool dreamcast = settings.platform.isConsole();
+	if (dreamcast && !gdr::isLoaded())
+		return {};
+	return hashGameMedia(settings.content.path, settings.content.fileName.c_str(), dreamcast);
+}
+
+CodeNoteResult fetchCodeNotes(const std::string& mediaPath, bool dreamcast)
+{
+	// rcheevos has no standard main-RAM mapping for Arcade.
+	if (!dreamcast)
+		return { {}, "RetroAchievements Code Notes are available for Dreamcast disc images." };
+
+	const std::string extension = get_file_extension(mediaPath);
+	if (extension != "chd" && extension != "gdi" && extension != "cdi" && extension != "cue")
+		return { {}, "Select a Dreamcast disc image to load RetroAchievements Code Notes." };
+	const std::string hash = hashGameMedia(mediaPath, mediaPath.c_str(), true, true);
+	if (hash.empty())
+		return { {}, "Could not identify this Dreamcast disc for RetroAchievements." };
+
+	// The request builders use the achievement client's global host override.
+	// Use the public Connect endpoint and send only the hash or returned game ID.
+	constexpr char endpoint[] = "https://retroachievements.org/dorequest.php";
+	constexpr char contentType[] = "application/x-www-form-urlencoded";
+	constexpr int timeoutMs = 10000;
+	constexpr size_t maxResponseBytes = 8 * 1024 * 1024;
+	std::vector<u8> reply;
+	const std::string resolveRequest = "r=gameid&m=" + hash;
+	int status = http::postAnonymous(endpoint, resolveRequest.c_str(), contentType, reply, timeoutMs, 16 * 1024);
+	if (!http::success(status) || reply.empty())
+		return { {}, "Could not look up this game on RetroAchievements." };
+
+	rc_api_server_response_t serverResponse { reinterpret_cast<const char *>(reply.data()), reply.size(), status };
+	rc_api_resolve_hash_response_t resolved {};
+	const int resolveStatus = rc_api_process_resolve_hash_server_response(&resolved, &serverResponse);
+	const bool resolvedGame = resolveStatus == RC_OK && resolved.response.succeeded;
+	const u32 gameId = resolved.game_id;
+	rc_api_destroy_resolve_hash_response(&resolved);
+	if (!resolvedGame)
+		return { {}, "Could not look up this game on RetroAchievements." };
+	if (gameId == 0)
+		return { {}, "RetroAchievements does not recognize this Dreamcast disc." };
+
+	reply.clear();
+	const std::string notesRequest = "r=codenotes2&g=" + std::to_string(gameId);
+	status = http::postAnonymous(endpoint, notesRequest.c_str(), contentType, reply, timeoutMs, maxResponseBytes);
+	if (!http::success(status) || reply.empty())
+		return { {}, "Could not load RetroAchievements Code Notes.", gameId };
+
+	serverResponse = { reinterpret_cast<const char *>(reply.data()), reply.size(), status };
+	rc_api_fetch_code_notes_response_t notes {};
+	const int notesStatus = rc_api_process_fetch_code_notes_server_response(&notes, &serverResponse);
+	const std::unique_ptr<rc_api_fetch_code_notes_response_t, decltype(&rc_api_destroy_fetch_code_notes_response)>
+			notesStorage(&notes, rc_api_destroy_fetch_code_notes_response);
+	if (notesStatus != RC_OK || !notes.response.succeeded)
+		return { {}, "Could not read the RetroAchievements Code Notes response.", gameId };
+
+	// Dreamcast notes are offsets in the 16 MiB system RAM at 0x0C000000.
+	const rc_memory_region_t& ram = rc_console_memory_regions(RC_CONSOLE_DREAMCAST)->region[0];
+	CodeNoteResult result { {}, {}, gameId };
+	result.notes.reserve(notes.num_notes);
+	for (u32 i = 0; i < notes.num_notes; ++i)
+	{
+		const rc_api_code_note_t& note = notes.notes[i];
+		if (note.address >= ram.start_address && note.address <= ram.end_address)
+			result.notes.push_back({ note.address - ram.start_address, note.author, note.note });
+	}
+	return result;
 }
 
 void Achievements::pauseGame()
@@ -1508,6 +1604,11 @@ std::string getRichPresence()
 
 namespace achievements
 {
+
+CodeNoteResult fetchCodeNotes(const std::string&, bool)
+{
+	return { {}, "This build does not include RetroAchievements Code Notes." };
+}
 
 // Maintain savestate compatiblity with RA-enabled builds
 void serialize(Serializer& ser)

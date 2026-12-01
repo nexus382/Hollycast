@@ -73,6 +73,7 @@ if(NOT LIBRETRO)
             gui_chat.h
             gui_cheats.cpp
             cheat_search.cpp
+            inspector_notes_view.cpp
             community_cheats_view.cpp
             gui_debugger.cpp
             gui_debugger.h

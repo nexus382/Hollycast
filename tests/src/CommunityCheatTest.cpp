@@ -11,6 +11,108 @@ std::string catalogWith(const std::string& operation, const std::string& status 
 		"identity":{"title":"Example Game","game_id":"T-00000","system":"dreamcast","ram_size":4096},)"
 		+ status + R"("operations":[)" + operation + "]}]}";
 }
+
+std::string catalogWithNotes(const std::string& notes)
+{
+	return R"({"formatVersion":1,"cheats":[],"notes":[)" + notes + "]}";
+}
+
+CommunityCodeNote codeNote()
+{
+	CommunityCodeNote note;
+	note.id = "ring-counter";
+	note.identity.system = " Dreamcast ";
+	note.identity.gameId = "T-00000";
+	note.identity.region = "U";
+	note.identity.version = "V1.000";
+	note.identity.ramSize = 16_MB;
+	note.address = 16_MB - 1;
+	note.text = "Player one\nRings = 0; caf\xc3\xa9";
+	return note;
+}
+}
+
+TEST(CommunityCheatTest, CodeNotesRoundTripAndCorrectionsKeepTheirId)
+{
+	auto note = codeNote();
+	std::vector<CommunityCheatEntry> entries;
+	std::vector<CommunityCodeNote> notes;
+	std::string error;
+	const std::string original = serializeCommunityNote(note);
+	ASSERT_FALSE(original.empty());
+	ASSERT_TRUE(parseCommunityCatalog(catalogWithNotes(original), entries, error, &notes)) << error;
+	ASSERT_EQ(notes.size(), 1u);
+	EXPECT_EQ(notes[0].id, note.id);
+	EXPECT_EQ(notes[0].address, note.address);
+	EXPECT_EQ(notes[0].text, note.text);
+	auto release = note.identity;
+	release.system = "dreamcast";
+	EXPECT_TRUE(identityMatchesExact(notes[0].identity, release));
+	release.version = "V1.001";
+	EXPECT_FALSE(identityMatchesExact(notes[0].identity, release));
+
+	notes[0].text = "Updated description";
+	const std::string correction = serializeCommunityNote(notes[0]);
+	ASSERT_FALSE(correction.empty());
+	ASSERT_TRUE(parseCommunityCatalog(catalogWithNotes(correction), entries, error, &notes)) << error;
+	ASSERT_EQ(notes.size(), 1u);
+	EXPECT_EQ(notes[0].id, note.id);
+	EXPECT_EQ(notes[0].text, "Updated description");
+}
+
+TEST(CommunityCheatTest, LegacyCatalogClearsNotes)
+{
+	std::vector<CommunityCheatEntry> entries;
+	std::vector<CommunityCodeNote> notes{codeNote()};
+	std::string error = "Previous error";
+	ASSERT_TRUE(parseCommunityCatalog(R"({"formatVersion":1,"cheats":[]})", entries, error, &notes)) << error;
+	EXPECT_TRUE(notes.empty());
+	EXPECT_TRUE(error.empty());
+}
+
+TEST(CommunityCheatTest, InvalidNotesDoNotReplaceWorkingCatalog)
+{
+	std::vector<CommunityCheatEntry> entries;
+	std::vector<CommunityCodeNote> notes{codeNote()};
+	std::string error;
+	ASSERT_TRUE(parseCommunityCatalog(catalogWith(R"({"type":"freeze","width":16,"offset":1,"value":65535})"),
+			entries, error)) << error;
+	auto note = codeNote();
+	note.id = "new-id";
+	const std::string valid = serializeCommunityNote(note);
+	ASSERT_FALSE(valid.empty());
+	EXPECT_FALSE(parseCommunityCatalog(catalogWithNotes(valid + ",{}"), entries, error, &notes));
+	EXPECT_FALSE(parseCommunityCatalog(catalogWithNotes(valid + "," + valid), entries, error, &notes));
+	EXPECT_FALSE(parseCommunityCatalog(std::string(2 * 1024 * 1024 + 1, ' '), entries, error, &notes));
+	ASSERT_EQ(entries.size(), 1u);
+	EXPECT_EQ(entries[0].id, "rings");
+	ASSERT_EQ(notes.size(), 1u);
+	EXPECT_EQ(notes[0].id, "ring-counter");
+}
+
+TEST(CommunityCheatTest, CodeNotesRequireBoundedTextAndCompatibleReleaseAddress)
+{
+	auto note = codeNote();
+	note.address = 16_MB;
+	EXPECT_TRUE(serializeCommunityNote(note).empty());
+	note.address = 0;
+	note.identity.version.clear();
+	EXPECT_TRUE(serializeCommunityNote(note).empty());
+	note.identity.version = "V1.000";
+	note.text.assign(1024, 'a');
+	EXPECT_FALSE(serializeCommunityNote(note).empty());
+	note.text.push_back('a');
+	EXPECT_TRUE(serializeCommunityNote(note).empty());
+	note.text = "\r\n\t ";
+	EXPECT_TRUE(serializeCommunityNote(note).empty());
+	note.text = "\xff";
+	EXPECT_TRUE(serializeCommunityNote(note).empty());
+	std::vector<CommunityCheatEntry> entries;
+	std::vector<CommunityCodeNote> notes;
+	std::string error;
+	EXPECT_FALSE(parseCommunityCatalog(catalogWithNotes(R"({"id":"offset","identity":{
+		"system":"dreamcast","game_id":"T-00000","region":"U","version":"V1.000"},
+		"address":16777216,"text":"too far"})"), entries, error, &notes));
 }
 
 TEST(CommunityCheatTest, LegacyEntryWithoutVerificationOrReleaseMetadata)

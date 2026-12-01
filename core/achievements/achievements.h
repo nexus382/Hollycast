@@ -32,6 +32,23 @@ struct DevToolsMenuItem
 	bool enabled = false;
 };
 
+struct CodeNote
+{
+	u32 address; // Offset into the game's main RAM.
+	std::string author;
+	std::string text;
+};
+
+struct CodeNoteResult
+{
+	std::vector<CodeNote> notes;
+	std::string error;
+	u32 gameId = 0;
+};
+
+// Initialize HTTP before starting a background lookup.
+CodeNoteResult fetchCodeNotes(const std::string& mediaPath, bool dreamcast);
+
 #ifdef USE_RACHIEVEMENTS
 
 struct Game

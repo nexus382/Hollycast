@@ -1,5 +1,6 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "community_cheats.h"
+#include "inspector_notes.h"
 #include "gui_menu.h"
 #include "gui_util.h"
 #include "emulator.h"
@@ -133,18 +134,25 @@ void showRelease(const GameIdentity& game)
 struct Catalog
 {
 	std::vector<CommunityCheatEntry> entries;
+	std::vector<CommunityCodeNote> notes;
 	std::string error;
 };
 
-Catalog bundledCatalog()
+Catalog readCatalog(const std::string& text)
 {
 	Catalog catalog;
+	parseCommunityCatalog(text, catalog.entries, catalog.error, &catalog.notes);
+	return catalog;
+}
+
+Catalog bundledCatalog()
+{
 	size_t size = 0;
 	auto data = resource::load(catalogPath, size);
 	if (data)
-		parseCommunityCatalog(std::string(reinterpret_cast<const char*>(data.get()), size), catalog.entries, catalog.error);
-	else
-		catalog.error = T("Cannot read bundled cheat catalog");
+		return readCatalog(std::string(reinterpret_cast<const char*>(data.get()), size));
+	Catalog catalog;
+	catalog.error = T("Cannot read bundled cheat catalog");
 	return catalog;
 }
 
@@ -152,46 +160,70 @@ Catalog downloadCatalog()
 {
 	Catalog catalog;
 	std::vector<u8> bytes;
-	http::init();
-	if (!http::success(http::get(catalogUrl, bytes)))
-		catalog.error = "Could not refresh the community cheat catalog.";
-	else
-		parseCommunityCatalog(std::string(bytes.begin(), bytes.end()), catalog.entries, catalog.error);
+	if (http::success(http::get(catalogUrl, bytes, nullptr, nullptr, 10000, nullptr, 2_MB)))
+		return readCatalog(std::string(bytes.begin(), bytes.end()));
+	catalog.error = T("Could not refresh the HollyCast catalog.");
 	return catalog;
 }
 
-void browseCatalog(const GameIdentity& release)
+struct SharedCatalog
 {
-	static Catalog catalog = bundledCatalog();
-	static std::future<Catalog> refresh;
-	static bool allGames = false;
+	Catalog catalog = bundledCatalog();
+	std::future<Catalog> refresh;
+	unsigned revision = 0;
+};
+
+SharedCatalog& communityCatalog(bool requestRefresh)
+{
+	static SharedCatalog state;
+	auto& catalog = state.catalog;
+	auto& refresh = state.refresh;
 	if (refresh.valid() && refresh.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
 	{
 		try {
 			auto updated = refresh.get();
 			if (updated.error.empty())
+			{
 				catalog = std::move(updated);
+				++state.revision;
+			}
 			else
 				catalog.error = std::move(updated.error);
 		} catch (const std::exception& e) {
 			catalog.error = e.what();
 		}
 	}
+	if (requestRefresh && !refresh.valid())
+		try {
+			// Initialize the shared transport before either inspector worker can use it.
+			http::init();
+			refresh = std::async(std::launch::async, downloadCatalog);
+		} catch (const std::exception& e) {
+			catalog.error = e.what();
+		}
+	return state;
+}
+
+void browseCatalog(const GameIdentity& release)
+{
+	static bool allGames = false;
+	static std::string actionStatus;
+	auto& state = communityCatalog(false);
+	auto& catalog = state.catalog;
 	{
-		DisabledScope disabled(refresh.valid());
-		if (ImGui::Button(refresh.valid() ? T("Refreshing...") : T("Refresh catalog")))
+		DisabledScope disabled(state.refresh.valid());
+		if (ImGui::Button(state.refresh.valid() ? T("Refreshing...") : T("Refresh catalog")))
 		{
-			try {
-				refresh = std::async(std::launch::async, downloadCatalog);
-			} catch (const std::exception& e) {
-				catalog.error = e.what();
-			}
+			actionStatus.clear();
+			communityCatalog(true);
 		}
 	}
 	ImGui::SameLine();
 	ImGui::Checkbox(T("Show all games"), &allGames);
 	if (!catalog.error.empty())
 		ImGui::TextWrapped("%s", catalog.error.c_str());
+	if (!actionStatus.empty())
+		ImGui::TextWrapped("%s", actionStatus.c_str());
 	bool any = false;
 	for (const auto& entry : catalog.entries)
 	{
@@ -221,9 +253,9 @@ void browseCatalog(const GameIdentity& release)
 			{
 				try {
 					cheatManager.addLocalCheats(entry.title, entry.operations);
-					catalog.error = T("Added to local cheats");
+					actionStatus = T("Added to local cheats");
 				} catch (const FlycastException& e) {
-					catalog.error = e.what();
+					actionStatus = e.what();
 				}
 			}
 		}
@@ -247,15 +279,8 @@ bool copyText(const std::string& text)
 	return true;
 }
 
-void shareCheat(const CommunityCheatEntry& entry, bool userTested)
+bool openCommunitySubmission(const GameIdentity& game, const std::string& subject, const std::string& json)
 {
-	auto json = serializeCheatSubmission(entry, userTested);
-	if (json.empty())
-	{
-		gui_error(T("This cheat cannot be shared in the community format."));
-		return;
-	}
-	const std::string subject = "Cheat submission - " + entry.identity.title + " - " + entry.title;
 	std::string url = std::string(submissionUrl) + "?title=" + http::urlEncode(subject);
 	const std::string body = "\n```json\n" + json + "\n```\n";
 	auto query = "&body=" + http::urlEncode(body);
@@ -265,21 +290,125 @@ void shareCheat(const CommunityCheatEntry& entry, bool userTested)
 	else
 	{
 		if (!copyText(body))
-			return;
-		const auto& game = entry.identity;
+			return false;
 		const std::string summary = game.title + "\nROM: " + game.romName + "\nGame ID: " + game.gameId
 				+ "\nRegion: " + game.region + "\nVersion: " + game.version + "\nDisc: " + game.discNumber
-				+ "\nRelease date: " + game.releaseDate + "\n\nPaste the copied cheat data below.\n";
+				+ "\nRelease date: " + game.releaseDate + "\n\nPaste the copied submission below.\n";
 		query = "&body=" + http::urlEncode(summary);
 		url = url.size() + query.size() <= 2000 ? url + query : std::string(submissionUrl)
-				+ "?body=Paste%20the%20copied%20cheat%20submission%20here.";
+				+ "?body=Paste%20the%20copied%20submission%20here.";
 	}
 	if (!GuiMenu::openUrlInShell(url.c_str()))
 	{
 		if (copyText(body))
-			gui_error(T("Cheat copied. Paste it into a new issue at github.com/nexus382/Hollycast."));
+			gui_error(T("Submission copied. Paste it into a new issue at github.com/nexus382/Hollycast."));
+		return false;
 	}
+	return true;
 }
+
+void shareCheat(const CommunityCheatEntry& entry, bool userTested)
+{
+	const auto json = serializeCheatSubmission(entry, userTested);
+	if (json.empty())
+		gui_error(T("This cheat cannot be shared in the community format."));
+	else
+		openCommunitySubmission(entry.identity, "Cheat submission - " + entry.identity.title + " - " + entry.title, json);
+}
+
+// Accessed only by the inspector on the UI thread.
+GameIdentity notesRelease;
+}
+
+const GameIdentity& inspectorNotesRelease()
+{
+	return notesRelease;
+}
+
+const InspectorNotes& inspectCodeNotes(unsigned generation, bool refresh)
+{
+	static InspectorNotes view;
+	static std::optional<unsigned> loadedGeneration;
+	static unsigned catalogRevision = 0;
+	static std::future<achievements::CodeNoteResult> pending;
+	static unsigned requestGeneration = 0;
+	static bool fetchRequested = false;
+
+	const bool changed = loadedGeneration != generation;
+	if (changed)
+	{
+		notesRelease = currentRelease();
+		loadedGeneration = generation;
+		view = {};
+	}
+	auto& shared = communityCatalog(changed || refresh);
+	if (changed || catalogRevision != shared.revision)
+	{
+		catalogRevision = shared.revision;
+		view.hollycast.clear();
+		for (const auto& note : shared.catalog.notes)
+			if (identityMatchesExact(note.identity, notesRelease))
+				view.hollycast.push_back(note);
+	}
+	view.hollycastError = shared.catalog.error;
+
+	if (changed || refresh)
+		fetchRequested = true;
+	if (pending.valid() && pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+	{
+		try {
+			auto result = pending.get();
+			if (requestGeneration == generation)
+			{
+				view.raError = std::move(result.error);
+				if (view.raError.empty())
+					view.ra = std::move(result.notes);
+			}
+		} catch (const std::exception&) {
+			if (requestGeneration == generation)
+				view.raError = T("Could not load RetroAchievements code notes.");
+		}
+	}
+	// A slow request for the previous disc must neither block the UI nor replace this disc's notes.
+	if (fetchRequested && !pending.valid())
+	{
+		fetchRequested = false;
+		requestGeneration = generation;
+		try {
+			pending = std::async(std::launch::async, achievements::fetchCodeNotes,
+					settings.content.path, settings.platform.isConsole());
+		} catch (const std::exception&) {
+			view.raError = T("Could not start the RetroAchievements code note request.");
+		}
+	}
+	view.loading = pending.valid() || shared.refresh.valid();
+	return view;
+}
+
+bool submitInspectorNote(const CommunityCodeNote& note)
+{
+	if (!identityMatchesExact(note.identity, currentRelease()))
+	{
+		gui_error(T("The release has changed or could not be identified."));
+		return false;
+	}
+	CommunityCodeNote entry = note;
+	if (entry.id.empty())
+	{
+		// A repeated submission of the same note should identify the same proposed entry.
+		entry.id = "submission";
+		const auto seed = serializeCommunityNote(entry);
+		MD5Sum hash;
+		entry.id = hexDigest(hash.add(seed.data(), static_cast<unsigned long>(seed.size())));
+	}
+	const auto json = serializeCommunityNote(entry);
+	if (json.empty())
+	{
+		gui_error(T("This note cannot be shared in the community format."));
+		return false;
+	}
+	return openCommunitySubmission(entry.identity, "Code note - " + entry.identity.title
+			+ strprintf(" - 0x%08X", 0x8c000000u + entry.address), json);
 }
 
 void drawCommunityCheats()
