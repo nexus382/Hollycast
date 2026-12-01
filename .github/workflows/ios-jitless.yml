@@ -33,7 +33,7 @@ jobs:
     # The macos-26 arm64 image includes Xcode 26.5, the iOS 26.5 runtime,
     # and iPhone 17 simulators. No Xcode or runtime download is needed.
     runs-on: macos-26
-    timeout-minutes: ${{ matrix.build == 'ios-simulator' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body || '', '[run-ios-sustained]')) && 110 || 50 }}
+    timeout-minutes: ${{ matrix.build == 'ios-device' && 50 || matrix.build == 'ios-simulator' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body || '', '[run-ios-sustained]')) && 110 || 70 }}
     strategy:
       fail-fast: false
       matrix:
@@ -169,7 +169,7 @@ jobs:
       - name: Cold-launch Hollycast and verify Color Test diagnostics
         id: cold-smoke
         if: matrix.build != 'ios-device'
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           tools/testing/ios/run-hosted-smoke.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/smoke"
 

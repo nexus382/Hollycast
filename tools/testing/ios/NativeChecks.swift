@@ -177,9 +177,15 @@ final class NativeChecks: XCTestCase {
 
     @MainActor
     private func openGravityWave(in app: XCUIApplication) throws {
-        // The runner stages Gravity Wave as the only library title.
-        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-library", timeout: 40) {
-            $0.contains("GRAVITY WAVE")
+        // The first-run checklist can cover a library row that OCR can still read.
+        let initial = try waitForFlightFrame(in: app, artifact: "gravity-wave-library", timeout: 40) {
+            $0.contains("READY TO PLAY") || $0.contains("GRAVITY WAVE")
+        }
+        if initial.contains("READY TO PLAY") {
+            try tapMenuText("Done", in: app, exact: true)
+            _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-checklist-dismissed", timeout: 25) {
+                !$0.contains("READY TO PLAY") && $0.contains("GRAVITY WAVE")
+            }
         }
         try tapMenuText("Play", in: app, exact: true)
         let help = app.alerts["Help Tip"].buttons["OK"]
