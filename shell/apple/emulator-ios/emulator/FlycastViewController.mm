@@ -33,6 +33,7 @@
 #include "wsi/context.h"
 #include "ui/gui.h"
 #include "ui/mainui.h"
+#include "ui/vgamepad.h"
 #include "emulator.h"
 #include "log/LogManager.h"
 #include "stdclass.h"
@@ -148,6 +149,7 @@ static void updateAudioSession(Event event, void *)
 	NSString *obligateForBackspace;
 	NSString *startupError;
 	bool mainUiInitialized;
+	CGFloat keyboardOffset;
 }
 
 - (id)initWithCoder:(NSCoder *)coder
@@ -268,16 +270,11 @@ static void updateAudioSession(Event event, void *)
 
 #if !TARGET_OS_TV
 	[self addChildViewController:self.padController];
-	self.padController.view.frame = self.view.bounds;
-	self.padController.view.translatesAutoresizingMaskIntoConstraints = YES;
-	self.padController.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+	[self.padController loadViewIfNeeded];
 	if (IOSGamepad::controllerConnected())
 		[self.padController hideController];
 
 	[self addChildViewController:self.editPadController];
-	self.editPadController.view.frame = self.view.bounds;
-	self.editPadController.view.translatesAutoresizingMaskIntoConstraints = YES;
-	self.editPadController.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 	[self.editPadController hideController];
 #endif
 
@@ -288,14 +285,11 @@ static void updateAudioSession(Event event, void *)
 	// TODO iCade handlers
 	EventManager::listen(Event::Resume, updateAudioSession);
 
-	settings.display.width = roundf([[UIScreen mainScreen] nativeBounds].size.width);
-    settings.display.height = roundf([[UIScreen mainScreen] nativeBounds].size.height);
-	if (settings.display.width < settings.display.height)
-		std::swap(settings.display.width, settings.display.height);
-	float scale = 1;
-	if ([[UIScreen mainScreen] respondsToSelector:@selector(scale)]) {
-	  scale = [[UIScreen mainScreen] scale];
-	}
+	// The drawable may not be allocated until the first draw on this scene.
+	const CGSize size = emuView.bounds.size;
+	const CGFloat scale = emuView.contentScaleFactor;
+	settings.display.width = std::max(1, (int)std::lround(size.width * scale));
+	settings.display.height = std::max(1, (int)std::lround(size.height * scale));
 	settings.display.dpi = 160.f * scale;
 	try {
 		initRenderApi();
@@ -387,12 +381,19 @@ static void updateAudioSession(Event event, void *)
 	EventManager::unlisten(Event::Resume, updateAudioSession);
 }
 
+- (void)updateDisplayInsets
+{
+	UIView *view = self.view;
+	const CGFloat scale = view.contentScaleFactor;
+	const UIEdgeInsets insets = view.safeAreaInsets;
+	gui_set_insets(std::lround(insets.left * scale), std::lround(insets.right * scale),
+				   std::lround(insets.top * scale), std::lround(insets.bottom * scale));
+}
+
 - (void)viewSafeAreaInsetsDidChange
 {
 	[super viewSafeAreaInsetsDidChange];
-	float scale = self.view.contentScaleFactor;
-	gui_set_insets(self.view.safeAreaInsets.left * scale, self.view.safeAreaInsets.right * scale,
-				   self.view.safeAreaInsets.top * scale, self.view.safeAreaInsets.bottom * scale);
+	[self updateDisplayInsets];
 }
 
 #pragma mark On-screen keyboard
@@ -512,29 +513,18 @@ static void updateAudioSession(Event event, void *)
 
 - (void)updateKeyboard
 {
-	CGAffineTransform t = self.view.transform;
-	CGPoint offset = CGPointMake(0.0, 0.0);
-	CGRect frame = self.view.window.screen.bounds; // FIXME UIKit_ComputeViewFrame(window, self.view.window.screen);
-
-	if (self.keyboardHeight) {
-		int rectbottom = self.textInputRect.origin.y + self.textInputRect.size.height;
-		int keybottom = self.view.bounds.size.height - self.keyboardHeight;
-		if (keybottom < rectbottom) {
-			offset.y = keybottom - rectbottom;
-		}
+	CGFloat offset = 0;
+	if (self.keyboardHeight > 0)
+		offset = std::min<CGFloat>(0, CGRectGetHeight(self.view.bounds) - self.keyboardHeight
+				- CGRectGetMaxY(self.textInputRect));
+	if (offset != keyboardOffset)
+	{
+		// Change only the keyboard's translation in view coordinates. Preserve
+		// UIKit's rotation, scale and any translation it already supplied.
+		UIView *view = self.view;
+		view.transform = CGAffineTransformTranslate(view.transform, 0, offset - keyboardOffset);
+		keyboardOffset = offset;
 	}
-
-	// Apply this view's transform (except any translation) to the offset, in
-	// order to orient it correctly relative to the frame's coordinate space.
-	t.tx = 0.0;
-	t.ty = 0.0;
-	offset = CGPointApplyAffineTransform(offset, t);
-
-	// Apply the updated offset to the view's frame.
-	frame.origin.x += offset.x;
-	frame.origin.y += offset.y;
-
-	self.view.frame = frame;
 }
 
 - (void)setKeyboardHeight:(int)height
@@ -583,6 +573,24 @@ static void updateAudioSession(Event event, void *)
 {
 	if (!mainUiInitialized)
 		return;
+
+	const int width = (int)view.drawableWidth;
+	const int height = (int)view.drawableHeight;
+	if (width <= 0 || height <= 0)
+		return;
+	if (width != settings.display.width || height != settings.display.height)
+	{
+		const float dpi = 160.f * view.contentScaleFactor;
+		const bool wasSmall = settings.display.width <= 640 || settings.display.height <= 480;
+		const bool isSmall = width <= 640 || height <= 480;
+		if (dpi != settings.display.dpi || wasSmall != isSmall)
+			gui_requestStyleReload();
+		settings.display.width = width;
+		settings.display.height = height;
+		settings.display.dpi = dpi;
+		vgamepad::applyUiScale();
+		[self updateDisplayInsets];
+	}
 
 #if !TARGET_OS_TV
 	if (emu.running() != [self.padController isControllerVisible] && !IOSGamepad::controllerConnected())

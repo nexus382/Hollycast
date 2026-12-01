@@ -38,6 +38,10 @@
 
 - (void)showController:(UIView *)parentView
 {
+	self.view.translatesAutoresizingMaskIntoConstraints = YES;
+	self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+	self.view.frame = parentView.bounds;
+	[parentView addSubview:self.view];
 	if (!config::loadBool("help", "EditPadTip", false))
 	{
 		UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Help Tip"
@@ -50,7 +54,6 @@
 		}];
 		[alert addAction:defaultAction];
 	}
-	[parentView addSubview:self.view];
 }
 
 - (void)hideController
