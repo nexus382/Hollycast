@@ -28,8 +28,8 @@ if(MINGW)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-	# The renderer and storage code use libc++ std::filesystem (iOS 13 or newer).
-	set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum iOS deployment version")
+	# Xcode 27 requires iOS 15 or newer for both iPhone and Simulator builds.
+	set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum iOS deployment version")
 	set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iOS target architectures")
 elseif(APPLE)
 	if(CMAKE_SYSTEM_NAME STREQUAL tvOS)
