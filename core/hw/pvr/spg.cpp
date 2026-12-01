@@ -20,6 +20,14 @@
 #include "input/gamepad_device.h"
 #endif
 
+#if defined(TARGET_IPHONE)
+#include <TargetConditionals.h>
+#endif
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+#include <cstdlib>
+#include <os/log.h>
+#endif
+
 //SPG emulation; Scanline/Raster beam registers & interrupts
 
 static u32 clc_pvr_scanline;
@@ -44,6 +52,46 @@ static u32 cpu_time_idx;
 bool SH4FastEnough;
 static std::atomic<float> sh4ExecutionRate { 0.f };
 u32 fskip;
+
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+static bool timingEvidenceEnabled;
+static const char *timingBoundary;
+static u64 timingGeneration;
+static u64 timingVblanks;
+static u64 timingLastCycles;
+static u64 timingNextReportMs;
+
+static void resetTimingEvidence(const char *event)
+{
+	if (!timingEvidenceEnabled)
+		return;
+	timingBoundary = event;
+	++timingGeneration;
+	timingVblanks = 0;
+	timingLastCycles = 0;
+	timingNextReportMs = 0;
+}
+
+static void recordTimingVblank(u64 nowMs, u64 cycles)
+{
+	if (!timingEvidenceEnabled)
+		return;
+	if (cycles < timingLastCycles)
+		resetTimingEvidence("cycle-regression");
+	timingLastCycles = cycles;
+	++timingVblanks;
+	if (nowMs < timingNextReportMs)
+		return;
+	os_log(OS_LOG_DEFAULT,
+			"JITless timing event=%{public}s generation=%llu monotonic_ms=%llu "
+			"sh4_cycles=%llu guest_vblanks=%llu target_hz=%u",
+			timingBoundary != nullptr ? timingBoundary : "progress",
+			(unsigned long long)timingGeneration, (unsigned long long)nowMs,
+			(unsigned long long)cycles, (unsigned long long)timingVblanks, (unsigned)SH4_MAIN_CLOCK);
+	timingBoundary = nullptr;
+	timingNextReportMs = nowMs + 1000;
+}
+#endif
 
 static u32 lightgun_line = 0xffff;
 static u32 lightgun_hpos;
@@ -200,6 +248,10 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 			cpu_cycles[cpu_time_idx] = sh4_sched_now64();
 			real_times[cpu_time_idx] = now;
 
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+			recordTimingVblank(now, cpu_cycles[cpu_time_idx]);
+#endif
+
 #ifdef TEST_AUTOMATION
 			replay_input();
 #endif
@@ -284,6 +336,11 @@ void read_lightgun_position(int x, int y)
 
 bool spg_Init()
 {
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+	const char *evidence = std::getenv("HOLLYCAST_IOS_TIMING_EVIDENCE");
+	timingEvidenceEnabled = evidence != nullptr && evidence[0] == '1' && evidence[1] == '\0';
+	resetTimingEvidence("init");
+#endif
 	render_end_schid = sh4_sched_register(0, &rend_end_render);
 	vblank_schid = sh4_sched_register(0, &spg_line_sched);
 
@@ -300,6 +357,9 @@ void spg_Term()
 
 void spg_Reset(bool hard)
 {
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+	resetTimingEvidence(hard ? "reset-hard" : "reset-soft");
+#endif
 	CalculateSync();
 
 	SH4FastEnough = false;
@@ -370,4 +430,7 @@ void spg_Deserialize(Deserializer& deser)
 		sh4_sched_deserialize(deser, vblank_schid);
 		sh4_sched_deserialize(deser, render_end_schid);
 	}
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+	resetTimingEvidence("deserialize");
+#endif
 }

@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Measure a single time-bounded Simulator gameplay interval from its compact log."""
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+
+def measure(lines, minimum_seconds):
+    pattern = re.compile(
+        r"Hollycast\[(\d+):[^]]+\].*?JITless timing event=([\w-]+) generation=(\d+) "
+        r"monotonic_ms=(\d+) sh4_cycles=(\d+) guest_vblanks=(\d+) target_hz=(\d+)"
+    )
+    samples = []
+    for line in lines:
+        if "JITless timing event=" not in line:
+            continue
+        match = pattern.search(line)
+        if not match:
+            raise ValueError("Unrecognized timing record. Use log show --style compact.")
+        pid, event, generation, wall, cycles, vblanks, hz = match.groups()
+        identity = (pid, generation, hz)
+        if samples and (event != "progress" or identity != first_identity):
+            raise ValueError("The window spans multiple sessions, loads, resets or target rates.")
+        if not samples:
+            first_identity = identity
+        samples.append((int(wall), int(cycles), int(vblanks)))
+    if len(samples) < 2:
+        raise ValueError("Need at least two timing samples from active gameplay.")
+    target_hz = int(first_identity[2])
+    if target_hz != 200_000_000:
+        raise ValueError(f"Expected the stock Dreamcast SH-4 target of 200 MHz, found {target_hz} Hz.")
+    intervals = []
+    gaps_ms = []
+    for (t0, c0, v0), (t1, c1, v1) in zip(samples, samples[1:]):
+        if t1 <= t0 or c1 <= c0 or v1 <= v0:
+            raise ValueError("Guest or wall-clock counters failed to advance.")
+        gaps_ms.append(t1 - t0)
+        intervals.append((c1 - c0) * 100_000 / ((t1 - t0) * target_hz))
+    wall_ms = samples[-1][0] - samples[0][0]
+    if wall_ms < minimum_seconds * 1000:
+        raise ValueError(f"Only {wall_ms / 1000:g} seconds of measured coverage.")
+    cycles = samples[-1][1] - samples[0][1]
+    vblanks = samples[-1][2] - samples[0][2]
+    return dict(samples=len(samples), wall_seconds=wall_ms / 1000, target_hz=target_hz,
+                guest_cycles=cycles, guest_vblanks=vblanks, guest_vps=vblanks * 1000 / wall_ms,
+                execution_percent=cycles * 100_000 / (wall_ms * target_hz),
+                lowest_interval_percent=min(intervals), highest_interval_percent=max(intervals),
+                max_sample_gap_ms=max(gaps_ms))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--minimum-seconds", type=float, required=True)
+    args = parser.parse_args()
+    if args.minimum_seconds <= 0:
+        parser.error("--minimum-seconds must be positive")
+    try:
+        with args.log.open() as stream:
+            print(json.dumps(measure(stream, args.minimum_seconds), indent=2))
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))

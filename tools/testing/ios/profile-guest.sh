@@ -124,6 +124,7 @@ statistics() {
 profile() {
     local pair="$1" label="$2" app="$3" output installed_app executable container
     local launch pid process_start start_wall start_seconds point delay stats rss cpu audio
+    local measure_start measure_end
     output="$evidence/pair-$pair-$label"
     mkdir "$output"
     require_uninstalled
@@ -142,7 +143,7 @@ profile() {
     fi
     start_wall="$(date '+%Y-%m-%d %H:%M:%S%z')"
     printf '%s\n' "$start_wall" > "$output/launch-start.txt"
-    launch="$(xcrun simctl launch "$simulator" "$bundle")"
+    launch="$(SIMCTL_CHILD_HOLLYCAST_IOS_TIMING_EVIDENCE=1 xcrun simctl launch "$simulator" "$bundle")"
     printf '%s\n' "$launch" > "$output/launch.txt"
     pid="${launch##*: }"
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo "Missing simulator app PID." >&2; exit 1; }
@@ -154,6 +155,7 @@ profile() {
     read -r
     echo "Warming up for 30 seconds. Leave the scene running."
     sleep 30
+    measure_start="$(date '+%Y-%m-%d %H:%M:%S%z')"
     start_seconds="$SECONDS"
     echo 'utc,elapsed_seconds,pid,rss_kib,cpu_percent' > "$output/process.csv"
     for (( point=0; point<=30; point+=5 )); do
@@ -169,6 +171,14 @@ profile() {
             "$pid" "$rss" "$cpu" >> "$output/process.csv"
         xcrun simctl io "$simulator" screenshot "$output/overlay-$point.png"
     done
+    measure_end="$(date '+%Y-%m-%d %H:%M:%S%z')"
+    xcrun simctl spawn "$simulator" log show --start "$measure_start" --end "$measure_end" \
+        --process "$pid" --style compact --predicate 'eventMessage BEGINSWITH "JITless timing event="' \
+        > "$output/gameplay-timing.log"
+    if grep -q 'JITless timing event=' "$output/gameplay-timing.log"; then
+        python3 "$script_dir/measure-execution.py" "$output/gameplay-timing.log" --minimum-seconds 28 \
+            > "$output/execution.json"
+    fi
 
     echo "Collecting process stacks for 15 seconds."
     statistics "$pid" "$process_start" >/dev/null
