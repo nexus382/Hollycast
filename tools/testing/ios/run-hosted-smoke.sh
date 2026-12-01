@@ -91,6 +91,24 @@ if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 printf '%s\n' "$pid" >"$guest/launch-pid.txt"
+guest_process="$(/bin/ps -p "$pid" -o lstart=)"
+if [[ -z "$guest_process" ]]; then
+    echo "Could not identify the original cold-launched guest process." >&2
+    exit 1
+fi
+
+# The real virtual controller can present a modal on its first display.
+# Clear it through native input, keeping the simctl-launched process alive.
+xcodebuild test -project "$script_dir/NativeChecks.xcodeproj" \
+    -scheme NativeChecks -destination "platform=iOS Simulator,id=$simulator" \
+    -parallel-testing-enabled NO -derivedDataPath "$helper_dir/startup-interaction" \
+    -only-testing:NativeChecks/NativeChecks/testDismissPauseTipInRunningFixture \
+    -resultBundlePath "$evidence/guest-interaction.xcresult" \
+    2>&1 | tee "$evidence/guest-interaction.log"
+if [[ "$(/bin/ps -p "$pid" -o lstart=)" != "$guest_process" ]]; then
+    echo "Pause-tip interaction did not preserve the original guest process." >&2
+    exit 1
+fi
 
 for (( attempt=0; attempt<35; attempt++ )); do
     sleep 0.3

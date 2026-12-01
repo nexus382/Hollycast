@@ -33,6 +33,21 @@ final class NativeChecks: XCTestCase {
     }
 
     @MainActor
+    func testDismissPauseTipInRunningFixture() {
+        continueAfterFailure = false
+        let app = activateRunningApp()
+        let tip = app.alerts["Help Tip"]
+        guard tip.waitForExistence(timeout: 10) else { return }
+        let pauseHelp = tip.staticTexts["To pause the game, press Up+Down or Left+Right on the virtual DPad."]
+        XCTAssertTrue(pauseHelp.exists, "An unexpected Help Tip interrupted the fixture.")
+        attach(app.windows.firstMatch.screenshot(), "guest-pause-tip")
+        let ok = tip.buttons["OK"]
+        XCTAssertTrue(ok.isHittable, "The pause tip could not be dismissed.")
+        ok.tap()
+        XCTAssertTrue(tip.waitForNonExistence(timeout: 10), "The pause tip stayed visible.")
+    }
+
+    @MainActor
     func testTouchBackgroundAndSaveState() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "org.hollycast.Hollycast")

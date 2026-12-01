@@ -85,12 +85,30 @@ if __name__ == "__main__":
                         help="Read older or underclocked builds as scheduler-only measurements.")
     parser.add_argument("--require-game-frames", action="store_true",
                         help="Require completed display scenes in a gameplay FPS measurement.")
+    parser.add_argument("--require-full-speed", action="store_true",
+                        help="Require at least 100 percent of the stock SH-4 execution rate.")
+    parser.add_argument("--jit-game-fps", type=float, metavar="FPS",
+                        help="Require the completed game FPS measured on a matched JIT replay.")
     args = parser.parse_args()
     if not math.isfinite(args.minimum_seconds) or args.minimum_seconds <= 0:
         parser.error("--minimum-seconds must be finite and positive")
+    if args.jit_game_fps is not None and (not math.isfinite(args.jit_game_fps) or args.jit_game_fps <= 0):
+        parser.error("--jit-game-fps must be finite and positive")
+    if args.legacy_scheduler_only and (args.require_full_speed or args.jit_game_fps is not None):
+        parser.error("performance acceptance requires a stock-clock execution measurement")
     try:
         with args.log.open() as stream:
-            print(json.dumps(measure(stream, args.minimum_seconds, args.legacy_scheduler_only,
-                                     args.require_game_frames), indent=2))
+            result = measure(stream, args.minimum_seconds, args.legacy_scheduler_only,
+                             args.require_game_frames or args.jit_game_fps is not None)
     except (OSError, ValueError) as error:
         sys.exit(str(error))
+    failed = False
+    if args.require_full_speed:
+        result["meets_full_execution_rate"] = result["execution_percent"] >= 100
+        failed = not result["meets_full_execution_rate"]
+    if args.jit_game_fps is not None:
+        result["reference_jit_game_fps"] = args.jit_game_fps
+        result["meets_jit_game_fps"] = result["game_scene_fps"] >= args.jit_game_fps
+        failed = failed or not result["meets_jit_game_fps"]
+    print(json.dumps(result, indent=2))
+    sys.exit(1 if failed else 0)
