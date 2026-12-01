@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -17,6 +19,8 @@ constexpr size_t MaxCatalogSize = 2 * 1024 * 1024;
 constexpr size_t MaxEntries = 1024;
 constexpr size_t MaxOperations = 256;
 constexpr size_t MaxTestedReleases = 32;
+constexpr u32 MaxDelayCycles = 0xfffff;
+constexpr std::string_view ContinuationSuffix = " (cont'd)";
 
 const json* field(const json& object, const char* name, const char* legacyName = nullptr)
 {
@@ -85,11 +89,39 @@ u32 operationRamSize(const GameIdentity& identity)
 	return system == "naomi" || system == "naomi2" || system == "systemsp" ? 32_MB : 16_MB;
 }
 
-bool validWrite(u32 width, u32 offset, u32 value, u32 ramSize)
+bool isGlobalControl(const Cheat& operation)
 {
-	return (width == 8 || width == 16 || width == 32)
-		&& static_cast<u64>(offset) + width / 8 <= ramSize
-		&& (width == 32 || value < (1u << width));
+	return operation.type == Cheat::Type::globalGate || operation.type == Cheat::Type::delay;
+}
+
+bool validOperation(const Cheat& operation, u32 ramSize)
+{
+	if (operation.builtIn || operation.incompleteImport || operation.valueMask != 0 || operation.repeatCount != 1
+			|| operation.repeatValueIncrement != 0 || operation.repeatAddressIncrement != 0
+			|| operation.destAddress != 0)
+		return false;
+	const u32 width = operation.size;
+	switch (operation.type)
+	{
+	case Cheat::Type::setValue:
+		if (width != 8 && width != 16 && width != 32)
+			return false;
+		break;
+	case Cheat::Type::writeOnce:
+		if (width != 16)
+			return false;
+		break;
+	case Cheat::Type::globalGate:
+		if (width != 32)
+			return false;
+		break;
+	case Cheat::Type::delay:
+		return width == 32 && operation.address == 0 && operation.value <= MaxDelayCycles;
+	default:
+		return false;
+	}
+	return static_cast<u64>(operation.address) + width / 8 <= ramSize
+		&& (width == 32 || operation.value < (1u << width));
 }
 
 bool parseOperation(const json& node, u32 ramSize, std::vector<Cheat>& out, std::string& error)
@@ -99,39 +131,63 @@ bool parseOperation(const json& node, u32 ramSize, std::vector<Cheat>& out, std:
 		error = "Operation must be an object";
 		return false;
 	}
+	const json* type = field(node, "type");
+	Cheat operation;
+	if (type != nullptr && (*type == "set" || *type == "freeze" || *type == "set_value" || *type == "setValue"))
+		// Legacy set and freeze both write every frame while enabled.
+		operation.type = Cheat::Type::setValue;
+	else if (type != nullptr && *type == "write_once")
+		operation.type = Cheat::Type::writeOnce;
+	else if (type != nullptr && *type == "global_gate")
+		operation.type = Cheat::Type::globalGate;
+	else if (type != nullptr && *type == "delay")
+		operation.type = Cheat::Type::delay;
+	else
+	{
+		error = "Unsupported operation type";
+		return false;
+	}
+
 	for (auto it = node.begin(); it != node.end(); ++it)
 	{
 		const auto& key = it.key();
-		if (key != "type" && key != "width" && key != "size" && key != "offset"
-				&& key != "address" && key != "value" && key != "description")
+		if (key == "type" || key == "description")
+			continue;
+		const bool validField = operation.type == Cheat::Type::delay ? key == "cycles"
+				: key == "width" || key == "size" || key == "offset" || key == "address" || key == "value";
+		if (!validField)
 		{
 			error = "Unsupported operation field";
 			return false;
 		}
 	}
-	const json* type = field(node, "type");
-	if (type == nullptr || (*type != "set" && *type != "freeze" && *type != "set_value" && *type != "setValue"))
+	if (!readString(node, "description", operation.description, 256, error))
+		return false;
+	if (operation.type == Cheat::Type::delay)
 	{
-		error = "Only set and freeze operations are supported";
+		operation.size = 32;
+		if (!readU32(node, "cycles", operation.value, error))
+			return false;
+	}
+	else
+	{
+		if ((node.contains("width") && node.contains("size")) || (node.contains("offset") && node.contains("address")))
+		{
+			error = "Operation contains conflicting field names";
+			return false;
+		}
+		if (!readU32(node, "width", operation.size, error, "size") || !readU32(node, "offset", operation.address, error, "address")
+				|| !readU32(node, "value", operation.value, error))
+			return false;
+	}
+	if (!validOperation(operation, ramSize))
+	{
+		error = operation.type == Cheat::Type::delay ? "Delay requires a 20-bit cycle count"
+				: "Operation width, RAM offset or value exceeds the limits for its type";
 		return false;
 	}
-	if ((node.contains("width") && node.contains("size")) || (node.contains("offset") && node.contains("address")))
-	{
-		error = "Operation contains conflicting field names";
-		return false;
-	}
-	u32 width, offset, value;
-	std::string description;
-	if (!readU32(node, "width", width, error, "size") || !readU32(node, "offset", offset, error, "address")
-			|| !readU32(node, "value", value, error) || !readString(node, "description", description, 256, error))
-		return false;
-	if (!validWrite(width, offset, value, ramSize))
-	{
-		error = "Operation width, offset or value exceeds the main RAM write limits";
-		return false;
-	}
-	// The cheat engine reapplies setValue on every frame while enabled.
-	out.emplace_back(Cheat::Type::setValue, description, false, width, offset, value);
+	// Runtime state starts when the local cheat is enabled.
+	out.push_back(std::move(operation));
 	return true;
 }
 
@@ -248,6 +304,11 @@ bool parseEntry(const json& node, CommunityCheatEntry& entry, std::string& error
 	for (const auto& operation : *operations)
 		if (!parseOperation(operation, ramSize, entry.operations, error))
 			return false;
+	if (std::all_of(entry.operations.begin(), entry.operations.end(), isGlobalControl))
+	{
+		error = "A cheat sequence must contain at least one RAM write";
+		return false;
+	}
 	return true;
 }
 }
@@ -257,11 +318,89 @@ std::string serializeReleaseDetails(const GameIdentity& game)
 	return serializeIdentity(game).dump(2, ' ', false, json::error_handler_t::replace);
 }
 
-bool isShareableCheat(const Cheat& operation, u32 ramSize)
+bool communityCheatFits(const std::vector<Cheat>& operations, u32 ramSize)
 {
-	return operation.type == Cheat::Type::setValue && operation.valueMask == 0 && operation.repeatCount == 1
-		&& operation.repeatValueIncrement == 0 && operation.repeatAddressIncrement == 0
-		&& operation.destAddress == 0 && validWrite(operation.size, operation.address, operation.value, ramSize);
+	if (operations.empty() || operations.size() > MaxOperations)
+		return false;
+	bool hasWrite = false;
+	for (const Cheat& operation : operations)
+	{
+		if (!validOperation(operation, ramSize))
+			return false;
+		hasWrite |= !isGlobalControl(operation);
+	}
+	return hasWrite;
+}
+
+bool communityCheatUsesGlobalControls(const std::vector<Cheat>& operations)
+{
+	return std::any_of(operations.begin(), operations.end(), isGlobalControl);
+}
+
+std::vector<CommunityCheatSelection> communityCheatSelections(const std::vector<Cheat>& cheats, u32 ramSize)
+{
+	struct NamedGroups
+	{
+		std::vector<size_t> indices;
+		bool inferredBoundary = false;
+	};
+	std::vector<CommunityCheatSelection> selections;
+	std::unordered_map<std::string, NamedGroups> namedGroups;
+	const size_t localCount = std::count_if(cheats.begin(), cheats.end(), [](const Cheat& operation) {
+		return !operation.builtIn;
+	});
+	const bool hasGlobalControls = std::any_of(cheats.begin(), cheats.end(), [](const Cheat& operation) {
+		return !operation.builtIn && isGlobalControl(operation);
+	});
+	for (auto first = cheats.begin(); first != cheats.end();)
+	{
+		const std::string& title = first->description;
+		const bool explicitStart = first->groupStart;
+		std::string continuation = title;
+		continuation += ContinuationSuffix;
+		auto end = first + 1;
+		while (end != cheats.end() && !end->groupStart && !(end - 1)->groupEnd
+				&& (explicitStart || end->description == title || end->description == continuation))
+			++end;
+		if (std::any_of(first, end, [](const Cheat& operation) { return !operation.builtIn; }))
+		{
+			auto& selection = selections.emplace_back();
+			selection.title = title;
+			const auto priorType = first == cheats.begin() || explicitStart || (first - 1)->groupEnd
+					? Cheat::Type::disabled : (first - 1)->type;
+			const bool followsCondition = priorType >= Cheat::Type::runNextIfEq && priorType <= Cheat::Type::runNextIfLt;
+			const bool orphanContinuation = !explicitStart && title.size() >= ContinuationSuffix.size()
+					&& title.compare(title.size() - ContinuationSuffix.size(), ContinuationSuffix.size(), ContinuationSuffix) == 0;
+			const bool explicitEnd = (end - 1)->groupEnd;
+			const auto count = static_cast<size_t>(end - first);
+			const std::string groupName = orphanContinuation
+					? title.substr(0, title.size() - ContinuationSuffix.size()) : title;
+			auto& sameName = namedGroups[groupName];
+			sameName.indices.push_back(selections.size() - 1);
+			sameName.inferredBoundary |= !explicitStart || !explicitEnd;
+			// A gate or delay can control every local operation, even outside its named group.
+			// A run-next condition can cross a description boundary.
+			if (!title.empty() && !orphanContinuation && !followsCondition && count <= MaxOperations
+					&& (!explicitStart || explicitEnd)
+					&& (!hasGlobalControls || count == localCount))
+			{
+				std::vector<Cheat> operations(first, end);
+				if (communityCheatFits(operations, ramSize))
+					selection.operations = std::move(operations);
+			}
+		}
+		first = end;
+	}
+	for (const auto& item : namedGroups)
+	{
+		const auto& group = item.second;
+		// A legacy duplicate makes every group under that name ambiguous.
+		// An older file can carry an end marker without a matching start.
+		if (group.inferredBoundary && group.indices.size() > 1)
+			for (size_t index : group.indices)
+				selections[index].operations.clear();
+	}
+	return selections;
 }
 
 bool identityMatchesGame(const GameIdentity& a, const GameIdentity& b)
@@ -396,16 +535,24 @@ std::string serializeEntry(const CommunityCheatEntry& entry, const char* reporte
 {
 	const GameIdentity& game = entry.identity;
 	const u32 ramSize = operationRamSize(game);
-	if (entry.operations.empty() || entry.operations.size() > MaxOperations)
+	if (!communityCheatFits(entry.operations, ramSize))
 		return {};
 
 	json operations = json::array();
 	for (const Cheat& operation : entry.operations)
 	{
-		if (!isShareableCheat(operation, ramSize))
-			return {};
+		if (operation.type == Cheat::Type::delay)
+		{
+			operations.push_back({ {"type", "delay"}, {"cycles", operation.value}, {"description", operation.description} });
+			continue;
+		}
+		const char* type = "set";
+		if (operation.type == Cheat::Type::writeOnce)
+			type = "write_once";
+		else if (operation.type == Cheat::Type::globalGate)
+			type = "global_gate";
 		operations.push_back({
-			{"type", "set"}, {"width", operation.size}, {"offset", operation.address},
+			{"type", type}, {"width", operation.size}, {"offset", operation.address},
 			{"value", operation.value}, {"description", operation.description},
 		});
 	}

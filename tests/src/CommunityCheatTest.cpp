@@ -56,6 +56,44 @@ TEST(CommunityCheatTest, RoundTripsExplicitWorkingEntry)
 	EXPECT_TRUE(serializeCommunityCheat(entry).empty());
 }
 
+TEST(CommunityCheatTest, RoundTripsOrderedGateDelayAndWriteOnce)
+{
+	CommunityCheatEntry entry;
+	entry.id = "startup";
+	entry.title = "Startup changes";
+	entry.identity.system = "dreamcast";
+	entry.identity.ramSize = 4096;
+	entry.operations.emplace_back(Cheat::Type::globalGate, "Wait for ready state", true, 32, 4092, 0x12345678);
+	entry.operations.emplace_back(Cheat::Type::delay, "Wait before writing", true, 32, 0, 0xfffff);
+	entry.operations.emplace_back(Cheat::Type::writeOnce, "Initial value", true, 16, 4094, 0xffff);
+	entry.operations.emplace_back(Cheat::Type::setValue, "Maintain value", true, 8, 16, 0xff);
+	entry.operations[1].delayFramesRemaining = 1;
+	entry.operations[2].appliedOnce = true;
+
+	const std::string submission = serializeCheatSubmission(entry, true);
+	std::vector<CommunityCheatEntry> entries;
+	std::string error;
+	ASSERT_TRUE(parseCommunityCatalog(R"({"formatVersion":1,"cheats":[)" + submission + "]}", entries, error)) << error;
+	ASSERT_EQ(entries.size(), 1u);
+	EXPECT_FALSE(entries[0].testedWorking);
+	const auto& operations = entries[0].operations;
+	ASSERT_EQ(operations.size(), entry.operations.size());
+	for (size_t i = 0; i < operations.size(); ++i)
+	{
+		EXPECT_EQ(operations[i].type, entry.operations[i].type);
+		EXPECT_EQ(operations[i].size, entry.operations[i].size);
+		EXPECT_EQ(operations[i].address, entry.operations[i].address);
+		EXPECT_EQ(operations[i].value, entry.operations[i].value);
+		EXPECT_EQ(operations[i].description, entry.operations[i].description);
+		EXPECT_FALSE(operations[i].enabled);
+	}
+	EXPECT_EQ(operations[1].delayFramesRemaining, 0u);
+	EXPECT_FALSE(operations[2].appliedOnce);
+	EXPECT_TRUE(communityCheatUsesGlobalControls(operations));
+	EXPECT_TRUE(communityCheatFits(operations, 4096));
+	EXPECT_FALSE(communityCheatFits(operations, 4095));
+}
+
 TEST(CommunityCheatTest, RejectsUnsupportedOperationsWithoutReplacingOutput)
 {
 	const char* invalidOperations[] = {
@@ -67,6 +105,13 @@ TEST(CommunityCheatTest, RejectsUnsupportedOperationsWithoutReplacingOutput)
 		R"({"type":"set","width":8,"offset":-1,"value":1})",
 		R"({"type":"set","width":8,"offset":0.0,"value":1})",
 		R"({"type":"set","width":8,"offset":0,"value":1,"repeat_count":2})",
+		R"({"type":"write_once","width":8,"offset":0,"value":1})",
+		R"({"type":"write_once","width":16,"offset":0,"value":65536})",
+		R"({"type":"global_gate","width":16,"offset":0,"value":1},{"type":"set","width":8,"offset":0,"value":1})",
+		R"({"type":"global_gate","width":32,"offset":4093,"value":1},{"type":"set","width":8,"offset":0,"value":1})",
+		R"({"type":"delay","cycles":1048576},{"type":"set","width":8,"offset":0,"value":1})",
+		R"({"type":"delay","cycles":0,"offset":0},{"type":"set","width":8,"offset":0,"value":1})",
+		R"({"type":"delay","cycles":0},{"type":"global_gate","width":32,"offset":0,"value":1})",
 	};
 	std::vector<CommunityCheatEntry> entries(1);
 	entries[0].id = "previous";
@@ -85,6 +130,142 @@ TEST(CommunityCheatTest, RejectsUnsupportedOperationsWithoutReplacingOutput)
 	EXPECT_TRUE(parseCommunityCatalog(R"({"formatVersion":1,"cheats":[]})", entries, error));
 	EXPECT_TRUE(entries.empty());
 	EXPECT_TRUE(error.empty());
+}
+
+TEST(CommunityCheatTest, CannotShareAWriteSeparatelyFromItsCondition)
+{
+	std::vector<Cheat> operations = {
+		{ Cheat::Type::runNextIfEq, "Check ready", false, 16, 0, 1 },
+		{ Cheat::Type::writeOnce, "Controlled write", false, 16, 2, 42 },
+		{ Cheat::Type::setValue, "Independent write", false, 16, 4, 43 },
+	};
+	const auto selections = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(selections.size(), 3u);
+	EXPECT_TRUE(selections[0].operations.empty());
+	EXPECT_TRUE(selections[1].operations.empty());
+	ASSERT_EQ(selections[2].operations.size(), 1u);
+	EXPECT_EQ(selections[2].operations[0].address, 4u);
+
+	operations[1].groupStart = true;
+	operations[1].groupEnd = true;
+	const auto separated = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(separated.size(), 3u);
+	EXPECT_TRUE(separated[0].operations.empty());
+	EXPECT_EQ(separated[1].operations.size(), 1u);
+}
+
+TEST(CommunityCheatTest, IncludesContiguousContinuationAndBlocksSplitGroups)
+{
+	std::vector<Cheat> operations = {
+		{ Cheat::Type::setValue, "Several writes", false, 32, 0, 11 },
+		{ Cheat::Type::setValue, "Several writes (cont'd)", false, 32, 4, 12 },
+		{ Cheat::Type::writeOnce, "Several writes", false, 16, 8, 13 },
+	};
+	const auto complete = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(complete.size(), 1u);
+	ASSERT_EQ(complete.front().operations.size(), operations.size());
+	EXPECT_EQ(complete.front().operations[1].address, 4u);
+	EXPECT_EQ(complete.front().operations[2].type, Cheat::Type::writeOnce);
+
+	operations.emplace(operations.begin() + 1, Cheat::Type::setValue, "Other write", false, 32, 12, 14);
+	const auto split = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(split.size(), 4u);
+	EXPECT_TRUE(split[0].operations.empty());
+	EXPECT_FALSE(split[1].operations.empty());
+	EXPECT_TRUE(split[2].operations.empty());
+	EXPECT_TRUE(split[3].operations.empty());
+}
+
+TEST(CommunityCheatTest, GlobalControlsRequireTheEntireLocalSequence)
+{
+	std::vector<Cheat> operations = {
+		{ Cheat::Type::setValue, "Built-in", true, 32, 0, 11, true },
+		{ Cheat::Type::globalGate, "Startup changes", false, 32, 4, 20 },
+		{ Cheat::Type::delay, "Startup changes", false, 32, 0, 0 },
+		{ Cheat::Type::writeOnce, "Startup changes", false, 16, 8, 22 },
+	};
+	const auto complete = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(complete.size(), 1u);
+	EXPECT_EQ(complete.front().operations.size(), 3u);
+
+	operations.emplace_back(Cheat::Type::setValue, "Another local code", false, 8, 12, 32);
+	const auto split = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(split.size(), 2u);
+	EXPECT_TRUE(split[0].operations.empty());
+	EXPECT_TRUE(split[1].operations.empty());
+}
+
+TEST(CommunityCheatTest, ExplicitBoundariesSeparateIdenticallyNamedCheats)
+{
+	std::vector<Cheat> operations = {
+		{ Cheat::Type::setValue, "Same name", false, 32, 0, 11 },
+		{ Cheat::Type::writeOnce, "Same name", false, 16, 4, 12 },
+	};
+	operations[0].groupStart = true;
+	operations[0].groupEnd = true;
+	operations[1].groupStart = true;
+	operations[1].groupEnd = true;
+	const auto selections = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(selections.size(), 2u);
+	ASSERT_EQ(selections[0].operations.size(), 1u);
+	ASSERT_EQ(selections[1].operations.size(), 1u);
+	EXPECT_EQ(selections[0].operations[0].address, 0u);
+	EXPECT_EQ(selections[1].operations[0].address, 4u);
+}
+
+TEST(CommunityCheatTest, ExplicitGroupUsesItsBoundariesAcrossDifferentDescriptions)
+{
+	std::vector<Cheat> operations = {
+		{ Cheat::Type::setValue, "Several writes", false, 32, 0, 11 },
+		{ Cheat::Type::writeOnce, "Second operation", false, 16, 4, 12 },
+	};
+	operations.front().groupStart = true;
+	operations.back().groupEnd = true;
+	const auto complete = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(complete.size(), 1u);
+	EXPECT_EQ(complete.front().operations.size(), 2u);
+
+	operations.back().groupEnd = false;
+	const auto incomplete = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(incomplete.size(), 1u);
+	EXPECT_TRUE(incomplete.front().operations.empty());
+}
+
+TEST(CommunityCheatTest, AClosedTailDoesNotResolveASplitLegacyGroup)
+{
+	std::vector<Cheat> operations = {
+		{ Cheat::Type::setValue, "Speed", false, 32, 0, 11 },
+		{ Cheat::Type::setValue, "Other", false, 16, 4, 12 },
+		{ Cheat::Type::setValue, "Speed", false, 32, 8, 13 },
+	};
+	operations.back().groupEnd = true;
+	const auto selections = communityCheatSelections(operations, 4096);
+	ASSERT_EQ(selections.size(), 3u);
+	EXPECT_TRUE(selections[0].operations.empty());
+	EXPECT_EQ(selections[1].operations.size(), 1u);
+	EXPECT_TRUE(selections[2].operations.empty());
+}
+
+TEST(CommunityCheatTest, AnIncompleteImportCannotBeSubmittedOrSerialized)
+{
+	CommunityCheatEntry entry;
+	entry.id = "startup";
+	entry.title = "Startup changes";
+	entry.identity.system = "dreamcast";
+	entry.operations = {
+		{ Cheat::Type::writeOnce, entry.title, false, 16, 4, 12 },
+		{ Cheat::Type::setValue, entry.title, false, 32, 8, 13 },
+	};
+	entry.operations.front().incompleteImport = true;
+	entry.operations.front().groupStart = true;
+	entry.operations.back().groupEnd = true;
+	ASSERT_FALSE(communityCheatFits(entry.operations, 4096));
+	EXPECT_TRUE(serializeCommunityCheat(entry).empty());
+	EXPECT_TRUE(serializeCheatSubmission(entry, true).empty());
+
+	const auto selections = communityCheatSelections(entry.operations, 4096);
+	ASSERT_EQ(selections.size(), 1u);
+	EXPECT_TRUE(selections.front().operations.empty());
 }
 
 TEST(CommunityCheatTest, ExactMatchRequiresReleaseEvidence)

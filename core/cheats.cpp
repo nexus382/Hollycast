@@ -31,6 +31,9 @@
 #include "oslib/storage.h"
 #include "oslib/i18n.h"
 
+#include <algorithm>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -69,8 +72,8 @@ const WidescreenCheat CheatManager::widescreen_cheats[] =
 		// Capcom vs. SNK 2 (JP)
 		// You can see the end of the backgrounds on each side.
 		{ "T1249M",     nullptr,    { 0x39BFD8, 0x34E9E8, 0x34EFBC }, { 0x43700000, 0x3F400000, 0x3F400000 } },
-		{ "T44902D 50", nullptr,    { 0x1DBFF8 }, { 0x43700000 } },		// Charge ‘n Blast (PAL)
-		{ "T4402M",     nullptr,    { 0x1DA9E0 }, { 0x43700000 } },		// Charge ‘n Blast (JP)
+		{ "T44902D 50", nullptr,    { 0x1DBFF8 }, { 0x43700000 } },		// Charge ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¹ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œn Blast (PAL)
+		{ "T4402M",     nullptr,    { 0x1DA9E0 }, { 0x43700000 } },		// Charge ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¹ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œn Blast (JP)
 		{ "MK-5104950", nullptr,    { 0x2D2D40, 0x2D2D70 }, { 0x3F400000, 0xC2700000 } },	// ChuChu Rocket! (PAL)
 		{ "T44903D 50", nullptr,    { 0x315300, 0x315334 }, { 0x43F00000, 0x3FAAAAAB } },	// Coaster Works (PAL)
 		// Confidential Mission (PAL) 022F0D58 43700000 - Only works on real Dreamcast
@@ -146,7 +149,7 @@ const WidescreenCheat CheatManager::widescreen_cheats[] =
 		{ "T22902D 50", nullptr,    { 0x278508 }, { 0x43700000 } },		// Kao The Kangaroo (PAL)
 		{ "T22903N",    nullptr,    { 0x2780A8 }, { 0x43700000 } },		// Kao The Kangaroo (USA)
 		{ "T47803M",    nullptr,    { 0x0FDFAC }, { 0x3F400000 } },		// Karous (JP)
-//		{ "T41901N",    nullptr,    { 0x53F580, 0xEFB748, 0xEFB750 }, { 0xC4200000, 0x43A00000, 0x43200000 } },	// KISS Psycho Circus – The Nightmare Child (USA)
+//		{ "T41901N",    nullptr,    { 0x53F580, 0xEFB748, 0xEFB750 }, { 0xC4200000, 0x43A00000, 0x43200000 } },	// KISS Psycho Circus ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ The Nightmare Child (USA)
 		{ "T2501M",     nullptr,    { 0x24A878, 0x24A8A8 }, { 0x43F00000, 0x3F400000 } },	// Langrisser Millenium (JP)
 		{ "T15111D 50", nullptr,    { 0x29B90C }, { 0x3F400000 } },		// Le Mans 24 Hours (PAL)
 		{ "T15116N",    nullptr,    { 0x2198EC }, { 0x3F400000 } },		// Looney Tunes: Space Race (USA)
@@ -201,7 +204,7 @@ const WidescreenCheat CheatManager::widescreen_cheats[] =
 		{ "xxxxxxxxxx", nullptr,    { 0x4FF25C, 0x4FF28C }, { 0x43F00000, 0x3F400000 } },	// Record of Lodoss War (De) (PAL)
 		{ "T7012D  09", nullptr,    { 0x50499C, 0x5049CC }, { 0x43F00000, 0x3F400000 } },	// Record of Lodoss War (Fr) (PAL)
 		{ "MK-5102151", nullptr,    { 0x3511A0 }, { 0x3FC58577 } },		// Red Dog (PAL)
-		{ "HDR-0074",   nullptr,    { 0x1FF60C, 0x1FF610, 0x1FF5DC }, { 0x3F400000, 0x3F800000, 0x43DC0000 } },	//Rent a Hero n°1
+		{ "HDR-0074",   nullptr,    { 0x1FF60C, 0x1FF610, 0x1FF5DC }, { 0x3F400000, 0x3F800000, 0x43DC0000 } },	//Rent a Hero nÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â°1
 		// Resident Evil: Code Veronica (De) (PAL)
 		// Code 1-4 removes the black bars on top and bottom in FMV
 		{ "xxxxxxxxxx", nullptr,    { 0x32A380, 0x383E18, 0x383E38, 0x383E58, 0x383E78 },
@@ -240,7 +243,7 @@ const WidescreenCheat CheatManager::widescreen_cheats[] =
 //		{ "MK-51019",   nullptr,    { 0xB83A48 }, { 0x3F400000 } },		// Sega Rally 2 (USA) not working?
 //		{ "HDR0010",    nullptr,    { 0xBD9BA0 }, { 0x3F400000 } },		// Sega Rally 2 (JP) not working?
 		{ "HDR-0151",   nullptr,    { 0xAF57DC, 0xAF580C, 0x2122A0 },
-				{ 0x43F00000, 0x3F400000, 0x3F400000 } },					// SGGG – Segagaga (JP)
+				{ 0x43F00000, 0x3F400000, 0x3F400000 } },					// SGGG ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ Segagaga (JP)
 		{ "MK-5105950", nullptr,    { 0x231EF8, 0x1EF370 }, { 0x43800000, 0x7C1EF400 } },	// Shenmue (PAL) code 1 reduces clipping
 		{ "MK-51059",   nullptr,    { 0x230250 }, { 0x43800000 }, { 0x43a00000 } },		// Shenmue (USA) Clipping
 		{ "HDR-0016",   nullptr,    { 0x22E8A0, 0x1EBE70 }, { 0x43800000, 0x7C1EBF00 } },	// Shenmue (JP) code 1 reduces clipping
@@ -383,6 +386,94 @@ void CheatManager::setActive(bool active)
 		EventManager::unlisten(Event::VBlank, vblankCallback, this);
 }
 
+constexpr int MaxCheatFileEntries = 4096;
+
+static u64 repeatStride(const Cheat& cheat)
+{
+	return (u64)cheat.repeatAddressIncrement * cheat.size / 8;
+}
+
+static bool validateCheat(Cheat& cheat)
+{
+	if (cheat.type == Cheat::Type::delay)
+	{
+		cheat.requiredRamSize = 0;
+		return cheat.size == 32 && cheat.address == 0 && cheat.value <= 0xfffff;
+	}
+	if (cheat.size != 1 && cheat.size != 2 && cheat.size != 4
+			&& cheat.size != 8 && cheat.size != 16 && cheat.size != 32)
+		return false;
+	const u32 width = cheat.size < 8 ? 1 : cheat.size / 8;
+	u64 end = (u64)cheat.address + width;
+	switch (cheat.type)
+	{
+	case Cheat::Type::setValue:
+	case Cheat::Type::increase:
+	case Cheat::Type::decrease:
+		// A zero stride can still repeat a write. Bound its work as well as its span.
+		if (cheat.repeatCount > RAM_SIZE)
+			return false;
+		if (cheat.repeatCount > 1)
+		{
+			const u64 stride = repeatStride(cheat);
+			if (stride > RAM_SIZE)
+				return false;
+			end += (cheat.repeatCount - 1) * stride;
+		}
+		break;
+	case Cheat::Type::copy:
+		// Copies step by one byte, including when the access width exceeds a byte.
+		end = (u64)std::max(cheat.address, cheat.destAddress) + width;
+		if (cheat.repeatCount > 1)
+			end += cheat.repeatCount - 1;
+		break;
+	case Cheat::Type::globalGate:
+		if (cheat.size != 32)
+			return false;
+		break;
+	case Cheat::Type::writeOnce:
+		if (cheat.size != 16 || cheat.value > 0xffff)
+			return false;
+		break;
+	case Cheat::Type::runNextIfEq:
+	case Cheat::Type::runNextIfNeq:
+	case Cheat::Type::runNextIfGt:
+	case Cheat::Type::runNextIfLt:
+		break;
+	default:
+		return false;
+	}
+	if (end > RAM_SIZE)
+		return false;
+	cheat.requiredRamSize = (u32)end;
+	return true;
+}
+
+void CheatManager::enableCheat(size_t index, bool enabled)
+{
+	Cheat& cheat = cheats[index];
+	if (cheat.enabled == enabled)
+		return;
+	cheat.enabled = enabled;
+	if (cheat.type == Cheat::Type::writeOnce)
+		cheat.appliedOnce = false;
+	if (cheat.type == Cheat::Type::delay && enabled)
+	{
+		// Convert SH4 cycles to VBlank frames, rounding up. Zero denotes 1,000 cycles.
+		const int clockMHz = config::Sh4Clock.get();
+		const u64 cyclesPerFrame = (u64)(clockMHz > 0 ? clockMHz : 200) * 1000000 / 60;
+		const u32 cycles = cheat.value == 0 ? 1000 : cheat.value;
+		cheat.delayFramesRemaining = (u32)((cycles + cyclesPerFrame - 1) / cyclesPerFrame);
+	}
+	if (cheat.type == Cheat::Type::globalGate || cheat.type == Cheat::Type::delay)
+	{
+		if (enabled)
+			++enabledFrameControls;
+		else
+			--enabledFrameControls;
+	}
+}
+
 void CheatManager::loadCheatFile(const std::string& filename)
 {
 #ifndef LIBRETRO
@@ -397,51 +488,109 @@ void CheatManager::loadCheatFile(const std::string& filename)
 		return;
 	}
 
-	hostfs::File* cheatfile = hostfs::storage().openFile(filename, "r");
+	std::unique_ptr<hostfs::File> cheatfile(hostfs::storage().openFile(filename, "r"));
 	if (cheatfile == nullptr)
 	{
 		WARN_LOG(COMMON, "Cannot open cheat file '%s'", filename.c_str());
 		return;
 	}
 	config::IniFile cfg;
-	cfg.load(cheatfile);
-	delete cheatfile;
+	cfg.load(cheatfile.get());
 
-	int count = cfg.getInt("", "cheats", 0);
-	cheats.clear();
-	for (int i = 0; count == 0 || i < count; i++)
+	const int64_t count = cfg.getInt64("", "cheats", 0);
+	const int loopLimit = count <= 0 || count > MaxCheatFileEntries ? MaxCheatFileEntries : (int)count;
+	std::vector<Cheat> loaded;
+	size_t groupStartIndex = 0;
+	bool incompleteGroup = false;
+	bool pendingGroupStart = false;
+	bool discardGuardedRow = false;
+	auto finishGroup = [&] {
+		if (incompleteGroup)
+			for (size_t i = groupStartIndex; i < loaded.size(); i++)
+				loaded[i].incompleteImport = true;
+		groupStartIndex = loaded.size();
+		incompleteGroup = false;
+		pendingGroupStart = false;
+	};
+	for (int i = 0; i < loopLimit; i++)
 	{
-		std::string prefix = "cheat" + std::to_string(i) + "_";
+		const std::string prefix = "cheat" + std::to_string(i) + "_";
+		const int64_t address = cfg.getInt64("", prefix + "address", -1);
+		if (count <= 0 && address == -1)
+			break;
+		const int64_t type = cfg.getInt64("", prefix + "cheat_type", 0);
+		const bool groupStart = cfg.getBool("", prefix + "group_start", false);
+		const bool groupEnd = cfg.getBool("", prefix + "group_end", false);
+		if (groupStart)
+		{
+			finishGroup();
+			pendingGroupStart = true;
+			discardGuardedRow = false;
+		}
+		auto discardRow = [&](bool incomplete) {
+			// Removing a row must not change the target of a surviving condition.
+			if (loaded.size() > groupStartIndex)
+				loaded.back().groupEnd = true;
+			discardGuardedRow = !groupEnd && type >= (int)Cheat::Type::runNextIfEq
+				&& type <= (int)Cheat::Type::runNextIfLt;
+			incompleteGroup |= incomplete;
+			if (groupEnd)
+				finishGroup();
+		};
+		if (type == (int)Cheat::Type::disabled || discardGuardedRow)
+		{
+			discardRow(discardGuardedRow || address < 0 || !cfg.getString("", prefix + "code").empty());
+			continue;
+		}
+		const int64_t size = cfg.getInt64("", prefix + "memory_search_size", 0);
+		const int64_t repeatCount = cfg.getInt64("", prefix + "repeat_count", 1);
+		const int64_t stride = cfg.getInt64("", prefix + "repeat_add_to_address", 0);
+		const int64_t dest = cfg.getInt64("", prefix + "dest_address", 0);
+		const int64_t mask = cfg.getInt64("", prefix + "address_bit_position", 0);
+		const int64_t value = cfg.getInt64("", prefix + "value", 0);
+		const int64_t valueIncrement = cfg.getInt64("", prefix + "repeat_add_to_value", 0);
+		if (address < 0 || address > UINT32_MAX || type < 0 || type > (int)Cheat::Type::delay
+				|| size < 0 || size > 5 || repeatCount < 0 || repeatCount > UINT32_MAX
+				|| stride < 0 || stride > UINT32_MAX || dest < 0 || dest > UINT32_MAX
+				|| mask < 0 || mask > UINT8_MAX || value < INT32_MIN || value > UINT32_MAX
+				|| valueIncrement < INT32_MIN || valueIncrement > UINT32_MAX)
+		{
+			WARN_LOG(COMMON, "Invalid cheat %d", i);
+			discardRow(true);
+			continue;
+		}
 		Cheat cheat{};
 		cheat.description = cfg.getString("", prefix + "desc", "Cheat " + std::to_string(i + 1));
-		cheat.address = cfg.getInt("", prefix + "address", -1);
-		if (count == 0 && cheat.address == (u32)-1)
-			break;
-		if (cheat.address >= RAM_SIZE)
+		cheat.address = (u32)address;
+		cheat.type = (Cheat::Type)type;
+		cheat.size = 1u << size;
+		cheat.value = (u32)value;
+		cheat.repeatCount = (u32)repeatCount;
+		cheat.repeatValueIncrement = (u32)valueIncrement;
+		cheat.repeatAddressIncrement = (u32)stride;
+		cheat.destAddress = (u32)dest;
+		cheat.valueMask = (u8)mask;
+		cheat.groupStart = pendingGroupStart;
+		cheat.groupEnd = groupEnd;
+		cheat.incompleteImport = cfg.getBool("", prefix + "incomplete_import", false);
+		if (!validateCheat(cheat))
 		{
-			WARN_LOG(COMMON, "Invalid address %x", cheat.address);
+			WARN_LOG(COMMON, "Invalid cheat %d span or operands", i);
+			discardRow(true);
 			continue;
 		}
-		cheat.type = (Cheat::Type)cfg.getInt("", prefix + "cheat_type", (int)Cheat::Type::disabled);
-		cheat.size = 1 << cfg.getInt("", prefix + "memory_search_size", 0);
-		cheat.value = cfg.getInt("", prefix + "value", cheat.value);
-		cheat.repeatCount = cfg.getInt("", prefix + "repeat_count", cheat.repeatCount);
-		cheat.repeatValueIncrement = cfg.getInt("", prefix + "repeat_add_to_value", cheat.repeatValueIncrement);
-		cheat.repeatAddressIncrement = cfg.getInt("", prefix + "repeat_add_to_address", cheat.repeatAddressIncrement);
-		cheat.enabled = cfg.getBool("", prefix + "enable", false);
-		cheat.destAddress = cfg.getInt("", prefix + "dest_address", 0);
-		if (cheat.destAddress >= RAM_SIZE)
-		{
-			WARN_LOG(COMMON, "Invalid address %x", cheat.destAddress);
-			continue;
-		}
-		cheat.valueMask = cfg.getInt("", prefix + "address_bit_position", 0);
-		if (cheat.type != Cheat::Type::disabled)
-			cheats.push_back(cheat);
+		loaded.push_back(std::move(cheat));
+		pendingGroupStart = false;
+		if (groupEnd)
+			finishGroup();
 	}
+	incompleteGroup |= count > MaxCheatFileEntries;
+	finishGroup();
+	cheats.swap(loaded);
+	enabledFrameControls = 0;
 	setActive(!cheats.empty());
 	INFO_LOG(COMMON, "%d cheats loaded", (int)cheats.size());
-	if (!cheats.empty())
+	if (!cheats.empty() && !gameId.empty())
 		config::saveStr("cheats", gameId, filename);
 #endif
 }
@@ -452,6 +601,7 @@ void CheatManager::reset(const std::string& gameId)
 	if (this->gameId != gameId)
 	{
 		cheats.clear();
+		enabledFrameControls = 0;
 		setActive(false);
 		this->gameId = gameId;
 
@@ -676,7 +826,8 @@ void CheatManager::writeRam(u32 addr, u32 value, u32 bits)
 
 void CheatManager::apply()
 {
-	if (widescreen_cheat != nullptr)
+	const bool blockUserCheats = settings.raHardcoreMode || settings.network.online;
+	if (widescreen_cheat != nullptr && !settings.raHardcoreMode)
 	{
 		for (size_t i = 0; i < std::size(widescreen_cheat->addresses) && widescreen_cheat->addresses[i] != 0; i++)
 		{
@@ -686,78 +837,106 @@ void CheatManager::apply()
 				writeRam(address, widescreen_cheat->values[i], 32);
 		}
 	}
-	if (active)
-	{
-		bool skipCheat = false;
-		for (const Cheat& cheat : cheats)
-		{
-			if (!cheat.builtIn && settings.network.online)
-				continue;
-			if (skipCheat) {
-				skipCheat = false;
-				continue;
-			}
-			if (!cheat.enabled)
-				continue;
+	if (!active)
+		return;
 
-			bool setValue = false;
-			u32 valueToSet = 0;
-			switch (cheat.type)
+	auto skipNext = [this](const Cheat& cheat) {
+		if (cheat.groupEnd)
+			return false;
+		switch (cheat.type)
+		{
+		case Cheat::Type::runNextIfEq:
+			return readRam(cheat.address, cheat.size) != cheat.value;
+		case Cheat::Type::runNextIfNeq:
+			return readRam(cheat.address, cheat.size) == cheat.value;
+		case Cheat::Type::runNextIfGt:
+			return readRam(cheat.address, cheat.size) <= cheat.value;
+		case Cheat::Type::runNextIfLt:
+			return readRam(cheat.address, cheat.size) >= cheat.value;
+		default:
+			return false;
+		}
+	};
+
+	bool blockFrame = blockUserCheats;
+	if (!blockFrame && enabledFrameControls != 0)
+	{
+		// Frame controls affect every user cheat, so take their decisions before any writes.
+		bool skip = false;
+		for (Cheat& cheat : cheats)
+		{
+			if (skip)
 			{
-			case Cheat::Type::disabled:
-			default:
-				break;
-			case Cheat::Type::setValue:
-				setValue = true;
-				valueToSet = cheat.value;
-				break;
-			case Cheat::Type::increase:
-				setValue = true;
-				valueToSet = readRam(cheat.address, cheat.size) + cheat.value;
-				break;
-			case Cheat::Type::decrease:
-				setValue = true;
-				valueToSet = readRam(cheat.address, cheat.size) - cheat.value;
-				break;
-			case Cheat::Type::runNextIfEq:
-				skipCheat = readRam(cheat.address, cheat.size) != cheat.value;
-				break;
-			case Cheat::Type::runNextIfNeq:
-				skipCheat = readRam(cheat.address, cheat.size) == cheat.value;
-				break;
-			case Cheat::Type::runNextIfGt:
-				skipCheat = readRam(cheat.address, cheat.size) <= cheat.value;
-				break;
-			case Cheat::Type::runNextIfLt:
-				skipCheat = readRam(cheat.address, cheat.size) >= cheat.value;
-				break;
-			case Cheat::Type::copy:
-				for (u32 i = 0; i < cheat.repeatCount; i++)
-					writeRam(cheat.destAddress + i, readRam(cheat.address + i, cheat.size), cheat.size);
-				break;
+				skip = false;
+				if (!cheat.groupStart)
+					continue;
 			}
-			if (setValue)
+			if (!cheat.enabled || cheat.builtIn || cheat.requiredRamSize > RAM_SIZE)
+				continue;
+			if (cheat.type == Cheat::Type::globalGate && readRam(cheat.address, cheat.size) != cheat.value)
+				blockFrame = true;
+			else if (cheat.type == Cheat::Type::delay && cheat.delayFramesRemaining != 0)
 			{
-				u32 address = cheat.address;
-				for (u32 repeat = 0; repeat < cheat.repeatCount; repeat++)
-				{
-					u32 curVal = readRam(address, cheat.size);
-					if (cheat.size < 8)
-					{
-						for (int i = 0; i < 8; i++)
-						{
-							int bitmask = 1 << i;
-							if ((cheat.valueMask & bitmask) == 0)
-								// keep current bit value
-								valueToSet = (valueToSet & ~bitmask) | (curVal & bitmask);
-						}
-					}
-					if (curVal != valueToSet)
-						writeRam(address, valueToSet, cheat.size);
-					address += cheat.repeatAddressIncrement * cheat.size / 8;
-					valueToSet += cheat.repeatValueIncrement;
-				}
+				--cheat.delayFramesRemaining;
+				blockFrame = true;
 			}
+			else
+				skip = skipNext(cheat);
+		}
+	}
+
+	bool skip = false;
+	for (Cheat& cheat : cheats)
+	{
+		if (skip)
+		{
+			skip = false;
+			if (!cheat.groupStart)
+				continue;
+		}
+		if (!cheat.enabled || (!cheat.builtIn && blockFrame) || cheat.requiredRamSize > RAM_SIZE)
+			continue;
+
+		u32 valueToSet = cheat.value;
+		switch (cheat.type)
+		{
+		case Cheat::Type::increase:
+			valueToSet = readRam(cheat.address, cheat.size) + cheat.value;
+			break;
+		case Cheat::Type::decrease:
+			valueToSet = readRam(cheat.address, cheat.size) - cheat.value;
+			break;
+		case Cheat::Type::setValue:
+			break;
+		case Cheat::Type::copy:
+			for (u32 i = 0; i < cheat.repeatCount; i++)
+				writeRam(cheat.destAddress + i, readRam(cheat.address + i, cheat.size), cheat.size);
+			continue;
+		case Cheat::Type::writeOnce:
+			if (!cheat.appliedOnce)
+			{
+				writeRam(cheat.address, cheat.value, cheat.size);
+				cheat.appliedOnce = true;
+			}
+			continue;
+		default:
+			skip = skipNext(cheat);
+			continue;
+		}
+
+		u64 address = cheat.address;
+		const u64 stride = repeatStride(cheat);
+		const u32 accessMask = cheat.size == 32 ? UINT32_MAX : cheat.size == 16 ? 0xffffu : 0xffu;
+		for (u32 repeat = 0; repeat < cheat.repeatCount; repeat++)
+		{
+			const u32 curVal = readRam((u32)address, cheat.size);
+			u32 value = valueToSet & accessMask;
+			if (cheat.size < 8)
+				value = (value & cheat.valueMask) | (curVal & ~u32(cheat.valueMask));
+			if (curVal != value)
+				writeRam((u32)address, value, cheat.size);
+			address += stride;
+			valueToSet += cheat.repeatValueIncrement;
 		}
 	}
 }
@@ -791,7 +970,11 @@ static std::vector<u32> parseCodes(const std::string& s)
 }
 
 // Decrypt (some) Action Replay/Gameshark/Codebreaker/Xploder encrypted codes
-// Master codes change the encryption method and thus are not supported (07xxxxxx)
+// Master codes (071000XX) change the encryption method for following codes.
+// Decrypt state changes ONLY via a master code (case 7). It must not evolve
+// per decrypted word: independent AR codes are each encrypted for a fresh
+// decrypt state, so per-word evolution breaks them (see
+// TestRealWorldSonicAdventureCodes).
 // Taken from DCcrypt
 constexpr u32 Seeds[16] = {
 	0xA53A8888,
@@ -801,57 +984,59 @@ constexpr u32 Seeds[16] = {
 	0x43174312, 0x1D7A6C99, 0x874224A2
 };
 
-static u32 decryptCode(u32 v)
+static u32 decryptCode(u32 v, u32 mode)
 {
-	constexpr u32 something = 6;
-
 	if ((v & 0xf0000000) == 0)
 		return v;
 	u32 seed = Seeds[v >> 28];
-	if (something & 4)
+	v &= 0x0fffffff;
+	if (mode & 4)
 		v = (((v << 1) & 0x0FFFFFFE) | ((v >> 27) & 1));
-	if (something & 2) {
+	if (mode & 2) {
 		v = (((v << 1) & 0x0FFFFFFE) | ((v >> 27) & 1));
 		v = (((v << 8) & 0x0FFFFF00) | ((v >> 20) & 0xFF));
 	}
-	if (something & 1)
+	if (mode & 1)
 		seed >>= 4;
-	u32 ret = (seed & 0x0FFFFFFF) ^ v;
-	//if ((ret & 0x0FF00000) != 0x07100000)
-	//	something = (ret & 0x0f) + 6;
-	return ret;
+	return (seed & 0x0FFFFFFF) ^ v;
 }
 
 static u32 decryptArg(u32 v) {
 	return (((v + 0x543700D0) >> 29) | ((v + 0x543700D0) * 8)) ^ Seeds[0];
 }
 
-void CheatManager::addGameSharkCheat(const std::string& name, const std::string& s)
+bool CheatManager::addGameSharkCheat(const std::string& name, const std::string& s)
 {
 	std::vector<u32> codes = parseCodes(s);
 	Cheat conditionCheat;
-	unsigned conditionLimit = 0;
+	size_t conditionLimit = 0;
+	std::optional<size_t> directConditionStart;
+	u32 decryptMode = 6;
+	unsigned skipped = 0;
 
 	const size_t prevSize = cheats.size();
 	try {
-		for (unsigned i = 0; i < codes.size(); i++)
+		for (size_t i = 0; i < codes.size(); i++)
 		{
+			const size_t operationStart = cheats.size();
 			if (i < conditionLimit)
 				cheats.push_back(conditionCheat);
+			const size_t operandStart = cheats.size();
+			bool changesDecryptMode = false;
 			Cheat cheat{};
 			cheat.description = name;
 			u32 code = (codes[i] & 0xff000000) >> 24;
 			if (code & 0xf0)
 			{
 				// encrypted code
-				codes[i] = decryptCode(codes[i]);
+				codes[i] = decryptCode(codes[i], decryptMode);
 				code = (codes[i] & 0xff000000) >> 24;
 				if (code == 4 && i + 2 < codes.size()) {
 					// following args are also encrypted
 					codes[i + 1] = decryptArg(codes[i + 1]);
 					codes[i + 2] = decryptArg(codes[i + 2]);
 				}
-				else if (code == 0xd && i + 2 < codes.size()) {
+				else if (code == 0xd && i + 1 < codes.size()) {
 					// following arg is also encrypted
 					codes[i + 1] = decryptArg(codes[i + 1]);
 				}
@@ -939,7 +1124,11 @@ void CheatManager::addGameSharkCheat(const std::string& name, const std::string&
 						}
 						break;
 					default:
-						throw FlycastException(Ts("Unsupported cheat type"));
+						// Well-formed but unsupported 0x03 subcode (>= 7): skip
+						// single word. Assumes single-word encoding; a multi-word
+						// form would misalign the following codes.
+						skipped++;
+						break;
 					}
 				}
 				break;
@@ -972,14 +1161,48 @@ void CheatManager::addGameSharkCheat(const std::string& name, const std::string&
 				break;
 
 			case 7:
-				// change decryption type: 071000XX (example: 07100005)
-				throw FlycastException(Ts("Master codes aren't supported"));
-
-			// TODO 0xb delay applying codes: 0b0xxxxx
-			//     Delay putting on codes for xxxxx cycles. Default 1000 (0x3e7)
-			// TODO 0xc global enable test: 0cxxxxxx vvvvvvvv
-			//     If the value at address 8Cxxxxxx is equal to vvvvvvvv, execute ALL codes;
-			//     otherwise no codes are executed. Useful for waiting until game has loaded.
+				// Master code: 071000XX sets decryption mode for following codes.
+				if ((codes[i] & 0xFFFFFF00) == 0x07100000)
+				{
+					decryptMode = (codes[i] & 0x0f) + 6;
+					changesDecryptMode = true;
+				}
+				else
+				{
+					// Other 07xxxxxx forms have no proven semantics: skip.
+					skipped++;
+				}
+				break;
+			case 0xb:
+				{
+					// 0B0XXXXX delay for XXXXX cycles (20-bit operand, 0 = 1000).
+					// Other 0xB forms (middle nibble != 0) have no proven
+					// semantics: keep skipping single word.
+					if ((codes[i] & 0x00F00000) != 0)
+					{
+						skipped++;
+						break;
+					}
+					cheat.type = Cheat::Type::delay;
+					cheat.size = 32;
+					cheat.address = 0;
+					cheat.value = codes[i] & 0x000FFFFF;
+					cheats.push_back(cheat);
+				}
+				break;
+			case 0xc:
+				{
+					// Global enable: if value at 8Cxxxxxx == vvvvvvvv, execute ALL
+					// codes; otherwise execute none. Useful for waiting until loaded.
+					if (i + 1 >= codes.size())
+						throw FlycastException(Ts("Missing value"));
+					cheat.type = Cheat::Type::globalGate;
+					cheat.size = 32;
+					cheat.address = codes[i] & 0x00ffffff;
+					cheat.value = codes[++i];
+					cheats.push_back(cheat);
+				}
+				break;
 
 			case 0xd:
 				{
@@ -1038,16 +1261,52 @@ void CheatManager::addGameSharkCheat(const std::string& name, const std::string&
 					conditionCheat = cheat;
 				}
 				break;
-
-			// TODO 0xF: 0F-XXXXXX 0000YYYY
-			//    16-Bit Write Once Immediately. (Activator code)
-
+			case 0xf:
+				{
+					// 16-bit write once immediately: 0Fxxxxxx 0000YYYY.
+					if (i + 1 >= codes.size())
+						throw FlycastException(Ts("Missing value"));
+					cheat.type = Cheat::Type::writeOnce;
+					cheat.size = 16;
+					cheat.address = codes[i] & 0x00ffffff;
+					cheat.value = codes[++i] & 0x0000ffff;
+					cheats.push_back(cheat);
+				}
+				break;
 			default:
-				throw FlycastException(Ts("Unsupported cheat type"));
+				// Well-formed but unsupported nibble (e.g. 6, 8, 9, A): skip
+				// single word. Assumes single-word encoding; a multi-word form
+				// would misalign the following codes.
+				skipped++;
+				break;
 			}
+			if (cheats.size() == operandStart)
+			{
+				// A skipped word must not leave its condition attached to a later operation.
+				cheats.resize(operationStart);
+				if (!changesDecryptMode && directConditionStart)
+					cheats.resize(*directConditionStart);
+			}
+			if (code == 0xd)
+				directConditionStart = operationStart;
+			else if (!changesDecryptMode)
+				directConditionStart.reset();
 		}
+		if (skipped != 0)
+			WARN_LOG(COMMON, "Skipped %u unsupported GameShark codes in '%s'", skipped, name.c_str());
+		if (cheats.size() == prevSize)
+			return skipped == 0;
+		for (size_t i = prevSize; i < cheats.size(); i++)
+		{
+			if (!validateCheat(cheats[i]))
+				throw FlycastException(Ts("Invalid cheat code"));
+			cheats[i].incompleteImport = skipped != 0;
+		}
+		cheats[prevSize].groupStart = true;
+		cheats.back().groupEnd = true;
 		persistCheats();
-		setActive(!cheats.empty());
+		setActive(true);
+		return skipped == 0;
 	} catch (...) {
 		cheats.erase(cheats.begin() + prevSize, cheats.end());
 		throw;
@@ -1082,8 +1341,16 @@ void CheatManager::addLocalCheats(const std::string& name, const std::vector<Che
 			op.description = name;
 			op.enabled = false;
 			op.builtIn = false;
+			op.groupStart = false;
+			op.groupEnd = false;
+			op.appliedOnce = false;
+			op.delayFramesRemaining = 0;
+			if (!validateCheat(op))
+				throw FlycastException(Ts("Cannot add this cheat"));
 			cheats.push_back(std::move(op));
 		}
+		cheats[start].groupStart = true;
+		cheats.back().groupEnd = true;
 		persistCheats();
 		setActive(true);
 	} catch (...) {
@@ -1102,6 +1369,8 @@ void CheatManager::saveCheatFile(const std::string& filename)
 	{
 		if (cheat.builtIn)
 			continue;
+		if (i == MaxCheatFileEntries)
+			throw FlycastException(Ts("Can't save cheat file"));
 		std::string prefix = "cheat" + std::to_string(i) + "_";
 		cfg.set("", prefix + "address", cheat.address);
 		cfg.set("", prefix + "address_bit_position", cheat.valueMask);
@@ -1111,6 +1380,12 @@ void CheatManager::saveCheatFile(const std::string& filename)
 		cfg.set("", prefix + "desc", cheat.description);
 		cfg.set("", prefix + "dest_address", cheat.destAddress);
 		cfg.set("", prefix + "enable", false);	// force all cheats disabled at start
+		if (cheat.groupStart)
+			cfg.set("", prefix + "group_start", true);
+		if (cheat.groupEnd)
+			cfg.set("", prefix + "group_end", true);
+		if (cheat.incompleteImport)
+			cfg.set("", prefix + "incomplete_import", true);
 		cfg.set("", prefix + "handler", 1);
 		int memSize;
 		switch (cheat.size) {
@@ -1142,10 +1417,12 @@ void CheatManager::saveCheatFile(const std::string& filename)
 		i++;
 	}
 	cfg.set("", "cheats", i);
-	hostfs::File *fp = hostfs::storage().openFile(filename.c_str(), "w");
-	if (fp == nullptr)
+	std::string data;
+	cfg.save(data);
+	if (data.size() >= 1_MB)
 		throw FlycastException(Ts("Can't save cheat file"));
-	cfg.save(fp);
-	delete fp;
+	std::unique_ptr<hostfs::File> fp(hostfs::storage().openFile(filename, "w"));
+	if (fp == nullptr || fp->write(data.data(), 1, data.size()) != data.size())
+		throw FlycastException(Ts("Can't save cheat file"));
 #endif
 }

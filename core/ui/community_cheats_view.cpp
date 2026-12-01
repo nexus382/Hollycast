@@ -213,8 +213,9 @@ void browseCatalog(const GameIdentity& release)
 		if (related)
 		{
 			ImGui::TextWrapped("%s: %s", T("Your release"), cheatWorksOnRelease(entry, release) ? T("Working") : T("Untested"));
-			const bool fits = std::all_of(entry.operations.begin(), entry.operations.end(),
-					[&](const Cheat& op) { return isShareableCheat(op, release.ramSize); });
+			if (communityCheatUsesGlobalControls(entry.operations))
+				ImGui::TextWrapped("%s", T("This entry includes a gate or delay that affects all enabled local cheats. Enable every row added for this entry before resuming."));
+			const bool fits = communityCheatFits(entry.operations, release.ramSize);
 			DisabledScope disabled(!fits);
 			if (ImGui::Button(T("Add disabled to local cheats")))
 			{
@@ -285,6 +286,7 @@ void drawCommunityCheats()
 {
 	static GameIdentity release;
 	static CommunityCheatEntry submission;
+	static std::vector<CommunityCheatSelection> localCheats;
 	static bool userTested = false;
 	if (ImGui::Button(T("Community cheats")))
 	{
@@ -310,6 +312,11 @@ void drawCommunityCheats()
 		submission = {};
 		userTested = false;
 		submission.identity = currentRelease();
+		std::vector<Cheat> operations;
+		operations.reserve(cheatManager.cheatCount());
+		for (size_t i = 0; i < cheatManager.cheatCount(); ++i)
+			operations.push_back(cheatManager.cheatAt(i));
+		localCheats = communityCheatSelections(operations, RAM_SIZE);
 		ImGui::OpenPopup("communitySubmit");
 	}
 	centerNextWindow();
@@ -320,46 +327,46 @@ void drawCommunityCheats()
 		ImGui::CloseCurrentPopup();
 	showRelease(submission.identity);
 	ImGui::Separator();
-	ImGui::TextWrapped("%s", T("Choose a local cheat to share. The catalog accepts direct RAM writes."));
-	for (size_t first = 0; first < cheatManager.cheatCount();)
+	if (localCheats.empty())
+		ImGui::TextWrapped("%s", T("There are no local cheats to share."));
+	else
+		ImGui::TextWrapped("%s", T("Choose a local cheat to share."));
+	if (std::any_of(localCheats.begin(), localCheats.end(), [](const auto& cheat) { return cheat.operations.empty(); }))
+		ImGui::TextWrapped("%s", T("Only complete, supported sequences can be shared. Partial imports, conditional writes, split groups, and gates or delays that affect other local cheats can prevent sharing."));
+	for (size_t i = 0; i < localCheats.size(); ++i)
 	{
-		const Cheat& op = cheatManager.cheatAt(first);
-		size_t end = first;
-		bool supported = !op.description.empty();
-		do
+		const auto& cheat = localCheats[i];
+		ImGui::PushID(static_cast<int>(i));
 		{
-			const Cheat& next = cheatManager.cheatAt(end++);
-			supported &= !next.builtIn && isShareableCheat(next, RAM_SIZE);
-		} while (end < cheatManager.cheatCount() && cheatManager.cheatDescription(end) == op.description);
-		// Never share the write following a separately named conditional as a standalone freeze.
-		if (first != 0)
-		{
-			const Cheat::Type prior = cheatManager.cheatAt(first - 1).type;
-			supported &= prior < Cheat::Type::runNextIfEq || prior > Cheat::Type::runNextIfLt;
-		}
-		ImGui::PushID(static_cast<int>(first));
-		{
-			DisabledScope disabled(!supported || end - first > 256);
-			if (ImGui::Selectable(op.description.c_str(), false, ImGuiSelectableFlags_NoAutoClosePopups))
+			DisabledScope disabled(cheat.operations.empty());
+			if (ImGui::Selectable(cheat.title.empty() ? T("(Unnamed cheat)") : cheat.title.c_str(),
+					false, ImGuiSelectableFlags_NoAutoClosePopups))
 			{
-				submission.title = op.description;
-				submission.operations.clear();
-				for (size_t i = first; i < end; ++i)
-					submission.operations.push_back(cheatManager.cheatAt(i));
+				submission.title = cheat.title;
+				submission.operations = cheat.operations;
 				userTested = false;
 				submission.id = "submission";
 				const std::string seed = serializeCommunityCheat(submission);
-				MD5Sum hash;
-				submission.id = hexDigest(hash.add(seed.data(), static_cast<unsigned long>(seed.size())));
+				if (seed.empty())
+				{
+					submission.operations.clear();
+					gui_error(T("This cheat cannot be shared in the community format."));
+				}
+				else
+				{
+					MD5Sum hash;
+					submission.id = hexDigest(hash.add(seed.data(), static_cast<unsigned long>(seed.size())));
+				}
 			}
 		}
 		ImGui::PopID();
-		first = end;
 	}
 	if (!submission.operations.empty())
 	{
 		ImGui::Separator();
 		ImGui::TextWrapped("%s", submission.title.c_str());
+		if (communityCheatUsesGlobalControls(submission.operations))
+			ImGui::TextWrapped("%s", T("This sequence contains a gate or delay that affects all enabled local cheats."));
 		ImGui::Checkbox(T("I tested this cheat and it works on this release"), &userTested);
 		ImGui::TextWrapped("%s", T("The maintainer reviews each submission and verifies compatibility before publication."));
 		if (ImGui::Button(T("Review submission on GitHub")))

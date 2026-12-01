@@ -31,7 +31,16 @@ struct CommunityCheatEntry
 	std::vector<GameIdentity> testedReleases;
 };
 
-bool isShareableCheat(const Cheat& operation, u32 ramSize);
+struct CommunityCheatSelection
+{
+	std::string title;
+	std::vector<Cheat> operations;
+};
+
+bool communityCheatFits(const std::vector<Cheat>& operations, u32 ramSize);
+bool communityCheatUsesGlobalControls(const std::vector<Cheat>& operations);
+// An empty operation list means the displayed group cannot be submitted.
+std::vector<CommunityCheatSelection> communityCheatSelections(const std::vector<Cheat>& cheats, u32 ramSize);
 bool identityMatchesExact(const GameIdentity& a, const GameIdentity& b);
 bool identityMatchesGame(const GameIdentity& a, const GameIdentity& b);
 bool cheatWorksOnRelease(const CommunityCheatEntry& entry, const GameIdentity& game);

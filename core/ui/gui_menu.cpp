@@ -640,6 +640,15 @@ void renderToolsMenu()
 					? T("The assembly debugger cannot access Hikaru's CPUs.")
 					: T("Load an offline game with hardcore mode and the GDB server disabled."));
 
+		const bool canInspectMemory = ::game_started && !settings.content.path.empty()
+				&& !settings.platform.isHikaru() && !settings.network.online && !settings.raHardcoreMode
+				&& !config::GGPOEnable && !config::BattleCableEnable && !settings.naomi.multiboard;
+		if (ImGui::MenuItem(T("Memory Inspector"), nullptr, false, canInspectMemory))
+		{
+			openCheats();
+			gui_request_memory_inspector();
+		}
+
 		// Custom Boxart
 		if (ImGui::MenuItem(T("Custom Boxart"), nullptr, false, true))
 		{

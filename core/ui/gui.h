@@ -44,6 +44,7 @@ void gui_cancel_load();
 void gui_refresh_files(bool invalidateArtwork = true);
 void gui_cheats();
 void drawCheatSearch();
+void gui_request_memory_inspector();
 void drawCommunityCheats();
 void gui_keyboard_input(u32 wc);
 void gui_keyboard_inputUTF8(const std::string& s);
