@@ -21,9 +21,11 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <AVFoundation/AVFoundation.h>
 
-#import <OpenGLES/ES3/gl.h>
-#import <OpenGLES/ES3/glext.h>
+#ifndef USE_METAL
 #import <OpenGLES/EAGL.h>
+#else
+#include "ui/imgui_driver.h"
+#endif
 
 #import "PadViewController.h"
 #import "EditPadViewController.h"
@@ -124,7 +126,9 @@ static void updateAudioSession(Event event, void *)
 
 @interface FlycastViewController () <UIDocumentPickerDelegate, UITextFieldDelegate>
 
+#ifndef USE_METAL
 @property (strong, nonatomic) EAGLContext *context;
+#endif
 @property (strong, nonatomic) PadViewController *padController;
 @property (strong, nonatomic) EditPadViewController *editPadController;
 
@@ -167,7 +171,13 @@ static void updateAudioSession(Event event, void *)
 - (void)viewDidLoad
 {
     [super viewDidLoad];
+	EmulatorView *emuView = (EmulatorView *)self.view;
+#ifdef USE_METAL
+	emuView.paused = YES;
+#else
 	self.resumeOnDidBecomeActive = NO;
+	self.paused = YES;
+#endif
 
 	LogManager::Init();
 	i18n::init();
@@ -182,32 +192,45 @@ static void updateAudioSession(Event event, void *)
 	if (flycast_init(0, nullptr) != 0)
 	{
 		startupError = @"Hollycast could not initialize the emulator.";
-		self.paused = YES;
 		return;
 	}
-	config::ContentPath.get().clear();
-	config::ContentPath.get().push_back(homedir);
+	if (config::ContentPath.get().empty())
+	{
+		// Closing a game reloads the configuration. Keep the current container's
+		// Documents directory available for the next library scan.
+		config::setTransient("config", "Dreamcast.ContentPath", homedir);
+		config::ContentPath.load();
+	}
 
 #if !TARGET_OS_TV
 	self.padController = [[PadViewController alloc] initWithNibName:@"PadViewController" bundle:nil];
 	self.editPadController = [[EditPadViewController alloc] initWithNibName:@"EditPadViewController" bundle:nil];
 #endif
 	
+#ifdef USE_METAL
+	emuView.device = MTLCreateSystemDefaultDevice();
+	if (emuView.device == nil)
+	{
+		startupError = @"Metal is unavailable on this device or Simulator runtime.";
+		return;
+	}
+	emuView.preferredFramesPerSecond = 60;
+	emuView.delegate = self;
+#else
 	self.context = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES3];
 	if (!self.context)
 		self.context = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
 	if (!self.context || ![EAGLContext setCurrentContext:self.context])
 	{
 		startupError = @"OpenGL ES is unavailable on this device or Simulator runtime.";
-		self.paused = YES;
 		return;
 	}
     
-    EmulatorView *emuView = (EmulatorView *)self.view;
     emuView.context = self.context;
 
 	// Set preferred refresh rate
 	[self setPreferredFramesPerSecond:60];
+#endif
 
     if (@available(iOS 14.0, *)) {
         self.keyboardConnectObserver = [[NSNotificationCenter defaultCenter]
@@ -285,15 +308,20 @@ static void updateAudioSession(Event event, void *)
 	settings.display.height = std::max(1, (int)std::lround(size.height * scale));
 	settings.display.dpi = 160.f * scale;
 	try {
+#ifdef USE_METAL
+		initRenderApi((__bridge void *)emuView.layer);
+#else
 		initRenderApi();
-	} catch (const FlycastException& e) {
+#endif
+	} catch (const std::exception& e) {
 		startupError = [NSString stringWithUTF8String:e.what()];
-		self.paused = YES;
 		return;
 	}
 	mainui_init();
 	mainUiInitialized = true;
+#ifndef USE_METAL
 	self.resumeOnDidBecomeActive = YES;
+#endif
 
 #if TARGET_OS_SIMULATOR
 	// Hosted Simulator CI stages this original guest in the app's Documents
@@ -306,7 +334,11 @@ static void updateAudioSession(Event event, void *)
 - (void)viewDidAppear:(BOOL)animated
 {
 	[super viewDidAppear:animated];
+#ifdef USE_METAL
+	[self setMetalSceneActive:self.view.window.windowScene.activationState == UISceneActivationStateForegroundActive];
+#else
 	self.paused = !mainUiInitialized;
+#endif
 	if (startupError == nil)
 		return;
 
@@ -354,6 +386,14 @@ static void updateAudioSession(Event event, void *)
 #endif
 	// The renderer belongs to this controller. A covering view can disappear
 	// while the same emulator session and graphics context are still active.
+#ifdef USE_METAL
+	((EmulatorView *)self.viewIfLoaded).delegate = nil;
+	if (mainUiInitialized)
+	{
+		mainui_term();
+		termRenderApi();
+	}
+#else
 	EAGLContext *previousContext = [EAGLContext currentContext];
 	if (mainUiInitialized)
 	{
@@ -361,6 +401,7 @@ static void updateAudioSession(Event event, void *)
 		mainui_term();
 	}
 	[EAGLContext setCurrentContext:previousContext == self.context ? nil : previousContext];
+#endif
 
 	NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
 	id observers[] = {
@@ -560,20 +601,31 @@ static void updateAudioSession(Event event, void *)
 	return YES;
 }
 
-#pragma mark - GLKView and GLKViewController delegate methods
+#pragma mark - Frame delivery
 
-- (void)update
+#ifdef USE_METAL
+- (void)setMetalSceneActive:(BOOL)active
 {
-
+	((EmulatorView *)self.viewIfLoaded).paused = !active || !mainUiInitialized;
 }
 
+- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size
+{
+	// The draw callback applies drawable changes once layout has settled.
+}
+
+- (void)drawInMTKView:(MTKView *)view
+{
+	const int width = (int)view.drawableSize.width;
+	const int height = (int)view.drawableSize.height;
+#else
 - (void)glkView:(GLKView *)view drawInRect:(CGRect)rect
 {
-	if (!mainUiInitialized)
-		return;
-
 	const int width = (int)view.drawableWidth;
 	const int height = (int)view.drawableHeight;
+#endif
+	if (!mainUiInitialized)
+		return;
 	if (width <= 0 || height <= 0)
 		return;
 	if (width != settings.display.width || height != settings.display.height)
@@ -583,6 +635,9 @@ static void updateAudioSession(Event event, void *)
 		const bool isSmall = width <= 640 || height <= 480;
 		if (dpi != settings.display.dpi || wasSmall != isSmall)
 			gui_requestStyleReload();
+#ifdef USE_METAL
+		GraphicsContext::Instance()->resize();
+#endif
 		settings.display.width = width;
 		settings.display.height = height;
 		settings.display.dpi = dpi;
@@ -601,7 +656,12 @@ static void updateAudioSession(Event event, void *)
 			[self.padController hideController];
 	}
 #endif
+#ifdef USE_METAL
+	if (mainui_rend_frame() && imguiDriver)
+		imguiDriver->present();
+#else
 	mainui_rend_frame();
+#endif
 }
 
 - (void)setVGamepadEditMode:(BOOL)editing

@@ -8,13 +8,13 @@
 #ifdef METAL_FX_TEST_READBACK
 #include <cstdlib>
 #endif
-#if __has_include(<MetalFX/MetalFX.h>)
+#if TARGET_OS_OSX && __has_include(<MetalFX/MetalFX.h>)
 #import <MetalFX/MetalFX.h>
 #endif
 
 bool metalSupportsSpatialFX()
 {
-#if __has_include(<MetalFX/MetalFX.h>)
+#if TARGET_OS_OSX && __has_include(<MetalFX/MetalFX.h>)
 	if (@available(macOS 13, *)) {
 		static const bool supported = [] {
 			id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -28,7 +28,7 @@ bool metalSupportsSpatialFX()
 
 bool metalSupportsTemporalFX()
 {
-#if __has_include(<MetalFX/MetalFX.h>)
+#if TARGET_OS_OSX && __has_include(<MetalFX/MetalFX.h>)
 	if (@available(macOS 13, *)) {
 		static const bool supported = [] {
 			id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -40,7 +40,7 @@ bool metalSupportsTemporalFX()
 	return false;
 }
 
-#if __has_include(<MetalFX/MetalFX.h>)
+#if TARGET_OS_OSX && __has_include(<MetalFX/MetalFX.h>)
 static id<MTLTexture> makeTexture(id<MTLDevice> device, NSUInteger width, NSUInteger height,
 		MTLPixelFormat format, MTLTextureUsage usage)
 {
@@ -67,7 +67,7 @@ static bool needsUpscaling(id<MTLTexture> color, NSUInteger w, NSUInteger h)
 
 id<MTLTexture> MetalSpatialUpscaler::encode(id<MTLCommandBuffer> cmd, id<MTLTexture> color, NSUInteger w, NSUInteger h)
 {
-#if __has_include(<MetalFX/MetalFX.h>)
+#if TARGET_OS_OSX && __has_include(<MetalFX/MetalFX.h>)
 	if (@available(macOS 13, *)) {
 		if (!needsUpscaling(color, w, h) || !metalSupportsSpatialFX())
 			return color;
@@ -116,7 +116,7 @@ id<MTLTexture> MetalSpatialUpscaler::encode(id<MTLCommandBuffer> cmd, id<MTLText
 	return color;
 }
 
-#if __has_include(<MetalFX/MetalFX.h>)
+#if TARGET_OS_OSX && __has_include(<MetalFX/MetalFX.h>)
 static id<MTLComputePipelineState> createMotionPipeline(id<MTLDevice> device)
 {
 	// PVR vertices arrive in screen space without stable object IDs. Estimate
@@ -181,7 +181,7 @@ kernel void prepareMotion(texture2d<float> current [[texture(0)]], texture2d<flo
 
 bool MetalTemporalUpscaler::prepare(id<MTLTexture> color, NSUInteger w, NSUInteger h)
 {
-#if __has_include(<MetalFX/MetalFX.h>)
+#if TARGET_OS_OSX && __has_include(<MetalFX/MetalFX.h>)
 	if (@available(macOS 13, *)) {
 		if (!needsUpscaling(color, w, h) || !metalSupportsTemporalFX()) {
 			hasHistory = false;
@@ -264,7 +264,7 @@ simd_float2 MetalTemporalUpscaler::jitter() const
 
 id<MTLTexture> MetalTemporalUpscaler::encode(id<MTLCommandBuffer> cmd, id<MTLTexture> color, id<MTLTexture> depth)
 {
-#if __has_include(<MetalFX/MetalFX.h>)
+#if TARGET_OS_OSX && __has_include(<MetalFX/MetalFX.h>)
 	if (@available(macOS 13, *)) {
 		if (!cmd || !output || !depth || depth.width != color.width || depth.height != color.height)
 			return nil;

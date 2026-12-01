@@ -69,15 +69,15 @@
                 "USE_DISCORD": "OFF",
                 "USE_HOST_GLSLANG": "OFF",
                 "USE_HOST_LIBCHDR": "OFF",
-                "USE_METAL": "OFF",
-                "USE_OPENGL": "ON",
+                "USE_METAL": "ON",
+                "USE_OPENGL": "OFF",
                 "USE_VULKAN": "OFF"
             }
         },
         {
             "name": "ios-simulator",
             "inherits": ["ios"],
-            "description": "JITless iOS Simulator app for Apple Silicon.",
+            "description": "JITless iOS Simulator app using native Metal.",
             "binaryDir": "${sourceDir}/build-ios-simulator",
             "cacheVariables": {
                 "CMAKE_OSX_SYSROOT": "iphonesimulator",
@@ -85,9 +85,19 @@
             }
         },
         {
+            "name": "ios-simulator-opengles",
+            "inherits": ["ios-simulator"],
+            "description": "JITless iOS Simulator using OpenGL ES for reference comparisons.",
+            "binaryDir": "${sourceDir}/build-ios-simulator-opengles",
+            "cacheVariables": {
+                "USE_METAL": "OFF",
+                "USE_OPENGL": "ON"
+            }
+        },
+        {
             "name": "ios-device",
             "inherits": ["ios"],
-            "description": "JITless arm64 iOS device app. Set the Xcode signing options for installation.",
+            "description": "JITless arm64 iOS device app using native Metal. Set the Xcode signing options for installation.",
             "binaryDir": "${sourceDir}/build-ios-device",
             "cacheVariables": {
                 "CMAKE_OSX_SYSROOT": "iphoneos",
@@ -193,6 +203,12 @@
         {
             "name": "ios-simulator",
             "configurePreset": "ios-simulator",
+            "configuration": "Release",
+            "targets": ["Hollycast"]
+        },
+        {
+            "name": "ios-simulator-opengles",
+            "configurePreset": "ios-simulator-opengles",
             "configuration": "Release",
             "targets": ["Hollycast"]
         },

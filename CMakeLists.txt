@@ -97,13 +97,19 @@ option(USE_VULKAN "Build with Vulkan support" ON)
 set(USE_METAL_DEFAULT OFF)
 if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT IOS AND NOT LIBRETRO)
 	set(USE_METAL_DEFAULT ON)
+elseif(IOS AND NOT LIBRETRO AND NOT USE_OPENGL)
+	set(USE_METAL_DEFAULT ON)
 endif()
-option(USE_METAL "Build the experimental native Metal renderer (standalone macOS)" ${USE_METAL_DEFAULT})
+option(USE_METAL "Build the experimental native Metal renderer (standalone Apple platforms)" ${USE_METAL_DEFAULT})
 set(MOLTENVK_DYLIB "" CACHE FILEPATH "Path to macOS MoltenVK dylib for macOS Vulkan builds")
 option(USE_DX9 "Build with Direct3D 9 support" ON)
 option(USE_DX11 "Build with Direct3D 11 support" ON)
 option(LIBRETRO "Build libretro core" OFF)
-option(USE_OPENGL "Use OpenGL API" ON)
+set(USE_OPENGL_DEFAULT ON)
+if(IOS AND USE_METAL AND NOT LIBRETRO)
+	set(USE_OPENGL_DEFAULT OFF)
+endif()
+option(USE_OPENGL "Use OpenGL API" ${USE_OPENGL_DEFAULT})
 if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND USE_OPENGL
    AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
 	set(HOLLYCAST_HAVE_REMOTE_PLAY ON)
@@ -148,8 +154,8 @@ if(IOS)
 	endif()
 	if(NOT LIBRETRO)
 		set(USE_VULKAN OFF CACHE BOOL "Force vulkan off" FORCE)
-		if(NOT USE_OPENGL)
-			message(FATAL_ERROR "The standalone iOS frontend requires OpenGL ES")
+		if((NOT USE_OPENGL AND NOT USE_METAL) OR (USE_OPENGL AND USE_METAL))
+			message(FATAL_ERROR "Select exactly one standalone iOS graphics backend: USE_OPENGL or USE_METAL")
 		endif()
 	endif()
 endif()
@@ -157,8 +163,8 @@ if(HOLLYCAST_JITLESS)
 	message(STATUS "CPU backends: SH-4 interpreter, ARM7 interpreter, DSP interpreter")
 endif()
 
-if(USE_METAL AND (NOT APPLE OR IOS OR LIBRETRO))
-	message(FATAL_ERROR "USE_METAL is supported only by standalone macOS builds")
+if(USE_METAL AND (NOT APPLE OR LIBRETRO))
+	message(FATAL_ERROR "USE_METAL is supported only by standalone Apple builds")
 endif()
 if(USE_METAL)
 	enable_language(OBJC OBJCXX)
@@ -421,9 +427,9 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
 		$<$<BOOL:${IOS}>:TARGET_IPHONE>
 		$<$<BOOL:${HOLLYCAST_JITLESS}>:TARGET_NO_REC>
 		$<$<BOOL:${TARGET_MAC}>:TARGET_MAC>
-		$<$<BOOL:${IOS}>:GLES>
-		$<$<BOOL:${IOS}>:GLES3>
-		$<$<BOOL:${IOS}>:GLES_SILENCE_DEPRECATION>
+		$<$<AND:$<BOOL:${IOS}>,$<NOT:$<BOOL:${USE_METAL}>>>:GLES>
+		$<$<AND:$<BOOL:${IOS}>,$<NOT:$<BOOL:${USE_METAL}>>>:GLES3>
+		$<$<AND:$<BOOL:${IOS}>,$<NOT:$<BOOL:${USE_METAL}>>>:GLES_SILENCE_DEPRECATION>
 		$<$<BOOL:${MSVC}>:_CRT_NONSTDC_NO_WARNINGS>
 		$<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS>
 		$<$<BOOL:${MSVC}>:_WINSOCK_DEPRECATED_NO_WARNING>
@@ -1537,9 +1543,12 @@ if(NOT LIBRETRO)
 				"-framework CoreHaptics"
 				"-framework Foundation"
 				"-framework GameController"
-				"-framework GLKit"
-				"-framework OpenGLES"
 				"-framework UIKit")
+			if(USE_METAL)
+				target_link_libraries(${PROJECT_NAME} PRIVATE "-framework MetalKit")
+			else()
+				target_link_libraries(${PROJECT_NAME} PRIVATE "-framework GLKit" "-framework OpenGLES")
+			endif()
 			target_link_options(${PROJECT_NAME} PRIVATE
 				"SHELL:-weak_framework UniformTypeIdentifiers")
 		else()

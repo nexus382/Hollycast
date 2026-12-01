@@ -113,6 +113,11 @@ jobs:
           file "$APP/$executable" | tee "$evidence/binary-file.txt"
           shasum -a 256 "$APP/$executable" | tee "$evidence/binary.sha256"
           xcrun vtool -show-build "$APP/$executable" | tee "$evidence/binary-platform.txt"
+          xcrun otool -L "$APP/$executable" > "$evidence/linked-frameworks.txt"
+          if ! grep -Eq '^[[:space:]]+/System/Library/Frameworks/Metal\.framework/Metal[[:space:]]' "$evidence/linked-frameworks.txt"; then
+            echo "The standard iOS app does not link the Metal framework."
+            exit 1
+          fi
           xcrun nm -u "$APP/$executable" > "$evidence/undefined-symbols.txt"
           if grep -E '(_ptrace|_csops|_pthread_jit_write_protect_np)$|AltKit' "$evidence/undefined-symbols.txt"; then
             echo "Unexpected JIT activation or AltKit import."

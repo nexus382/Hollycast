@@ -72,6 +72,9 @@
 
 - (void)sceneWillResignActive:(UIScene *)scene
 {
+#ifdef USE_METAL
+	[(FlycastViewController *)self.window.rootViewController setMetalSceneActive:NO];
+#endif
 	if (emu.running())
 	{
 		try {
@@ -95,6 +98,9 @@
 
 - (void)sceneDidBecomeActive:(UIScene *)scene
 {
+#ifdef USE_METAL
+	[(FlycastViewController *)self.window.rootViewController setMetalSceneActive:YES];
+#endif
 	if (resumeEmulator)
 	{
 		resumeEmulator = false;

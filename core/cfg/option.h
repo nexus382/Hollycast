@@ -547,6 +547,12 @@ public:
 	}
 	void load() override {
 		Option<RenderType>::load();
+#if defined(TARGET_IPHONE) && defined(USE_METAL) && !defined(USE_OPENGL)
+		// A previous GL build may have saved its renderer globally or per game.
+		// Use the available backend without rewriting that preference on load.
+		if (!isMetal(value))
+			override(RenderType::Metal);
+#endif
 		set(value);
 	}
 	RenderType& operator=(const RenderType& v) { set(v); return value; }
