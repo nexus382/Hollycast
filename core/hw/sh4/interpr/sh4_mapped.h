@@ -47,7 +47,7 @@ bool store(u32 address, u32 value)
 }
 
 template<Category Kind, u16 Encoding>
-bool transfer(Sh4Context& cpu, u16 op, u32 pc)
+__attribute__((always_inline)) bool transfer(Sh4Context& cpu, u16 op, u32 pc)
 {
 	const unsigned n = (op >> 8) & 15, m = (op >> 4) & 15;
 	const unsigned form = op & 15;
@@ -165,6 +165,18 @@ public:
 				const Slot eligibility = eligibleSlots[slot];
 				if (eligibility == Slot::Unsupported || (eligibility == Slot::Floating && cpu.sr.FD))
 					return false;
+				// A backward BRA with a NOP slot can enter the integer group loop.
+				// Other code stays in mapped dispatch across individual instructions.
+				if constexpr (Encoding == 0xa000)
+					if ((op & 0x0800) && slot == 0x0009 && cpu.cycle_counter > 5)
+					{
+						cpu.pc = pc;
+						if (executeIntegerGroups(cpu, cycles))
+						{
+							pc = cpu.pc - 2;
+							return true;
+						}
+					}
 
 				installCurrentPc();
 				body(&cpu, op, [this, slot] { executeSlot(slot); });

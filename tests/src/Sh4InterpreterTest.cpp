@@ -697,6 +697,38 @@ TEST_F(Sh4GroupedInterpreterTest, LoadsTestsAndBothBranchOutcomesMatchScalar)
 	EXPECT_EQ(grouped.pc, code + 36);
 }
 
+TEST_F(Sh4GroupedInterpreterTest, BackwardBranchResumesAtFirstUngroupedInstruction)
+{
+	constexpr u32 loop = StartPc + 0x60;
+	constexpr u32 entry = StartPc + 0xa0;
+	constexpr u32 end = StartPc + 0xb0;
+	auto prepare = +[] {
+		WarmUp(entry);
+		Sh4cntx.r[5] = 0;
+		WriteCode(entry, std::array<u16, 2>{
+			0xa000 | (((loop - entry - 4) >> 1) & 0xfff), 0x0009
+		});
+		WriteCode(loop, std::array<u16, 4>{
+			0xe708, // MOV #8,r7 can run in the integer group.
+			0x7503, // ADD #3,r5 must run exactly once on exit.
+			0xa000 | (((end - (loop + 4) - 4) >> 1) & 0xfff), 0x0009
+		});
+		WriteCode(end, std::array<u16, 2>{0xaffe, 0x0009});
+	};
+	for (int budget : {1, 7, 12, 17, 23, 64})
+	{
+		SCOPED_TRACE(budget);
+		const Result scalar = Execute(true, prepare, budget);
+		const Result mapped = Execute(false, prepare, budget);
+		EXPECT_EQ(mapped, scalar);
+		if (budget == 64)
+		{
+			EXPECT_EQ(mapped.registers[5], 3u);
+			EXPECT_EQ(mapped.registers[7], 8u);
+		}
+	}
+}
+
 TEST_F(Sh4GroupedInterpreterTest, HandlerLoadsAndPageCrossingMatchScalar)
 {
 	constexpr u32 code = StartPc + 0xffc;

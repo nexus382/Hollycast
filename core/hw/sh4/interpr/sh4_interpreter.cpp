@@ -59,11 +59,12 @@ void Sh4Interpreter::Run()
 				do
 				{
 #if defined(HOLLYCAST_JITLESS) && !defined(STRICT_MODE)
-					if (executeIntegerGroups(*ctx, sh4cycles))
-						continue;
 #ifdef HOLLYCAST_SH4_MAPPED_UNITY
 					if (sh4::mapped::executeSlice(ctx, sh4cycles,
 							[this](u16 op) { ExecuteOpcode(op); }))
+						continue;
+#else
+					if (executeIntegerGroups(*ctx, sh4cycles))
 						continue;
 #endif
 #endif
