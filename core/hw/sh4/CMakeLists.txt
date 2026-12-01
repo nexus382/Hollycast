@@ -15,11 +15,29 @@ if(NOT HOLLYCAST_JITLESS)
         dyna/ssa_regalloc.h)
 endif()
 
-target_sources(${PROJECT_NAME} PRIVATE
-        fsca-table.h
+# Clang's labels-as-values are used only for explicitly JITless builds.
+# Keep this scoped unity unit separate from the other targets and compilers.
+if(HOLLYCAST_JITLESS AND CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang)$"
+        AND NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set_property(SOURCE "${PROJECT_SOURCE_DIR}/tests/src/Sh4InterpreterTest.cpp"
+        TARGET_DIRECTORY ${PROJECT_NAME} APPEND PROPERTY
+        COMPILE_DEFINITIONS HOLLYCAST_SH4_MAPPED_AVAILABLE)
+    target_sources(${PROJECT_NAME} PRIVATE
+        interpr/sh4_mapped_unity.cpp
+        interpr/sh4_mapped.h
+        interpr/sh4_mapped_registry.h
+        interpr/sh4_mapped_forms.inc)
+    set_source_files_properties(interpr/sh4_mapped_unity.cpp TARGET_DIRECTORY ${PROJECT_NAME}
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+else()
+    target_sources(${PROJECT_NAME} PRIVATE
         interpr/sh4_fpu.cpp
         interpr/sh4_interpreter.cpp
-        interpr/sh4_opcodes.cpp
+        interpr/sh4_opcodes.cpp)
+endif()
+
+target_sources(${PROJECT_NAME} PRIVATE
+        fsca-table.h
         interpr/sh4_opcodes.h
         modules/bsc.cpp
         modules/ccn.cpp

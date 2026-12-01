@@ -19,6 +19,10 @@
  */
 #include "sh4_ops.h"
 #include "sh4_test_fenv.h"
+#if defined(HOLLYCAST_SH4_MAPPED_AVAILABLE) && !defined(STRICT_MODE)
+#include "hw/sh4/interpr/sh4_mapped_registry.h"
+#include "hw/sh4/interpr/sh4_opcodes.h"
+#endif
 #include "cfg/option.h"
 #include "debug/assembly_debugger.h"
 #include "emulator.h"
@@ -491,6 +495,10 @@ protected:
 		std::array<u32, 16> registers;
 		u32 pc;
 		u32 sr;
+		u32 pr, fpscr, fpul, spc, ssr, expevt;
+		u64 mac;
+		std::array<u32, 8> bank;
+		std::array<u32, 32> floatingBits;
 		int cyclesAtStop;
 		int ticks;
 		unsigned handlerReads;
@@ -522,6 +530,16 @@ protected:
 		std::copy_n(Sh4cntx.r, result.registers.size(), result.registers.begin());
 		result.pc = Sh4cntx.pc;
 		result.sr = Sh4cntx.sr.getFull();
+		result.pr = Sh4cntx.pr;
+		result.fpscr = Sh4cntx.fpscr.full;
+		result.fpul = Sh4cntx.fpul;
+		result.spc = Sh4cntx.spc;
+		result.ssr = Sh4cntx.ssr;
+		result.expevt = CCN_EXPEVT;
+		result.mac = Sh4cntx.mac.full;
+		std::copy_n(Sh4cntx.r_bank, result.bank.size(), result.bank.begin());
+		std::memcpy(result.floatingBits.data(), Sh4cntx.fr, 16 * sizeof(u32));
+		std::memcpy(result.floatingBits.data() + 16, Sh4cntx.xf, 16 * sizeof(u32));
 		result.cyclesAtStop = cyclesAtStop;
 		result.ticks = ticks;
 		result.handlerReads = handlerReads;
@@ -810,4 +828,259 @@ TEST_F(Sh4GroupedInterpreterTest, FetchesCpuAndDmaWritesThroughAliasesOnNextSlic
 	EXPECT_EQ(grouped.registers[4], 99u);
 	EXPECT_EQ(grouped.registers[6], 9u);
 }
+#if defined(HOLLYCAST_SH4_MAPPED_AVAILABLE) && !defined(STRICT_MODE)
+TEST_F(Sh4GroupedInterpreterTest, MappedRegistryMatchesCanonicalOpcodesForEveryEncoding)
+{
+	using namespace sh4::mapped;
+	Binding bindings[] = {
+#define MAPPED_FORM(encoding, mask, descriptor, body, category, unit, issue, slot, floating, condition) \
+		{encoding, mask, descriptor, nullptr, Slot::slot, unit, issue, floating},
+#include "hw/sh4/interpr/sh4_mapped_forms.inc"
+#undef MAPPED_FORM
+	};
+	std::array<u8, std::size(bindings)> testLabels{};
+	u8 fallback = 0;
+	for (std::size_t i = 0; i < std::size(bindings); ++i)
+	{
+		ASSERT_EQ(bindings[i].encoding & bindings[i].mask, bindings[i].encoding);
+		bindings[i].label = &testLabels[i];
+	}
+	const auto dispatch = std::make_unique<Dispatch>(&fallback, bindings);
+	unsigned selected = 0;
+	for (unsigned op = 0; op < 65536; ++op)
+	{
+		void *expected = &fallback;
+		Slot slot = Slot::Unsupported;
+		const auto& desc = *OpDesc[op];
+		// Independently scan ordered masks. Production populates its table
+		// by enumerating each form's wildcard bits and using real labels.
+		for (const Binding& form : bindings)
+		{
+			if ((op & form.mask) != form.encoding || OpPtr[op] != form.scalar)
+				continue;
+			ASSERT_EQ(expected, &fallback) << "Overlapping mapped forms for " << op;
+			ASSERT_EQ(form.scalar, desc.oph) << op;
+			ASSERT_EQ(form.unit, desc.unit) << op;
+			ASSERT_EQ(form.issue, desc.IssueCycles) << op;
+			ASSERT_EQ(form.floating, desc.IsFloatingPoint()) << op;
+			ASSERT_TRUE(form.slot == Slot::Unsupported
+					|| (form.slot == Slot::Floating) == desc.IsFloatingPoint()) << op;
+			expected = form.label;
+			slot = form.slot;
+		}
+		ASSERT_EQ(dispatch->jump[op], expected) << op;
+		ASSERT_EQ(dispatch->slots[op], slot) << op;
+		selected += expected != &fallback;
+	}
+	EXPECT_EQ(selected, 52929u);
+}
+#endif
+
+TEST_F(Sh4GroupedInterpreterTest, FmovMovesRawBitsAndPreservesModes)
+{
+	constexpr u32 code = StartPc + 0x120;
+	static unsigned mode;
+	auto prepare = +[] {
+		WarmUp(code);
+		Sh4cntx.fpscr.PR = (mode & 1) != 0;
+		Sh4cntx.fpscr.SZ = (mode & 2) != 0;
+		Sh4cntx.fpscr.FR = (mode & 4) != 0;
+		Sh4Context::UpdateFPSCR(&Sh4cntx);
+		Sh4cntx.r[1] = Data + 0x20;
+		Sh4cntx.r[3] = Data + 0x80;
+		Sh4cntx.r[0] = 8;
+		addrspace::write32(Data + 0x20, 0x7f800013); // raw signaling NaN
+		addrspace::write32(Data + 0x24, 0x80000000); // negative zero
+		addrspace::write32(Data + 0x28, 0x00000017); // raw subnormal
+		addrspace::write32(Data + 0x2c, 0x3f800000);
+		WriteCode(code, std::array<u16, 9>{
+			0xf216, 0xf218, 0xf419, 0xf64c, 0xf367, 0xf36a, 0xf36b,
+			0xaffe, 0x0009,
+		});
+	};
+	auto state = [] {
+		std::array<u32, 32> bits;
+		std::memcpy(bits.data(), Sh4cntx.fr, 16 * sizeof(u32));
+		std::memcpy(bits.data() + 16, Sh4cntx.xf, 16 * sizeof(u32));
+		return bits;
+	};
+
+	for (mode = 0; mode < 8; ++mode)
+	{
+		SCOPED_TRACE(mode);
+		const Result scalar = Execute(true, prepare);
+		const auto registers = state();
+		const auto prior = addrspace::read32(Data + 0x78);
+		const auto bits = addrspace::read32(Data + 0x7c);
+		const auto dest = addrspace::read32(Data + 0x80);
+		const auto next = addrspace::read32(Data + 0x84);
+		const Result grouped = Execute(false, prepare);
+		EXPECT_EQ(grouped, scalar);
+		EXPECT_EQ(state(), registers);
+		EXPECT_EQ(addrspace::read32(Data + 0x78), prior);
+		EXPECT_EQ(addrspace::read32(Data + 0x7c), bits);
+		EXPECT_EQ(addrspace::read32(Data + 0x80), dest);
+		EXPECT_EQ(addrspace::read32(Data + 0x84), next);
+		EXPECT_EQ(grouped.registers[1], Data + ((mode & 2) ? 0x28 : 0x24));
+		EXPECT_EQ(grouped.registers[3], Data + ((mode & 2) ? 0x78 : 0x7c));
+		EXPECT_EQ(grouped.floatingBits[6], 0x7f800013u);
+		if (mode & 2)
+			EXPECT_EQ(grouped.floatingBits[7], 0x80000000u);
+	}
+}
+
+TEST_F(Sh4GroupedInterpreterTest, FmovDisabledVectorsBeforeMemoryWrite)
+{
+	constexpr u32 code = StartPc + 0x120;
+	auto prepare = +[] {
+		WarmUp(code);
+		Sh4cntx.sr.setFull(0x40008000); // privileged, unblocked, FPU disabled
+		UpdateSR();
+		Sh4cntx.r[1] = Data;
+		Sh4cntx.r[3] = Data + 0x30;
+		Sh4cntx.fr_hex(6) = 0x11223344;
+		addrspace::write32(Data + 0x2c, 0x89abcdef);
+		WriteCode(code, std::array<u16, 3>{0xf36b, 0xaffe, 0x0009});
+		WriteCode(VectorBase + 0x100, std::array<u16, 3>{0xe707, 0xaffe, 0x0009});
+	};
+	const Result scalar = Execute(true, prepare);
+	const Result grouped = Execute(false, prepare);
+	EXPECT_EQ(grouped, scalar);
+	EXPECT_EQ(Sh4cntx.spc, code);
+	EXPECT_EQ(CCN_EXPEVT, 0x800u);
+	EXPECT_EQ(Sh4cntx.r_bank[3], Data + 0x30);
+	EXPECT_EQ(grouped.registers[7], 7u);
+	EXPECT_EQ(addrspace::read32(Data + 0x2c), 0x89abcdefu);
+}
+
+TEST_F(Sh4GroupedInterpreterTest, DirectStoreFetchesWrittenNextOpcode)
+{
+	constexpr u32 code = StartPc + 0x120;
+	auto prepare = +[] {
+		WarmUp(code);
+		Sh4cntx.r[7] = code + 2 - 0x20000000; // write the following instruction through P1
+		Sh4cntx.r[8] = 0xe963; // mov #99,r9
+		WriteCode(code, std::array<u16, 4>{0x2781, 0xe901, 0xaffe, 0x0009});
+	};
+	const Result scalar = Execute(true, prepare);
+	const Result grouped = Execute(false, prepare);
+	EXPECT_EQ(grouped, scalar);
+	EXPECT_EQ(grouped.registers[9], 99u);
+	EXPECT_EQ(addrspace::read16(code + 2), 0xe963);
+}
+
+TEST_F(Sh4GroupedInterpreterTest, MappedDelaySlotWritesDoNotChangeSavedBranchInputs)
+{
+	constexpr u32 code = StartPc + 0x100;
+	auto prepare = +[] {
+		WarmUp(code);
+		Sh4cntx.pr = 0x12345678;
+		Sh4cntx.r[3] = 0xdeadbeef;
+		Sh4cntx.r[5] = 8;
+		WriteCode(code, std::array<u16, 15>{
+			0xb004, 0x432a, // BSR code+12; LDS r3,PR (link wins after slot)
+			0xe800, 0xaffe, 0x0009, 0x0009,
+			0x0523, 0xe500, // BRAF r5 -> code+24; MOV #0,r5 in slot
+			0xe800, 0xaffe, 0x0009, 0x0009,
+			0xe809, 0xaffe, 0x0009,
+		});
+	};
+	const Result scalar = Execute(true, prepare);
+	const Result optimized = Execute(false, prepare);
+	EXPECT_EQ(optimized, scalar);
+	EXPECT_EQ(optimized.pr, code + 4);
+	EXPECT_EQ(optimized.registers[5], 0u);
+	EXPECT_EQ(optimized.registers[8], 9u);
+	EXPECT_EQ(optimized.pc, code + 26);
+}
+
+TEST_F(Sh4GroupedInterpreterTest, MappedConditionalSlotFpuFaultUsesCorrectPc)
+{
+	constexpr u32 code = StartPc + 0x100;
+	static bool taken;
+	auto prepare = +[] {
+		WarmUp(code);
+		Sh4cntx.sr.setFull(0x40008000u | static_cast<unsigned>(taken));
+		UpdateSR();
+		Sh4cntx.r[1] = Data;
+		Sh4cntx.fr_hex(0) = 0x3f800000;
+		WriteCode(code, std::array<u16, 5>{0x8d01, 0xf010, 0xe800, 0xe809, 0xaffe});
+		addrspace::write16(code + 10, 0x0009);
+		WriteCode(VectorBase + 0x100, std::array<u16, 3>{0xe92b, 0xaffe, 0x0009});
+	};
+	for (bool condition : {false, true})
+	{
+		taken = condition;
+		SCOPED_TRACE(condition);
+		const Result scalar = Execute(true, prepare);
+		const Result optimized = Execute(false, prepare);
+		EXPECT_EQ(optimized, scalar);
+		EXPECT_EQ(optimized.spc, taken ? code : code + 2);
+		EXPECT_EQ(optimized.ssr, 0x40008000u | static_cast<unsigned>(taken));
+		EXPECT_EQ(optimized.expevt, taken ? 0x820u : 0x800u);
+		EXPECT_EQ(optimized.floatingBits[0], 0x3f800000u);
+		EXPECT_EQ(optimized.registers[8], 0u);
+		EXPECT_EQ(optimized.registers[9], 43u);
+	}
+}
+
+TEST_F(Sh4GroupedInterpreterTest, MappedPageBoundaryAndOddJumpUseScalarExceptions)
+{
+	constexpr u32 cross = StartPc + 0xffe;
+	constexpr u32 odd = StartPc + 0x201;
+	static bool slotCrossesPage;
+	auto prepare = +[] {
+		const u32 branch = slotCrossesPage ? cross : cross - 2;
+		WarmUp(branch - 2);
+		Sh4cntx.sr.setFull(0x40000000);
+		UpdateSR();
+		Sh4cntx.r[1] = Data;
+		Sh4cntx.r[7] = odd;
+		WriteCode(branch - 2, std::array<u16, 3>{0xe811, 0x472b, 0xe92b});
+		WriteCode(VectorBase + 0x100, std::array<u16, 3>{0xea0d, 0xaffe, 0x0009});
+	};
+	for (bool crossing : {false, true})
+	{
+		slotCrossesPage = crossing;
+		SCOPED_TRACE(crossing);
+		const Result scalar = Execute(true, prepare);
+		const Result optimized = Execute(false, prepare);
+		EXPECT_EQ(optimized, scalar);
+		EXPECT_EQ(optimized.spc, odd);
+		EXPECT_EQ(optimized.expevt, 0xe0u);
+		EXPECT_EQ(optimized.registers[8], 17u);
+		EXPECT_EQ(optimized.registers[9], 43u);
+		EXPECT_EQ(optimized.registers[10], 13u);
+		EXPECT_EQ(optimized.pc, VectorBase + 0x102);
+	}
+}
+
+TEST_F(Sh4GroupedInterpreterTest, MappedIndexedSignedLoadsAndAliasedStores)
+{
+	constexpr u32 code = StartPc + 0x100;
+	auto prepare = +[] {
+		WarmUp(code);
+		Sh4cntx.r[0] = 2;
+		Sh4cntx.r[3] = Data - 0x20000000;
+		Sh4cntx.r[4] = 0x123480ff;
+		addrspace::write32(Data, 0x89abcdef);
+		WriteCode(code, std::array<u16, 6>{
+			0x0345, // MOV.W r4,@(r0,r3); aliased P1 address
+			0x053d, // MOV.W @(r0,r3),r5; sign extend
+			0x003c, // MOV.B @(r0,r3),r0; address uses old r0
+			0x0008, // CLRT
+			0xaffe, 0x0009,
+		});
+	};
+	const Result scalar = Execute(true, prepare);
+	const u32 scalarMemory = addrspace::read32(Data);
+	const Result optimized = Execute(false, prepare);
+	EXPECT_EQ(optimized, scalar);
+	EXPECT_EQ(optimized.registers[0], 0xffffffffu);
+	EXPECT_EQ(optimized.registers[5], 0xffff80ffu);
+	EXPECT_EQ(optimized.sr & 1u, 0u);
+	EXPECT_EQ(addrspace::read32(Data), scalarMemory);
+	EXPECT_EQ(addrspace::read32(Data), 0x80ffcdefu);
+}
+
 #endif

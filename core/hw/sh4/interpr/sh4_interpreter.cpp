@@ -19,6 +19,10 @@
 #include "sh4_integer_groups.h"
 #endif
 
+#ifdef HOLLYCAST_SH4_MAPPED_UNITY
+#include "sh4_mapped.h"
+#endif
+
 Sh4ICache icache;
 Sh4OCache ocache;
 Sh4Interpreter *Sh4Interpreter::Instance;
@@ -57,6 +61,11 @@ void Sh4Interpreter::Run()
 #if defined(HOLLYCAST_JITLESS) && !defined(STRICT_MODE)
 					if (executeIntegerGroups(*ctx, sh4cycles))
 						continue;
+#ifdef HOLLYCAST_SH4_MAPPED_UNITY
+					if (sh4::mapped::executeSlice(ctx, sh4cycles,
+							[this](u16 op) { ExecuteOpcode(op); }))
+						continue;
+#endif
 #endif
 					u32 op = ReadNexOp();
 					if (assembly_debugger::active()

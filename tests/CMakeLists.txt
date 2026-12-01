@@ -86,7 +86,7 @@ target_sources(${PROJECT_NAME} PRIVATE
 if(ENABLE_CTEST AND NOT LIBRETRO)
     add_test(NAME interpreter_coverage
         COMMAND $<TARGET_FILE:${PROJECT_NAME}>
-            --gtest_filter=Sh4InterpreterTest.*:Sh4InterpreterRunTest.*:Div32InterpreterTest.*:AicaInterpreterTest.*:RamWatcherTest.*:SerializeTest.JitlessBackendSurvivesStalePerGameSettingAndStateRestore)
+            --gtest_filter=Sh4InterpreterTest.*:Sh4InterpreterRunTest.*:Sh4GroupedInterpreterTest.*:Div32InterpreterTest.*:AicaInterpreterTest.*:RamWatcherTest.*:SerializeTest.JitlessBackendSurvivesStalePerGameSettingAndStateRestore)
     set_tests_properties(interpreter_coverage PROPERTIES
         FAIL_REGULAR_EXPRESSION "Running 0 tests"
         TIMEOUT 60)
