@@ -74,6 +74,20 @@ TEST_F(Sh4InterpreterTest, MovImmRnTest)
 {
 	Sh4OpTest::MovImmRnTest();
 }
+#if defined(HOLLYCAST_JITLESS) && !defined(STRICT_MODE)
+TEST_F(Sh4InterpreterTest, JitlessUsesStockInstructionCosts)
+{
+	// A stream of adds using the same execution unit cannot dual issue.
+	// Check actual guest work and elapsed cycles independently of the timer.
+	constexpr u16 addOneToR0 = 0x7001;
+	PrepareOp(addOneToR0, addOneToR0, addOneToR0);
+	ctx->r[0] = 0;
+	const auto initialCycles = ctx->cycle_counter;
+	RunOp(3);
+	EXPECT_EQ(ctx->r[0], 3u);
+	EXPECT_EQ(initialCycles - ctx->cycle_counter, 3);
+}
+#endif
 TEST_F(Sh4InterpreterTest, MovMiscTest)
 {
 	Sh4OpTest::MovMiscTest();
