@@ -1,3 +1,4 @@
+# Portions Copyright 2026 The Hollycast Authors
 if(NOT LIBRETRO)
     target_sources(${PROJECT_NAME} PRIVATE
             game_scanner.cpp
@@ -14,6 +15,8 @@ if(NOT LIBRETRO)
             vgamepad.h
             gui_chat.h
             gui_cheats.cpp
+            cheat_search.cpp
+            community_cheats_view.cpp
             gui_util.cpp
             gui_util.h
             mainui.cpp

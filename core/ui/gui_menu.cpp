@@ -95,14 +95,18 @@ static bool shouldShowMenuBar()
 	return popupOpen || pointerAtTop;
 }
 
-static bool openUrlInShell(const char* url)
+bool openUrlInShell(const char* url)
 {
 	if (url == nullptr || *url == '\0')
 		return false;
+#if defined(TARGET_IPHONE) || (defined(__ANDROID__) && !defined(USE_SDL))
+	return os_OpenWebUrl(url);
+#else
 	ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
 	if (platformIo.Platform_OpenInShellFn == nullptr)
 		return false;
 	return platformIo.Platform_OpenInShellFn(ImGui::GetCurrentContext(), url);
+#endif
 }
 
 void addRomDirectory(const std::string& path)
@@ -187,8 +191,11 @@ void takeScreenshot()
 
 void openCheats()
 {
-	if (::game_started)
+	if (::game_started && !settings.network.online && !settings.raHardcoreMode)
+	{
+		emu.stop();
 		gui_setState(GuiState::Cheats);
+	}
 }
 
 void openCustomBoxartSettings()
@@ -412,7 +419,7 @@ void renderSystemMenu()
 		ImGui::Separator();
 
 		// Cheats
-		if (ImGui::MenuItem(T("Cheats"), nullptr, false, ::game_started))
+		if (ImGui::MenuItem(T("Cheats"), nullptr, false, ::game_started && !settings.network.online && !settings.raHardcoreMode))
 		{
 			openCheats();
 		}

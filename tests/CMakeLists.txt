@@ -1,3 +1,4 @@
+# Portions Copyright 2026 The Hollycast Authors
 option(BUILD_GMOCK "Builds the googlemock subproject" OFF)
 option(INSTALL_GTEST "Enable installation of googletest. (Projects embedding googletest may want to turn this OFF.)" OFF)
 if(WIN32)
@@ -9,6 +10,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE GTest::gtest_main)
 target_include_directories(${PROJECT_NAME} PUBLIC inc)
 target_sources(${PROJECT_NAME} PRIVATE
         src/CheatManagerTest.cpp
+        src/CommunityCheatTest.cpp
         src/ConfigFileTest.cpp
         src/div32_test.cpp
         src/test_stubs.cpp

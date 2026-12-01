@@ -22,6 +22,8 @@
 
 namespace GuiMenu {
 
+bool openUrlInShell(const char* url);
+
 // Menu state management
 // Controls visibility and behavior of the menu bar
 extern bool menuVisible;

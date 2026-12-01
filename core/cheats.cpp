@@ -4,6 +4,7 @@
 	Credits for cheats: Esppiral, S4pph4rad, yzb37859365, Shenmue_Trilogy, Radaron, Virgin KLM, Joel, Zorlon,
 		ELOTROLADO.NET, SEGARETRO.ORG, Sakuragi @ emutalk.net
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -1041,18 +1042,48 @@ void CheatManager::addGameSharkCheat(const std::string& name, const std::string&
 				throw FlycastException(Ts("Unsupported cheat type"));
 			}
 		}
-#ifndef LIBRETRO
-		std::string path = config::loadStr("cheats", gameId);
-		if (path == "")
-		{
-			path = get_game_save_prefix() + ".cht";
-			config::saveStr("cheats", gameId, path);
-		}
-		saveCheatFile(path);
-#endif
+		persistCheats();
 		setActive(!cheats.empty());
 	} catch (...) {
 		cheats.erase(cheats.begin() + prevSize, cheats.end());
+		throw;
+	}
+}
+
+void CheatManager::persistCheats()
+{
+#ifndef LIBRETRO
+	const std::string path = config::loadStr("cheats", gameId);
+	if (!path.empty())
+		saveCheatFile(path);
+	else
+	{
+		const std::string defaultPath = get_game_save_prefix() + ".cht";
+		saveCheatFile(defaultPath);
+		if (!gameId.empty())
+			config::saveStr("cheats", gameId, defaultPath);
+	}
+#endif
+}
+
+void CheatManager::addLocalCheats(const std::string& name, const std::vector<Cheat>& operations)
+{
+	if (operations.empty() || name.empty() || name.find_first_of("\r\n") != std::string::npos
+			|| settings.network.online || settings.raHardcoreMode)
+		throw FlycastException(Ts("Cannot add this cheat"));
+	const size_t start = cheats.size();
+	try {
+		for (Cheat op : operations)
+		{
+			op.description = name;
+			op.enabled = false;
+			op.builtIn = false;
+			cheats.push_back(std::move(op));
+		}
+		persistCheats();
+		setActive(true);
+	} catch (...) {
+		cheats.resize(start);
 		throw;
 	}
 }

@@ -1,3 +1,4 @@
+# Portions Copyright 2026 The Hollycast Authors
 cmrc_add_resource_library(flycast-resources ALIAS flycast::res NAMESPACE flycast)
 
 cmrc_add_resources(flycast-resources
@@ -32,6 +33,7 @@ cmrc_add_resources(flycast-resources
         fonts/printer_kanji24x24.bin.zip)
 
 if(NOT LIBRETRO)
+    cmrc_add_resources(flycast-resources WHENCE resources resources/cheats/catalog.json)
     cmrc_add_resources(flycast-resources
             fonts/Roboto-Medium.ttf.zip
             fonts/Roboto-Bold.ttf.zip

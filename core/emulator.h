@@ -57,7 +57,8 @@ enum class Event {
 	Network,
 	DiskChange,
 	LocaleChange,
-	max = LocaleChange
+	Reset,
+	max = Reset
 };
 
 class EventManager
@@ -162,6 +163,9 @@ public:
 	 */
 	bool running() const {
 		return state == Running;
+	}
+	bool paused() const {
+		return state == Loaded;
 	}
 	/**
 	 * Wait for the next frame and render it. If in single-thread mode, it will run the emulator until a frame is rendered.

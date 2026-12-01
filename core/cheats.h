@@ -2,6 +2,7 @@
     Created on: Sep 23, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -75,6 +76,7 @@ public:
 	void reset(const std::string& gameId);
 	void apply();
 	size_t cheatCount() const { return cheats.size(); }
+	const Cheat& cheatAt(size_t index) const { return cheats.at(index); }
 	const std::string& cheatDescription(size_t index) const { return cheats[index].description; }
 	bool cheatEnabled(size_t index) const { return cheats[index].enabled; }
 	void enableCheat(size_t index, bool enabled) { cheats[index].enabled = enabled; }
@@ -83,8 +85,10 @@ public:
 	// Returns true if using 16:9 anamorphic screen ratio
 	bool isWidescreen() const { return widescreen_cheat != nullptr; }
 	void addGameSharkCheat(const std::string& name, const std::string& s);
+	void addLocalCheats(const std::string& name, const std::vector<Cheat>& operations);
 
 private:
+	void persistCheats();
 	u32 readRam(u32 addr, u32 bits);
 	void writeRam(u32 addr, u32 value, u32 bits);
 	void setActive(bool active);

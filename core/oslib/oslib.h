@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #pragma once
 #include "types.h"
 #include <string>
@@ -10,6 +11,10 @@
 #endif
 
 void os_DoEvents();
+#if defined(TARGET_IPHONE) || (defined(__ANDROID__) && !defined(USE_SDL))
+bool os_OpenWebUrl(const std::string& url);
+bool os_CopyText(const std::string& text);
+#endif
 void os_CreateWindow();
 void os_DestroyWindow();
 void os_SetupInput();

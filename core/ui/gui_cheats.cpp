@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -131,6 +132,11 @@ void gui_cheats()
 			return true;
 		}, true, "cht");
 
+	if (emu.paused() && !settings.network.online && !settings.raHardcoreMode && !settings.content.path.empty())
+	{
+		drawCheatSearch();
+		drawCommunityCheats();
+	}
 	ImGui::BeginChild(ImGui::GetID("cheats"), ImVec2(0, 0),
 		ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_DragScrolling);
     {

@@ -743,6 +743,7 @@ void Emulator::runInternal()
 				{
 					nvmem::saveFiles();
 					dc_reset(false);
+					EventManager::event(Event::Reset);
 					if (!restartCpu())
 						resetRequested = false;
 				}
@@ -1183,6 +1184,8 @@ void Emulator::diskChange()
 	if (!settings.content.path.empty())
 	{
 		hostfs::FileInfo info = hostfs::storage().getFileInfo(settings.content.path);
+		if (settings.content.fileName != info.name)
+			settings.content.title = get_file_basename(info.name);
 		settings.content.fileName = info.name;
 		loadGameSpecificSettings();
 	}
