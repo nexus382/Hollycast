@@ -57,7 +57,7 @@ int rename(const char* old_name, const char* new_name);
 int darw_printf(const char* Text,...);
 #endif
 
-#ifndef TARGET_IPHONE
+#if !defined(TARGET_IPHONE) && !defined(TARGET_NO_REC)
 #if defined(TARGET_ARM_MAC)
 #include <pthread.h>
 inline static void JITWriteProtect(bool enabled) {

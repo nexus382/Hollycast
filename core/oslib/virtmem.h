@@ -2,7 +2,9 @@
 #pragma once
 #include "types.h"
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(TARGET_NO_REC)
+#define DECLARE_CODE_CACHE(Name, Size) static_assert(false, "Guest code caches are disabled in JITless builds");
+#elif defined(_WIN32) || defined(__APPLE__)
 #define DECLARE_CODE_CACHE(Name, Size) static u8 *Name;
 #elif defined(__ANDROID__)
 #define DECLARE_CODE_CACHE(Name, Size) alignas(4096) static u8 Name[Size];
@@ -34,6 +36,8 @@ void ondemand_page(void *address, unsigned size_bytes);
 void create_mappings(const Mapping *vmem_maps, unsigned nummaps);
 // Just tries to wipe as much as possible in the relevant area.
 void destroy();
+#ifndef TARGET_NO_REC
+// Deliberately absent in interpreter-only builds. An accidental call must fail to compile.
 // Given a block of data in the .text section, prepares it for JIT action.
 // both code_area and size are page aligned. Returns success.
 bool prepare_jit_block(void *code_area, size_t size, void **code_area_rwx);
@@ -48,6 +52,8 @@ void jit_set_exec(void* code, size_t size, bool enable);
 void release_jit_block(void *code_area, size_t size);
 // Release a jit block previously allocated by prepare_jit_block (with dual RW and RX areas)
 void release_jit_block(void *code_area1, void *code_area2, size_t size);
+bool region_set_exec(void *start, std::size_t len);
+#endif
 
 // The address part of a host pointer. On arm64, Android may put a tag in the top
 // byte of heap pointers, and a signal handler receives fault addresses without it.
@@ -62,6 +68,5 @@ static inline uintptr_t untag(const void *p)
 
 bool region_lock(void *start, std::size_t len);
 bool region_unlock(void *start, std::size_t len);
-bool region_set_exec(void *start, std::size_t len);
 
 } // namespace vmem

@@ -230,6 +230,7 @@ public:
 	void openGdrom();
 
 	Sh4Executor *getSh4Executor();
+	static bool usesSh4Recompiler();
 
 	void run(std::function<void()> func) {
 		runner.runOnThread(func);

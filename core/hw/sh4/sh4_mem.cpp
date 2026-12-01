@@ -6,7 +6,7 @@
 #include "types.h"
 
 #include "sh4_mem.h"
-#include "debug/assembly_debugger.h"
+#include "emulator.h"
 #include "hw/holly/sb_mem.h"
 #include "sh4_mmr.h"
 #include "hw/pvr/elan.h"
@@ -297,7 +297,7 @@ void SetMemoryHandlers()
 #ifdef STRICT_MODE
 	static bool interpreterRunning;
 
-	const bool dynarecEnabled = config::DynarecEnabled && !assembly_debugger::active();
+	const bool dynarecEnabled = Emulator::usesSh4Recompiler();
 	if (dynarecEnabled && interpreterRunning)
 	{
 		// Flush caches when interp -> dynarec

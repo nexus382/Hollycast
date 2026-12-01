@@ -1,4 +1,5 @@
-target_sources(${PROJECT_NAME} PRIVATE
+if(NOT HOLLYCAST_JITLESS)
+    target_sources(${PROJECT_NAME} PRIVATE
         dyna/blockmanager.cpp
         dyna/blockmanager.h
         dyna/decoder.cpp
@@ -11,7 +12,10 @@ target_sources(${PROJECT_NAME} PRIVATE
         dyna/shil.h
         dyna/ssa.cpp
         dyna/ssa.h
-        dyna/ssa_regalloc.h
+        dyna/ssa_regalloc.h)
+endif()
+
+target_sources(${PROJECT_NAME} PRIVATE
         fsca-table.h
         interpr/sh4_fpu.cpp
         interpr/sh4_interpreter.cpp

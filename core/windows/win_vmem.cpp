@@ -47,7 +47,9 @@ static bool mem_region_release(void *start, size_t len)
 }
 
 HANDLE mem_handle = INVALID_HANDLE_VALUE;
+#ifndef TARGET_NO_REC
 static HANDLE mem_handle2 = INVALID_HANDLE_VALUE;
+#endif
 static char * base_alloc = NULL;
 
 static std::vector<void *> unmapped_regions;
@@ -160,6 +162,7 @@ void create_mappings(const Mapping *vmem_maps, unsigned nummaps) {
 	}
 }
 
+#ifndef TARGET_NO_REC
 template<typename Mapper>
 static void *prepare_jit_block_template(size_t size, Mapper mapper)
 {
@@ -307,4 +310,5 @@ void flush_cache(void *icache_start, void *icache_end, void *dcache_start, void 
 }
 #endif
 
+#endif // !TARGET_NO_REC
 }	// namespace virtmem

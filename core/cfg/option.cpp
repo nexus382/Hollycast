@@ -26,7 +26,7 @@ namespace config {
 
 // Dynarec
 
-Option<bool> DynarecEnabled("Dynarec.Enabled", true);
+Option<bool> DynarecEnabled("Dynarec.Enabled", FEAT_SHREC != DYNAREC_NONE);
 Option<int> Sh4Clock("Sh4Clock", 200);
 Option<int> FastForwardSpeedLimit("FastForwardSpeedLimit", 300);
 Option<bool> FastForwardAudio("FastForwardAudio", false);

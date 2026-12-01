@@ -49,6 +49,53 @@
             "generator": "Xcode"
         },
         {
+            "name": "ios",
+            "hidden": true,
+            "generator": "Xcode",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            },
+            "cacheVariables": {
+                "CMAKE_SYSTEM_NAME": "iOS",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0",
+                "CMAKE_POLICY_VERSION_MINIMUM": "3.5",
+                "CMAKE_XCODE_GENERATE_SCHEME": "ON",
+                "CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED": "NO",
+                "HOLLYCAST_JITLESS": "ON",
+                "USE_BREAKPAD": "OFF",
+                "USE_DISCORD": "OFF",
+                "USE_HOST_GLSLANG": "OFF",
+                "USE_HOST_LIBCHDR": "OFF",
+                "USE_METAL": "OFF",
+                "USE_OPENGL": "ON",
+                "USE_VULKAN": "OFF"
+            }
+        },
+        {
+            "name": "ios-simulator",
+            "inherits": ["ios"],
+            "description": "JITless iOS Simulator app for Apple Silicon.",
+            "binaryDir": "${sourceDir}/build-ios-simulator",
+            "cacheVariables": {
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0",
+                "CMAKE_OSX_SYSROOT": "iphonesimulator",
+                "CMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS": "iphonesimulator"
+            }
+        },
+        {
+            "name": "ios-device",
+            "inherits": ["ios"],
+            "description": "JITless arm64 iOS device app. Set the Xcode signing options for installation.",
+            "binaryDir": "${sourceDir}/build-ios-device",
+            "cacheVariables": {
+                "CMAKE_OSX_SYSROOT": "iphoneos",
+                "CMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS": "iphoneos"
+            }
+        },
+        {
             "name": "windows-debug",
             "description": "Convenience alias for windows preset.",
             "inherits": ["windows"],
@@ -143,6 +190,24 @@
             "name": "darwin",
             "configurePreset": "darwin",
             "configuration": "RelWithDebInfo"
+        },
+        {
+            "name": "ios-simulator",
+            "configurePreset": "ios-simulator",
+            "configuration": "Release",
+            "targets": ["Hollycast"]
+        },
+        {
+            "name": "ios-device",
+            "configurePreset": "ios-device",
+            "configuration": "Release",
+            "targets": ["Hollycast"]
+        },
+        {
+            "name": "ios-simulator-debug",
+            "configurePreset": "ios-simulator",
+            "configuration": "Debug",
+            "targets": ["Hollycast"]
         },
         {
             "name": "windows-debug",

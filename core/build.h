@@ -40,8 +40,7 @@
 
 #if defined(__APPLE__)
 #include "TargetConditionals.h"
-#if TARGET_OS_SIMULATOR
-// iOS simulator
+#if (TARGET_OS_IOS || TARGET_OS_SIMULATOR) && !defined(TARGET_NO_REC)
 #define TARGET_NO_REC
 #endif
 #if defined(TARGET_MAC) && HOST_CPU == CPU_ARM64
@@ -50,12 +49,20 @@
 #endif
 
 #if defined(TARGET_NO_REC)
+#ifndef FEAT_SHREC
 #define FEAT_SHREC DYNAREC_NONE
+#endif
+#ifndef FEAT_AREC
 #define FEAT_AREC DYNAREC_NONE
+#endif
+#ifndef FEAT_DSPREC
 #define FEAT_DSPREC DYNAREC_NONE
 #endif
 
-#if defined(TARGET_NO_AREC)
+#if FEAT_SHREC != DYNAREC_NONE || FEAT_AREC != DYNAREC_NONE || FEAT_DSPREC != DYNAREC_NONE
+#error "A JITless build requires the SH-4, ARM7 and DSP interpreters"
+#endif
+#elif defined(TARGET_NO_AREC)
 #define FEAT_SHREC DYNAREC_JIT
 #define FEAT_AREC DYNAREC_NONE
 #define FEAT_DSPREC DYNAREC_NONE
