@@ -3,6 +3,7 @@
 """Measure a single time-bounded Simulator gameplay interval from its compact log."""
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -56,8 +57,8 @@ if __name__ == "__main__":
     parser.add_argument("log", type=Path)
     parser.add_argument("--minimum-seconds", type=float, required=True)
     args = parser.parse_args()
-    if args.minimum_seconds <= 0:
-        parser.error("--minimum-seconds must be positive")
+    if not math.isfinite(args.minimum_seconds) or args.minimum_seconds <= 0:
+        parser.error("--minimum-seconds must be finite and positive")
     try:
         with args.log.open() as stream:
             print(json.dumps(measure(stream, args.minimum_seconds), indent=2))

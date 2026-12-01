@@ -173,11 +173,13 @@ profile() {
     done
     measure_end="$(date '+%Y-%m-%d %H:%M:%S%z')"
     xcrun simctl spawn "$simulator" log show --start "$measure_start" --end "$measure_end" \
-        --process "$pid" --style compact --predicate 'eventMessage BEGINSWITH "JITless timing event="' \
+        --process "$pid" --style compact --predicate 'eventMessage BEGINSWITH "JITless timing"' \
         > "$output/gameplay-timing.log"
-    if grep -q 'JITless timing event=' "$output/gameplay-timing.log"; then
-        python3 "$script_dir/measure-execution.py" "$output/gameplay-timing.log" --minimum-seconds 28 \
-            > "$output/execution.json"
+    if [[ "$label" == baseline && "${HOLLYCAST_LEGACY_BASELINE:-0}" == 1 ]] &&
+        ! grep -q 'JITless timing event=' "$output/gameplay-timing.log"; then
+        echo 'Baseline predates guest cycle telemetry.' > "$output/execution-unavailable.txt"
+    else
+        python3 "$script_dir/measure-execution.py" "$output/gameplay-timing.log" --minimum-seconds 28 > "$output/execution.json"
     fi
 
     echo "Collecting process stacks for 15 seconds."
