@@ -25,9 +25,13 @@
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_mmr.h"
 #include "hw/sh4/sh4_sched.h"
+#include "imgread/common.h"
+#include "reios/gdrom_hle.h"
+#include "reios/reios.h"
 
 #include <array>
 #include <cfenv>
+#include <cstring>
 #if defined(__MINGW32__) && HOST_CPU == CPU_X64
 #include <xmmintrin.h>
 #endif
@@ -152,6 +156,93 @@ TEST_F(Sh4InterpreterTest, FmacRoundsTowardZero)
 TEST_F(Sh4InterpreterTest, DoubleFloatingPointTest)
 {
 	Sh4OpTest::DoubleFloatingPointTest();
+}
+
+TEST_F(Sh4InterpreterTest, ReiosDirectGdromVectorIgnoresMiscSelector)
+{
+	constexpr u32 primaryGdromHook = 0x8c001006;
+	constexpr u32 directGdromHook = 0x8c0010f0;
+	constexpr u32 directSelector = 0x50;
+	constexpr u32 miscSelector = 0xffffffff;
+	auto call = [&](u32 hook, u32 command, u32 selector) {
+		ctx->pc = hook + 2;
+		ctx->pr = START_PC;
+		ctx->r[4] = GDCC_INIT;
+		ctx->r[5] = 0;
+		ctx->r[6] = selector;
+		ctx->r[7] = command;
+		reios_trap(ctx, REIOS_OPCODE);
+		EXPECT_EQ(ctx->pc, START_PC);
+		EXPECT_EQ(ctx->r[6], selector);
+		return ctx->r[0];
+	};
+
+	gdrom_hle_reset();
+	EXPECT_GT(call(directGdromHook, GDROM_REQ_CMD, directSelector), 0u);
+	EXPECT_EQ(call(primaryGdromHook, MISC_INIT, miscSelector), GDC_OK);
+	EXPECT_EQ(call(primaryGdromHook, GDROM_REQ_CMD, SYSCALL_GDROM), 0u);
+
+	call(directGdromHook, GDROM_INIT_SYSTEM, directSelector);
+	EXPECT_GT(call(primaryGdromHook, GDROM_REQ_CMD, SYSCALL_GDROM), 0u);
+	gdrom_hle_reset();
+}
+
+TEST_F(Sh4InterpreterTest, ReiosStreamDmaChecksRequestAndReportsCompletion)
+{
+	struct DriveCleanup {
+		~DriveCleanup()
+		{
+			gdrom_hle_reset();
+			gdr::termDrive();
+		}
+	} cleanup;
+	ASSERT_TRUE(gdr::initDrive(FLYCAST_TEST_FILES "/test_chds/milcd.chd"));
+	gdrom_hle_reset();
+
+	constexpr u32 directGdromHook = 0x8c0010f0;
+	constexpr u32 params = 0x8c002000;
+	constexpr u32 remaining = 0x8c002020;
+	constexpr u32 destination = 0x8c003000;
+	auto call = [&](u32 command, u32 argument, u32 address) {
+		ctx->pc = directGdromHook + 2;
+		ctx->pr = START_PC;
+		ctx->r[4] = argument;
+		ctx->r[5] = address;
+		ctx->r[6] = 0x50;
+		ctx->r[7] = command;
+		reios_trap(ctx, REIOS_OPCODE);
+		return ctx->r[0];
+	};
+
+	u32 firstSector, lastSector;
+	ASSERT_TRUE(libGDR_GetTrack(4, firstSector, lastSector));
+	std::array<u8, 2048> expected;
+	ASSERT_EQ(libGDR_ReadSector(expected.data(), firstSector, 1, expected.size(), true), 1u);
+	addrspace::write32(params, firstSector);
+	addrspace::write32(params + 4, 1);
+	addrspace::write32(params + 8, 0);
+	addrspace::write32(params + 12, 0);
+
+	addrspace::write32(remaining, 0xdeadbeef);
+	EXPECT_EQ(call(GDROM_CHECK_DMA_TRANS, 1, remaining), static_cast<u32>(GDC_ERR));
+	EXPECT_EQ(addrspace::read32(remaining), 0xdeadbeefu);
+
+	const u32 request = call(GDROM_REQ_CMD, GDCC_DMA_READ_REQ, params);
+	ASSERT_GT(request, 0u);
+	EXPECT_EQ(call(GDROM_CHECK_DMA_TRANS, request, remaining), GDC_BUSY);
+	call(GDROM_EXEC_SERVER, 0, 0);
+	EXPECT_EQ(call(GDROM_CHECK_DMA_TRANS, request, remaining), GDC_OK);
+	EXPECT_EQ(addrspace::read32(remaining), expected.size());
+
+	addrspace::write32(params, destination);
+	addrspace::write32(params + 4, expected.size());
+	EXPECT_EQ(call(GDROM_REQ_DMA_TRANS, request + 1, params), static_cast<u32>(GDC_ERR));
+	EXPECT_EQ(call(GDROM_REQ_DMA_TRANS, request, params), GDC_OK);
+	EXPECT_EQ(std::memcmp(GetMemPtr(destination, expected.size()), expected.data(), expected.size()), 0);
+	EXPECT_EQ(call(GDROM_CHECK_DMA_TRANS, request, remaining), GDC_OK);
+	EXPECT_EQ(addrspace::read32(remaining), 0u);
+	EXPECT_EQ(call(GDROM_GET_CMD_STAT, request, params), GDC_COMPLETE);
+	EXPECT_EQ(call(GDROM_CHECK_DMA_TRANS, request, remaining), static_cast<u32>(GDC_ERR));
 }
 
 TEST_F(Sh4InterpreterTest, PrefWritesStoreQueueToQacrRamDestination)
