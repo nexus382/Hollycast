@@ -254,6 +254,10 @@ private:
 			FC_PROFILE_SCOPE_NAMED("Renderer::Process");
 			try {
 				renderer->Process(taContext);
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+				if (!taContext->rend.isRTT)
+					spg_recordDisplayScene();
+#endif
 			} catch (...) {
 				renderEnd.Set();
 				rend_allow_rollback();

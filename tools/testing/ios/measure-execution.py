@@ -16,6 +16,7 @@ def measure(lines, minimum_seconds, legacy_scheduler_only=False):
         r"(?: instruction_cost_scale=(\d+))?(?=\s|$)"
     )
     samples = []
+    scene_counts = []
     for line in lines:
         if "JITless timing event=" not in line:
             continue
@@ -31,6 +32,9 @@ def measure(lines, minimum_seconds, legacy_scheduler_only=False):
         if not samples:
             first_identity = identity
         samples.append((int(wall), int(cycles), int(vblanks)))
+        scene = re.search(r"\bdisplay_scenes=(\d+)\b", line)
+        if scene:
+            scene_counts.append(int(scene.group(1)))
     if len(samples) < 2:
         raise ValueError("Need at least two timing samples from active gameplay.")
     target_hz = int(first_identity[2])
@@ -48,13 +52,19 @@ def measure(lines, minimum_seconds, legacy_scheduler_only=False):
         raise ValueError(f"Only {wall_ms / 1000:g} seconds of measured coverage.")
     cycles = samples[-1][1] - samples[0][1]
     vblanks = samples[-1][2] - samples[0][2]
-    return dict(samples=len(samples), wall_seconds=wall_ms / 1000, target_hz=target_hz,
+    result = dict(samples=len(samples), wall_seconds=wall_ms / 1000, target_hz=target_hz,
                 instruction_cost_scale=int(first_identity[3]) if first_identity[3] else None,
                 measurement="stock_execution" if first_identity[3] == "1" else "scheduler_only",
                 guest_cycles=cycles, guest_vblanks=vblanks, guest_vps=vblanks * 1000 / wall_ms,
                 execution_percent=cycles * 100_000 / (wall_ms * target_hz),
                 lowest_interval_percent=min(intervals), highest_interval_percent=max(intervals),
                 max_sample_gap_ms=max(gaps_ms))
+    if scene_counts:
+        if len(scene_counts) != len(samples) or any(b < a for a, b in zip(scene_counts, scene_counts[1:])):
+            raise ValueError("Display-scene samples are missing or went backwards in this window.")
+        scenes = scene_counts[-1] - scene_counts[0]
+        result.update(processed_display_scenes=scenes, game_scene_fps=scenes * 1000 / wall_ms)
+    return result
 
 
 if __name__ == "__main__":

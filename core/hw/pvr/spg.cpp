@@ -55,7 +55,25 @@ static std::atomic<float> sh4ExecutionRate { 0.f };
 u32 fskip;
 
 #if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
-static bool timingEvidenceEnabled;
+static bool timingEvidenceEnabled()
+{
+	static const bool enabled = []() {
+		const char *value = std::getenv("HOLLYCAST_IOS_TIMING_EVIDENCE");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	return enabled;
+}
+
+// A process-wide counter avoids racing a renderer completion during a guest
+// reset. Only differences within a single timing generation are measured.
+static std::atomic<u64> timingDisplayScenes { 0 };
+
+void spg_recordDisplayScene()
+{
+	if (timingEvidenceEnabled())
+		timingDisplayScenes.fetch_add(1, std::memory_order_relaxed);
+}
+
 static const char *timingBoundary;
 static u64 timingGeneration;
 static u64 timingVblanks;
@@ -64,7 +82,7 @@ static u64 timingNextReportMs;
 
 static void resetTimingEvidence(const char *event)
 {
-	if (!timingEvidenceEnabled)
+	if (!timingEvidenceEnabled())
 		return;
 	timingBoundary = event;
 	++timingGeneration;
@@ -75,7 +93,7 @@ static void resetTimingEvidence(const char *event)
 
 static void recordTimingVblank(u64 nowMs, u64 cycles)
 {
-	if (!timingEvidenceEnabled)
+	if (!timingEvidenceEnabled())
 		return;
 	if (cycles < timingLastCycles)
 		resetTimingEvidence("cycle-regression");
@@ -85,11 +103,12 @@ static void recordTimingVblank(u64 nowMs, u64 cycles)
 		return;
 	os_log(OS_LOG_DEFAULT,
 			"JITless timing event=%{public}s generation=%llu monotonic_ms=%llu "
-			"sh4_cycles=%llu guest_vblanks=%llu target_hz=%u instruction_cost_scale=%d",
+			"sh4_cycles=%llu guest_vblanks=%llu target_hz=%u instruction_cost_scale=%d display_scenes=%llu",
 			timingBoundary != nullptr ? timingBoundary : "progress",
 			(unsigned long long)timingGeneration, (unsigned long long)nowMs,
 			(unsigned long long)cycles, (unsigned long long)timingVblanks, (unsigned)SH4_MAIN_CLOCK,
-			Sh4Interpreter::instructionCostScale());
+			Sh4Interpreter::instructionCostScale(),
+			(unsigned long long)timingDisplayScenes.load(std::memory_order_relaxed));
 	timingBoundary = nullptr;
 	timingNextReportMs = nowMs + 1000;
 }
@@ -339,8 +358,6 @@ void read_lightgun_position(int x, int y)
 bool spg_Init()
 {
 #if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
-	const char *evidence = std::getenv("HOLLYCAST_IOS_TIMING_EVIDENCE");
-	timingEvidenceEnabled = evidence != nullptr && evidence[0] == '1' && evidence[1] == '\0';
 	resetTimingEvidence("init");
 #endif
 	render_end_schid = sh4_sched_register(0, &rend_end_render);

@@ -3,6 +3,12 @@
 */
 #pragma once
 #include "ta_ctx.h"
+#if defined(TARGET_IPHONE)
+#include <TargetConditionals.h>
+#if TARGET_OS_SIMULATOR
+void spg_recordDisplayScene();
+#endif
+#endif
 
 extern bool SH4FastEnough;
 

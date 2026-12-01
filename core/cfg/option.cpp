@@ -70,7 +70,11 @@ Option<int, false> MenuBarVisibility("MenuBarVisibility", static_cast<int>(MenuB
 
 // Sound
 
+#if defined(TARGET_IPHONE) && defined(HOLLYCAST_JITLESS)
+Option<bool> DSPEnabled("aica.DSPEnabled", true);
+#else
 Option<bool> DSPEnabled("aica.DSPEnabled", false);
+#endif
 #if HOST_CPU == CPU_ARM
 Option<int> AudioBufferSize("aica.BufferSize", 5644);	// 128 ms
 #else
