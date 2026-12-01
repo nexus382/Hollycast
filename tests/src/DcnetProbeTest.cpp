@@ -3,6 +3,8 @@
 #include "ui/dcnet_probe.h"
 #include <asio.hpp>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -13,21 +15,87 @@
 namespace
 {
 using Bytes = std::vector<uint8_t>;
-using Socket = asio::ip::tcp::socket;
+
+bool wouldBlock(const asio::error_code& ec)
+{
+	return ec == asio::error::would_block || ec == asio::error::try_again;
+}
+
+class Socket : public asio::ip::tcp::socket
+{
+public:
+	Socket(asio::io_context& io, const std::atomic<bool>& stopping)
+		: asio::ip::tcp::socket(io), stopping(stopping) {}
+
+	template<typename Buffers>
+	size_t read_some(const Buffers& buffers, asio::error_code& ec)
+	{
+		return transfer([&] { return asio::ip::tcp::socket::read_some(buffers, ec); }, ec);
+	}
+
+	template<typename Buffers>
+	size_t write_some(const Buffers& buffers, asio::error_code& ec)
+	{
+		return transfer([&] { return asio::ip::tcp::socket::write_some(buffers, ec); }, ec);
+	}
+
+private:
+	template<typename Operation>
+	size_t transfer(Operation operation, asio::error_code& ec)
+	{
+		for (;;)
+		{
+			const size_t size = operation();
+			if (!wouldBlock(ec))
+				return size;
+			if (stopping.load())
+			{
+				ec = asio::error::operation_aborted;
+				return 0;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+	}
+
+	const std::atomic<bool>& stopping;
+};
 
 class Server
 {
 	asio::io_context io;
 	asio::ip::tcp::acceptor acceptor;
-	Socket socket;
+	std::atomic<bool> stopping{false};
 public:
 	explicit Server(std::function<void(Socket&)> serve)
-		: acceptor(io, {asio::ip::tcp::v4(), 0}), socket(io), port(acceptor.local_endpoint().port()),
+		: acceptor(io, {asio::ip::address_v4::loopback(), 0}), port(acceptor.local_endpoint().port()),
 		  worker([this, serve] {
-			try { acceptor.accept(socket); serve(socket); }
+			try {
+				// Keep socket operations on this thread and allow teardown to interrupt idle I/O.
+				// The peer sees EOF as soon as the script exits, including on fixture errors.
+				Socket socket(io, stopping);
+				acceptor.non_blocking(true);
+				while (!stopping.load())
+				{
+					asio::error_code ec;
+					acceptor.accept(socket, ec);
+					if (!ec)
+					{
+						socket.non_blocking(true);
+						serve(socket);
+						return;
+					}
+					if (!wouldBlock(ec))
+						throw asio::system_error(ec);
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+			}
 			catch (const std::exception&) { }
 		  }) {}
-	~Server() { worker.join(); }
+	~Server()
+	{
+		stopping.store(true);
+		worker.join();
+	}
 	const unsigned short port;
 private:
 	std::thread worker;
@@ -322,6 +390,20 @@ TEST(DcnetProbe, SegaRallyStopsAtDeadline)
 	});
 	const auto start = std::chrono::steady_clock::now();
 	EXPECT_FALSE(dcnet::probeSegaRally("127.0.0.1", server.port, std::chrono::milliseconds(50)));
+	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+}
+
+TEST(DcnetProbe, SegaRallyCancelsAnOutstandingProbe)
+{
+	std::atomic<bool> cancelled{false};
+	Server server([&](Socket& socket) {
+		readRallyHello(socket);
+		cancelled.store(true);
+		readByte(socket);
+	});
+	const auto start = std::chrono::steady_clock::now();
+	EXPECT_FALSE(dcnet::probeSegaRally("127.0.0.1", server.port, std::chrono::seconds(5), &cancelled));
+	EXPECT_TRUE(cancelled.load());
 	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
 }
 
