@@ -6,7 +6,7 @@ if [ "$#" -ne 1 ]; then
     exit 2
 fi
 
-awk '
+LC_ALL=C awk '
     /^# Object files:/ { objects = 1; next }
     /^#/ { objects = 0 }
     !objects { next }
