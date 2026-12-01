@@ -77,8 +77,14 @@
 
 - (void)hideController
 {
-	[self resetAnalog];
+	if (joyTouch != nil)
+		[self resetAnalog];
+	for (NSNumber *control in touchToButton.objectEnumerator)
+		virtualGamepad->buttonInput(static_cast<vgamepad::ControlId>(control.intValue), false);
+	[touchToButton removeAllObjects];
 	[hideTimer invalidate];
+	hideTimer = nil;
+	vgamepad::hide();
 	[self.view removeFromSuperview];
 }
 

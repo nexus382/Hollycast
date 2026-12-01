@@ -243,26 +243,13 @@ static void updateAudioSession(Event event, void *)
         EventManager::listen(Event::Terminate, updatePointerLock);
     }
 
-#if !TARGET_OS_TV
-	__weak FlycastViewController *weakSelf = self;
-#endif
     self.gamePadConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
 		GCController *controller = note.object;
 		IOSGamepad::addController(controller);
-#if !TARGET_OS_TV
-		FlycastViewController *controllerView = weakSelf;
-		if (IOSGamepad::controllerConnected())
-			[controllerView.padController hideController];
-#endif
     }];
     self.gamePadDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
 		GCController *controller = note.object;
 		IOSGamepad::removeController(controller);
-#if !TARGET_OS_TV
-		FlycastViewController *controllerView = weakSelf;
-		if (!IOSGamepad::controllerConnected())
-			[controllerView.padController showController:controllerView.view];
-#endif
     }];
 
 	for (GCController *controller in [GCController controllers])
@@ -271,8 +258,6 @@ static void updateAudioSession(Event event, void *)
 #if !TARGET_OS_TV
 	[self addChildViewController:self.padController];
 	[self.padController loadViewIfNeeded];
-	if (IOSGamepad::controllerConnected())
-		[self.padController hideController];
 
 	[self addChildViewController:self.editPadController];
 	[self.editPadController hideController];
@@ -593,9 +578,10 @@ static void updateAudioSession(Event event, void *)
 	}
 
 #if !TARGET_OS_TV
-	if (emu.running() != [self.padController isControllerVisible] && !IOSGamepad::controllerConnected())
+	const bool playWithTouch = emu.running() && !gui_is_open() && config::VirtualGamepadEnabled;
+	if (playWithTouch != [self.padController isControllerVisible])
 	{
-		if (emu.running())
+		if (playWithTouch)
 			[self.padController showController:self.view];
 		else
 			[self.padController hideController];
