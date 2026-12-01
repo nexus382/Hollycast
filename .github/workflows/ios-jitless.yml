@@ -1,0 +1,155 @@
+name: JITless iOS
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/ios-jitless.yml'
+      - '.gitmodules'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'core/**'
+      - 'resources/**'
+      - 'shell/apple/**'
+      - 'tools/testing/ios/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-jitless-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: ${{ matrix.name }}
+    # The macos-26 arm64 image includes Xcode 26.5, the iOS 26.5 runtime,
+    # and iPhone 17 simulators. No Xcode or runtime download is needed.
+    runs-on: macos-26
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iOS Simulator Debug
+            target: simulator
+            configure: ios-simulator
+            build: ios-simulator-debug
+            app: build-ios-simulator/Debug-iphonesimulator/Hollycast.app
+          - name: iOS Simulator Release
+            target: simulator
+            configure: ios-simulator
+            build: ios-simulator
+            app: build-ios-simulator/Release-iphonesimulator/Hollycast.app
+          - name: iOS device Release (unsigned)
+            target: device
+            configure: ios-device
+            build: ios-device
+            app: build-ios-device/Release-iphoneos/Hollycast.app
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      APP: ${{ matrix.app }}
+      IOS_TARGET: ${{ matrix.target }}
+      CONFIGURE_PRESET: ${{ matrix.configure }}
+      BUILD_PRESET: ${{ matrix.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Restore pinned iOS dependencies
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ios-evidence"
+          git submodule update --init --recursive --depth 1 --jobs 4 -- \
+            core/deps/asio \
+            core/deps/basis_universal \
+            core/deps/freetype \
+            core/deps/glslang \
+            core/deps/harfbuzz \
+            core/deps/libchdr \
+            core/deps/libjuice \
+            core/deps/rcheevos \
+            core/deps/tinygettext \
+            core/deps/websocketpp
+          git submodule status | tee "${RUNNER_TEMP}/ios-evidence/submodules.txt"
+
+      - name: Configure and build
+        timeout-minutes: 42
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          {
+            sw_vers
+            uname -m
+            xcodebuild -version
+            xcodebuild -showsdks
+            cmake --version
+          } | tee "$evidence/tools.txt"
+          arch=arm64
+          if [[ "$IOS_TARGET" == simulator ]]; then
+            arch="$(uname -m)"
+          fi
+          cmake --preset "$CONFIGURE_PRESET" -DCMAKE_OSX_ARCHITECTURES="$arch" \
+            -DHOLLYCAST_REQUIRE_SCREENSCRAPER=OFF -DENABLE_OPT=OFF \
+            2>&1 | tee "$evidence/configure.log"
+          cmake --build --preset "$BUILD_PRESET" --parallel 3 2>&1 | tee "$evidence/build.log"
+
+      - name: Inspect the built bundle
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")"
+          cp "$APP/Info.plist" "$evidence/Info.plist"
+          file "$APP/$executable" | tee "$evidence/binary-file.txt"
+          shasum -a 256 "$APP/$executable" | tee "$evidence/binary.sha256"
+          xcrun vtool -show-build "$APP/$executable" | tee "$evidence/binary-platform.txt"
+          xcrun nm -u "$APP/$executable" > "$evidence/undefined-symbols.txt"
+          if grep -E '(_ptrace|_csops|_pthread_jit_write_protect_np)$|AltKit' "$evidence/undefined-symbols.txt"; then
+            echo "Unexpected JIT activation or AltKit import."
+            exit 1
+          fi
+          if [[ "$IOS_TARGET" == device ]]; then
+            grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$' "$evidence/binary-platform.txt"
+            if codesign --display "$APP" > "$evidence/device-signature.txt" 2>&1; then
+              echo "The device compatibility bundle unexpectedly carries a signature."
+              exit 1
+            fi
+            grep -Fq 'code object is not signed at all' "$evidence/device-signature.txt"
+          fi
+
+      - name: Boot the preinstalled Simulator
+        if: matrix.target == 'simulator'
+        timeout-minutes: 6
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          xcrun simctl list devices available -j > "$evidence/simulators.json"
+          simulator="$(
+            node - "$evidence/simulators.json" <<'NODE'
+          const list = require(process.argv[2]);
+          const match = list.devices["com.apple.CoreSimulator.SimRuntime.iOS-26-5"]
+            ?.find(device => device.name === "iPhone 17" && device.isAvailable);
+          if (!match) {
+            console.error("The hosted runner has no available iPhone 17 with iOS 26.5.");
+            process.exit(1);
+          }
+          process.stdout.write(match.udid);
+          NODE
+          )"
+          printf 'SIMULATOR_UDID=%s\n' "$simulator" >> "$GITHUB_ENV"
+          if ! xcrun simctl list devices booted | grep -F "($simulator) (Booted)"; then
+            xcrun simctl boot "$simulator"
+          fi
+          xcrun simctl bootstatus "$simulator" -b 2>&1 | tee "$evidence/bootstatus.log"
+
+      - name: Cold-launch Hollycast and verify guest frames
+        if: matrix.target == 'simulator'
+        timeout-minutes: 5
+        run: |
+          tools/testing/ios/run-hosted-smoke.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/smoke"
+
+      - name: Upload diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.build }}-evidence
+          path: ${{ runner.temp }}/ios-evidence
+          if-no-files-found: warn
+          retention-days: 7
