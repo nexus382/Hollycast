@@ -13,7 +13,8 @@ baseline="$2"
 candidate="$3"
 game="$4"
 evidence="$5"
-[[ -f "$game" ]] || { echo "Supply a single-file game image." >&2; exit 2; }
+[[ -f "$game" ]] || { echo "Supply a game image or a GDI beside its tracks." >&2; exit 2; }
+script_dir="$(cd "$(dirname "$0")" && pwd)"
 [[ -t 0 ]] || { echo "Open Simulator and run this script from an interactive terminal." >&2; exit 2; }
 [[ ! -e "$evidence" ]] || { echo "Use a new evidence directory." >&2; exit 2; }
 
@@ -95,7 +96,6 @@ require_uninstalled
     xcodebuild -version
     printf '%s\n' "$devices"
 } > "$evidence/host.txt"
-shasum -a 256 "$game" > "$evidence/game.sha256"
 
 installed=0
 cleanup() {
@@ -134,7 +134,12 @@ profile() {
     cmp "$(app_binary "$app")" "$executable"
     container="$(xcrun simctl get_app_container "$simulator" "$bundle" data)"
     mkdir -p "$container/Documents"
-    cp "$game" "$container/Documents/"
+    python3 "$script_dir/stage-profile-game.py" "$game" "$container/Documents/Profile Game" > "$output/game.sha256"
+    if [[ -e "$evidence/game.sha256" ]]; then
+        cmp "$evidence/game.sha256" "$output/game.sha256"
+    else
+        cp "$output/game.sha256" "$evidence/game.sha256"
+    fi
     start_wall="$(date '+%Y-%m-%d %H:%M:%S%z')"
     printf '%s\n' "$start_wall" > "$output/launch-start.txt"
     launch="$(xcrun simctl launch "$simulator" "$bundle")"
