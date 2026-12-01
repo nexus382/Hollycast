@@ -258,6 +258,14 @@ static void updateAudioSession(Event event, void *)
 #if !TARGET_OS_TV
 	[self addChildViewController:self.padController];
 	[self.padController loadViewIfNeeded];
+	__weak FlycastViewController *weakController = self;
+	IOSGamepad::setTouchRouting(^int {
+		PadViewController *pad = weakController.padController;
+		return pad != nil && emu.running() && !gui_is_open() && config::VirtualGamepadEnabled
+				? [pad maplePort] : -1;
+	}, ^{
+		[weakController.padController hideController];
+	});
 
 	[self addChildViewController:self.editPadController];
 	[self.editPadController hideController];
@@ -339,6 +347,11 @@ static void updateAudioSession(Event event, void *)
 
 - (void)dealloc
 {
+	IOSGamepad::setTouchRouting(nil, nil);
+#if !TARGET_OS_TV
+	if (self.padController.viewIfLoaded.superview != nil)
+		[self.padController hideController];
+#endif
 	// The renderer belongs to this controller. A covering view can disappear
 	// while the same emulator session and graphics context are still active.
 	EAGLContext *previousContext = [EAGLContext currentContext];
@@ -578,7 +591,8 @@ static void updateAudioSession(Event event, void *)
 	}
 
 #if !TARGET_OS_TV
-	const bool playWithTouch = emu.running() && !gui_is_open() && config::VirtualGamepadEnabled;
+	const bool playWithTouch = emu.running() && !gui_is_open() && config::VirtualGamepadEnabled
+			&& !IOSGamepad::physicalOwnsTouchPort([self.padController maplePort]);
 	if (playWithTouch != [self.padController isControllerVisible])
 	{
 		if (playWithTouch)

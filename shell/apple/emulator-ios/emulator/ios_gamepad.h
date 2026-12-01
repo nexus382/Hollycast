@@ -21,7 +21,9 @@
 #import <GameController/GameController.h>
 #import <CoreHaptics/CoreHaptics.h>
 
+#include <bitset>
 #include <cmath>
+#include "hw/maple/maple_devs.h"
 #include "input/gamepad_device.h"
 #include "input/mouse.h"
 #include "input/virtual_gamepad.h"
@@ -138,6 +140,24 @@ public:
 
 class IOSGamepad : public GamepadDevice
 {
+	// GameController may deliver a queued block after the device is unregistered.
+	struct InputTarget
+	{
+		void button(u32 code, bool pressed)
+		{
+			if (auto target = pad.lock())
+				target->gamepad_btn_input(code, pressed);
+		}
+
+		void axis(u32 code, int value)
+		{
+			if (auto target = pad.lock())
+				target->gamepad_axis_input(code, value);
+		}
+
+		std::weak_ptr<IOSGamepad> pad;
+	};
+
 public:
 	IOSGamepad(int port, GCController *controller, int index) : GamepadDevice(port, "iOS"), gcController(controller)
 	{
@@ -149,85 +169,88 @@ public:
 		_unique_id = "ios-" + std::to_string(index);
 		INFO_LOG(INPUT, "iOS: Opened joystick %d: '%s'", port, _name.c_str());
 		loadMapping();
+		gcController.handlerQueue = dispatch_get_main_queue();
+		const auto input = inputTarget;
+		GCController * __weak weakController = controller;
 		
 		if (gcController.extendedGamepad != nullptr)
 		{
 			[gcController.extendedGamepad.buttonA setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_A, pressed);
+				input->button(IOS_BTN_A, pressed);
 			}];
 			[gcController.extendedGamepad.buttonB setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_B, pressed);
+				input->button(IOS_BTN_B, pressed);
 			}];
 			[gcController.extendedGamepad.buttonX setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_X, pressed);
+				input->button(IOS_BTN_X, pressed);
 			}];
 			[gcController.extendedGamepad.buttonY setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_Y, pressed);
+				input->button(IOS_BTN_Y, pressed);
 			}];
 			[gcController.extendedGamepad.dpad setValueChangedHandler:^(GCControllerDirectionPad *dpad, float xValue, float yValue) {
-				gamepad_btn_input(IOS_BTN_RIGHT, dpad.right.isPressed);
-				gamepad_btn_input(IOS_BTN_LEFT, dpad.left.isPressed);
-				gamepad_btn_input(IOS_BTN_UP, dpad.up.isPressed);
-				gamepad_btn_input(IOS_BTN_DOWN, dpad.down.isPressed);
+				input->button(IOS_BTN_RIGHT, dpad.right.isPressed);
+				input->button(IOS_BTN_LEFT, dpad.left.isPressed);
+				input->button(IOS_BTN_UP, dpad.up.isPressed);
+				input->button(IOS_BTN_DOWN, dpad.down.isPressed);
 			}];
 			if (@available(iOS 12.1, *)) {
 				[gcController.extendedGamepad.rightThumbstickButton setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_R3, pressed);
+					input->button(IOS_BTN_R3, pressed);
 				}];
 				[gcController.extendedGamepad.leftThumbstickButton setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_L3, pressed);
+					input->button(IOS_BTN_L3, pressed);
 				}];
 			}
 			if (@available(iOS 13.0, *)) {
 				[gcController.extendedGamepad.buttonOptions setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_OPTIONS, pressed);
+					input->button(IOS_BTN_OPTIONS, pressed);
 				}];
 				[gcController.extendedGamepad.buttonMenu setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_MENU, pressed);
+					input->button(IOS_BTN_MENU, pressed);
 				}];
 				[gcController.extendedGamepad.leftShoulder setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_L1, pressed);
+					input->button(IOS_BTN_L1, pressed);
 				}];
 				[gcController.extendedGamepad.rightShoulder setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_R1, pressed);
+					input->button(IOS_BTN_R1, pressed);
 				}];
 			}
 			else
 			{
 				// Left shoulder for options/menu
 				[gcController.extendedGamepad.leftShoulder setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_OPTIONS, pressed);
+					input->button(IOS_BTN_OPTIONS, pressed);
 				}];
 				// Right shoulder for menu/start
 				[gcController.extendedGamepad.rightShoulder setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_MENU, pressed);
+					input->button(IOS_BTN_MENU, pressed);
 				}];
 			}
 			if (@available(iOS 14.0, *)) {
 				[gcController.extendedGamepad.buttonHome setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_HOME, pressed);
+					input->button(IOS_BTN_HOME, pressed);
 				}];
 			}
 			
 			[gcController.extendedGamepad.rightTrigger setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_R2, pressed);
-				gamepad_axis_input(IOS_AXIS_R2, (int)std::roundf(65535.f * value - 32768.f));
+				input->button(IOS_BTN_R2, pressed);
+				input->axis(IOS_AXIS_R2, (int)std::roundf(65535.f * value - 32768.f));
 			}];
 			[gcController.extendedGamepad.leftTrigger setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_L2, pressed);
-				gamepad_axis_input(IOS_AXIS_L2, (int)std::roundf(65535.f * value - 32768.f));
+				input->button(IOS_BTN_L2, pressed);
+				input->axis(IOS_AXIS_L2, (int)std::roundf(65535.f * value - 32768.f));
 			}];
 			[gcController.extendedGamepad.leftThumbstick.xAxis setValueChangedHandler:^(GCControllerAxisInput *axis, float value) {
-				gamepad_axis_input(IOS_AXIS_LX, (int)std::roundf(32767.f * value));
+				input->axis(IOS_AXIS_LX, (int)std::roundf(32767.f * value));
 			}];
 			[gcController.extendedGamepad.leftThumbstick.yAxis setValueChangedHandler:^(GCControllerAxisInput *axis, float value) {
-				gamepad_axis_input(IOS_AXIS_LY, (int)std::roundf(-32767.f * value));
+				input->axis(IOS_AXIS_LY, (int)std::roundf(-32767.f * value));
 			}];
 			[gcController.extendedGamepad.rightThumbstick.xAxis setValueChangedHandler:^(GCControllerAxisInput *axis, float value) {
-				gamepad_axis_input(IOS_AXIS_RX, (int)std::roundf(32767.f * value));
+				input->axis(IOS_AXIS_RX, (int)std::roundf(32767.f * value));
 			}];
 			[gcController.extendedGamepad.rightThumbstick.yAxis setValueChangedHandler:^(GCControllerAxisInput *axis, float value) {
-				gamepad_axis_input(IOS_AXIS_RY, (int)std::roundf(-32767.f * value));
+				input->axis(IOS_AXIS_RY, (int)std::roundf(-32767.f * value));
 			}];
 			hasAnalogStick = true;
 		}
@@ -235,45 +258,45 @@ public:
 		{
 			// Legacy gamepad
 			[gcController.gamepad.buttonA setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_A, pressed);
+				input->button(IOS_BTN_A, pressed);
 			}];
 			[gcController.gamepad.buttonB setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_B, pressed);
+				input->button(IOS_BTN_B, pressed);
 			}];
 			[gcController.gamepad.buttonX setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_X, pressed);
+				input->button(IOS_BTN_X, pressed);
 			}];
 			[gcController.gamepad.buttonY setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-				gamepad_btn_input(IOS_BTN_Y, pressed);
+				input->button(IOS_BTN_Y, pressed);
 			}];
 			[gcController.gamepad.dpad setValueChangedHandler:^(GCControllerDirectionPad *dpad, float xValue, float yValue) {
-				gamepad_btn_input(IOS_BTN_RIGHT, dpad.right.isPressed);
-				gamepad_btn_input(IOS_BTN_LEFT, dpad.left.isPressed);
-				gamepad_btn_input(IOS_BTN_UP, dpad.up.isPressed);
-				gamepad_btn_input(IOS_BTN_DOWN, dpad.down.isPressed);
+				input->button(IOS_BTN_RIGHT, dpad.right.isPressed);
+				input->button(IOS_BTN_LEFT, dpad.left.isPressed);
+				input->button(IOS_BTN_UP, dpad.up.isPressed);
+				input->button(IOS_BTN_DOWN, dpad.down.isPressed);
 			}];
 			[gcController.gamepad.rightShoulder setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
 				if (pressed) {
-					if (gcController != nil && gcController.gamepad.leftShoulder.pressed)
-						gamepad_btn_input(IOS_BTN_MENU, true);
+					if (weakController.gamepad.leftShoulder.pressed)
+						input->button(IOS_BTN_MENU, true);
 					else
-						gamepad_btn_input(IOS_BTN_R2, true);
+						input->button(IOS_BTN_R2, true);
 				}
 				else {
-					gamepad_btn_input(IOS_BTN_R2, false);
-					gamepad_btn_input(IOS_BTN_MENU, false);
+					input->button(IOS_BTN_R2, false);
+					input->button(IOS_BTN_MENU, false);
 				}
 			}];
 			[gcController.gamepad.leftShoulder setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
 				if (pressed) {
-					if (gcController != nil && gcController.gamepad.rightShoulder.pressed)
-						gamepad_btn_input(IOS_BTN_MENU, true);
+					if (weakController.gamepad.rightShoulder.pressed)
+						input->button(IOS_BTN_MENU, true);
 					else
-						gamepad_btn_input(IOS_BTN_L2, true);
+						input->button(IOS_BTN_L2, true);
 				}
 				else {
-					gamepad_btn_input(IOS_BTN_L2, false);
-					gamepad_btn_input(IOS_BTN_MENU, false);
+					input->button(IOS_BTN_L2, false);
+					input->button(IOS_BTN_MENU, false);
 				}
 			}];
 		}
@@ -281,32 +304,32 @@ public:
 		if (@available(iOS 14.0, *)) {
 			if (gcController.physicalInputProfile.buttons[GCInputXboxPaddleOne] != nil) {
 				[gcController.physicalInputProfile.buttons[GCInputXboxPaddleOne] setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_PADDLE1, pressed);
+					input->button(IOS_BTN_PADDLE1, pressed);
 				}];
 			}
 			if (gcController.physicalInputProfile.buttons[GCInputXboxPaddleTwo] != nil) {
 				[gcController.physicalInputProfile.buttons[GCInputXboxPaddleTwo] setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_PADDLE2, pressed);
+					input->button(IOS_BTN_PADDLE2, pressed);
 				}];
 			}
 			if (gcController.physicalInputProfile.buttons[GCInputXboxPaddleThree] != nil) {
 				[gcController.physicalInputProfile.buttons[GCInputXboxPaddleThree] setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_PADDLE3, pressed);
+					input->button(IOS_BTN_PADDLE3, pressed);
 				}];
 			}
 			if (gcController.physicalInputProfile.buttons[GCInputXboxPaddleFour] != nil) {
 				[gcController.physicalInputProfile.buttons[GCInputXboxPaddleFour] setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_PADDLE4, pressed);
+					input->button(IOS_BTN_PADDLE4, pressed);
 				}];
 			}
 			if (gcController.physicalInputProfile.buttons[GCInputXboxShareButton] != nil) {
 				[gcController.physicalInputProfile.buttons[GCInputXboxShareButton] setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_SHARE, pressed);
+					input->button(IOS_BTN_SHARE, pressed);
 				}];
 			}
 			if (gcController.physicalInputProfile.buttons[GCInputDualShockTouchpadButton] != nil) {
 				[gcController.physicalInputProfile.buttons[GCInputDualShockTouchpadButton] setValueChangedHandler:^(GCControllerButtonInput *button, float value, BOOL pressed) {
-					gamepad_btn_input(IOS_BTN_TOUCHPAD, pressed);
+					input->button(IOS_BTN_TOUCHPAD, pressed);
 				}];
 			}
 			if (gcController.haptics != nullptr)
@@ -331,9 +354,25 @@ public:
 	
 	void set_maple_port(int port) override
 	{
+		if (port != maple_port())
+			releasePort();
 		GamepadDevice::set_maple_port(port);
 		if (port <= 3 && gcController != nil)
 			gcController.playerIndex = (GCControllerPlayerIndex)port;
+	}
+
+	bool gamepad_btn_input(u32 code, bool pressed) override
+	{
+		return routeGameplayInput(pressed) && GamepadDevice::gamepad_btn_input(code, pressed);
+	}
+
+	bool gamepad_axis_input(u32 code, int value) override
+	{
+		const int neutral = code == IOS_AXIS_L2 || code == IOS_AXIS_R2 ? -32768 : 0;
+		// Ignore roughly the first ten percent of stick or trigger travel before takeover.
+		const int threshold = neutral == 0 ? 3277 : 6554;
+		return routeGameplayInput(std::abs(value - neutral) > threshold)
+				&& GamepadDevice::gamepad_axis_input(code, value);
 	}
 
 	const char *get_button_name(u32 code) override
@@ -478,6 +517,7 @@ public:
 		int port = std::min(index, 3);
 		controllers[controller] = std::make_shared<IOSGamepad>(port, controller, index);
 		GamepadDevice::Register(controllers[controller]);
+		controllers[controller]->inputTarget->pad = controllers[controller];
 	}
 
 	static void removeController(GCController *controller)
@@ -485,22 +525,78 @@ public:
 		auto it = controllers.find(controller);
 		if (it == controllers.end())
 			return;
+		it->second->disconnectInput();
 		GamepadDevice::Unregister(it->second);
 		controllers.erase(it);
 	}
 	
-	static bool controllerConnected() {
-		return !controllers.empty();
+	// UIKit and GameController both call these on the main queue.
+	static void setTouchRouting(int (^gameplayPort)(void), void (^releaseTouches)(void))
+	{
+		touchGameplayPort = gameplayPort;
+		hideTouchPad = releaseTouches;
+	}
+
+	static bool physicalOwnsTouchPort(int port)
+	{
+		return ownerOfPort(port) != nullptr;
 	}
 
 	static void removeAll()
 	{
-		for (auto [ctlr, gamepad] : controllers)
+		for (const auto &[controller, gamepad] : controllers)
+		{
+			gamepad->disconnectInput();
 			GamepadDevice::Unregister(gamepad);
+		}
 		controllers.clear();
 	}
 
 private:
+	static IOSGamepad *ownerOfPort(int port)
+	{
+		if (port < 0 || port >= MAPLE_PORTS)
+			return nullptr;
+		for (const auto &[controller, pad] : controllers)
+			if (pad->ownedTouchPorts.test(port))
+				return pad.get();
+		return nullptr;
+	}
+
+	bool routeGameplayInput(bool meaningful)
+	{
+		const int port = touchGameplayPort == nil ? -1 : touchGameplayPort();
+		if (port < 0 || port >= MAPLE_PORTS || (maple_port() != port && maple_port() != MAPLE_PORTS) || is_input_detecting())
+			return true;
+		const IOSGamepad *owner = ownerOfPort(port);
+		if (owner != nullptr)
+			return owner == this;
+		if (!meaningful)
+			return false;
+		ownedTouchPorts.set(port);
+		if (hideTouchPad != nil)
+			hideTouchPad();
+		return true;
+	}
+
+	void releasePort()
+	{
+		if (ownedTouchPorts.none())
+			return;
+		releaseMappedInputs();
+		ownedTouchPorts.reset();
+	}
+
+	void disconnectInput()
+	{
+		inputTarget->pad.reset();
+		releasePort();
+	}
+
+	const std::shared_ptr<InputTarget> inputTarget = std::make_shared<InputTarget>();
+	std::bitset<MAPLE_PORTS> ownedTouchPorts;
+	static inline int (^touchGameplayPort)(void) = nil;
+	static inline void (^hideTouchPad)(void) = nil;
 	GCController * __weak gcController = nullptr;
 	CHHapticEngine *hapticEngine = nullptr;
 	id<CHHapticPatternPlayer> hapticPlayer;
