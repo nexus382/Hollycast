@@ -775,10 +775,15 @@ void gui_open_texture_filter_settings()
 
 void gui_start_game(const std::string& path)
 {
+	gui_try_start_game(path);
+}
+
+bool gui_try_start_game(const std::string& path)
+{
 	const LockGuard lock(guiMutex);
 	if (gui_state != GuiState::Main && gui_state != GuiState::Closed && gui_state != GuiState::Commands
 			&& gui_state != GuiState::Pause)
-		return;
+		return false;
 	const bool returnToNetplay = !heldNetplayPath.empty() && path == heldNetplayPath
 			&& ggpo::sessionHeldForLibrary();
 	heldNetplayPath.clear();
@@ -788,7 +793,7 @@ void gui_start_game(const std::string& path)
 		cancelUiSound();
 		ggpo::returnToHeldSession();
 		gui_setState(GuiState::Closed);
-		return;
+		return true;
 	}
 	libraryLaunchMode = library::LaunchMode::Default;
 	libraryResumeStatePath.clear();
@@ -809,6 +814,7 @@ void gui_start_game(const std::string& path)
 	scanner.stop();
 	gui_setState(GuiState::Loading);
 	gameLoader.load(path);
+	return true;
 }
 
 static void gui_start_library_game(const std::string& path, bool resume, const std::string& statePath)

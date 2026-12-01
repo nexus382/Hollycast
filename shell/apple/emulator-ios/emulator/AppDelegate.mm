@@ -87,7 +87,9 @@
 
 - (void)sceneDidEnterBackground:(UIScene *)scene
 {
-	if (config::AutoSaveState && !settings.content.path.empty())
+	// The asynchronous loader can set the content path before it has finished
+	// initializing the machine. The UI leaves Loading after the worker completes.
+	if (gui_state != GuiState::Loading && config::AutoSaveState)
 		dc_savestate(config::SavestateSlot);
 }
 
@@ -117,10 +119,15 @@
 		const char *path = url.fileSystemRepresentation;
 		if (path == nullptr)
 			return;
-		[openedURL stopAccessingSecurityScopedResource];
-		openedURL = [url startAccessingSecurityScopedResource] ? url : nil;
-		resumeEmulator = false;
-		gui_start_game(path);
+		NSURL *newScope = [url startAccessingSecurityScopedResource] ? url : nil;
+		if (gui_try_start_game(path))
+		{
+			[openedURL stopAccessingSecurityScopedResource];
+			openedURL = newScope;
+			resumeEmulator = false;
+		}
+		else
+			[newScope stopAccessingSecurityScopedResource];
 		return;
 	}
 }

@@ -62,6 +62,8 @@ void gui_set_restart_suspended(bool suspended);
 void gui_apply_pending_restart();
 void gui_request_initial_auto_load();
 void gui_start_game(const std::string& path);
+// File-open handlers retain their external resources only for accepted requests.
+bool gui_try_start_game(const std::string& path);
 void gui_error(const std::string& what);
 void gui_setOnScreenKeyboardCallback(void (*callback)(bool show));
 void gui_loadState(int slot);
