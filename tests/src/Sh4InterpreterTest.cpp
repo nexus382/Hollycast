@@ -18,7 +18,9 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "sh4_ops.h"
+#include "sh4_test_fenv.h"
 #include "cfg/option.h"
+#include "debug/assembly_debugger.h"
 #include "emulator.h"
 #include "hw/sh4/sh4_core.h"
 #include "hw/sh4/sh4_interrupts.h"
@@ -38,6 +40,7 @@
 #endif
 
 class Sh4InterpreterTest : public Sh4OpTest {
+	ScopedSh4TestFenv hostFenv;
 protected:
 	void SetUp() override
 	{
@@ -333,6 +336,7 @@ TEST_F(Sh4InterpreterTest, DmacManualTransferCopiesWordsAndCompletesChannel)
 }
 
 class Sh4InterpreterRunTest : public ::testing::Test {
+	ScopedSh4TestFenv hostFenv;
 protected:
 	static constexpr u32 StartPc = 0xac000000;
 	static constexpr u32 VectorBase = StartPc + 0x1000;
@@ -390,10 +394,10 @@ protected:
 
 	int ticks = 0;
 	int cyclesAtStop = 0;
+	Sh4Executor *cpu = nullptr;
 
 private:
 	const bool savedDynarecEnabled = config::DynarecEnabled;
-	Sh4Executor *cpu = nullptr;
 	int event = -1;
 	bool interruptOnFirstTick = false;
 	void (*firstTickAction)() = nullptr;
@@ -662,6 +666,60 @@ TEST_F(Sh4GroupedInterpreterTest, InstructionHandlerHasNoSpeculativeReads)
 	EXPECT_GT(grouped.handlerReads, 4u);
 	EXPECT_EQ(grouped.registers[8], 0xfffffffeu);
 	EXPECT_EQ(grouped.pc, handler + 2);
+}
+
+TEST_F(Sh4GroupedInterpreterTest, GroupsRespectNearCutoffCycleBudgets)
+{
+	constexpr u32 code = StartPc + 0x100;
+	auto prepare = +[] {
+		WarmUp(code);
+		addrspace::write32(Data, Data + 0x20);
+		addrspace::write8(Data + 0x21, 0x90);
+		WriteCode(code, std::array<u16, 9>{
+			0x5710, 0x2778, 0x89ff, // load, TST and BT
+			0xe001, 0x052c,         // MOV immediate, indexed byte load
+			0x3252, 0x8bff,         // CMP/HS and BF
+			0xaffe, 0x0009,
+		});
+	};
+	// Sweep budgets before and after the warm-up and the grouped/scalar
+	// handoff. Compare the exact PC and residual issue cycles at the tick.
+	for (int budget = 7; budget <= 22; ++budget)
+	{
+		SCOPED_TRACE(budget);
+		EXPECT_EQ(Execute(false, prepare, budget), Execute(true, prepare, budget));
+	}
+}
+
+TEST_F(Sh4GroupedInterpreterTest, WarmedInterpreterHonorsDelaySlotBreakpoint)
+{
+	constexpr u32 code = StartPc + 0x100;
+	WarmUp(code);
+	WriteCode(code, std::array<u16, 4>{0xe308, 0xaffe, 0x0009, 0x0009});
+	Sh4cntx.r[1] = Data;
+	for (int i = 0; i < 3; ++i)
+		cpu->Step(); // Pay the three initial load penalties before debugger use.
+	ASSERT_EQ(Sh4cntx.pc, StartPc + 6);
+
+	struct ResetDebugger {
+		~ResetDebugger() { assembly_debugger::reset(); }
+	} resetDebugger;
+	// The executor is stopped and initialized without loading a game.
+	assembly_debugger::enabled.store(true, std::memory_order_relaxed);
+	ASSERT_TRUE(assembly_debugger::setBreakpoint(code + 4, true));
+	const int stop = sh4_sched_register(0, [](int, int, int, void *arg) {
+		static_cast<Sh4Executor*>(arg)->Stop();
+		return 0;
+	}, cpu);
+	sh4_sched_request(stop, 1);
+	cpu->Start();
+	cpu->Run();
+	sh4_sched_unregister(stop);
+
+	EXPECT_TRUE(assembly_debugger::breakPending());
+	EXPECT_FALSE(cpu->IsCpuRunning());
+	EXPECT_EQ(Sh4cntx.pc, code + 2);
+	EXPECT_EQ(Sh4cntx.r[3], 8u);
 }
 
 TEST_F(Sh4GroupedInterpreterTest, FetchesCpuAndDmaWritesThroughAliasesOnNextSlice)

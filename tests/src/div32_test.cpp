@@ -1,5 +1,6 @@
 #include "gtest/gtest.h"
 #include "types.h"
+#include "sh4_test_fenv.h"
 #include "hw/mem/addrspace.h"
 #include "hw/sh4/sh4_mem.h"
 #include "cfg/option.h"
@@ -222,6 +223,7 @@ TEST_F(Div32Test, Div32uTest)
 
 class Div32InterpreterTest : public ::testing::Test
 {
+	ScopedSh4TestFenv hostFenv;
 protected:
 	static constexpr u32 StartPc = 0xac000000;
 	static constexpr u16 RotclR1 = 0x4124;
