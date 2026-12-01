@@ -76,7 +76,6 @@ bool mainui_rend_frame()
 	gui_apply_pending_restart();
 	SettingsNew::processShaderLoading();
 	os_DoEvents();
-	tickUiSound();
 	os_UpdateInputState();
 	rewind_state::poll(gui_state == GuiState::Loading && !game_started);
 	test_harness::poll();
@@ -114,6 +113,7 @@ bool mainui_rend_frame()
 			emu.finishPendingPause();
 #endif
 			gui_display_ui();
+			tickUiSound();
 		} catch (const FlycastException& e) {
 			// Assume this is a graphics API issue
 			forceReinit = true;
@@ -126,6 +126,7 @@ bool mainui_rend_frame()
 	else
 	{
 		try {
+			tickUiSound();
 			const int uiFrame = ImGui::GetFrameCount();
 			const bool frameRendered = emu.render();
 			// Shared-thread execution leaves the guest's rounding mode active,

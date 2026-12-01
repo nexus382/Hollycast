@@ -144,6 +144,12 @@ void WriteSample(s16 r, s16 l)
 	}
 }
 
+bool CanPushUiAudio()
+{
+	const std::lock_guard lock(audioLifecycleMutex);
+	return !emu.running() && (currentBackend == nullptr || uiAudioOpen);
+}
+
 void PushUiAudio(const s16 *frames, u32 count)
 {
 	const std::lock_guard lock(audioLifecycleMutex);

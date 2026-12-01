@@ -25,7 +25,8 @@ constexpr u32 LeadFrames = 2048; // Sent ahead of playback, to ride out a slow f
 constexpr u32 FlushFrames = 1024; // Trailing silence: a backend can hold back a partial device buffer.
 Clock::time_point lastPlayed, queueStart;
 bool playedSinceIdle;
-UiSoundQueue queue;
+UiSoundQueue queue, achievementQueue;
+Clock::time_point achievementQueueStart;
 constexpr size_t MaxAchievementEvents = 8;
 constexpr size_t MaxAchievementFileBytes = 512 * 1024;
 constexpr struct {
@@ -44,8 +45,8 @@ constexpr char BundledAchievementSoundPath[] = "sounds/retroachievements/";
 std::mutex achievementSoundMutex;
 std::array<AchievementSound, MaxAchievementEvents> achievementEvents;
 size_t achievementEventCount;
-std::array<const std::vector<s16>*, MaxAchievementEvents> gameSounds;
-size_t gameSoundCount, gameSoundPosition;
+const std::vector<s16>* gameSound;
+size_t gameSoundPosition;
 
 const std::vector<s16>& achievementClip(AchievementSound sound)
 {
@@ -169,10 +170,23 @@ u32 UiSoundQueue::take(double elapsedSeconds, s16* stereo, u32 maxFrames)
 
 static void pumpUiSound()
 {
-	static s16 chunk[SAMPLE_COUNT * 2];
-	const double elapsed = std::chrono::duration<double>(Clock::now() - queueStart).count();
-	while (const u32 frames = queue.take(elapsed, chunk, SAMPLE_COUNT))
-		PushUiAudio(chunk, frames);
+	if (!CanPushUiAudio())
+		return;
+	s16 chunk[SAMPLE_COUNT * 2];
+	s16 cue[SAMPLE_COUNT * 2];
+	const auto now = Clock::now();
+	const double elapsed = std::chrono::duration<double>(now - queueStart).count();
+	const double cueElapsed = std::chrono::duration<double>(now - achievementQueueStart).count();
+	while (true)
+	{
+		const u32 frames = queue.take(elapsed, chunk, SAMPLE_COUNT);
+		const u32 cueFrames = achievementQueue.take(cueElapsed, cue, SAMPLE_COUNT);
+		if (frames == 0 && cueFrames == 0)
+			break;
+		for (u32 i = 0; i < cueFrames * 2; ++i)
+			chunk[i] = i < frames * 2 ? std::clamp(chunk[i] + cue[i], -32768, 32767) : cue[i];
+		PushUiAudio(chunk, std::max(frames, cueFrames));
+	}
 }
 
 static void playMenuSound(const std::vector<s16>& stereo)
@@ -223,25 +237,22 @@ void queueAchievementSound(AchievementSound sound)
 u32 takeAchievementAudio(s16* stereo, u32 maxFrames)
 {
 	const std::unique_lock lock(achievementSoundMutex, std::try_to_lock);
-	if (!lock.owns_lock() || gameSoundCount == 0)
+	if (!lock.owns_lock() || gameSound == nullptr)
 		return 0;
-	const auto& clip = *gameSounds.front();
+	const auto& clip = *gameSound;
 	const u32 frames = static_cast<u32>(std::min<size_t>(maxFrames, (clip.size() - gameSoundPosition) / 2));
 	std::copy_n(clip.data() + gameSoundPosition, frames * 2, stereo);
 	gameSoundPosition += frames * 2;
 	if (gameSoundPosition == clip.size())
-	{
-		std::move(gameSounds.begin() + 1, gameSounds.begin() + gameSoundCount, gameSounds.begin());
-		--gameSoundCount;
-		gameSoundPosition = 0;
-	}
+	gameSound = nullptr;
 	return frames;
 }
 
 void clearAchievementAudio()
 {
 	const std::lock_guard lock(achievementSoundMutex);
-	gameSoundCount = gameSoundPosition = 0;
+	gameSound = nullptr;
+	gameSoundPosition = 0;
 	auto end = achievementEvents.begin() + achievementEventCount;
 	achievementEventCount = std::remove_if(achievementEvents.begin(), end,
 			[](AchievementSound sound) { return sound != AchievementSound::Login; }) - achievementEvents.begin();
@@ -261,6 +272,7 @@ static void tickAchievementSounds()
 			|| config::AudioVolume.dbPower() == 0)
 	{
 		clearAchievementAudio();
+		achievementQueue = UiSoundQueue();
 		return;
 	}
 	for (size_t i = 0; i < count; ++i)
@@ -274,18 +286,24 @@ static void tickAchievementSounds()
 		if (emu.running())
 		{
 			const std::lock_guard lock(achievementSoundMutex);
-			if (gameSoundCount < gameSounds.size())
-				gameSounds[gameSoundCount++] = &clip;
+			// The newest visible popup takes over from the previous cue.
+			gameSound = &clip;
+			gameSoundPosition = 0;
 		}
 		else
-			playMenuSound(clip);
+		{
+			achievementQueue = UiSoundQueue();
+			achievementQueueStart = Clock::now();
+			achievementQueue.add(clip);
+			playedSinceIdle = true;
+		}
 	}
 }
 
 void tickUiSound()
 {
 	tickAchievementSounds();
-	if (!queue.empty())
+	if (!queue.empty() || !achievementQueue.empty())
 	{
 		pumpUiSound();
 		lastPlayed = Clock::now();
@@ -300,6 +318,7 @@ void tickUiSound()
 void cancelUiSound()
 {
 	queue = UiSoundQueue();
+	achievementQueue = UiSoundQueue();
 	playedSinceIdle = false;
 	StopUiAudio();
 }
