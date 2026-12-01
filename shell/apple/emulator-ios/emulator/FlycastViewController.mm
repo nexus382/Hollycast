@@ -74,7 +74,6 @@ static void updatePointerLock(Event event, void *)
     }
 }
 
-static bool recordingAVSession;
 static void updateAudioSession(Event event, void *)
 {
 	if (event == Event::Resume)
@@ -103,40 +102,22 @@ static void updateAudioSession(Event event, void *)
 					break;
 			}
 		}
-		bool configChanged = false;
-		if (recordingAVSession && !hasMicrophone)
+		AVAudioSessionCategory category = hasMicrophone
+			? AVAudioSessionCategoryPlayAndRecord : AVAudioSessionCategoryAmbient;
+		if (![session.category isEqualToString:category])
 		{
-			recordingAVSession = false;
-			configChanged = true;
-			// Allow playback only
-			[session setCategory:AVAudioSessionCategoryAmbient
-					 withOptions:AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker
+			AVAudioSessionCategoryOptions options = hasMicrophone
+				? AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker
 				| AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionAllowBluetoothA2DP
-				| AVAudioSessionCategoryOptionAllowAirPlay
-						   error:&error];
-			NSLog(@"AVAudioSession set to Playback only");
-		}
-		else if (!recordingAVSession && hasMicrophone)
-		{
-			// TODO delay until actual recording starts?
-			recordingAVSession = true;
-			configChanged = true;
-			// Allow audio playing AND recording
-			[session setCategory:AVAudioSessionCategoryPlayAndRecord
-					 withOptions:AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker
-				| AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionAllowBluetoothA2DP
-				| AVAudioSessionCategoryOptionAllowAirPlay
-						   error:&error];
-			NSLog(@"AVAudioSession set to Play and Record");
-		}
-		if (configChanged)
-		{
-			if (error != nil)
+				| AVAudioSessionCategoryOptionAllowAirPlay : 0;
+			if (![session setCategory:category withOptions:options error:&error])
+			{
 				NSLog(@"AVAudioSession.setCategory:  %@", error);
-			[session setActive:YES error:&error];
-			if (error != nil)
-				NSLog(@"AVAudioSession.setActive:  %@", error);
+				return;
+			}
 		}
+		if (![session setActive:YES error:&error])
+			NSLog(@"AVAudioSession.setActive:  %@", error);
 	}
 }
 

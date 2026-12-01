@@ -36,18 +36,13 @@ static bool emulatorRunning;
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
 {
-	// Allow audio playing AND recording
+	// Ambient playback mixes with other audio. The controller enables input
+	// separately when a guest microphone is connected.
 	AVAudioSession *session = [AVAudioSession sharedInstance];
 	NSError *error = nil;
-	[session setCategory:AVAudioSessionCategoryAmbient
-			 withOptions:AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker
-						| AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionAllowBluetoothA2DP
-						| AVAudioSessionCategoryOptionAllowAirPlay
-				   error:&error];
-	if (error != nil)
+	if (![session setCategory:AVAudioSessionCategoryAmbient error:&error])
 		NSLog(@"AVAudioSession.setCategory:  %@", error);
-	[session setActive:YES error:&error];
-	if (error != nil)
+	if (![session setActive:YES error:&error])
 		NSLog(@"AVAudioSession.setActive:  %@", error);
 
     return YES;
