@@ -77,6 +77,11 @@ static inline bool virtmemEnabled() {
 void bm_reset(); // FIXME rename? move?
 bool bm_lockedWrite(u8* address); // FIXME rename?
 
+// Protect the canonical RAM mapping. Guest mirrors resolve to the same RAM offsets.
+void protectRam(u32 addr, u32 size);
+void unprotectRam(u32 addr, u32 size);
+u32 getRamOffset(const void *addr);
+
 void protectVram(u32 addr, u32 size);
 void unprotectVram(u32 addr, u32 size);
 u32 getVramOffset(void *addr);

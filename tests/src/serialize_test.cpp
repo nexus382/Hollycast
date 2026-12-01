@@ -149,6 +149,62 @@ TEST_F(SerializeTest, DreamcastHeaderMatchesDevV63)
 	EXPECT_EQ(2 * sizeof(u32), ser.size());
 }
 
+#if FEAT_SHREC == DYNAREC_NONE && !defined(LIBRETRO)
+TEST_F(SerializeTest, JitlessBackendSurvivesStalePerGameSettingAndStateRestore)
+{
+	struct RestoreConfig
+	{
+		const std::string testGameId = "HOLLYCAST-JITLESS-BACKEND-TEST";
+		config::Settings& options = config::Settings::instance();
+		const std::string previousGameId = settings.content.gameId;
+		const bool previousPerGame = options.hasPerGameConfig();
+		const bool previousDynarec = config::DynarecEnabled;
+
+		~RestoreConfig()
+		{
+			config::deleteSection(testGameId);
+			if (!previousPerGame)
+			{
+				options.setGameId("");
+				options.setPerGameConfig(false);
+				options.load(false);
+			}
+			options.setGameId(previousGameId);
+			config::DynarecEnabled = previousDynarec;
+		}
+	} restore;
+
+	auto *interpreter = emu.getSh4Executor();
+	ASSERT_NE(interpreter, nullptr);
+
+	// The persisted flag remains readable even when no dynarec was built.
+	config::DynarecEnabled = true;
+	restore.options.load(false);
+	EXPECT_FALSE(Emulator::usesSh4Recompiler());
+	EXPECT_EQ(emu.getSh4Executor(), interpreter);
+	config::DynarecEnabled = false;
+	config::setTransient(restore.testGameId, "config.Dynarec.Enabled", "yes");
+	restore.options.setGameId(restore.testGameId);
+	restore.options.load(true);
+	ASSERT_TRUE(config::DynarecEnabled.get());
+	EXPECT_FALSE(Emulator::usesSh4Recompiler());
+
+	emu.dc_reset(true);
+	EXPECT_EQ(emu.getSh4Executor(), interpreter);
+	EXPECT_FALSE(Emulator::usesSh4Recompiler());
+
+	Sh4cntx.r[8] = 0x12345678;
+	auto state = serializeDreamcastState();
+	Sh4cntx.r[8] = 0;
+	Deserializer restored(state.data(), state.size(), false, true);
+	emu.loadstate(restored);
+	EXPECT_EQ(Sh4cntx.r[8], 0x12345678u);
+	EXPECT_TRUE(config::DynarecEnabled.get());
+	EXPECT_EQ(emu.getSh4Executor(), interpreter);
+	EXPECT_FALSE(Emulator::usesSh4Recompiler());
+}
+#endif
+
 TEST_F(SerializeTest, PartialRestoreSuppressesRestartAndAutosave)
 {
 	struct RestoreSettings

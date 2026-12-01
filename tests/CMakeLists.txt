@@ -47,6 +47,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/hw/modem/v42bisTest.cpp
         src/network/NetworkServiceTest.cpp
         src/network/DnsParserTest.cpp
+        src/hw/sh4/modules/RamWatcherTest.cpp
         src/hw/sh4/modules/TimerTest.cpp
         src/hw/NaomiRomReadTest.cpp
         src/imgread/ChdTest.cpp
@@ -81,6 +82,15 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/util/Md5SumTest.cpp
         src/util/TsQueueTest.cpp
         src/util/WorkerThreadTest.cpp)
+
+if(ENABLE_CTEST AND NOT LIBRETRO)
+    add_test(NAME interpreter_coverage
+        COMMAND $<TARGET_FILE:${PROJECT_NAME}>
+            --gtest_filter=Sh4InterpreterTest.*:Sh4InterpreterRunTest.*:Div32InterpreterTest.*:AicaInterpreterTest.*:RamWatcherTest.*:SerializeTest.JitlessBackendSurvivesStalePerGameSettingAndStateRestore)
+    set_tests_properties(interpreter_coverage PROPERTIES
+        FAIL_REGULAR_EXPRESSION "Running 0 tests"
+        TIMEOUT 60)
+endif()
 
 if(LIBRETRO)
     target_sources(${PROJECT_NAME} PRIVATE ../core/ui/dcnet_status.cpp)

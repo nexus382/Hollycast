@@ -18,8 +18,13 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "sh4_ops.h"
+#include "cfg/option.h"
 #include "emulator.h"
+#include "hw/sh4/sh4_core.h"
+#include "hw/sh4/sh4_interrupts.h"
 #include "hw/sh4/sh4_mem.h"
+#include "hw/sh4/sh4_mmr.h"
+#include "hw/sh4/sh4_sched.h"
 
 #include <cfenv>
 #if defined(__MINGW32__) && HOST_CPU == CPU_X64
@@ -143,4 +148,130 @@ TEST_F(Sh4InterpreterTest, FmacRoundsTowardZero)
 TEST_F(Sh4InterpreterTest, DoubleFloatingPointTest)
 {
 	Sh4OpTest::DoubleFloatingPointTest();
+}
+
+class Sh4InterpreterRunTest : public ::testing::Test {
+protected:
+	static constexpr u32 StartPc = 0xac000000;
+	static constexpr u32 VectorBase = StartPc + 0x1000;
+
+	void SetUp() override
+	{
+		ASSERT_TRUE(addrspace::reserve());
+		config::DynarecEnabled = false;
+		emu.init();
+		mem_map_default();
+		emu.dc_reset(true);
+		cpu = emu.getSh4Executor();
+		Sh4cntx.pc = StartPc;
+		Sh4cntx.vbr = VectorBase;
+	}
+
+	void TearDown() override
+	{
+		sh4_sched_unregister(event);
+		config::DynarecEnabled = savedDynarecEnabled;
+	}
+
+	void RunUntilScheduledStop(bool raiseInterrupt = false)
+	{
+		interruptOnFirstTick = raiseInterrupt;
+		event = sh4_sched_register(0, [](int, int cycles, int jitter, void *arg) {
+			auto& test = *static_cast<Sh4InterpreterRunTest*>(arg);
+			EXPECT_EQ(cycles, 1);
+			EXPECT_EQ(jitter, SH4_TIMESLICE - 1);
+			EXPECT_TRUE(test.cpu->IsCpuRunning());
+			if (++test.ticks == 1 && test.interruptOnFirstTick)
+			{
+				SetInterruptPend(sh4_IRL_9);
+				return SH4_TIMESLICE;
+			}
+			test.cpu->Stop();
+			return 0;
+		}, this);
+		sh4_sched_request(event, 1);
+		cpu->Start();
+		cpu->Run();
+		EXPECT_FALSE(cpu->IsCpuRunning());
+		EXPECT_FALSE(sh4_sched_is_scheduled(event));
+	}
+
+	int ticks = 0;
+
+private:
+	const bool savedDynarecEnabled = config::DynarecEnabled;
+	Sh4Executor *cpu = nullptr;
+	int event = -1;
+	bool interruptOnFirstTick = false;
+};
+
+TEST_F(Sh4InterpreterRunTest, DelayedBranchCompletesBeforeSchedulerStop)
+{
+	addrspace::write16(StartPc, 0xa001);     // bra StartPc + 6
+	addrspace::write16(StartPc + 2, 0xe82a); // mov #42, r8 (delay slot)
+	addrspace::write16(StartPc + 4, 0xe800); // mov #0, r8 (skipped)
+	addrspace::write16(StartPc + 6, 0xaffe); // bra StartPc + 6
+	addrspace::write16(StartPc + 8, 0x0009); // nop
+	Sh4cntx.cycle_counter = 1;
+	const u64 before = sh4_sched_now64();
+
+	RunUntilScheduledStop();
+
+	EXPECT_EQ(ticks, 1);
+	EXPECT_EQ(sh4_sched_now64() - before, SH4_TIMESLICE);
+	EXPECT_EQ(Sh4cntx.pc, StartPc + 6);
+	EXPECT_EQ(Sh4cntx.r[8], 42u);
+}
+
+TEST_F(Sh4InterpreterRunTest, SchedulerInterruptVectorsBetweenInstructions)
+{
+	addrspace::write16(StartPc, 0xaffe);     // bra StartPc
+	addrspace::write16(StartPc + 2, 0xe82a); // mov #42, r8 (delay slot)
+	addrspace::write16(VectorBase + 0x600, 0xe92b); // mov #43, r9
+	addrspace::write16(VectorBase + 0x602, 0xaffe); // bra to itself
+	addrspace::write16(VectorBase + 0x604, 0x0009); // nop
+	constexpr u32 initialSr = 0x40000001; // privileged, unblocked, T set
+	Sh4cntx.sr.setFull(initialSr);
+	UpdateSR();
+	Sh4cntx.r[15] = StartPc + 0x2000;
+	Sh4cntx.cycle_counter = 1;
+	const u64 before = sh4_sched_now64();
+
+	RunUntilScheduledStop(true);
+	ResetInterruptPend(sh4_IRL_9);
+
+	EXPECT_EQ(ticks, 2);
+	EXPECT_EQ(sh4_sched_now64() - before, 2 * SH4_TIMESLICE);
+	EXPECT_EQ(CCN_INTEVT, 0x320u);
+	EXPECT_EQ(Sh4cntx.ssr, initialSr);
+	EXPECT_EQ(Sh4cntx.spc, StartPc);
+	EXPECT_EQ(Sh4cntx.sgr, StartPc + 0x2000);
+	EXPECT_EQ(Sh4cntx.sr.BL, 1u);
+	EXPECT_EQ(Sh4cntx.pc, VectorBase + 0x602);
+	EXPECT_EQ(Sh4cntx.r[8], 42u);
+	EXPECT_EQ(Sh4cntx.r[9], 43u);
+}
+
+TEST_F(Sh4InterpreterRunTest, DelaySlotFpuExceptionSavesBranchPc)
+{
+	addrspace::write16(StartPc, 0xa001);     // bra StartPc + 6
+	addrspace::write16(StartPc + 2, 0xf010); // fadd fr1, fr0 (FD set)
+	addrspace::write16(StartPc + 6, 0xe82a); // mov #42, r8 (must not run)
+	addrspace::write16(VectorBase + 0x100, 0xe92b); // mov #43, r9
+	addrspace::write16(VectorBase + 0x102, 0xaffe); // bra to itself
+	addrspace::write16(VectorBase + 0x104, 0x0009); // nop
+	constexpr u32 initialSr = 0x40008000; // privileged, unblocked, FPU disabled
+	Sh4cntx.sr.setFull(initialSr);
+	UpdateSR();
+
+	RunUntilScheduledStop();
+
+	EXPECT_EQ(ticks, 1);
+	EXPECT_EQ(CCN_EXPEVT, 0x820u);
+	EXPECT_EQ(Sh4cntx.ssr, initialSr);
+	EXPECT_EQ(Sh4cntx.spc, StartPc);
+	EXPECT_EQ(Sh4cntx.sr.BL, 1u);
+	EXPECT_EQ(Sh4cntx.pc, VectorBase + 0x102);
+	EXPECT_EQ(Sh4cntx.r[8], 0u);
+	EXPECT_EQ(Sh4cntx.r[9], 43u);
 }

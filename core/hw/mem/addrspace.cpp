@@ -477,6 +477,37 @@ void release()
 	}
 }
 
+void protectRam(u32 addr, u32 size)
+{
+	if (size != 0)
+		virtmem::region_lock(&mem_b[addr & (RAM_MASK & ~PAGE_MASK)], size);
+}
+
+void unprotectRam(u32 addr, u32 size)
+{
+	if (size != 0)
+		virtmem::region_unlock(&mem_b[addr & (RAM_MASK & ~PAGE_MASK)], size);
+}
+
+u32 getRamOffset(const void *addr)
+{
+#ifndef __SWITCH__
+	if (virtmemEnabled())
+	{
+		const uintptr_t offset = virtmem::untag(addr) - virtmem::untag(ram_base);
+		if (offset >= 0x20000000 || !IsOnRam(static_cast<u32>(offset)))
+			return -1;
+		return static_cast<u32>(offset) & RAM_MASK;
+	}
+#endif
+	if (mem_b.getSize() == 0)
+		return -1;
+	const uintptr_t offset = virtmem::untag(addr) - virtmem::untag(&mem_b[0]);
+	if (offset >= RAM_SIZE)
+		return -1;
+	return static_cast<u32>(offset);
+}
+
 void protectVram(u32 addr, u32 size)
 {
 	addr &= VRAM_MASK;

@@ -313,24 +313,6 @@ void bm_Reset()
 	}
 }
 
-void bm_LockPage(u32 addr, u32 size)
-{
-	addr = addr & (RAM_MASK - PAGE_MASK);
-	if (addrspace::virtmemEnabled())
-		virtmem::region_lock(addrspace::ram_base + 0x0C000000 + addr, size);
-	else
-		virtmem::region_lock(&mem_b[addr], size);
-}
-
-void bm_UnlockPage(u32 addr, u32 size)
-{
-	addr = addr & (RAM_MASK - PAGE_MASK);
-	if (addrspace::virtmemEnabled())
-		virtmem::region_unlock(addrspace::ram_base + 0x0C000000 + addr, size);
-	else
-		virtmem::region_unlock(&mem_b[addr], size);
-}
-
 void bm_ResetCache()
 {
 	sh4Dynarec->reset();
@@ -510,7 +492,7 @@ void RuntimeBlockInfo::SetProtectedFlags()
 	{
 		auto& block_list = blocks_per_page[(addr & RAM_MASK) / PAGE_SIZE];
 		if (block_list.empty())
-			bm_LockPage(addr);
+			addrspace::protectRam(addr, PAGE_SIZE);
 		block_list.insert(this);
 	}
 }
@@ -522,7 +504,7 @@ void bm_RamWriteAccess(u32 addr)
 		return;
 
 	unprotected_pages[addr / PAGE_SIZE] = true;
-	bm_UnlockPage(addr);
+	addrspace::unprotectRam(addr, PAGE_SIZE);
 	std::set<RuntimeBlockInfo*>& block_list = blocks_per_page[addr / PAGE_SIZE];
 	if (!block_list.empty())
 	{
@@ -536,31 +518,9 @@ void bm_RamWriteAccess(u32 addr)
 	}
 }
 
-u32 bm_getRamOffset(void *p)
-{
-#ifndef __SWITCH__
-	if (addrspace::virtmemEnabled())
-	{
-		if ((u8 *)p < addrspace::ram_base || (u8 *)p >= addrspace::ram_base + 0x20000000)
-			return -1;
-		u32 addr = (u8*)p - addrspace::ram_base;
-		if (!IsOnRam(addr))
-			return -1;
-		return addr & RAM_MASK;
-	}
-	else
-#endif
-	{
-		uintptr_t offset = virtmem::untag(p) - virtmem::untag(&mem_b[0]);
-		if (offset >= RAM_SIZE)
-			return -1;
-		return (u32)offset;
-	}
-}
-
 bool bm_RamWriteAccess(void *p)
 {
-	u32 offset = bm_getRamOffset(p);
+	u32 offset = addrspace::getRamOffset(p);
 	if (offset == (u32)-1)
 		return false;
 	bm_RamWriteAccess(offset);
