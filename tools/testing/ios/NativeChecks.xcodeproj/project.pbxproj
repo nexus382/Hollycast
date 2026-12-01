@@ -1,0 +1,99 @@
+// !$*UTF8*$!
+{
+  archiveVersion = 1;
+  classes = {};
+  objectVersion = 56;
+  objects = {
+    001000000000000000000001 = {
+      isa = PBXProject;
+      attributes = { LastUpgradeCheck = 2650; };
+      buildConfigurationList = 001000000000000000000009;
+      compatibilityVersion = "Xcode 14.0";
+      developmentRegion = en;
+      knownRegions = (en, Base);
+      mainGroup = 001000000000000000000002;
+      productRefGroup = 001000000000000000000003;
+      projectDirPath = "";
+      projectRoot = "";
+      targets = (001000000000000000000004);
+    };
+    001000000000000000000002 = {
+      isa = PBXGroup;
+      children = (001000000000000000000005, 001000000000000000000003);
+      sourceTree = "<group>";
+    };
+    001000000000000000000003 = {
+      isa = PBXGroup;
+      children = (001000000000000000000006);
+      name = Products;
+      sourceTree = "<group>";
+    };
+    001000000000000000000004 = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = 00100000000000000000000A;
+      buildPhases = (001000000000000000000007);
+      buildRules = ();
+      dependencies = ();
+      name = NativeChecks;
+      productName = NativeChecks;
+      productReference = 001000000000000000000006;
+      productType = "com.apple.product-type.bundle.ui-testing";
+    };
+    001000000000000000000005 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = NativeChecks.swift;
+      sourceTree = "<group>";
+    };
+    001000000000000000000006 = {
+      isa = PBXFileReference;
+      explicitFileType = wrapper.cfbundle;
+      path = NativeChecks.xctest;
+      sourceTree = BUILT_PRODUCTS_DIR;
+    };
+    001000000000000000000007 = {
+      isa = PBXSourcesBuildPhase;
+      buildActionMask = 2147483647;
+      files = (001000000000000000000008);
+      runOnlyForDeploymentPostprocessing = 0;
+    };
+    001000000000000000000008 = {
+      isa = PBXBuildFile;
+      fileRef = 001000000000000000000005;
+    };
+    001000000000000000000009 = {
+      isa = XCConfigurationList;
+      buildConfigurations = (00100000000000000000000B);
+      defaultConfigurationIsVisible = 0;
+      defaultConfigurationName = Debug;
+    };
+    00100000000000000000000A = {
+      isa = XCConfigurationList;
+      buildConfigurations = (00100000000000000000000C);
+      defaultConfigurationIsVisible = 0;
+      defaultConfigurationName = Debug;
+    };
+    00100000000000000000000B = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+        SDKROOT = iphonesimulator;
+        SUPPORTED_PLATFORMS = iphonesimulator;
+        TARGETED_DEVICE_FAMILY = 2;
+      };
+      name = Debug;
+    };
+    00100000000000000000000C = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        CODE_SIGNING_ALLOWED = NO;
+        GENERATE_INFOPLIST_FILE = YES;
+        PRODUCT_BUNDLE_IDENTIFIER = org.hollycast.NativeChecks;
+        PRODUCT_NAME = "$(TARGET_NAME)";
+        SWIFT_VERSION = 5.0;
+      };
+      name = Debug;
+    };
+  };
+  rootObject = 001000000000000000000001;
+}

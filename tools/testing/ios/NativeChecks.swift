@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+import UIKit
+import Vision
+import XCTest
+
+final class NativeChecks: XCTestCase {
+    private enum Mode {
+        case blue
+        case orange
+
+        // RGB565 green values expanded to 8-bit. The guest alternates these
+        // shades while its mode stays latched.
+        var greens: [Int] {
+            switch self {
+            case .blue: return [73, 150]
+            case .orange: return [85, 125]
+            }
+        }
+    }
+
+    @MainActor
+    func testTouchBackgroundAndSaveState() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "org.hollycast.Hollycast")
+        app.launchEnvironment["HOLLYCAST_IOS_SMOKE"] = "1"
+        XCUIDevice.shared.orientation = .landscapeLeft
+        app.launch()
+
+        let help = app.alerts["Help Tip"].buttons["OK"]
+        if help.waitForExistence(timeout: 5) {
+            help.tap()
+        }
+        try waitForMode(.blue, in: app, artifact: "guest-before-touch")
+
+        try pressA(in: app)
+        try waitForMode(.orange, in: app, artifact: "guest-after-native-A-touch")
+
+        try checkBackgroundResume(of: app, in: .orange)
+
+        // The real iPad keyboard mapping opens the emulator's in-game menu
+        // with Tab. Buttons in the ImGui menu are located from its rendered text.
+        app.typeKey(.tab, modifierFlags: [])
+        try tapMenuText("Save State", in: app)
+        try waitForMode(.orange, in: app, artifact: "guest-after-save")
+
+        try pressA(in: app)
+        try waitForMode(.blue, in: app, artifact: "guest-mutated-after-save")
+
+        app.typeKey(.tab, modifierFlags: [])
+        try tapMenuText("Load State", in: app)
+        try waitForMode(.orange, in: app, artifact: "guest-restored")
+        try pressA(in: app)
+        try waitForMode(.blue, in: app, artifact: "guest-touch-after-load")
+
+        app.terminate()
+        app.launch()
+        try waitForMode(.blue, in: app, artifact: "guest-after-cold-relaunch")
+        app.typeKey(.tab, modifierFlags: [])
+        try tapMenuText("Load State", in: app)
+        try waitForMode(.orange, in: app, artifact: "guest-restored-after-cold-relaunch")
+    }
+
+    @MainActor
+    func testTouchAndResumeAfterSustainedRun() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "org.hollycast.Hollycast")
+        let state = app.state
+        XCTAssertTrue(state == .runningForeground || state == .runningBackground || state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        try waitForMode(.blue, in: app, artifact: "guest-after-25-minutes")
+        try pressA(in: app)
+        try waitForMode(.orange, in: app, artifact: "guest-touch-after-25-minutes")
+        try checkBackgroundResume(of: app, in: .orange)
+        try pressA(in: app)
+        try waitForMode(.blue, in: app, artifact: "guest-touch-after-second-foreground")
+    }
+
+    @MainActor
+    private func checkBackgroundResume(of app: XCUIApplication, in mode: Mode) throws {
+        XCUIDevice.shared.press(.home)
+        let deadline = Date().addingTimeInterval(5)
+        while app.state == .runningForeground && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        let backgroundState = app.state
+        XCTAssertTrue(backgroundState == .runningBackground || backgroundState == .runningBackgroundSuspended)
+        attach(XCUIScreen.main.screenshot(), "system-home")
+        Thread.sleep(forTimeInterval: 10)
+        XCTAssertNotEqual(app.state, .notRunning)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        try waitForMode(mode, in: app, artifact: "guest-after-foreground")
+    }
+
+    @MainActor
+    private func pressA(in app: XCUIApplication) throws {
+        let frame = app.frame
+        guard frame.width > frame.height else {
+            throw CheckError.landscapeRequired
+        }
+        // Grouped Control A's center is 120 reference units from the right and
+        // 56 from the bottom. vgamepad.cpp's default iOS scaling converts this
+        // to 103.125 and 48.125 UIKit points on the full-screen view.
+        app.coordinate(withNormalizedOffset: CGVector(
+            dx: 1 - 103.125 / frame.width, dy: 1 - 48.125 / frame.height
+        )).press(forDuration: 0.20)
+    }
+
+    @MainActor
+    private func tapMenuText(_ caption: String, in app: XCUIApplication) throws {
+        let deadline = Date().addingTimeInterval(10)
+        repeat {
+            let screenshot = app.screenshot()
+            let request = VNRecognizeTextRequest()
+            request.recognitionLanguages = ["en-US"]
+            try VNImageRequestHandler(data: screenshot.pngRepresentation).perform([request])
+            for observation in request.results ?? [] {
+                guard let text = observation.topCandidates(1).first?.string,
+                      text.localizedCaseInsensitiveContains(caption) else {
+                    continue
+                }
+                let box = observation.boundingBox
+                attach(screenshot, "menu-\(caption)")
+                app.coordinate(withNormalizedOffset: CGVector(dx: box.midX, dy: 1 - box.midY)).tap()
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.3)
+        } while Date() < deadline
+        attach(app.screenshot(), "missing-menu-\(caption)")
+        throw CheckError.menuTextMissing(caption)
+    }
+
+    @MainActor
+    private func waitForMode(_ mode: Mode, in app: XCUIApplication, artifact: String) throws {
+        let deadline = Date().addingTimeInterval(25)
+        var phases = Set<Int>()
+        repeat {
+            let screenshot = app.screenshot()
+            if let image = screenshot.image.cgImage, let phase = classifyPhase(in: image, mode: mode),
+               phases.insert(phase).inserted {
+                attach(screenshot, "\(artifact)-phase-\(phase + 1)")
+                if phases.count == mode.greens.count {
+                    return
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.31)
+        } while Date() < deadline
+        attach(app.screenshot(), "failed-\(artifact)")
+        throw CheckError.missingFixtureMode(artifact)
+    }
+
+    private func classifyPhase(in image: CGImage, mode: Mode) -> Int? {
+        let center = CGRect(x: image.width / 4, y: image.height / 4,
+                            width: image.width / 2, height: image.height / 2)
+        guard let crop = image.cropping(to: center),
+              let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else {
+            return nil
+        }
+        let size = 20
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        return pixels.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(
+                data: bytes.baseAddress, width: size, height: size,
+                bitsPerComponent: 8, bytesPerRow: size * 4, space: sRGB,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return nil
+            }
+            context.draw(crop, in: CGRect(x: 0, y: 0, width: size, height: size))
+            let greens = mode.greens
+            var counts = [0, 0]
+            for i in stride(from: 0, to: bytes.count, by: 4) {
+                let red = bytes[i]
+                let green = Int(bytes[i + 1])
+                let blue = bytes[i + 2]
+                let expectedColor = switch mode {
+                case .blue: red < 36 && blue > 200
+                case .orange: red > 200 && blue < 36
+                }
+                if expectedColor {
+                    for (phase, expected) in greens.enumerated() where abs(green - expected) < 20 {
+                        counts[phase] += 1
+                    }
+                }
+            }
+            return counts.firstIndex { $0 > size * size / 2 }
+        }
+    }
+
+    @MainActor
+    private func attach(_ screenshot: XCUIScreenshot, _ title: String) {
+        let attachment = XCTAttachment(screenshot: screenshot)
+        attachment.name = title
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private enum CheckError: Error {
+        case landscapeRequired
+        case menuTextMissing(String)
+        case missingFixtureMode(String)
+    }
+}

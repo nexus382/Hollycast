@@ -1,8 +1,10 @@
 name: JITless iOS
 
 on:
+  workflow_dispatch:
   pull_request:
     branches: [dev]
+    types: [opened, synchronize, reopened, edited]
     paths:
       - '.github/workflows/ios-jitless.yml'
       - '.gitmodules'
@@ -16,42 +18,33 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
-  group: ios-jitless-${{ github.event.pull_request.number }}
+  group: ios-jitless-${{ github.event.action == 'edited' && format('{0}-sustained', github.event.pull_request.number) || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   ios:
-    name: ${{ matrix.name }}
+    if: github.event.action != 'edited' || contains(github.event.pull_request.body, '[run-ios-sustained]')
+    name: ${{ matrix.build == 'ios-device' && 'iOS device Release (no provisioning)' || matrix.build == 'ios-simulator-debug' && 'iOS Simulator Debug' || 'iOS Simulator Release' }}
     # The macos-26 arm64 image includes Xcode 26.5, the iOS 26.5 runtime,
     # and iPhone 17 simulators. No Xcode or runtime download is needed.
     runs-on: macos-26
-    timeout-minutes: 50
+    timeout-minutes: ${{ matrix.build == 'ios-simulator' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body || '', '[run-ios-sustained]')) && 110 || 50 }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: iOS Simulator Debug
-            target: simulator
-            configure: ios-simulator
-            build: ios-simulator-debug
-            app: build-ios-simulator/Debug-iphonesimulator/Hollycast.app
-          - name: iOS Simulator Release
-            target: simulator
-            configure: ios-simulator
-            build: ios-simulator
-            app: build-ios-simulator/Release-iphonesimulator/Hollycast.app
-          - name: iOS device Release (unsigned)
-            target: device
-            configure: ios-device
-            build: ios-device
-            app: build-ios-device/Release-iphoneos/Hollycast.app
+        build: ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.event.action == 'edited') && '["ios-simulator"]' || '["ios-simulator-debug", "ios-simulator", "ios-device"]') }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
-      APP: ${{ matrix.app }}
-      IOS_TARGET: ${{ matrix.target }}
-      CONFIGURE_PRESET: ${{ matrix.configure }}
+      APP: ${{ matrix.build == 'ios-device' && 'build-ios-device/Release-iphoneos/Hollycast.app' || matrix.build == 'ios-simulator-debug' && 'build-ios-simulator/Debug-iphonesimulator/Hollycast.app' || 'build-ios-simulator/Release-iphonesimulator/Hollycast.app' }}
+      IOS_TARGET: ${{ matrix.build == 'ios-device' && 'device' || 'simulator' }}
+      CONFIGURE_PRESET: ${{ matrix.build == 'ios-device' && 'ios-device' || 'ios-simulator' }}
       BUILD_PRESET: ${{ matrix.build }}
+      SUSTAINED_RUN: ${{ matrix.build == 'ios-simulator' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body || '', '[run-ios-sustained]')) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -96,6 +89,25 @@ jobs:
       - name: Inspect the built bundle
         run: |
           evidence="${RUNNER_TEMP}/ios-evidence"
+          project_dir="${APP%%/*}"
+          configuration_and_sdk="${APP%/*}"
+          configuration_and_sdk="${configuration_and_sdk##*/}"
+          xcodebuild -project "$project_dir/Hollycast.xcodeproj" -target Hollycast \
+            -configuration "${configuration_and_sdk%%-*}" -sdk "${configuration_and_sdk#*-}" \
+            -showBuildSettings | sed -nE \
+              '/^[[:space:]]*(CODE_SIGNING_ALLOWED|TARGET_TEMP_DIR|LD_MAP_FILE_PATH|LD_GENERATE_MAP_FILE) = /p' \
+              > "$evidence/build-settings.txt"
+          target_temp="$(sed -nE 's/^[[:space:]]*TARGET_TEMP_DIR = //p' "$evidence/build-settings.txt")"
+          find "$target_temp" -name 'Hollycast-LinkMap-*.txt' -type f > "$evidence/link-map-paths.txt"
+          if [[ ! -s "$evidence/link-map-paths.txt" ]]; then
+            echo "Xcode did not produce a Hollycast linker map."
+            exit 1
+          fi
+          while IFS= read -r map; do
+            cp "$map" "$evidence/"
+            tools/testing/ios/check-link-map.sh "$map"
+          done < "$evidence/link-map-paths.txt"
+
           executable="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")"
           cp "$APP/Info.plist" "$evidence/Info.plist"
           file "$APP/$executable" | tee "$evidence/binary-file.txt"
@@ -108,26 +120,36 @@ jobs:
           fi
           if [[ "$IOS_TARGET" == device ]]; then
             grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$' "$evidence/binary-platform.txt"
-            if codesign --display "$APP" > "$evidence/device-signature.txt" 2>&1; then
-              echo "The device compatibility bundle unexpectedly carries a signature."
-              exit 1
+            grep -Eq '^[[:space:]]*CODE_SIGNING_ALLOWED = NO$' "$evidence/build-settings.txt"
+            codesign --display --verbose=4 "$APP/$executable" > "$evidence/device-signature.txt" 2>&1 || true
+            if codesign --display --entitlements :- "$APP/$executable" \
+                  > "$evidence/device-entitlements.plist" 2> "$evidence/device-entitlements.log"; then
+              grep -Fxq 'Signature=adhoc' "$evidence/device-signature.txt"
+              if [[ -s "$evidence/device-entitlements.plist" ]]; then
+                plutil -convert json -o - "$evidence/device-entitlements.plist" \
+                  | node -e 'const x=JSON.parse(require("node:fs").readFileSync(0)); process.exit(Object.keys(x).length ? 1 : 0)'
+              fi
+            else
+              grep -Fq 'code object is not signed at all' "$evidence/device-signature.txt"
             fi
-            grep -Fq 'code object is not signed at all' "$evidence/device-signature.txt"
           fi
 
       - name: Boot the preinstalled Simulator
-        if: matrix.target == 'simulator'
+        if: matrix.build != 'ios-device'
         timeout-minutes: 6
+        env:
+          SIMULATOR_NAME: ${{ env.SUSTAINED_RUN == 'true' && 'iPad (A16)' || 'iPhone 17' }}
         run: |
           evidence="${RUNNER_TEMP}/ios-evidence"
           xcrun simctl list devices available -j > "$evidence/simulators.json"
           simulator="$(
             node - "$evidence/simulators.json" <<'NODE'
           const list = require(process.argv[2]);
+          const name = process.env.SIMULATOR_NAME;
           const match = list.devices["com.apple.CoreSimulator.SimRuntime.iOS-26-5"]
-            ?.find(device => device.name === "iPhone 17" && device.isAvailable);
+            ?.find(device => device.name === name && device.isAvailable);
           if (!match) {
-            console.error("The hosted runner has no available iPhone 17 with iOS 26.5.");
+            console.error("The hosted runner has no available " + name + " with iOS 26.5.");
             process.exit(1);
           }
           process.stdout.write(match.udid);
@@ -140,10 +162,57 @@ jobs:
           xcrun simctl bootstatus "$simulator" -b 2>&1 | tee "$evidence/bootstatus.log"
 
       - name: Cold-launch Hollycast and verify guest frames
-        if: matrix.target == 'simulator'
+        id: cold-smoke
+        if: matrix.build != 'ios-device'
         timeout-minutes: 5
         run: |
           tools/testing/ios/run-hosted-smoke.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/smoke"
+
+      - name: Run native touch, background and save-state checks
+        if: env.SUSTAINED_RUN == 'true'
+        timeout-minutes: 9
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")"
+          container="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$bundle_id" data)"
+          find "$container/Documents" -name 'Hollycast Color Test*.state' -type f > "$evidence/prior-save-state-files.txt"
+          if [[ -s "$evidence/prior-save-state-files.txt" ]]; then
+            echo "The fixture already has a manual save state. Use a fresh Simulator."
+            exit 1
+          fi
+          xcodebuild test -project tools/testing/ios/NativeChecks.xcodeproj \
+            -scheme NativeChecks -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -parallel-testing-enabled NO -derivedDataPath "${RUNNER_TEMP}/hollycast-xctest" \
+            -only-testing:NativeChecks/NativeChecks/testTouchBackgroundAndSaveState \
+            -resultBundlePath "$evidence/native-checks.xcresult" \
+            2>&1 | tee "$evidence/native-checks.log"
+          (
+            cd "$container/Documents"
+            find . -name 'Hollycast Color Test*.state' -type f -size +0c -exec shasum -a 256 {} +
+          ) > "$evidence/save-state-files.txt"
+          test -s "$evidence/save-state-files.txt"
+
+      - name: Sample guest progress and resident memory for 25 minutes
+        id: sustained
+        if: ${{ !cancelled() && env.SUSTAINED_RUN == 'true' && steps.cold-smoke.outcome == 'success' }}
+        timeout-minutes: 31
+        run: |
+          tools/testing/ios/run-sustained.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/sustained"
+
+      - name: Repeat native touch and resume after 25 minutes
+        if: ${{ !cancelled() && steps.sustained.outcome == 'success' }}
+        timeout-minutes: 9
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          xcodebuild test -project tools/testing/ios/NativeChecks.xcodeproj \
+            -scheme NativeChecks -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -parallel-testing-enabled NO -derivedDataPath "${RUNNER_TEMP}/hollycast-xctest" \
+            -only-testing:NativeChecks/NativeChecks/testTouchAndResumeAfterSustainedRun \
+            -resultBundlePath "$evidence/after-sustained.xcresult" \
+            2>&1 | tee "$evidence/after-sustained.log"
+          pid="$(cat "$evidence/sustained/launch-pid.txt")"
+          ps -p "$pid" -o lstart= > "$evidence/after-sustained-process-start.txt"
+          cmp "$evidence/sustained/process-start.txt" "$evidence/after-sustained-process-start.txt"
 
       - name: Upload diagnostic evidence
         if: always()

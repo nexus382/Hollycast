@@ -42,6 +42,18 @@ xcrun simctl io YOUR_SIMULATOR_UDID recordVideo /tmp/hollycast-ios-smoke/guest.m
 
 Stop the video capture with Control-C. Use Simulator's normal UI for touches and Home Screen gestures. Rerun the verifier at the end of the sustained run to capture a unified log from launch through the test. Preserve the first guest screenshot before rerunning it. See Apple's Simulator tools walkthrough for the screenshot, video, and container commands. [Getting the Most Out of Simulator](https://devstreaming-cdn.apple.com/videos/wwdc/2019/418o9bbtoe880sauh/418/418_getting_the_most_out_of_simulator.pdf)
 
+## Hosted sustained Color Test
+
+The **JITless iOS** workflow runs the short iPhone Simulator smoke checks by default. Add `[run-ios-sustained]` to the body of a qualifying PR against `dev` to opt in. The tag remains in effect on later pushes until removed. Manual dispatch also runs sustained acceptance for the selected ref once GitHub exposes the workflow on the repository's default branch.
+
+The opt-in Release job uses an iPad (A16) Simulator. It runs three checks and uploads their evidence even if one fails:
+
+1. A normal cold launch checks the library. A separate debugger-free `simctl` launch starts the staged fixture and checks the three interpreter selections and both blue shades.
+2. An XCUITest presses the virtual A button, checks both orange shades, backgrounds through the system Home action for ten seconds, and checks continued orange phase changes after foregrounding. It uses the mapped iPad Tab key to open the in-game menu and taps Save State in the rendered menu. It changes the guest to blue, loads the slot and observes orange again, then verifies the saved mode can be recovered after a new launch. The job checks for a new nonempty save file and includes its SHA-256.
+3. Another debugger-free cold launch starts a 25-minute observation. The runner records the app PID and process start time, samples host RSS and CPU once a minute, and requires both blue shades at every checkpoint. It keeps the two screenshots and their timestamps from each checkpoint. A second XCUITest repeats the touch and Home/resume checks on that same process after the last checkpoint.
+
+Download the `ios-simulator-evidence` artifact while the workflow's seven-day retention window is open. Open the `.xcresult` bundles in Xcode for the native test results and screenshots. The `sustained` folder contains the process and guest evidence, including `samples.csv`, `phases.csv`, and the launch-scoped system log. The phase checks establish progress at the recorded checkpoints. Audio, stalls between samples, game and output performance measurements, and the 3D workload require separate evidence.
+
 ## 3D workload
 
 Use Rich Stokes's **Gravity Wave**, a Dreamcast homebrew game with textured 3D terrain, aircraft, particles, and audio. Use the self-booting CDI published on December 1, 2026 from source commit `54657e143d8f6c18779d649387caa5743c3f6a6d`. The original code is MIT-licensed and uses the separately licensed KallistiOS SDK. [Pinned source and controls](https://github.com/richstokes/dreamcast-homebrew/tree/54657e143d8f6c18779d649387caa5743c3f6a6d/projects/games/gravity-wave) · [Upstream license](https://github.com/richstokes/dreamcast-homebrew/blob/54657e143d8f6c18779d649387caa5743c3f6a6d/LICENSE)
@@ -65,6 +77,8 @@ Choose **Gravity Wave** in Hollycast, choose **Start Flight** with A or Start, a
 For a before/after comparison, use two separately built artifacts on the same Simulator model, runtime, and Mac. Keep the fixture, settings, controller configuration, audio route, speed, and observation intervals the same. Record each commit, app hash, build configuration, Simulator runtime, and whether each run started with fresh app data.
 
 Run three cold-launch pairs for each workload. For each run, record the time from cold launch to a usable library and from selecting the title to the first changing guest frame. In **OSD → Performance Overlay**, choose **Full** and enable **Game FPS and VPS**, **Output FPS**, **Dreamcast SH4 Rate**, and **Frame Times**. Capture readings at 15, 30, and 45 seconds into active gameplay. Keep the Color Test in its initial blue mode. For Gravity Wave, choose **Start Flight** and hold A with the direction pad and other controls neutral. If the guest is paused, defeated, or loading at a sampling point, record that state with the timestamp and repeat the matched pair for active gameplay readings. Record intervals between host presents separately from guest FPS and VPS. Direct-framebuffer Color Test may advance VPS while reporting few or no PVR game scenes.
+
+On iOS the overlay reports **Output FPS: unavailable (framework-managed presentation)** because GLKView owns screen presentation. Record it as unavailable. Guest Game FPS counts completed PVR scenes and guest VPS counts vertical blanks. The changing fixture colors provide independent evidence of visible guest progress.
 
 Report every run's time to usable UI and guest frames, overlay readings, visible progress, touch response, audio interruptions, and lifecycle and save results. Include the 25-minute sustained checkpoint for each workload, alongside the short paired samples. For a physical-device repeat, record the exact model and OS and compare runs on that same device. Simulator results are separate from physical-device data.
 
