@@ -22,6 +22,7 @@
 #include "emulator.h"
 #include "hw/sh4/modules/mmu.h"
 #include "hw/sh4/sh4_core.h"
+#include "hw/sh4/sh4_mem.h"
 
 class MmuTest : public ::testing::Test {
 protected:
@@ -172,7 +173,12 @@ TEST_F(MmuTest, TestErrors)
 	EXPECT_THROW(mmu_IReadMem16(0xFF00008B), SH4ThrownException);
 #ifndef FAST_MMU
 	EXPECT_THROW(mmu_ReadMem<u32>(0x80000046), SH4ThrownException);
-	EXPECT_THROW(mmu_ReadMem<u64>(0x80000044), SH4ThrownException);
+	// A 64-bit SH-4 access requires 32-bit alignment.
+	mem_map_default();
+	addrspace::write32(0x8c000044, 0x89abcdef);
+	addrspace::write32(0x8c000048, 0x01234567);
+	EXPECT_EQ(mmu_ReadMem<u64>(0x8c000044), 0x0123456789abcdefULL);
+	EXPECT_THROW(mmu_ReadMem<u64>(0x8c000046), SH4ThrownException);
 	EXPECT_THROW(mmu_ReadMem<u16>(0x80000045), SH4ThrownException);
 
 	// Protection violation

@@ -119,6 +119,9 @@ TEST_F(Sh4InterpreterTest, FmacRoundsTowardZero)
 	const Sh4Context savedContext = *ctx;
 	const u16 savedOpcode = addrspace::read16(START_PC);
 
+	// The test opcode is in P2, which requires privileged mode on instruction fetch.
+	ctx->sr.setFull(0x700000F0);
+	UpdateSR();
 	ctx->fpscr.PR = 0;
 	ctx->fpscr.RM = 1;
 	ctx->fr_hex(0) = 0x3f19999a;
