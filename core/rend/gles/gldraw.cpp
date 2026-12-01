@@ -1,5 +1,8 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "glcache.h"
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+#include "ui/remoteplay/h264_encoder.h"
+#endif
 #include "gles.h"
 #include "quad.h"
 #include "rend/osd.h"
@@ -940,7 +943,7 @@ bool OpenGLRenderer::SubmitRemotePlaySurface(int width, const RemotePlaySurfaceS
 		return false;
 	const int height = static_cast<int>(width / gl.ofbo.aspectRatio) & ~1;
 	width &= ~1;
-	return submit(width, height, [&] {
+	auto draw = [&] {
 		GLint read, draw;
 		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
 		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
@@ -954,7 +957,8 @@ bool OpenGLRenderer::SubmitRemotePlaySurface(int width, const RemotePlaySurfaceS
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
 		if (scissor)
 			glEnable(GL_SCISSOR_TEST);
-	});
+	};
+	return submit(width, height, [&](remoteplay::H264Encoder& encoder) { return encoder.submitSurfaceFrame(draw); });
 #else
 	return false;
 #endif

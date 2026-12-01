@@ -186,7 +186,7 @@ public:
 
 		ComPtr<IMFTransform> next;
 		ComPtr<ICodecAPI> nextCodec;
-		if (FAILED(createTransform(next)) || FAILED(next.As(&nextCodec)))
+		if (FAILED(createTransform(next)) || FAILED(next->QueryInterface(IID_ICodecAPI, &nextCodec)))
 			return false;
 
 		// Baseline excludes B frames. The software encoder uses low-latency
