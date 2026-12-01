@@ -7,13 +7,13 @@
 #include "oslib/i18n.h"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <cfloat>
 #include <charconv>
 #include <cstdio>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -122,42 +122,54 @@ void drawList(NotesView& view, const InspectorNotes& notes, u32 ramSize)
 	if (!notes.hollycastError.empty())
 		ImGui::TextWrapped("HollyCast: %s", notes.hollycastError.c_str());
 
-	const size_t first = view.resultPage * notesPerPage;
-	std::array<NoteRow, notesPerPage + 1> rows;
-	size_t count = 0;
-	size_t skipped = 0;
-	const auto append = [&](const NoteRow& row) {
-		if (!view.filter.empty())
-		{
-			char offset[11];
-			char address[11];
-			std::snprintf(offset, sizeof(offset), "0x%08X", static_cast<unsigned>(row.offset));
-			if (row.offset < ramSize)
-				std::snprintf(address, sizeof(address), "0x%08X", static_cast<unsigned>(ramBase + row.offset));
-			if (!contains(row.text, view.filter) && !contains(row.author, view.filter)
-					&& !contains(row.source(), view.filter) && !contains(offset, view.filter)
-					&& !(row.offset < ramSize && contains(address, view.filter)))
-				return;
-		}
-		if (skipped < first)
-			++skipped;
-		else
-			rows[count++] = row;
+	const auto matchesFilter = [&](const NoteRow& row) {
+		if (view.filter.empty())
+			return true;
+		char offset[11];
+		char address[11];
+		std::snprintf(offset, sizeof(offset), "0x%08X", static_cast<unsigned>(row.offset));
+		if (row.offset < ramSize)
+			std::snprintf(address, sizeof(address), "0x%08X", static_cast<unsigned>(ramBase + row.offset));
+		return contains(row.text, view.filter) || contains(row.author, view.filter)
+				|| contains(row.source(), view.filter) || contains(offset, view.filter)
+				|| (row.offset < ramSize && contains(address, view.filter));
 	};
-	for (const auto& note : notes.hollycast)
+	std::vector<NoteRow> rows;
+	rows.reserve(notesPerPage);
+	auto shared = notes.hollycast.begin();
+	auto ra = notes.ra.begin();
+	size_t page = 0;
+	size_t pageCount = 0;
+	u32 previousOffset = 0;
+	while (shared != notes.hollycast.end() || ra != notes.ra.end())
 	{
-		append({ note.address, &note, note.text, {} });
-		if (count == rows.size())
-			break;
-	}
-	for (const auto& note : notes.ra)
-	{
-		if (count == rows.size())
-			break;
-		append({ note.address, nullptr, note.text, note.author });
+		NoteRow row;
+		if (shared != notes.hollycast.end() && (ra == notes.ra.end() || shared->address <= ra->address))
+		{
+			row = { shared->address, &*shared, shared->text, {} };
+			++shared;
+		}
+		else
+		{
+			row = { ra->address, nullptr, ra->text, ra->author };
+			++ra;
+		}
+		if (!matchesFilter(row))
+			continue;
+		// Keep all matching notes at one address on the same page.
+		if (pageCount >= notesPerPage && row.offset != previousOffset)
+		{
+			if (++page > view.resultPage)
+				break;
+			pageCount = 0;
+		}
+		++pageCount;
+		previousOffset = row.offset;
+		if (page == view.resultPage)
+			rows.push_back(row);
 	}
 
-	if (count == 0)
+	if (rows.empty())
 	{
 		if (view.resultPage > 0)
 			view.resultPage = 0;
@@ -166,7 +178,8 @@ void drawList(NotesView& view, const InspectorNotes& notes, u32 ramSize)
 		return;
 	}
 
-	if (view.resultPage > 0 || count > notesPerPage)
+	const bool hasNext = page > view.resultPage;
+	if (view.resultPage > 0 || hasNext)
 	{
 		{
 			DisabledScope disabled { view.resultPage == 0 };
@@ -178,7 +191,7 @@ void drawList(NotesView& view, const InspectorNotes& notes, u32 ramSize)
 		}
 		ImGui::SameLine();
 		{
-			DisabledScope disabled { count <= notesPerPage };
+			DisabledScope disabled { !hasNext };
 			if (ImGui::Button(T("Next page")))
 			{
 				++view.resultPage;
@@ -186,7 +199,7 @@ void drawList(NotesView& view, const InspectorNotes& notes, u32 ramSize)
 			}
 		}
 	}
-	for (size_t i = 0; i < std::min(count, notesPerPage); ++i)
+	for (size_t i = 0; i < rows.size(); ++i)
 	{
 		const NoteRow& row = rows[i];
 		char label[48];

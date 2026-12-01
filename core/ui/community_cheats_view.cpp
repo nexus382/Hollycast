@@ -333,6 +333,7 @@ const InspectorNotes& inspectCodeNotes(unsigned generation, bool refresh)
 	static std::future<achievements::CodeNoteResult> pending;
 	static unsigned requestGeneration = 0;
 	static bool fetchRequested = false;
+	const auto byAddress = [](const auto& a, const auto& b) { return a.address < b.address; };
 
 	const bool changed = loadedGeneration != generation;
 	if (changed)
@@ -349,6 +350,7 @@ const InspectorNotes& inspectCodeNotes(unsigned generation, bool refresh)
 		for (const auto& note : shared.catalog.notes)
 			if (identityMatchesExact(note.identity, notesRelease))
 				view.hollycast.push_back(note);
+		std::stable_sort(view.hollycast.begin(), view.hollycast.end(), byAddress);
 	}
 	view.hollycastError = shared.catalog.error;
 
@@ -362,7 +364,10 @@ const InspectorNotes& inspectCodeNotes(unsigned generation, bool refresh)
 			{
 				view.raError = std::move(result.error);
 				if (view.raError.empty())
+				{
+					std::stable_sort(result.notes.begin(), result.notes.end(), byAddress);
 					view.ra = std::move(result.notes);
+				}
 			}
 		} catch (const std::exception&) {
 			if (requestGeneration == generation)
