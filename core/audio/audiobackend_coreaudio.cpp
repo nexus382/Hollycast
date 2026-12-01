@@ -24,6 +24,10 @@
 #include <AudioToolbox/AudioQueue.h>
 #include <TargetConditionals.h>
 
+#if defined(TARGET_IPHONE)
+#include "emulator.h"
+#endif
+
 #if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
 #include <cstdlib>
 #include <cstring>
@@ -130,6 +134,17 @@ class CoreAudioBackend : public AudioBackend
 	std::atomic<int> input_wptr;
 	std::atomic<int> input_rptr;
 	AudioQueueRef recordQueue;
+
+	void waitForOutputSpace()
+	{
+#if defined(TARGET_IPHONE)
+		// RemoteIO may stop calling back as the audio session deactivates.
+		// Poll only while the queue is full so stop() can join the producer.
+		bufferEmpty.Wait(20);
+#else
+		bufferEmpty.Wait();
+#endif
+	}
 
 	static OSStatus renderCallback(void* ctx, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* ts,
 								UInt32 bus, UInt32 frames, AudioBufferList* abl)
@@ -311,12 +326,16 @@ public:
 			{
 				if (!wait)
 					break;
+#if defined(TARGET_IPHONE)
+				if (!emu.running())
+					break;
+#endif
 				if (hikaruOutput) {
 					const auto start = std::chrono::steady_clock::now();
-					bufferEmpty.Wait();
+					waitForOutputSpace();
 					audioOutputWaited(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
 				} else
-					bufferEmpty.Wait();
+					waitForOutputSpace();
 				continue;
 			}
 			avail = std::min(avail, size);
