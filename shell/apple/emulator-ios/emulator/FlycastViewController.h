@@ -22,4 +22,6 @@
 
 @interface FlycastViewController : GLKViewController <iCadeEventDelegate>
 
+@property (nonatomic, readonly) BOOL readyForContent;
+
 @end

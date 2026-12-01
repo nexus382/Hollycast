@@ -333,6 +333,11 @@ static void updateAudioSession(Event event, void *)
 	[self presentViewController:alert animated:YES completion:nil];
 }
 
+- (BOOL)readyForContent
+{
+	return mainUiInitialized;
+}
+
 - (BOOL)prefersStatusBarHidden
 {
 	return YES;
