@@ -23,5 +23,10 @@ Base `dev` at `74e02a67de3522510eed39832b6e30ba669d0ad5`. Integration branch `ji
 | R1/R3 | Sol-low interpreter and frontend workers, Astra | B1, C1, T1, M1 | Cross-review build, CPU, memory, timing, fixtures and lifecycle |
 | A1 | Astra | Integrated Release, installed full Xcode and runtime | Actual install, cold launch, gameplay, saves, audio, screenshot/log evidence |
 | P1 | Astra | A1, reproducible scenes | Baseline, profile, three paired Release runs and variability before accepting any optimization |
+| H2 | Sol-low strict MMU worker, independent review by hosted-runner worker | T1, H1 | Move the shared MMU helper without changing its behavior, correct strict test setup and run the integrated native suites |
+| HC-CI2 / HC-GLES | Separate Sol-low diagnostic and renderer workers | Hosted Xcode build | Locate the first SDK build failure, verify ES format capabilities and preserve desktop formats |
+| HC-NATIVE | Sol-low UI worker | Local Release app and runtime | Own the dedicated iPad, run visible guest, save/load, lifecycle and sustained checks |
+| HC-DEVICE | Sol-low build worker | Local Xcode and integrated renderer | Build the unsigned iphoneos target, inspect its platform and actual linker inputs |
+| HC-S1R / HC-S1F | Independent Sol-low UI reviewer | P1 tooling | Check profiling metrics and make repeated comparison installs preserve existing user data |
 
 The live dependency gate and individual dispositions are in RESULTS.md. The model overrides were explicitly set on each fresh worker. The primary session reports `gpt-6.2-astra` and each implementation/verification worker was launched as `gpt-6.2-sol` at low effort.
