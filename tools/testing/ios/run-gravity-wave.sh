@@ -2,14 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 
-if [[ $# != 3 ]]; then
-    echo "Usage: $0 BOOTED_SIMULATOR_UDID HOLLYCAST_APP EVIDENCE_DIR" >&2
+if [[ $# != 3 && ( $# != 4 || $4 != --sustained ) ]]; then
+    echo "Usage: $0 BOOTED_SIMULATOR_UDID HOLLYCAST_APP EVIDENCE_DIR [--sustained]" >&2
     exit 2
 fi
 
 simulator="$1"
 app="$2"
 evidence="$3"
+mode="${4:-}"
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$evidence"
 evidence="$(cd "$evidence" && pwd)"
@@ -21,16 +22,26 @@ title=
 color_dir=
 added_title=0
 moved_color=0
+pid=
+monitor=
 started="$(date '+%Y-%m-%d %H:%M:%S%z')"
 
 cleanup() {
     local status=$?
+    if [[ -n "$monitor" ]]; then
+        kill "$monitor" 2>/dev/null || true
+        wait "$monitor" 2>/dev/null || true
+    fi
     if [[ $status != 0 ]]; then
         xcrun simctl io "$simulator" screenshot "$evidence/failure.png" || true
     fi
     xcrun simctl spawn "$simulator" log show --start "$started" --info --style compact \
         --predicate "process == '$executable' OR process == 'SpringBoard'" \
         >"$evidence/system.log" 2>&1 || true
+    if [[ -n "$pid" ]]; then
+        xcrun simctl spawn "$simulator" log show --start "$started" --process "$pid" \
+            --info --style compact >"$evidence/app-process.log" 2>&1 || true
+    fi
     xcrun simctl terminate "$simulator" "$bundle_id" >/dev/null 2>&1 || true
     if [[ $added_title == 1 ]]; then
         rm -f "$title" || status=1
@@ -81,9 +92,71 @@ if [[ -d "$color_dir" ]]; then
 fi
 shasum -a 256 "$title" >"$evidence/staged-fixture.sha256"
 
-xcodebuild test -project "$script_dir/NativeChecks.xcodeproj" \
-    -scheme NativeChecks -destination "platform=iOS Simulator,id=$simulator" \
-    -parallel-testing-enabled NO -derivedDataPath "$staging/xctest" \
-    -only-testing:NativeChecks/NativeChecks/testGravityWaveFlight \
-    -resultBundlePath "$evidence/gravity-wave.xcresult" \
+test_options=(
+    -project "$script_dir/NativeChecks.xcodeproj" -scheme NativeChecks
+    -destination "platform=iOS Simulator,id=$simulator" -parallel-testing-enabled NO
+    -derivedDataPath "$staging/xctest"
+)
+result_options=(-resultBundlePath "$evidence/gravity-wave.xcresult")
+
+if [[ "$mode" != --sustained ]]; then
+    xcodebuild test "${test_options[@]}" "${result_options[@]}" \
+        -only-testing:NativeChecks/NativeChecks/testGravityWaveFlight \
+        2>&1 | tee "$evidence/xctest.log"
+    exit 0
+fi
+
+same_process() {
+    /bin/ps -p "$pid" -o lstart= | cmp -s "$evidence/process-start.txt" -
+}
+
+record_process() {
+    local rss cpu stats
+    if ! same_process; then
+        echo "The original Hollycast process exited during sustained play." >"$evidence/process-failure.txt"
+        return 1
+    fi
+    if ! stats="$(/bin/ps -p "$pid" -o rss= -o %cpu=)" ||
+            ! read -r rss cpu <<< "$stats" || [[ ! "$rss" =~ ^[1-9][0-9]*$ || -z "$cpu" ]]; then
+        echo "Could not sample CPU and RSS for the original Hollycast process." >"$evidence/process-failure.txt"
+        return 1
+    fi
+    printf '%s,%s,%s,%s\n' "$(date -u '+%FT%TZ')" "$pid" "$rss" "$cpu" >>"$evidence/process.csv"
+}
+
+installed_app="$(xcrun simctl get_app_container "$simulator" "$bundle_id" app)"
+cmp "$app/$executable" "$installed_app/$executable"
+xcodebuild build-for-testing "${test_options[@]}" 2>&1 | tee "$evidence/build-for-testing.log"
+started="$(date '+%Y-%m-%d %H:%M:%S%z')"
+launch="$(SIMCTL_CHILD_HOLLYCAST_IOS_AUDIO_EVIDENCE=1 xcrun simctl launch "$simulator" "$bundle_id")"
+printf '%s\n' "$launch" | tee "$evidence/launch.txt"
+if [[ ! "${launch##*: }" =~ ^[1-9][0-9]*$ ]]; then
+    echo "simctl did not return a process ID for the sustained run." >&2
+    exit 1
+fi
+pid="${launch##*: }"
+printf '%s\n' "$pid" >"$evidence/launch-pid.txt"
+/bin/ps -p "$pid" -o lstart= >"$evidence/process-start.txt"
+test -s "$evidence/process-start.txt"
+printf '%s\n' 'utc,pid,rss_kib,cpu_percent' >"$evidence/process.csv"
+record_process
+(
+    while sleep 30; do
+        record_process || exit 1
+    done
+) &
+monitor=$!
+
+xcodebuild test-without-building "${test_options[@]}" "${result_options[@]}" \
+    -test-timeouts-enabled YES -default-test-execution-time-allowance 1740 \
+    -maximum-test-execution-time-allowance 1740 \
+    -only-testing:NativeChecks/NativeChecks/testGravityWaveSustainedFlight \
     2>&1 | tee "$evidence/xctest.log"
+record_process
+if ! kill -0 "$monitor" 2>/dev/null; then
+    if [[ ! -e "$evidence/process-failure.txt" ]]; then
+        echo "The sustained process monitor stopped unexpectedly." >"$evidence/process-failure.txt"
+    fi
+fi
+test ! -e "$evidence/process-failure.txt"
+echo "The original Hollycast process survived the 25-minute Gravity Wave play check."

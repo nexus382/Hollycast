@@ -79,18 +79,7 @@ final class NativeChecks: XCTestCase {
         XCUIDevice.shared.orientation = .landscapeLeft
         app.launch()
 
-        // The runner stages Gravity Wave as the only library title.
-        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-library", timeout: 40) {
-            $0.contains("GRAVITY WAVE")
-        }
-        try tapMenuText("Play", in: app, exact: true)
-        let help = app.alerts["Help Tip"].buttons["OK"]
-        if help.waitForExistence(timeout: 5) {
-            help.tap()
-        }
-        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-title", timeout: 45) {
-            $0.isTitle
-        }
+        try openGravityWave(in: app)
 
         try pressA(in: app)
         let first = try waitForFlightFrame(in: app, artifact: "gravity-wave-first-flight", timeout: 35) {
@@ -127,6 +116,93 @@ final class NativeChecks: XCTestCase {
         }
     }
 
+    @MainActor
+    func testGravityWaveSustainedFlight() throws {
+        continueAfterFailure = false
+        let app = activateInLandscape()
+        try openGravityWave(in: app)
+        try pressA(in: app)
+        var previous = try waitForFlightFrame(in: app, artifact: "sustained-first-flight", timeout: 60) {
+            $0.activeHUD != nil
+        }.activeHUD
+        let start = ProcessInfo.processInfo.systemUptime
+        var lastProgress: TimeInterval = 0
+        var nextCheckpoint: TimeInterval = 60
+        var steerLeft = true
+        var recovering = false
+
+        repeat {
+            // Start a new flight only after an observed loss. A retry resets the
+            // comparison baseline so a title, defeat screen or new HUD cannot count.
+            guard app.state == .runningForeground else {
+                throw CheckError.missingFlightFrame("sustained-app-left-foreground")
+            }
+            let screenshot = app.windows.firstMatch.screenshot()
+            let frame = try recognizeFlightFrame(in: screenshot)
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            if elapsed - lastProgress > 65 {
+                attach(screenshot, "failed-sustained-live-progress")
+                print("failed-sustained-live-progress: \(frame.evidence)")
+                throw CheckError.missingFlightFrame("sustained-live-progress")
+            }
+            if frame.isDefeat {
+                if !recovering {
+                    attach(screenshot, "sustained-loss-\(Int(elapsed))")
+                    print("sustained-loss seconds=\(Int(elapsed))")
+                }
+                recovering = true
+                previous = nil
+                try pressA(in: app)
+            } else if let hud = frame.activeHUD {
+                recovering = false
+                if let before = previous, hud.score > before.score, hud.distance > before.distance {
+                    lastProgress = elapsed
+                    previous = hud
+                    if elapsed >= nextCheckpoint {
+                        attach(screenshot, "sustained-flight-\(Int(elapsed))")
+                        print("sustained-progress seconds=\(Int(elapsed)) score=\(hud.score) distance_tenths_km=\(hud.distance)")
+                        if elapsed >= 1500 { return }
+                        nextCheckpoint += 60
+                    }
+                } else if previous == nil {
+                    previous = hud
+                }
+                try steerFlight(in: app, left: steerLeft)
+                steerLeft.toggle()
+                try pressA(in: app, duration: 1.5)
+            }
+            Thread.sleep(forTimeInterval: 1.5)
+        } while true
+    }
+
+    @MainActor
+    private func openGravityWave(in app: XCUIApplication) throws {
+        // The runner stages Gravity Wave as the only library title.
+        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-library", timeout: 40) {
+            $0.contains("GRAVITY WAVE")
+        }
+        try tapMenuText("Play", in: app, exact: true)
+        let help = app.alerts["Help Tip"].buttons["OK"]
+        if help.waitForExistence(timeout: 5) {
+            help.tap()
+        }
+        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-title", timeout: 45) {
+            $0.isTitle
+        }
+    }
+
+    @MainActor
+    private func steerFlight(in app: XCUIApplication, left: Bool) throws {
+        let window = app.windows.firstMatch
+        let frame = window.frame
+        guard frame.width > frame.height else { throw CheckError.landscapeRequired }
+        // Default grouped D-pad outer buttons and centerline in UIKit points.
+        let x = left ? 55.0 : 165.0
+        window.coordinate(withNormalizedOffset: CGVector(
+            dx: x / frame.width, dy: 1 - 103.125 / frame.height
+        )).press(forDuration: 0.60)
+    }
+
     private struct FlightFrame {
         struct Text {
             let value: String
@@ -156,6 +232,10 @@ final class NativeChecks: XCTestCase {
 
         var isPaused: Bool {
             contains("PAUSED") && contains("START RESUME")
+        }
+
+        var isDefeat: Bool {
+            contains("START OR A RETRY") || (contains("FLIGHT LOST") && contains("FINAL SCORE"))
         }
 
         var activeHUD: HUD? {
@@ -199,15 +279,7 @@ final class NativeChecks: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         repeat {
             let screenshot = window.screenshot()
-            let request = VNRecognizeTextRequest()
-            request.recognitionLanguages = ["en-US"]
-            request.usesLanguageCorrection = false
-            try VNImageRequestHandler(data: screenshot.pngRepresentation).perform([request])
-            let frame = FlightFrame(text: (request.results ?? []).compactMap { observation in
-                observation.topCandidates(1).first.map {
-                    FlightFrame.Text(value: $0.string.uppercased(), bounds: observation.boundingBox)
-                }
-            })
+            let frame = try recognizeFlightFrame(in: screenshot)
             if matching(frame) {
                 attach(screenshot, artifact)
                 print("\(artifact): \(frame.evidence)")
@@ -220,6 +292,19 @@ final class NativeChecks: XCTestCase {
             }
             Thread.sleep(forTimeInterval: 0.5)
         } while true
+    }
+
+    @MainActor
+    private func recognizeFlightFrame(in screenshot: XCUIScreenshot) throws -> FlightFrame {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(data: screenshot.pngRepresentation).perform([request])
+        return FlightFrame(text: (request.results ?? []).compactMap { observation in
+            observation.topCandidates(1).first.map {
+                FlightFrame.Text(value: $0.string.uppercased(), bounds: observation.boundingBox)
+            }
+        })
     }
 
     @MainActor
@@ -271,7 +356,7 @@ final class NativeChecks: XCTestCase {
     }
 
     @MainActor
-    private func pressA(in app: XCUIApplication) throws {
+    private func pressA(in app: XCUIApplication, duration: TimeInterval = 0.60) throws {
         let window = app.windows.firstMatch
         let frame = window.frame
         guard frame.width > frame.height else {
@@ -282,7 +367,7 @@ final class NativeChecks: XCTestCase {
         // to 103.125 and 48.125 UIKit points on the full-screen view.
         window.coordinate(withNormalizedOffset: CGVector(
             dx: 1 - 103.125 / frame.width, dy: 1 - 48.125 / frame.height
-        )).press(forDuration: 0.60)
+        )).press(forDuration: duration)
     }
 
     @MainActor

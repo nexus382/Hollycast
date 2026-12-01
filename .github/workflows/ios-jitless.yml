@@ -192,33 +192,17 @@ jobs:
           ) > "$evidence/save-state-files.txt"
           test -s "$evidence/save-state-files.txt"
 
-      - name: Sample Color Test progress and resident memory for 25 minutes
-        id: sustained
-        if: ${{ !cancelled() && env.SUSTAINED_RUN == 'true' && steps.cold-smoke.outcome == 'success' }}
-        timeout-minutes: 31
-        run: |
-          tools/testing/ios/run-sustained.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/sustained"
-
-      - name: Repeat Color Test touch and resume after 25 minutes
-        if: ${{ !cancelled() && steps.sustained.outcome == 'success' }}
-        timeout-minutes: 9
-        run: |
-          evidence="${RUNNER_TEMP}/ios-evidence"
-          xcodebuild test -project tools/testing/ios/NativeChecks.xcodeproj \
-            -scheme NativeChecks -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
-            -parallel-testing-enabled NO -derivedDataPath "${RUNNER_TEMP}/hollycast-xctest" \
-            -only-testing:NativeChecks/NativeChecks/testTouchAndResumeAfterSustainedRun \
-            -resultBundlePath "$evidence/after-sustained.xcresult" \
-            2>&1 | tee "$evidence/after-sustained.log"
-          pid="$(cat "$evidence/sustained/launch-pid.txt")"
-          ps -p "$pid" -o lstart= > "$evidence/after-sustained-process-start.txt"
-          cmp "$evidence/sustained/process-start.txt" "$evidence/after-sustained-process-start.txt"
-
       - name: Verify real Gravity Wave flight with native touch
         if: ${{ !cancelled() && matrix.build == 'ios-simulator' && steps.cold-smoke.outcome != 'skipped' }}
         timeout-minutes: 9
         run: |
           tools/testing/ios/run-gravity-wave.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/gravity-wave"
+
+      - name: Verify 25 minutes of real Gravity Wave play on one process
+        if: ${{ !cancelled() && env.SUSTAINED_RUN == 'true' && steps.cold-smoke.outcome == 'success' }}
+        timeout-minutes: 34
+        run: |
+          tools/testing/ios/run-gravity-wave.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/gravity-wave-sustained" --sustained
 
       - name: Upload diagnostic evidence
         if: always()
