@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 
-def measure(lines, minimum_seconds, legacy_scheduler_only=False):
+def measure(lines, minimum_seconds, legacy_scheduler_only=False, require_game_frames=False):
     pattern = re.compile(
         r"Hollycast\[(\d+):[^]]+\].*?JITless timing event=([\w-]+) generation=(\d+) "
         r"monotonic_ms=(\d+) sh4_cycles=(\d+) guest_vblanks=(\d+) target_hz=(\d+)"
@@ -63,7 +63,17 @@ def measure(lines, minimum_seconds, legacy_scheduler_only=False):
         if len(scene_counts) != len(samples) or any(b < a for a, b in zip(scene_counts, scene_counts[1:])):
             raise ValueError("Display-scene samples are missing or went backwards in this window.")
         scenes = scene_counts[-1] - scene_counts[0]
-        result.update(processed_display_scenes=scenes, game_scene_fps=scenes * 1000 / wall_ms)
+        counts = [b - a for a, b in zip(scene_counts, scene_counts[1:])]
+        rates = sorted(count * 1000 / gap for count, gap in zip(counts, gaps_ms))
+        # Nearest-rank p05 of per-sample throughput. These roughly one-second
+        # windows cannot provide individual frame times.
+        result.update(processed_display_scenes=scenes, game_scene_fps=scenes * 1000 / wall_ms,
+                      lowest_interval_scene_fps=rates[0],
+                      p05_interval_scene_fps=rates[math.ceil(0.05 * len(rates)) - 1],
+                      highest_interval_scene_fps=rates[-1],
+                      intervals_without_display_scenes=counts.count(0))
+    if require_game_frames and not result.get("processed_display_scenes"):
+        raise ValueError("The selected window contains no measured completed game display scenes.")
     return result
 
 
@@ -73,11 +83,14 @@ if __name__ == "__main__":
     parser.add_argument("--minimum-seconds", type=float, required=True)
     parser.add_argument("--legacy-scheduler-only", action="store_true",
                         help="Read older or underclocked builds as scheduler-only measurements.")
+    parser.add_argument("--require-game-frames", action="store_true",
+                        help="Require completed display scenes in a gameplay FPS measurement.")
     args = parser.parse_args()
     if not math.isfinite(args.minimum_seconds) or args.minimum_seconds <= 0:
         parser.error("--minimum-seconds must be finite and positive")
     try:
         with args.log.open() as stream:
-            print(json.dumps(measure(stream, args.minimum_seconds, args.legacy_scheduler_only), indent=2))
+            print(json.dumps(measure(stream, args.minimum_seconds, args.legacy_scheduler_only,
+                                     args.require_game_frames), indent=2))
     except (OSError, ValueError) as error:
         sys.exit(str(error))

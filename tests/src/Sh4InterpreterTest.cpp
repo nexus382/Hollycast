@@ -23,6 +23,9 @@
 #include "debug/assembly_debugger.h"
 #include "emulator.h"
 #include "hw/sh4/sh4_core.h"
+#if defined(HOLLYCAST_JITLESS) && !defined(STRICT_MODE)
+#include "hw/sh4/interpr/sh4_integer_groups.h"
+#endif
 #include "hw/sh4/sh4_interrupts.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_mmr.h"
@@ -570,6 +573,63 @@ protected:
 
 	inline static unsigned handlerReads = 0;
 };
+
+TEST_F(Sh4GroupedInterpreterTest, EveryEncodingSelectsAnIntentionalScalarOrGroupedHandler)
+{
+	constexpr u32 pc = StartPc + 0x3000;
+	Sh4Context initial = Sh4cntx;
+	initial.pc = pc;
+	for (unsigned i = 0; i < 16; ++i)
+		initial.r[i] = Data + 64 * i;
+
+	auto primeTiming = [](Sh4Cycles& cycles, Sh4Context& context) {
+		cycles.init(&context);
+		for (int i = 0; i < 3; ++i)
+			cycles.executeCycles(0x6002); // Pay startup memory costs on both paths.
+		context.cycle_counter = 6;
+	};
+
+	for (unsigned raw = 0; raw <= 0xffff; ++raw)
+	{
+		const auto op = static_cast<u16>(raw);
+		ASSERT_NE(OpDesc[op], nullptr) << raw;
+		const auto handler = OpPtr[op];
+		ASSERT_NE(handler, nullptr) << raw;
+		// Use the scalar backend's named handler classes as the decode oracle.
+		const bool delayedBranch = handler == OpPtr[0xa000];
+		const bool grouped = delayedBranch || handler == OpPtr[0x5000]
+				|| handler == OpPtr[0xd000] || handler == OpPtr[0xe000]
+				|| handler == OpPtr[0x2008] || handler == OpPtr[0x3002];
+		addrspace::write16(pc, op);
+		addrspace::write16(pc + 2, delayedBranch ? 0x0009 : 0x0008); // NOP slot or scalar CLRT sentinel.
+
+		Sh4Context actual = initial;
+		Sh4Cycles actualTiming;
+		primeTiming(actualTiming, actual);
+		ASSERT_EQ(executeIntegerGroups(actual, actualTiming), grouped) << raw;
+
+		Sh4Context expected = initial;
+		Sh4Cycles referenceTiming;
+		primeTiming(referenceTiming, expected);
+		if (delayedBranch)
+		{
+			const int displacement = (op & 0x800) ? static_cast<int>(op & 0xfff) - 4096 : (op & 0xfff);
+			expected.pc = pc + 4 + displacement * 2;
+			referenceTiming.executeCycles(0x0009);
+			referenceTiming.executeCycles(op);
+		}
+		else if (grouped)
+		{
+			expected.pc += 2;
+			handler(&expected, op);
+			referenceTiming.executeCycles(op);
+		}
+		ASSERT_EQ(actual.pc, expected.pc) << raw;
+		ASSERT_EQ(actual.cycle_counter, expected.cycle_counter) << raw;
+		ASSERT_EQ(actual.sr.getFull(), expected.sr.getFull()) << raw;
+		ASSERT_TRUE(std::equal(std::begin(actual.r), std::end(actual.r), std::begin(expected.r))) << raw;
+	}
+}
 
 TEST_F(Sh4GroupedInterpreterTest, LoadsTestsAndBothBranchOutcomesMatchScalar)
 {
