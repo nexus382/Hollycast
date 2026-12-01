@@ -124,10 +124,6 @@ extern ImFont *settingsRightValueFont;
 extern ImFont *settingsIconFont;
 extern ImFont *aboutAsciiFont;
 
-#ifdef TARGET_IPHONE
-extern const char *getIosJitStatus();
-#endif
-
 namespace SettingsNew {
 
 static constexpr char kHollycastAsciiTextPath[] = "picture/hollycast_ascii.txt";
@@ -296,9 +292,6 @@ void renderAboutTab()
 		T("Unknown")
 	#endif
 		);
-#ifdef TARGET_IPHONE
-		ImGui::Text(T("JIT Status: %s"), ::getIosJitStatus());
-#endif
 		ImGui::Spacing();
 	}
 

@@ -18,15 +18,12 @@
 	along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #import "FlycastViewController.h"
-#import <Network/Network.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <AVFoundation/AVFoundation.h>
 
 #import <OpenGLES/ES3/gl.h>
 #import <OpenGLES/ES3/glext.h>
 #import <OpenGLES/EAGL.h>
-#import <sys/syscall.h>
-#import <dlfcn.h>
 
 #import "PadViewController.h"
 #import "EditPadViewController.h"
@@ -34,6 +31,7 @@
 
 #include "types.h"
 #include "wsi/context.h"
+#include "ui/gui.h"
 #include "ui/mainui.h"
 #include "emulator.h"
 #include "log/LogManager.h"
@@ -45,11 +43,7 @@
 #include "oslib/oslib.h"
 #include "oslib/i18n.h"
 
-#import "AltKit-Swift.h"
-
-static std::string iosJitStatus;
-static bool iosJitAuthorized;
-static __unsafe_unretained FlycastViewController *flycastViewController;
+static __weak FlycastViewController *flycastViewController;
 
 std::map<GCController *, std::shared_ptr<IOSGamepad>> IOSGamepad::controllers;
 std::map<GCKeyboard *, std::shared_ptr<IOSKeyboard>> IOSKeyboard::keyboards;
@@ -160,9 +154,6 @@ static void updateAudioSession(Event event, void *)
 @property (nonatomic, strong) id mouseConnectObserver;
 @property (nonatomic, strong) id mouseDisconnectObserver;
 
-@property (nonatomic, strong) nw_path_monitor_t monitor;
-@property (nonatomic, strong) dispatch_queue_t monitorQueue;
-
 @property (nonatomic, assign, getter=isKeyboardVisible) BOOL keyboardVisible;
 @property (nonatomic, assign) CGRect textInputRect;
 @property (nonatomic, assign) int keyboardHeight;
@@ -174,6 +165,8 @@ static void updateAudioSession(Event event, void *)
 	BOOL showingKeyboard;
 	NSString *changeText;
 	NSString *obligateForBackspace;
+	NSString *startupError;
+	bool mainUiInitialized;
 }
 
 - (id)initWithCoder:(NSCoder *)coder
@@ -191,6 +184,7 @@ static void updateAudioSession(Event event, void *)
 - (void)viewDidLoad
 {
     [super viewDidLoad];
+	self.resumeOnDidBecomeActive = NO;
 
 	LogManager::Init();
 	i18n::init();
@@ -200,22 +194,14 @@ static void updateAudioSession(Event event, void *)
 	set_user_config_dir(homedir);
 	set_user_data_dir(homedir);
 
-#ifdef DEBUG
-	int ret = task_set_exception_ports(
-									   mach_task_self(),
-									   EXC_MASK_BAD_ACCESS,
-									   MACH_PORT_NULL,
-									   EXCEPTION_DEFAULT,
-									   0);
-	
-	if (ret != KERN_SUCCESS) {
-		printf("task_set_exception_ports: %s\n", mach_error_string(ret));
-	}
-#endif
-
 	os_InstallFaultHandler();
 
-	flycast_init(0, nullptr);
+	if (flycast_init(0, nullptr) != 0)
+	{
+		startupError = @"Hollycast could not initialize the emulator.";
+		self.paused = YES;
+		return;
+	}
 	config::ContentPath.get().clear();
 	config::ContentPath.get().push_back(homedir);
 
@@ -224,12 +210,14 @@ static void updateAudioSession(Event event, void *)
 	self.editPadController = [[EditPadViewController alloc] initWithNibName:@"EditPadViewController" bundle:nil];
 #endif
 	
-    self.context = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES3];
-	if (!self.context) {
+	self.context = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES3];
+	if (!self.context)
 		self.context = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
-		if (!self.context) {
-			NSLog(@"Failed to create ES context");
-		}
+	if (!self.context || ![EAGLContext setCurrentContext:self.context])
+	{
+		startupError = @"OpenGL ES is unavailable on this device or Simulator runtime.";
+		self.paused = YES;
+		return;
 	}
     
     EmulatorView *emuView = (EmulatorView *)self.view;
@@ -237,7 +225,6 @@ static void updateAudioSession(Event event, void *)
 
 	// Set preferred refresh rate
 	[self setPreferredFramesPerSecond:60];
-	[EAGLContext setCurrentContext:self.context];
 
     if (@available(iOS 14.0, *)) {
         self.keyboardConnectObserver = [[NSNotificationCenter defaultCenter]
@@ -273,20 +260,25 @@ static void updateAudioSession(Event event, void *)
         EventManager::listen(Event::Terminate, updatePointerLock);
     }
 
+#if !TARGET_OS_TV
+	__weak FlycastViewController *weakSelf = self;
+#endif
     self.gamePadConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
 		GCController *controller = note.object;
 		IOSGamepad::addController(controller);
 #if !TARGET_OS_TV
+		FlycastViewController *controllerView = weakSelf;
 		if (IOSGamepad::controllerConnected())
-			[self.padController hideController];
+			[controllerView.padController hideController];
 #endif
     }];
     self.gamePadDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
 		GCController *controller = note.object;
 		IOSGamepad::removeController(controller);
 #if !TARGET_OS_TV
+		FlycastViewController *controllerView = weakSelf;
 		if (!IOSGamepad::controllerConnected())
-			[self.padController showController:self.view];
+			[controllerView.padController showController:controllerView.view];
 #endif
     }];
 
@@ -324,17 +316,40 @@ static void updateAudioSession(Event event, void *)
 	  scale = [[UIScreen mainScreen] scale];
 	}
 	settings.display.dpi = 160.f * scale;
-	initRenderApi();
-#if TARGET_OS_SIMULATOR == 1 && HOST_CPU == CPU_ARM64
-	if (config::RendererType.get() == RenderType::OpenGL)
-	{
-		NSLog(@"🚨🚨🚨 OpenGL renderer is not supported in Apple Silicon Mac 🚨🚨🚨\n");
-		raise(SIGTRAP);
+	try {
+		initRenderApi();
+	} catch (const FlycastException& e) {
+		startupError = [NSString stringWithUTF8String:e.what()];
+		self.paused = YES;
+		return;
 	}
-#endif
 	mainui_init();
+	mainUiInitialized = true;
+	self.resumeOnDidBecomeActive = YES;
 
-	[self altKitStart];
+#if TARGET_OS_SIMULATOR
+	// Hosted Simulator CI stages this original guest in the app's Documents
+	// directory. Use the normal async game loader after graphics initialization.
+	if ([[[NSProcessInfo processInfo] environment][@"HOLLYCAST_IOS_SMOKE"] isEqualToString:@"1"])
+		gui_start_game(homedir + "Hollycast Color Test/Hollycast Color Test.gdi");
+#endif
+}
+
+- (void)viewDidAppear:(BOOL)animated
+{
+	[super viewDidAppear:animated];
+	self.paused = !mainUiInitialized;
+	if (startupError == nil)
+		return;
+
+	NSLog(@"Hollycast startup failed: %@", startupError);
+	UIAlertController *alert = [UIAlertController
+		alertControllerWithTitle:@"Hollycast could not start"
+		message:startupError
+		preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+	startupError = nil;
+	[self presentViewController:alert animated:YES completion:nil];
 }
 
 - (BOOL)prefersStatusBarHidden
@@ -357,152 +372,33 @@ static void updateAudioSession(Event event, void *)
 	return UIRectEdgeAll;
 }
 
-- (void)viewDidDisappear:(BOOL)animated;
-{
-	[super viewDidDisappear:animated];
-	mainui_term();
-}
-
 - (void)dealloc
 {
+	// The renderer belongs to this controller. A covering view can disappear
+	// while the same emulator session and graphics context are still active.
+	EAGLContext *previousContext = [EAGLContext currentContext];
+	if (mainUiInitialized)
+	{
+		[EAGLContext setCurrentContext:self.context];
+		mainui_term();
+	}
+	[EAGLContext setCurrentContext:previousContext == self.context ? nil : previousContext];
+
+	NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+	id observers[] = {
+		self.gamePadConnectObserver, self.gamePadDisconnectObserver,
+		self.keyboardConnectObserver, self.keyboardDisconnectObserver,
+		self.mouseConnectObserver, self.mouseDisconnectObserver
+	};
+	for (id observer : observers)
+		if (observer != nil)
+			[center removeObserver:observer];
 	[self deinitKeyboard];
 	IOSGamepad::removeAll();
 	EventManager::unlisten(Event::Resume, updatePointerLock);
 	EventManager::unlisten(Event::Pause, updatePointerLock);
 	EventManager::unlisten(Event::Terminate, updatePointerLock);
 	EventManager::unlisten(Event::Resume, updateAudioSession);
-    if ([EAGLContext currentContext] == self.context) {
-        [EAGLContext setCurrentContext:nil];
-    }
-}
-
-//
-// JIT detection code from ppsspp by Henrik Rydgård and contributors
-// https://github.com/hrydgard/ppsspp
-//
-#define CS_OPS_STATUS	0		/* return status */
-#define CS_DEBUGGED	0x10000000	/* process is currently or has previously been debugged and allowed to run with invalid pages */
-#define PT_ATTACHEXC	14		/* attach to running process with signal exception */
-#define PT_DETACH		11		/* stop tracing a process */
-#define ptrace(a, b, c, d) syscall(SYS_ptrace, a, b, c, d)
-
-bool checkTryDebug()
-{
-	int (*csops)(pid_t pid, unsigned int ops, void * useraddr, size_t usersize);
-	boolean_t (*exc_server)(mach_msg_header_t *, mach_msg_header_t *);
-	int (*ptrace)(int request, pid_t pid, caddr_t addr, int data);
-
-	// Hacky hacks to try to enable JIT by pretending to be a debugger.
-	csops = reinterpret_cast<decltype(csops)>(dlsym(dlopen(nullptr, RTLD_LAZY), "csops"));
-	exc_server = reinterpret_cast<decltype(exc_server)>(dlsym(dlopen(NULL, RTLD_LAZY), "exc_server"));
-	ptrace = reinterpret_cast<decltype(ptrace)>(dlsym(dlopen(NULL, RTLD_LAZY), "ptrace"));
-	// see https://github.com/hrydgard/ppsspp/issues/11905
-
-	int flags;
-	int rv = csops(getpid(), CS_OPS_STATUS, &flags, sizeof(flags));
-	if (rv == 0 && (flags & CS_DEBUGGED))
-		return true;
-
-	pid_t pid = fork();
-	if (pid > 0)
-	{
-		int st,rv,i=0;
-		do {
-			usleep(500);
-			rv = waitpid(pid, &st, 0);
-		} while (rv < 0 && i++ < 10);
-		if (rv < 0)
-			NSLog(@"Unable to wait for child?");
-	}
-	else if (pid == 0)
-	{
-		pid_t ppid = getppid();
-		int rv = ptrace(PT_ATTACHEXC, ppid, 0, 0);
-		if (rv) {
-			perror("Unable to attach to process");
-			exit(1);
-		}
-		for (int i=0; i<100; i++) {
-			usleep(1000);
-			errno = 0;
-			rv = ptrace(PT_DETACH, ppid, 0, 0);
-			if (rv == 0)
-				break;
-		}
-		if (rv) {
-			perror("Unable to detach from process");
-			exit(1);
-		}
-		exit(0);
-	}
-	else
-	{
-		perror("Unable to fork");
-	}
-
-	rv = csops(getpid(), CS_OPS_STATUS, &flags, sizeof(flags));
-
-	return rv == 0 && (flags & CS_DEBUGGED);
-}
-
-- (void)altKitStart
-{
-	if (checkTryDebug())
-	{
-		iosJitStatus = "OK";
-		iosJitAuthorized = true;
-
-		return;
-	}
-	NSLog(@"Starting AltKit discovery");
-
-	[[ALTServerManager sharedManager] autoconnectWithCompletionHandler:^(ALTServerConnection *connection, NSError *error) {
-		if (error)
-		{
-			dispatch_async(dispatch_get_main_queue(), ^(void) {
-				iosJitStatus = "Failed: " + std::string([error.description UTF8String]);
-			});
-			return NSLog(@"Could not auto-connect to server. %@", error);
-		}
-		
-		[connection enableUnsignedCodeExecutionWithCompletionHandler:^(BOOL success, NSError *error) {
-			iosJitAuthorized = success;
-			if (success)
-			{
-				NSLog(@"Successfully enabled JIT compilation!");
-				dispatch_async(dispatch_get_main_queue(), ^(void) {
-					iosJitStatus = "OK";
-					nw_path_monitor_cancel(self.monitor);
-				});
-				[[ALTServerManager sharedManager] stopDiscovering];
-			}
-			else
-			{
-				dispatch_async(dispatch_get_main_queue(), ^(void) {
-					iosJitStatus = "Failed: " + std::string([error.description UTF8String]);
-				});
-				NSLog(@"Could not enable JIT compilation. %@", error);
-			}
-			
-			[connection disconnect];
-		}];
-	}];
-
-	dispatch_queue_attr_t attrs = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, DISPATCH_QUEUE_PRIORITY_DEFAULT);
-	self.monitorQueue = dispatch_queue_create("com.flycast.network-monitor", attrs);
-	self.monitor = nw_path_monitor_create();
-	nw_path_monitor_set_queue(self.monitor, self.monitorQueue);
-	nw_path_monitor_set_update_handler(self.monitor, ^(nw_path_t _Nonnull path) {
-		nw_path_status_t status = nw_path_get_status(path);
-		if (!iosJitAuthorized && (status == nw_path_status_satisfied || status == nw_path_status_satisfiable)) {
-			dispatch_async(dispatch_get_main_queue(), ^(void) {
-				[[ALTServerManager sharedManager] stopDiscovering];
-				iosJitStatus = "Connecting...";
-				[[ALTServerManager sharedManager] startDiscovering];
-			});
-		}
-	});
-	nw_path_monitor_start(self.monitor);
 }
 
 - (void)viewSafeAreaInsetsDidChange
@@ -699,6 +595,9 @@ bool checkTryDebug()
 
 - (void)glkView:(GLKView *)view drawInRect:(CGRect)rect
 {
+	if (!mainUiInitialized)
+		return;
+
 #if !TARGET_OS_TV
 	if (emu.running() != [self.padController isControllerVisible] && !IOSGamepad::controllerConnected())
 	{
@@ -766,17 +665,6 @@ void pickIosFolder()
 void pickIosFile()
 {
 //	[flycastViewController pickIosFile];
-}
-
-const char *getIosJitStatus()
-{
-	static u64 lastCheckTime;
-	if (!iosJitAuthorized && getTimeMs() - lastCheckTime > 10000)
-	{
-		[flycastViewController altKitStart];
-		lastCheckTime = getTimeMs();
-	}
-	return iosJitStatus.c_str();
 }
 
 namespace vgamepad
