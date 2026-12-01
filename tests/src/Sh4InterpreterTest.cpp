@@ -26,6 +26,7 @@
 #include "hw/sh4/sh4_mmr.h"
 #include "hw/sh4/sh4_sched.h"
 
+#include <array>
 #include <cfenv>
 #if defined(__MINGW32__) && HOST_CPU == CPU_X64
 #include <xmmintrin.h>
@@ -151,6 +152,78 @@ TEST_F(Sh4InterpreterTest, FmacRoundsTowardZero)
 TEST_F(Sh4InterpreterTest, DoubleFloatingPointTest)
 {
 	Sh4OpTest::DoubleFloatingPointTest();
+}
+
+TEST_F(Sh4InterpreterTest, PrefWritesStoreQueueToQacrRamDestination)
+{
+	constexpr u32 queueAddress = 0xe0004020;
+	constexpr u32 destination = 0x0c004020;
+	constexpr u32 guard = 0xdeadbeef;
+	constexpr std::array<u32, 8> payload = {
+		0x01234567, 0x89abcdef, 0x13579bdf, 0x2468ace0,
+		0x00112233, 0x44556677, 0x8899aabb, 0xccddeeff,
+	};
+	ctx->sr.setFull(0x700000f0);
+	UpdateSR();
+	WriteMem32(0xff000038, 3 << 2); // QACR0, area 3 (RAM)
+	WriteMem32(0xff00003c, 3 << 2); // QACR1, area 3 (RAM)
+
+	addrspace::write32(destination - 4, guard);
+	addrspace::write32(destination + 32, guard);
+	for (u32 i = 0; i < payload.size(); ++i)
+	{
+		addrspace::write32(destination + 4 * i, guard);
+		WriteMem32(queueAddress + 4 * i, payload[i]);
+		ASSERT_EQ(addrspace::read32(destination + 4 * i), guard);
+	}
+
+	ctx->r[2] = queueAddress;
+	PrepareOp(0x0283); // pref @r2
+	RunOp();
+
+	EXPECT_EQ(ctx->pc, START_PC + 2);
+	for (u32 i = 0; i < payload.size(); ++i)
+		EXPECT_EQ(addrspace::read32(destination + 4 * i), payload[i]) << i;
+	EXPECT_EQ(addrspace::read32(destination - 4), guard);
+	EXPECT_EQ(addrspace::read32(destination + 32), guard);
+}
+
+TEST_F(Sh4InterpreterTest, DmacManualTransferCopiesWordsAndCompletesChannel)
+{
+	constexpr u32 source = 0x0c004100;
+	constexpr u32 destination = 0x0c004200;
+	constexpr u32 registerBase = 0xffa00000;
+	constexpr u32 channelControl = 0x5431; // Increment both addresses, auto request, 32-bit, channel enabled
+	constexpr u32 transferEnd = 1 << 1;
+	constexpr u32 guard = 0xdeadbeef;
+	constexpr std::array<u32, 3> payload = { 0x89abcdef, 0x13579bdf, 0x2468ace0 };
+	ctx->sr.setFull(0x700000f0);
+	UpdateSR();
+	addrspace::write32(destination - 4, guard);
+	addrspace::write32(destination + 12, guard);
+	for (u32 i = 0; i < payload.size(); ++i)
+	{
+		addrspace::write32(source + 4 * i, payload[i]);
+		addrspace::write32(destination + 4 * i, guard);
+	}
+
+	WriteMem32(registerBase, source);             // SAR0
+	WriteMem32(registerBase + 4, destination);    // DAR0
+	WriteMem32(registerBase + 8, payload.size()); // DMATCR0
+	WriteMem32(registerBase + 0x40, 1);          // DMAOR.DME
+	WriteMem32(registerBase + 12, channelControl);
+
+	for (u32 i = 0; i < payload.size(); ++i)
+	{
+		EXPECT_EQ(addrspace::read32(destination + 4 * i), payload[i]) << i;
+		EXPECT_EQ(addrspace::read32(source + 4 * i), payload[i]) << i;
+	}
+	EXPECT_EQ(addrspace::read32(destination - 4), guard);
+	EXPECT_EQ(addrspace::read32(destination + 12), guard);
+	EXPECT_EQ(ReadMem32(registerBase), source + 12);
+	EXPECT_EQ(ReadMem32(registerBase + 4), destination + 12);
+	EXPECT_EQ(ReadMem32(registerBase + 8), 0u);
+	EXPECT_EQ(ReadMem32(registerBase + 12), channelControl | transferEnd);
 }
 
 class Sh4InterpreterRunTest : public ::testing::Test {
