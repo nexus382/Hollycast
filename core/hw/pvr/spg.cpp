@@ -24,6 +24,7 @@
 #include <TargetConditionals.h>
 #endif
 #if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+#include "hw/sh4/sh4_interpreter.h"
 #include <cstdlib>
 #include <os/log.h>
 #endif
@@ -84,10 +85,11 @@ static void recordTimingVblank(u64 nowMs, u64 cycles)
 		return;
 	os_log(OS_LOG_DEFAULT,
 			"JITless timing event=%{public}s generation=%llu monotonic_ms=%llu "
-			"sh4_cycles=%llu guest_vblanks=%llu target_hz=%u",
+			"sh4_cycles=%llu guest_vblanks=%llu target_hz=%u instruction_cost_scale=%d",
 			timingBoundary != nullptr ? timingBoundary : "progress",
 			(unsigned long long)timingGeneration, (unsigned long long)nowMs,
-			(unsigned long long)cycles, (unsigned long long)timingVblanks, (unsigned)SH4_MAIN_CLOCK);
+			(unsigned long long)cycles, (unsigned long long)timingVblanks, (unsigned)SH4_MAIN_CLOCK,
+			Sh4Interpreter::instructionCostScale());
 	timingBoundary = nullptr;
 	timingNextReportMs = nowMs + 1000;
 }

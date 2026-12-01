@@ -175,9 +175,13 @@ profile() {
     xcrun simctl spawn "$simulator" log show --start "$measure_start" --end "$measure_end" \
         --process "$pid" --style compact --predicate 'eventMessage BEGINSWITH "JITless timing"' \
         > "$output/gameplay-timing.log"
-    if [[ "$label" == baseline && "${HOLLYCAST_LEGACY_BASELINE:-0}" == 1 ]] &&
-        ! grep -q 'JITless timing event=' "$output/gameplay-timing.log"; then
-        echo 'Baseline predates guest cycle telemetry.' > "$output/execution-unavailable.txt"
+    if [[ "$label" == baseline && "${HOLLYCAST_LEGACY_BASELINE:-0}" == 1 ]]; then
+        if grep -q 'JITless timing event=' "$output/gameplay-timing.log"; then
+            python3 "$script_dir/measure-execution.py" "$output/gameplay-timing.log" --minimum-seconds 28 \
+                --legacy-scheduler-only > "$output/execution.json"
+        else
+            echo 'Baseline predates guest cycle telemetry.' > "$output/execution-unavailable.txt"
+        fi
     else
         python3 "$script_dir/measure-execution.py" "$output/gameplay-timing.log" --minimum-seconds 28 > "$output/execution.json"
     fi

@@ -9,10 +9,11 @@ import sys
 from pathlib import Path
 
 
-def measure(lines, minimum_seconds):
+def measure(lines, minimum_seconds, legacy_scheduler_only=False):
     pattern = re.compile(
         r"Hollycast\[(\d+):[^]]+\].*?JITless timing event=([\w-]+) generation=(\d+) "
         r"monotonic_ms=(\d+) sh4_cycles=(\d+) guest_vblanks=(\d+) target_hz=(\d+)"
+        r"(?: instruction_cost_scale=(\d+))?(?=\s|$)"
     )
     samples = []
     for line in lines:
@@ -21,8 +22,10 @@ def measure(lines, minimum_seconds):
         match = pattern.search(line)
         if not match:
             raise ValueError("Unrecognized timing record. Use log show --style compact.")
-        pid, event, generation, wall, cycles, vblanks, hz = match.groups()
-        identity = (pid, generation, hz)
+        pid, event, generation, wall, cycles, vblanks, hz, cost_scale = match.groups()
+        identity = (pid, generation, hz, cost_scale)
+        if cost_scale != "1" and not legacy_scheduler_only:
+            raise ValueError("Stock execution requires a verified interpreter instruction cost scale of 1.")
         if samples and (event != "progress" or identity != first_identity):
             raise ValueError("The window spans multiple sessions, loads, resets or target rates.")
         if not samples:
@@ -46,6 +49,8 @@ def measure(lines, minimum_seconds):
     cycles = samples[-1][1] - samples[0][1]
     vblanks = samples[-1][2] - samples[0][2]
     return dict(samples=len(samples), wall_seconds=wall_ms / 1000, target_hz=target_hz,
+                instruction_cost_scale=int(first_identity[3]) if first_identity[3] else None,
+                measurement="stock_execution" if first_identity[3] == "1" else "scheduler_only",
                 guest_cycles=cycles, guest_vblanks=vblanks, guest_vps=vblanks * 1000 / wall_ms,
                 execution_percent=cycles * 100_000 / (wall_ms * target_hz),
                 lowest_interval_percent=min(intervals), highest_interval_percent=max(intervals),
@@ -56,11 +61,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--minimum-seconds", type=float, required=True)
+    parser.add_argument("--legacy-scheduler-only", action="store_true",
+                        help="Read older or underclocked builds as scheduler-only measurements.")
     args = parser.parse_args()
     if not math.isfinite(args.minimum_seconds) or args.minimum_seconds <= 0:
         parser.error("--minimum-seconds must be finite and positive")
     try:
         with args.log.open() as stream:
-            print(json.dumps(measure(stream, args.minimum_seconds), indent=2))
+            print(json.dumps(measure(stream, args.minimum_seconds, args.legacy_scheduler_only), indent=2))
     except (OSError, ValueError) as error:
         sys.exit(str(error))

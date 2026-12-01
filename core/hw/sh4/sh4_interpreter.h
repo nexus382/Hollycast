@@ -17,6 +17,7 @@ public:
 	void ExecuteDelayslot();
 	void ExecuteDelayslot_RTE();
 	Sh4Context *getContext() { return ctx; }
+	static constexpr int instructionCostScale() { return CPU_RATIO; }
 
 	static Sh4Interpreter *Instance;
 

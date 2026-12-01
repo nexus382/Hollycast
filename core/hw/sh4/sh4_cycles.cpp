@@ -62,10 +62,12 @@ int Sh4Cycles::countCycles(u16 op)
 		false,
 		true,	// mac.wl @Rm+,@Rn+
 	};
-	if (isMemOp[opcode->ex_type])
+	// Only the first three memory operations since reset carry this cost.
+	// The interpreter can run for hours between resets.
+	if (memOps < 3 && isMemOp[opcode->ex_type])
 	{
-		if (++memOps < 4)
-			cycles = 2;
+		++memOps;
+		cycles = 2;
 	}
 	// TODO only for mem read?
 #endif
