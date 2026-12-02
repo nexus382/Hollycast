@@ -3,7 +3,6 @@
 """Report stock execution and processed game scenes for the hosted flight window."""
 import argparse
 from datetime import datetime, timezone
-from decimal import Decimal
 import importlib.util
 import json
 from pathlib import Path
@@ -80,10 +79,8 @@ def report(xctest, telemetry, pid):
     rate = measure_helper()((sample[2] for sample in samples), MINIMUM_MEASURED_MS / 1000,
                             require_game_frames=True)
     require(rate["max_sample_gap_ms"] <= MAX_GAP_MS, "Timing evidence has an excessive sample gap")
-    wall_ms = int(Decimal(str(rate["wall_seconds"])) * 1000)
-    require(wall_ms * 1_000_000 <= end - start, "Measured app duration exceeds the flight window")
-    require(abs((samples[-1][0] - samples[0][0]) - wall_ms * 1_000_000) <= 100_000_000,
-            "App and shared monotonic clock intervals disagree")
+    duration_ns = rate["wall_nanoseconds"]
+    require(duration_ns == samples[-1][0] - samples[0][0], "Expected the shared uptime clock")
     cycles = rate["guest_cycles"]
     return {**rate, "status": "measured", "scope": "Gravity Wave flight session, including defeat and retry",
             "game_scene_metric": "completed PVR display scenes per second",
@@ -95,9 +92,9 @@ def report(xctest, telemetry, pid):
             "flight_wall_seconds": (end - start) / 1_000_000_000,
             "sample_start_slack_seconds": begin_slack / 1_000_000_000,
             "sample_end_slack_seconds": end_slack / 1_000_000_000,
-            "measured_shared_clock_seconds": (samples[-1][0] - samples[0][0]) / 1_000_000_000,
-            "configured_sh4_mhz": 200, "effective_sh4_mhz": cycles / (wall_ms * 1000),
-            "meets_full_execution_rate": cycles * 1000 >= wall_ms * rate["target_hz"]}, [sample[2] for sample in samples]
+            "measured_shared_clock_seconds": rate["wall_seconds"],
+            "configured_sh4_mhz": 200, "effective_sh4_mhz": cycles * 1000 / duration_ns,
+            "meets_full_execution_rate": cycles * 1_000_000_000 >= duration_ns * rate["target_hz"]}, [sample[2] for sample in samples]
 
 
 def main():
