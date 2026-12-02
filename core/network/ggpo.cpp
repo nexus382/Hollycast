@@ -32,8 +32,10 @@
 #include "cfg/option.h"
 #include "oslib/oslib.h"
 #include "oslib/i18n.h"
-#ifndef LIBRETRO
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 #include "input/remote_gamepad.h"
+#endif
+#ifndef LIBRETRO
 #include "ui/settings_new.h"
 #endif
 #include "net_platform.h"
@@ -80,9 +82,11 @@ static void getLocalInput(MapleInputState inputState[4])
 		mo_x_delta[player] -= relX;
 		mo_y_delta[player] -= relY;
 		mo_wheel_delta[player] -= wheel;
-#ifndef LIBRETRO
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 		if (config::MapleMainDevices[player] == MDT_FishingController)
 			RemoteGamepad::sampleFishingCast(player, state);
+#endif
+#ifndef LIBRETRO
 		// Keep raw controls available to ImGui, but discard gameplay input and mouse
 		// deltas while tuning so they cannot leak into the game or accumulate on resume.
 		if (captureInput)
