@@ -55,7 +55,7 @@ xcrun simctl spawn "$simulator" log show --start "$from" --end "$to" \
 python3 tools/testing/ios/measure-execution.py timing.log --minimum-seconds 28 --require-game-frames
 ```
 
-The script derives guest SH-4 throughput from scheduler cycle deltas divided by elapsed monotonic time. It also reports guest VPS and, when present for the entire interval, completed game scene FPS. The output includes the lowest, 5th-percentile and highest game FPS across the roughly one-second sample intervals. Individual frame times require a frame-level trace. Use `--require-game-frames` for titles that produce PVR display scenes. Record pauses, continues and restarts when interpreting a full gameplay session. Historical builds charged eight times the stock SH-4 instruction cost. Use revision `10a188190` or newer for stock throughput. The compatibility flag `--legacy-scheduler-only` admits older logs for diagnostics without establishing stock settings.
+The script derives guest SH-4 throughput from scheduler cycle deltas divided by elapsed monotonic time. It uses the app’s raw uptime in nanoseconds when available, falls back to millisecond timestamps on older recordings, and compares integer elapsed time and cycles at the 200 MHz boundary. It also reports guest VPS and, when present for the entire interval, completed game scene FPS. The output includes the lowest, 5th-percentile and highest game FPS across the roughly one-second sample intervals. Individual frame times require a frame-level trace. Use `--require-game-frames` for titles that produce PVR display scenes. Record pauses, continues and restarts when interpreting a full gameplay session. Historical builds charged eight times the stock SH-4 instruction cost. Use revision `10a188190` or newer for stock throughput. The compatibility flag `--legacy-scheduler-only` admits older logs for diagnostics without establishing stock settings.
 
 To enforce both requirements, pass the actual completed game FPS from a matching JIT run. Restore the same scene and input sequence, with the same guest clocks, renderer, DSP and frameskip settings on both runs. Compare the full-precision rates. The checker emits both outcomes in JSON and exits with status 1 when either misses its threshold.
 
@@ -97,7 +97,7 @@ The ordinary iPad (A16) Simulator Release at local revision `e02f4d3ea` complete
 
 ### Short flight on the hosted iPad
 
-The ordinary Release app from `389e624ff` started Gravity Wave on the iOS 26.5 iPad (A16) Simulator. From the first confirmed active HUD to the first checkpoint, score went from 1 to 140 and displayed distance went from 0.0 to 2.6 km. The 65 timing samples strictly inside the first 67 seconds cover 66.366 measured seconds in one app process and one timing generation.
+The ordinary Release app built from GitHub's test merge `d7bc674b57566f5f442b2646ea6374bd68522975` (branch `389e624ff` on dev `c65f4862e`) started Gravity Wave on the iOS 26.5 iPad (A16) Simulator. From the first confirmed active HUD to the first checkpoint, score went from 1 to 140 and displayed distance went from 0.0 to 2.6 km. The 65 timing samples strictly inside the first 67 seconds cover 66.366 measured seconds in one app process and one timing generation.
 
 | Measurement | Hosted live flight |
 | --- | ---: |
@@ -112,7 +112,7 @@ The audio row uses 65 consecutive RemoteIO reports inside the game timing window
 
 ### 25-minute flight on the hosted iPad
 
-The ordinary Release app at `e239acc8b` completed a 25-minute Gravity Wave flight on the hosted iPad (A16), iOS 26.5. The test observed the active HUD 130 times, verified three defeats and retries, and captured 25 progress checkpoints. All 1,468 timing samples came from one process. The final checkpoint showed 80 points at 1.5 km after a retry. [Release job and downloadable evidence](https://github.com/nexus382/Hollycast/actions/runs/46896274145/job/143513409330)
+The ordinary Release app built from GitHub's test merge `e4a6f7042d9ba329c9eaa88787c06e118afbb323` (branch `e239acc8b` on dev `a4a54fefb`) completed a 25-minute Gravity Wave flight on the hosted iPad (A16), iOS 26.5. The test observed the active HUD 130 times, verified three defeats and retries, and captured 25 progress checkpoints. All 1,468 timing samples came from one process. The final checkpoint showed 80 points at 1.5 km after a retry. [Release job and downloadable evidence](https://github.com/nexus382/Hollycast/actions/runs/46896274145/job/143513409330)
 
 | Measurement | Hosted 25-minute flight |
 | --- | ---: |
@@ -125,7 +125,36 @@ The ordinary Release app at `e239acc8b` completed a 25-minute Gravity Wave fligh
 | Lowest and highest rates across those samples | 4.695–37.438 FPS |
 | RemoteIO frames filled with silence after an underrun | 42,902,221 of 66,473,635 (64.540%) |
 
-The 1,478 audio reports inside the flight boundaries cover 1,508.762 seconds with no unmeasured callbacks. Audio supplied 23,504,109 nonzero game frames and 67,305 zero-valued game frames. Sampled process memory rose from 129,440 KiB to 160,496 KiB and peaked at 318,176 KiB. An independent rerun of the rate calculation reproduced the archived JSON byte for byte. This live flight missed the stock-speed gate. The same revision's separate matched-JIT job timed out creating its save before any measured trial. Frame-level pacing and JIT parity require the matched replay described above.
+The 1,478 audio reports inside the flight boundaries cover 1,508.762 seconds with no unmeasured callbacks. Audio supplied 23,504,109 nonzero game frames and 67,305 zero-valued game frames. Sampled process memory rose from 129,440 KiB to 160,496 KiB and peaked at 318,176 KiB. An independent rerun of the original rate calculation reproduced the archived JSON byte for byte. Reprocessing the same timestamps at nanosecond precision gives 35.423331% of stock and 21.214080 FPS. This live flight missed the stock-speed gate. The same revision's separate matched-JIT job timed out creating its save before any measured trial. Frame-level pacing and JIT parity require the matched replay described above.
+
+## Local iPad with Low Power Mode off
+
+The M1 Pro on AC power ran three alternating pairs of the production mapped interpreter and a candidate that keeps the SH-4 instruction address in a local variable. The iOS 26.5 iPad (A16) restored the same Gravity Wave save, card and scheduled controls each time. Every iPad run advanced 2,001,825,280 guest cycles, processed 600 game frames, and ended on the same 640 × 480 checkpoint. A separate set of three native macOS JIT controls on this Mac used the same fixtures, power setting, clocks, audio and rendering configuration. Each JIT run processed 504 guest scenes in the same 600-video-blank window.
+
+| Trial | Production iPad FPS | Candidate iPad FPS | Native JIT FPS | Production SH-4 MHz | Candidate SH-4 MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 57.1332 | 59.4399 | 50.3968 | 190.6179 | 198.3139 |
+| 2 | 59.4792 | 59.9997 | 50.3607 | 198.4450 | 200.1814 |
+| 3 | 59.1331 | 59.9993 | 50.3735 | 197.2903 | 200.1800 |
+
+All six iPad flights exceeded the measured native JIT frame rate numerically. The different guest frame sequence, viewport and capture ordinal limit cross-backend visual comparisons. The production interpreter missed the 200 MHz threshold in all three runs. The candidate cleared it twice. Its longest intervals between completed game frames were 50.005, 18.855 and 17.193 ms, compared with 96.473, 22.159 and 87.987 ms in production. The candidate remains experimental while stock speed and frame pacing across titles are under evaluation. Raw timing, fixture and build receipts are in the private checkout under `build-verification/stable-ios-26-5/open-lid-recovery/first-after-lid-open/` and `build-verification/game-fps-parity/candidate-render/open-lid-lpm0-jit-plan/`.
+
+### Ordinary local Release over 25 minutes
+
+The standard Release executable `f478316025c99cd17f0d5f38059b793e3688aba376fa0a125378f7f77980cfc3` ran Gravity Wave on a fresh iOS 26.5 iPad (A16) Simulator with Low Power Mode off. The process log confirms REIOS, SH-4 interpretation, ARM7 interpretation and DSP interpretation. The test observed an active HUD 196 times, recorded 25 progress checkpoints and 20 defeats and retries, and finished showing 129 points at 2.3 km.
+
+| Measurement | Local normal Release |
+| --- | ---: |
+| Measured seconds | 1,501.223 |
+| Completed game frames | 79,348 |
+| Completed game FPS | 52.856 |
+| Guest cycles | 264,988,248,000 |
+| Effective SH-4 speed | 176.515 MHz (88.257449% of stock) |
+| Fifth percentile across roughly one-second game FPS samples | 35.821 |
+| Lowest roughly one-second rate | 10.784 FPS |
+| RemoteIO frames filled with silence after an underrun | 7,771,097 of 66,203,155 (11.738%) |
+
+All 1,489 timing reports came from one process and every interval contained completed scenes. Within the flight window, 1,491 successive audio reports supplied 58,196,657 nonzero and 235,401 zero-valued game frames, with no unmeasured callbacks. Memory peaked at 720,672 KiB across 53 samples from launch through the end of the session. A small host-side test matcher compiled for approximately two seconds during capture. The reported rates include that interval. The result is a live route with defeats and retries. Use the separate fixed-work trials to compare with JIT. Local evidence is under `build-verification/stable-ios-26-5/open-lid-recovery/normal-gravity-lpm0-01/`.
 
 ## Simulator audio diagnostic
 
