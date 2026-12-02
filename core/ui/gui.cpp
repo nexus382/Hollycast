@@ -291,6 +291,14 @@ static void emuEventCallback(Event event, void *)
 		vgamepad::startGame();
 		break;
 	case Event::Start:
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+		// Loading a title can replace the global controller with a per-game device.
+		gui_runOnUiThread([] {
+			const int port = remoteplay::rodServerStatus().rodPort;
+			if (port >= 0 && (!settings.platform.isConsole() || config::MapleMainDevices[port] != MDT_FishingController))
+				remoteplay::rodServerStop();
+		});
+#endif
 		SettingsNew::stopTextureFilterLiveTune();
 		SettingsNew::closeShaderLiveTune();
 		// Renderer contexts can outlive a title, even when the shader paths match.
@@ -5350,6 +5358,7 @@ void gui_cancel_load() {
 void gui_term()
 {
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	remoteplay::rodServerStop();
 	remoteplay::serverStop();
 #endif
 	app_updates::stop();

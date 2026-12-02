@@ -32,6 +32,22 @@ When a guest connects, Hollycast automatically adds a Sega Controller to that
 player's port if it was set to "None" (the default for Players 2–4), so games
 can detect every guest.
 
+## Use a phone as a Dreamcast fishing rod
+
+In **Settings → Controls**, select **Fishing Controller** on the Dreamcast port the game uses.
+Enable **Use Phone As Fishing Rod Controller** and scan the QR code with an iPhone or Android phone.
+The code pairs the browser to that port. Keep it private.
+
+For motion controls, choose the temporary HTTPS connection via Cloudflare.
+Tap **Enable motion** on the phone and allow motion access when prompted.
+Hold the phone upright with the screen facing you and use **Recenter** to reset its resting position.
+Move the phone to cast and move your thumb around the reel to wind the line.
+Local Wi-Fi mode works with the **Cast**, **Hook** and reel controls on the page.
+The phone displays game vibration feedback and vibrates when the browser supports it.
+
+One phone rod session can run at a time. Stop ordinary Remote Play before using the rod.
+Turning off the fishing rod toggle disconnects the phone and closes the pairing link.
+
 ## Stream settings and connection quality
 
 Open **Stream settings** in the Remote Play panel. Frame rate, stream width,
