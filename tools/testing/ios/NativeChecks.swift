@@ -296,6 +296,10 @@ final class NativeChecks: XCTestCase {
         }
 
         var activeHUD: HUD? {
+            parsedHUD?.hud
+        }
+
+        private var parsedHUD: (hud: HUD, source: String)? {
             guard !contains("START FLIGHT"), !contains("SOUND TEST"),
                   !contains("PAUSED"), !contains("START RESUME"),
                   !contains("FLIGHT LOST"), !contains("FINAL SCORE"),
@@ -304,28 +308,45 @@ final class NativeChecks: XCTestCase {
             // portion of the frame and find both fields by their own text.
             let header = text.filter { $0.bounds.midY > 0.70 }
                 .sorted { $0.bounds.midX < $1.bounds.midX }.map(\.value).joined(separator: " ")
-            guard let score = numbers(in: header, using: Self.scorePattern)?.first,
-                  let km = numbers(in: header, using: Self.distancePattern), km.count == 2 else { return nil }
-            let (points, whole, tenth) = (score, km[0], km[1])
-            return HUD(score: points, distance: whole * 10 + tenth)
+            if let score = numbers(in: header, using: Self.scorePattern)?.first,
+               let km = numbers(in: header, using: Self.distancePattern), km.count == 2 {
+                return (HUD(score: score, distance: km[0] * 10 + km[1]), "header")
+            }
+
+            // Keep Vision's original reading order for a combined SCORE/KM
+            // reading. Sorting its observations by x can separate the fields.
+            guard contains("SHIELD"), contains("BOOST"),
+                  let fields = numbers(in: allText, using: Self.combinedHUDPattern),
+                  fields.count == 3 else { return nil }
+            return (HUD(score: fields[0], distance: fields[1] * 10 + fields[2]), "combined")
         }
 
+        private static let combinedHUDPattern = try! NSRegularExpression(
+            pattern: #"\bSC[O0]RE\s+([0-9]{7})\s+([0-9]{1,3})\s*[.,]\s*([0-9З])\s*[KК]\s*[MМ]\b"#)
+
         private static let scorePattern = try! NSRegularExpression(pattern: #"\bSC[O0]RE\s+([0-9]{7})\b"#)
-        // Vision sometimes reads the pixel-font KM as Cyrillic КМ.
+        // Vision can read the pixel-font KM as КМ and tenths digit 3 as З.
         private static let distancePattern = try! NSRegularExpression(
-            pattern: #"\b([0-9]{1,3})\s*[.,]\s*([0-9])\s*[KК]\s*[MМ]\b"#)
+            pattern: #"\b([0-9]{1,3})\s*[.,]\s*([0-9З])\s*[KК]\s*[MМ]\b"#)
 
         private func numbers(in body: String, using pattern: NSRegularExpression) -> [Int]? {
             guard let match = pattern.firstMatch(in: body, range: NSRange(body.startIndex..., in: body))
             else { return nil }
             let values = (1..<match.numberOfRanges).compactMap { index in
-                Range(match.range(at: index), in: body).flatMap { Int(body[$0]) }
+                Range(match.range(at: index), in: body).flatMap { range in
+                    let value = body[range]
+                    // Only the distance's one fractional digit permits З.
+                    return value == "З" ? 3 : Int(value)
+                }
             }
             return values.count == match.numberOfRanges - 1 ? values : nil
         }
 
         var evidence: String {
-            allText
+            if let parsed = parsedHUD {
+                return "\(allText) [hud=\(parsed.source) score=\(parsed.hud.score) distance_tenths_km=\(parsed.hud.distance)]"
+            }
+            return "\(allText) [hud=unrecognized]"
         }
     }
 
