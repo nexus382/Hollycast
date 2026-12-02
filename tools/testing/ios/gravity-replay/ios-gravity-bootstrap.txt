@@ -1,0 +1,28 @@
+#if TARGET_OS_SIMULATOR
+	NSDictionary<NSString *, NSString *> *privateReplayEnvironment = [[NSProcessInfo processInfo] environment];
+	if ([privateReplayEnvironment[@"HOLLYCAST_PRIVATE_REPLAY_AUTOLOAD"] isEqualToString:@"1"])
+	{
+		NSString *game = privateReplayEnvironment[@"HOLLYCAST_PRIVATE_REPLAY_GAME"];
+		const bool gravity = [game isEqualToString:@"gravity-wave"];
+		const std::string discPath = homedir + "Gravity Wave.cdi";
+		const std::string savePath = homedir + "Gravity Wave_10.state";
+		const char *expectedState = [privateReplayEnvironment[@"HOLLYCAST_FPS_PARITY_STATE"] UTF8String];
+		NSString *outputPath = privateReplayEnvironment[@"HOLLYCAST_FPS_PARITY_OUT"];
+		NSFileManager *files = [NSFileManager defaultManager];
+		BOOL outputIsDirectory = NO;
+		if (!gravity || expectedState == nullptr || savePath != expectedState || outputPath.length == 0
+				|| ![files fileExistsAtPath:outputPath isDirectory:&outputIsDirectory] || !outputIsDirectory
+				|| ![files isReadableFileAtPath:[NSString stringWithUTF8String:discPath.c_str()]]
+				|| ![files isReadableFileAtPath:[NSString stringWithUTF8String:savePath.c_str()]]
+				|| !config::AutoLoadState || config::AutoSaveState)
+		{
+			NSLog(@"Private fixed replay: refused initial request (paths or save settings)");
+			return;
+		}
+		NSLog(@"Private fixed replay: ordinary loader request disc=%s autosave=%s",
+				discPath.c_str(), savePath.c_str());
+		if (!gui_try_start_game(discPath))
+			NSLog(@"Private fixed replay: ordinary game loader rejected the request");
+		return;
+	}
+#endif

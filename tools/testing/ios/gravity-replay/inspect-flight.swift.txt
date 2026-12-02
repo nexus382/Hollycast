@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+import Foundation
+import Vision
+
+guard CommandLine.arguments.count == 2 else { exit(2) }
+let frameURL = URL(fileURLWithPath: CommandLine.arguments[1])
+let request = VNRecognizeTextRequest()
+request.recognitionLanguages = ["en-US"]
+request.usesLanguageCorrection = false
+try VNImageRequestHandler(url: frameURL).perform([request])
+let frame = FlightFrame(text: (request.results ?? []).compactMap { observation in
+    observation.topCandidates(1).first.map {
+        FlightFrame.Text(value: $0.string.uppercased(), bounds: observation.boundingBox)
+    }
+})
+guard let hud = frame.activeHUD, hud.score > 0, hud.distance > 0 else {
+    fputs("Capture lacks positive active Gravity Wave score and distance\n", stderr)
+    exit(1)
+}
+let metrics = ["score": hud.score, "distance_tenths_km": hud.distance]
+let json = try JSONEncoder().encode(metrics)
+print(String(decoding: json, as: UTF8.self))
