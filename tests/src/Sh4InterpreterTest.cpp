@@ -228,6 +228,9 @@ TEST_F(Sh4InterpreterTest, ReiosStreamDmaChecksRequestAndReportsCompletion)
 	constexpr u32 params = 0x8c002000;
 	constexpr u32 remaining = 0x8c002020;
 	constexpr u32 destination = 0x8c003000;
+	// The GD-ROM syscall's request and result buffers are in privileged P1.
+	ctx->sr.MD = 1;
+	UpdateSR();
 	auto call = [&](u32 command, u32 argument, u32 address) {
 		ctx->pc = directGdromHook + 2;
 		ctx->pr = START_PC;
