@@ -29,7 +29,7 @@ case "library", "onboarding":
         // without a first-run checklist or a startup error overlaid on it.
         let allGames = text.contains("all games")
         let continuePlaying = text.contains("continue playing")
-        let favourites = text.contains("favourites")
+        let favourites = text.contains("favourites") || text.contains("favorites")
         let libraryNavigation = allGames && (continuePlaying || favourites)
             || (continuePlaying && favourites)
         guard !checklist, !text.contains("could not start"), libraryNavigation else {
