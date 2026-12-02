@@ -264,20 +264,20 @@ final class NativeChecks: XCTestCase {
                   !contains("PAUSED"), !contains("START RESUME"),
                   !contains("FLIGHT LOST"), !contains("FINAL SCORE"),
                   !contains("START OR A RETRY") else { return nil }
+            // Vision can return both HUD fields as one line. Keep the top
+            // portion of the frame and find both fields by their own text.
             let header = text.filter { $0.bounds.midY > 0.70 }
-            let left = header.filter { $0.bounds.midX < 0.5 }.sorted { $0.bounds.midX < $1.bounds.midX }
-                .map(\.value).joined(separator: " ")
-            let right = header.filter { $0.bounds.midX >= 0.5 }.sorted { $0.bounds.midX < $1.bounds.midX }
-                .map(\.value).joined(separator: " ")
-            guard let score = numbers(in: left, using: Self.scorePattern)?.first,
-                  let km = numbers(in: right, using: Self.distancePattern), km.count == 2 else { return nil }
+                .sorted { $0.bounds.midX < $1.bounds.midX }.map(\.value).joined(separator: " ")
+            guard let score = numbers(in: header, using: Self.scorePattern)?.first,
+                  let km = numbers(in: header, using: Self.distancePattern), km.count == 2 else { return nil }
             let (points, whole, tenth) = (score, km[0], km[1])
             return HUD(score: points, distance: whole * 10 + tenth)
         }
 
         private static let scorePattern = try! NSRegularExpression(pattern: #"\bSCORE\s+([0-9]{7})\b"#)
+        // Vision sometimes reads the pixel-font KM as Cyrillic КМ.
         private static let distancePattern = try! NSRegularExpression(
-            pattern: #"\b([0-9]{1,3})\s*[.,]\s*([0-9])\s*K\s*M\b"#)
+            pattern: #"\b([0-9]{1,3})\s*[.,]\s*([0-9])\s*[KК]\s*[MМ]\b"#)
 
         private func numbers(in body: String, using pattern: NSRegularExpression) -> [Int]? {
             guard let match = pattern.firstMatch(in: body, range: NSRange(body.startIndex..., in: body))
@@ -410,12 +410,25 @@ final class NativeChecks: XCTestCase {
 
     @MainActor
     private func useStateMenu(_ caption: String, in app: XCUIApplication) throws {
-        if try !tapVisibleText("File", in: app, exact: false, timeout: 2) {
+        let fileMenuRegion = CGRect(x: 0, y: 0.65, width: 0.40, height: 0.35)
+        if try tapVisibleText("File", in: app, exact: false, timeout: 2, region: fileMenuRegion) {
+            // Verify that the native tap actually opened the dropdown. Reopen
+            // it once if the first touch was missed or dismissed the popup.
+            if try tapVisibleText(caption, in: app, exact: false, timeout: 5, region: fileMenuRegion) {
+                return
+            }
+            if try tapVisibleText("File", in: app, exact: false, timeout: 2, region: fileMenuRegion),
+               try tapVisibleText(caption, in: app, exact: false, timeout: 10, region: fileMenuRegion) {
+                return
+            }
+            attach(app.windows.firstMatch.screenshot(), "missing-file-menu-\(caption)")
+            throw CheckError.menuTextMissing(caption)
+        } else {
             // The mapped iPad Tab key opens the in-game menu when the top
             // menu bar is hidden.
             app.typeKey(.tab, modifierFlags: [])
+            try tapMenuText(caption, in: app)
         }
-        try tapMenuText(caption, in: app)
     }
 
     @MainActor
@@ -427,13 +440,15 @@ final class NativeChecks: XCTestCase {
     }
 
     @MainActor
-    private func tapVisibleText(_ caption: String, in app: XCUIApplication, exact: Bool, timeout: TimeInterval) throws -> Bool {
+    private func tapVisibleText(_ caption: String, in app: XCUIApplication, exact: Bool,
+                                timeout: TimeInterval, region: CGRect? = nil) throws -> Bool {
         let window = app.windows.firstMatch
         let deadline = Date().addingTimeInterval(timeout)
         repeat {
             let screenshot = window.screenshot()
             let request = VNRecognizeTextRequest()
             request.recognitionLanguages = ["en-US"]
+            if let region { request.regionOfInterest = region }
             try VNImageRequestHandler(data: screenshot.pngRepresentation).perform([request])
             for observation in request.results ?? [] {
                 guard let recognized = observation.topCandidates(1).first,
@@ -445,8 +460,12 @@ final class NativeChecks: XCTestCase {
                     continue
                 }
                 let box = (try? recognized.boundingBox(for: range))?.boundingBox ?? observation.boundingBox
+                // Vision normalizes the observation to the OCR region.
+                let imageRegion = region ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+                let x = imageRegion.minX + box.midX * imageRegion.width
+                let y = imageRegion.minY + box.midY * imageRegion.height
                 attach(screenshot, "menu-\(caption)")
-                window.coordinate(withNormalizedOffset: CGVector(dx: box.midX, dy: 1 - box.midY)).tap()
+                window.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 1 - y)).tap()
                 return true
             }
             Thread.sleep(forTimeInterval: 0.3)
