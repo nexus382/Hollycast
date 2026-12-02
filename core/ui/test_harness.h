@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 
 namespace test_harness {
 
@@ -10,6 +11,7 @@ inline constexpr char ControllerApiName[] = "Hollycast Test Harness";
 
 #ifdef HOLLYCAST_TEST_HARNESS
 bool controllerInputOwned();
+bool acceptsControllerInput(std::string_view api, std::string_view id);
 void prepareStorage();
 void poll();
 void beforePresent();
@@ -18,6 +20,7 @@ void recordRewind();
 void releaseInputs();
 #else
 inline bool controllerInputOwned() { return false; }
+inline bool acceptsControllerInput(std::string_view, std::string_view) { return true; }
 inline void prepareStorage()
 {
 	// Refuse a harness launch before an ordinary binary can open user saves.
