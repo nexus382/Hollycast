@@ -1,0 +1,110 @@
+name: iOS Color Test File menu trace
+
+on:
+  push:
+    branches: [codex/ios-color-file-diagnostic]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-color-file-trace-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  trace:
+    name: Trace Release File menu before and after Color Test relaunch
+    runs-on: macos-26
+    timeout-minutes: 65
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Build isolated traced Release app
+        run: |
+          evidence="$RUNNER_TEMP/ios-color-file-evidence"
+          mkdir "$evidence"
+          git diff --exit-code cdb742043754fe96a24828a69cdd467bc9ea08d7 HEAD -- . ':(exclude).github/workflows/ios-color-file-trace.yml' ':(exclude).github/scripts/ios-color-file-trace/**'
+          git submodule update --init --recursive --depth 1 --jobs 4 -- \
+            core/deps/{asio,basis_universal,freetype,glslang,harfbuzz,libchdr,libjuice,rcheevos,tinygettext,websocketpp}
+          python3 .github/scripts/ios-color-file-trace/instrument.py "$PWD" "$(git rev-parse HEAD)" \
+            "$evidence/source.json" --apply-disposable-checkout
+          cmake --preset ios-simulator -DCMAKE_OSX_ARCHITECTURES=arm64 > "$evidence/configure.log" 2>&1
+          cmake --build --preset ios-simulator --parallel 3 > "$evidence/build.log" 2>&1
+
+      - name: Prepare fresh iPad and generated Color Test
+        timeout-minutes: 7
+        run: |
+          app="$PWD/build-ios-simulator/Release-iphonesimulator/Hollycast.app"
+          evidence="$RUNNER_TEMP/ios-color-file-evidence"
+          simulator="$(xcrun simctl create 'Hollycast Color File Trace' com.apple.CoreSimulator.SimDeviceType.iPad-A16 com.apple.CoreSimulator.SimRuntime.iOS-26-5)"
+          printf 'COLOR_FILE_SIMULATOR=%s\n' "$simulator" >> "$GITHUB_ENV"
+          xcrun simctl boot "$simulator"
+          xcrun simctl bootstatus "$simulator" -b
+          xcrun simctl install "$simulator" "$app"
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
+          install="$(xcrun simctl get_app_container "$simulator" "$bundle" app)"
+          cmp "$app/Hollycast" "$install/Hollycast"
+          data="$(xcrun simctl get_app_container "$simulator" "$bundle" data)"
+          documents="$data/Documents"
+          test -d "$data/tmp"
+          test ! -e "$documents/emu.cfg"
+          mkdir -p "$documents"
+          node tools/testing/ios/make-color-test.mjs "$documents/Hollycast Color Test"
+          shasum -a 256 "$app/Hollycast" > "$evidence/app.sha256"
+          printf 'COLOR_FILE_TRACE_DIR=%s\n' "$data/tmp" >> "$GITHUB_ENV"
+
+      - name: Run the unchanged Color Test touch, save, cold load and background checks
+        timeout-minutes: 9
+        run: |
+          evidence="$RUNNER_TEMP/ios-color-file-evidence"
+          python3 .github/scripts/ios-color-file-trace/bounded.py 470 "$evidence/native-exit.txt" \
+            xcodebuild test -project tools/testing/ios/NativeChecks.xcodeproj -scheme NativeChecks \
+            -destination "platform=iOS Simulator,id=$COLOR_FILE_SIMULATOR" -parallel-testing-enabled NO \
+            -derivedDataPath "$RUNNER_TEMP/color-file-xctest" \
+            -only-testing:NativeChecks/NativeChecks/testTouchBackgroundAndSaveState \
+            -resultBundlePath "$RUNNER_TEMP/color-file.xcresult" > "$evidence/native.log" 2>&1
+
+      - name: Read and upload app breadcrumbs first
+        if: always() && env.COLOR_FILE_TRACE_DIR != ''
+        timeout-minutes: 1
+        run: python3 .github/scripts/ios-color-file-trace/collect.py "$COLOR_FILE_TRACE_DIR" "$RUNNER_TEMP/ios-color-file-evidence"
+
+      - name: Upload File menu breadcrumbs and test output
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-color-file-trace
+          path: ${{ runner.temp }}/ios-color-file-evidence/
+          if-no-files-found: ignore
+
+      - name: Export native stills
+        if: always()
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          if test -f "$RUNNER_TEMP/color-file.xcresult/Info.plist"; then
+            evidence="$RUNNER_TEMP/ios-color-file-stills"
+            mkdir "$evidence"
+            python3 .github/scripts/ios-color-file-trace/bounded.py 120 "$evidence/export-exit.txt" \
+              xcrun xcresulttool export attachments --path "$RUNNER_TEMP/color-file.xcresult" \
+              --output-path "$evidence" --filter '*.png'
+          fi
+
+      - name: Upload Color Test stills
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-color-file-stills
+          path: ${{ runner.temp }}/ios-color-file-stills/
+          if-no-files-found: ignore
+
+      - name: Shut down the task-owned iPad
+        if: always() && env.COLOR_FILE_SIMULATOR != ''
+        timeout-minutes: 1
+        run: xcrun simctl shutdown "$COLOR_FILE_SIMULATOR" || true
