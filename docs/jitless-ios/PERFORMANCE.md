@@ -95,6 +95,38 @@ The JITless executable was `67956a5b80dcfc42a08cb28d8e65e3f500a7dac5936427c003a8
 
 The ordinary iPad (A16) Simulator Release at local revision `e02f4d3ea` completed 25 minutes of Gravity Wave with the stock clock, DSP and native touch controls. Between the first and last timing samples (1,498.401 seconds), it completed 67,946 display scenes at 45.346 game FPS and 75.691842% stock execution (151.384 MHz). The fifth percentile across roughly one-second scene-rate observations was 38.806 FPS and the lowest was 2.817 FPS. The audio callback requested 66,076,618 stereo frames and filled 16,060,237 of them with silence after underruns (24.305%). All 26 checkpoints came from one process. The live flight and boss encounters use different inputs from the saved native JIT segment above. Evidence is under `build-verification/real-2d/normal-gravity-endurance-retry-20261202/sustained/`.
 
+### Short flight on the hosted iPad
+
+The ordinary Release app from `389e624ff` started Gravity Wave on the iOS 26.5 iPad (A16) Simulator. From the first confirmed active HUD to the first checkpoint, score went from 1 to 140 and displayed distance went from 0.0 to 2.6 km. The 65 timing samples strictly inside the first 67 seconds cover 66.366 measured seconds in one app process and one timing generation.
+
+| Measurement | Hosted live flight |
+| --- | ---: |
+| Completed game frames | 1,443 |
+| Completed game FPS | 21.743 |
+| Guest SH-4 cycles | 4,814,388,992 |
+| SH-4 speed | 72.543 MHz (36.272% of stock) |
+| Fifth percentile of the roughly one-second game FPS samples | 14.763 |
+| RemoteIO frames filled with silence after an underrun | 1,830,480 of 2,876,496 (63.636%) |
+
+The audio row uses 65 consecutive RemoteIO reports inside the game timing window, from the same callback generation, with no unmeasured callbacks. The longer test subsequently failed its progress assertion. This interval measures a short live route, with no matched JIT interval on that runner. The public job's Release review artifact contains the timing log and native gameplay checkpoints. [Hosted iPad run](https://github.com/nexus382/Hollycast/actions/runs/46834582864/job/143299759957)
+
+### 25-minute flight on the hosted iPad
+
+The ordinary Release app at `e239acc8b` completed a 25-minute Gravity Wave flight on the hosted iPad (A16), iOS 26.5. The test observed the active HUD 130 times, verified three defeats and retries, and captured 25 progress checkpoints. All 1,468 timing samples came from one process. The final checkpoint showed 80 points at 1.5 km after a retry. [Release job and downloadable evidence](https://github.com/nexus382/Hollycast/actions/runs/46896274145/job/143513409330)
+
+| Measurement | Hosted 25-minute flight |
+| --- | ---: |
+| Measured time | 1,509.092 seconds |
+| Completed game frames | 32,014 |
+| Completed game FPS | 21.214 |
+| Guest SH-4 cycles | 106,914,136,896 |
+| SH-4 speed | 70.847 MHz (35.423333% of stock) |
+| Fifth percentile across roughly one-second game FPS samples | 12.795 |
+| Lowest and highest rates across those samples | 4.695–37.438 FPS |
+| RemoteIO frames filled with silence after an underrun | 42,902,221 of 66,473,635 (64.540%) |
+
+The 1,478 audio reports inside the flight boundaries cover 1,508.762 seconds with no unmeasured callbacks. Audio supplied 23,504,109 nonzero game frames and 67,305 zero-valued game frames. Sampled process memory rose from 129,440 KiB to 160,496 KiB and peaked at 318,176 KiB. An independent rerun of the rate calculation reproduced the archived JSON byte for byte. This live flight missed the stock-speed gate. The same revision's separate matched-JIT job timed out creating its save before any measured trial. Frame-level pacing and JIT parity require the matched replay described above.
+
 ## Simulator audio diagnostic
 
 Launch the Simulator app with `SIMCTL_CHILD_HOLLYCAST_IOS_AUDIO_EVIDENCE=1` set on `xcrun simctl launch`, or set `HOLLYCAST_IOS_AUDIO_EVIDENCE=1` in the XCTest app launch environment. Use a single app PID and record its launch time. Filter that process's unified log for `RemoteIO output supplied`. The report records frames requested by RemoteIO, frames copied from the game with either stereo channel nonzero, frames copied with both channels zero, and silence inserted when the queue ran short. No PCM samples are stored. Use differences between samples and retain start, stop and generation markers.
