@@ -180,6 +180,24 @@ assert all(seed_receipt[key] == fixture[key] for key in ("state_sha256", "initia
 ios_installed = False
 
 
+def checkpoint_hud(inspector, image, seed_hud):
+    # These timed products save the pinned game's original 640×480 framebuffer.
+    # Anchored pixel evidence resolves Vision failures and numeric disagreements.
+    fixed = tool(str(inspector), str(image), "--checkpoint-hud", timeout=8)
+    hud = json.loads(fixed.stdout.splitlines()[-1])
+    score, distance = hud["score"], hud["distance_tenths_km"]
+    min_score = max(0, (max(0, distance * 100 - 50) * 55) // 1000 - 2)
+    if not (score >= min_score and score > seed_hud["score"] and distance > seed_hud["distance_tenths_km"]):
+        raise ValueError(f"Checkpoint did not show plausible advancement from the seed: {hud}")
+    try:
+        vision = tool(str(inspector), str(image), timeout=12, check=False)
+        if not vision.returncode and json.loads(vision.stdout.splitlines()[-1]) == hud:
+            return hud, "vision_and_fixed_geometry"
+    except (subprocess.TimeoutExpired, IndexError, ValueError):
+        pass
+    return hud, "fixed_geometry"
+
+
 def trial(pair, order, lane):
     global ios_installed
     backend = "jit" if lane == "jit" else "interpreter"
@@ -253,10 +271,13 @@ def trial(pair, order, lane):
                         proc.kill()
                         proc.wait()
     analysis=read_trial(evidence)
-    hud_result = tool(str(build / "inspect-flight"), str(evidence / "guest-frame-native.png"))
-    hud = json.loads(hud_result.stdout.splitlines()[-1])
-    (evidence / "hud.json").write_text(json.dumps(hud, indent=2) + "\n")
+    screenshot = evidence/"guest-frame-native.png"
+    hud, hud_method = checkpoint_hud(build/"inspect-flight", screenshot, seed_receipt["hud"]["readback"])
+    assert sha(screenshot) == analysis["screenshot_sha256"]
+    (evidence/"hud.json").write_text(json.dumps({**hud, "method": hud_method,
+                                                  "screenshot_sha256": analysis["screenshot_sha256"]}, indent=2)+"\n")
     analysis["active_flight_hud"] = hud
+    analysis["active_flight_hud_method"] = hud_method
     (evidence/"analysis.json").write_text(json.dumps(analysis,indent=2)+"\n")
     return analysis
 

@@ -24,10 +24,12 @@ private let seedGlyphs: [String: String] = [
     "9ce9193164b49739": "O",
     "d01b7a68d7c8f161": "R",
     "8e6ec361f3c8e2a9": "S",
+    "c40959b566fd5bf7": "B",
+    "c3a148a216b4cc16": "T",
     "7cc21adaa1617d39": ".",
 ]
 
-private func readNativeSeedHUD(_ frameURL: URL) -> [String: Int]? {
+private func readNativeSeedHUD(_ frameURL: URL, checkpoint: Bool) -> [String: Int]? {
     guard let source = CGImageSourceCreateWithURL(frameURL as CFURL, nil),
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
           image.width == 640, image.height == 480 else { return nil }
@@ -68,6 +70,7 @@ private func readNativeSeedHUD(_ frameURL: URL) -> [String: Int]? {
         }
         return result
     }
+    if checkpoint && word(x: 447, y: 423, count: 5) != "BOOST" { return nil }
     guard let scoreField = word(x: 28, y: 26, count: 13), scoreField.hasPrefix("SCORE "),
           let score = Int(scoreField.dropFirst(6)), score > 0,
           let distanceField = word(x: 455, y: 26, count: 8), distanceField.hasSuffix(" KM"),
@@ -78,11 +81,13 @@ private func readNativeSeedHUD(_ frameURL: URL) -> [String: Int]? {
     return ["score": score, "distance_tenths_km": kilometres * 10 + tenth]
 }
 
-let nativeSeed = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--seed-hud"
-guard CommandLine.arguments.count == 2 || nativeSeed else { exit(2) }
+let mode = CommandLine.arguments.count == 3 ? CommandLine.arguments[2] : ""
+let checkpoint = mode == "--checkpoint-hud"
+let fixedHUD = checkpoint || mode == "--seed-hud"
+guard CommandLine.arguments.count == 2 || fixedHUD else { exit(2) }
 let frameURL = URL(fileURLWithPath: CommandLine.arguments[1])
-if nativeSeed {
-    guard let metrics = readNativeSeedHUD(frameURL) else { exit(1) }
+if fixedHUD {
+    guard let metrics = readNativeSeedHUD(frameURL, checkpoint: checkpoint) else { exit(1) }
     print(String(decoding: try JSONEncoder().encode(metrics), as: UTF8.self))
     exit(0)
 }
