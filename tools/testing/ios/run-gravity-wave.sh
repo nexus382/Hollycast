@@ -42,6 +42,12 @@ cleanup() {
         xcrun simctl spawn "$simulator" log show --start "$started" --process "$pid" \
             --info --style compact >"$evidence/app-process.log" 2>&1 || true
     fi
+    if [[ "$mode" == --sustained && -n "$pid" ]]; then
+        # Preserve only one process's timing; the parser also checks the PID and shared window.
+        xcrun simctl spawn "$simulator" log show --start "$started" --process "$pid" --style compact \
+            --predicate 'eventMessage CONTAINS "JITless timing event="' \
+            >"$evidence/stock-timing.log" 2>"$evidence/stock-timing.stderr" || true
+    fi
     xcrun simctl terminate "$simulator" "$bundle_id" >/dev/null 2>&1 || true
     if [[ $added_title == 1 ]]; then
         rm -f "$title" || status=1
@@ -128,7 +134,8 @@ installed_app="$(xcrun simctl get_app_container "$simulator" "$bundle_id" app)"
 cmp "$app/$executable" "$installed_app/$executable"
 xcodebuild build-for-testing "${test_options[@]}" 2>&1 | tee "$evidence/build-for-testing.log"
 started="$(date '+%Y-%m-%d %H:%M:%S%z')"
-launch="$(SIMCTL_CHILD_HOLLYCAST_IOS_AUDIO_EVIDENCE=1 xcrun simctl launch "$simulator" "$bundle_id")"
+launch="$(SIMCTL_CHILD_HOLLYCAST_IOS_AUDIO_EVIDENCE=1 SIMCTL_CHILD_HOLLYCAST_IOS_TIMING_EVIDENCE=1 \
+    xcrun simctl launch "$simulator" "$bundle_id")"
 printf '%s\n' "$launch" | tee "$evidence/launch.txt"
 if [[ ! "${launch##*: }" =~ ^[1-9][0-9]*$ ]]; then
     echo "simctl did not return a process ID for the sustained run." >&2

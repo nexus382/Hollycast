@@ -25,6 +25,9 @@
 #endif
 #if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
 #include "hw/sh4/sh4_interpreter.h"
+#include "cfg/option.h"
+#include "emulator.h"
+#include <time.h>
 #include <cstdlib>
 #include <os/log.h>
 #endif
@@ -103,12 +106,15 @@ static void recordTimingVblank(u64 nowMs, u64 cycles)
 		return;
 	os_log(OS_LOG_DEFAULT,
 			"JITless timing event=%{public}s generation=%llu monotonic_ms=%llu "
-			"sh4_cycles=%llu guest_vblanks=%llu target_hz=%u instruction_cost_scale=%d display_scenes=%llu",
+			"sh4_cycles=%llu guest_vblanks=%llu target_hz=%u instruction_cost_scale=%d display_scenes=%llu "
+			"host_uptime_ns=%llu backend=%{public}s configured_mhz=%d",
 			timingBoundary != nullptr ? timingBoundary : "progress",
 			(unsigned long long)timingGeneration, (unsigned long long)nowMs,
 			(unsigned long long)cycles, (unsigned long long)timingVblanks, (unsigned)SH4_MAIN_CLOCK,
 			Sh4Interpreter::instructionCostScale(),
-			(unsigned long long)timingDisplayScenes.load(std::memory_order_relaxed));
+			(unsigned long long)timingDisplayScenes.load(std::memory_order_relaxed),
+			(unsigned long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+			Emulator::usesSh4Recompiler() ? "jit" : "interpreter", config::Sh4Clock.get());
 	timingBoundary = nullptr;
 	timingNextReportMs = nowMs + 1000;
 }

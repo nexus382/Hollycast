@@ -204,10 +204,19 @@ jobs:
           tools/testing/ios/run-gravity-wave.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/gravity-wave"
 
       - name: Verify 25 minutes of real Gravity Wave play on one process
+        id: sustained-flight
         if: ${{ !cancelled() && env.SUSTAINED_RUN == 'true' && steps.cold-smoke.outcome == 'success' }}
         timeout-minutes: 34
         run: |
           tools/testing/ios/run-gravity-wave.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/gravity-wave-sustained" --sustained
+
+      - name: Report sustained Gravity Wave FPS and stock execution
+        if: ${{ !cancelled() && steps.sustained-flight.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          flight="${RUNNER_TEMP}/ios-evidence/gravity-wave-sustained"
+          python3 tools/testing/ios/report-sustained.py "$flight/xctest.log" "$flight/stock-timing.log" \
+            "$(cat "$flight/launch-pid.txt")" "$flight/stock-timing-selected.log" | tee "$flight/stock-rate.json"
 
       - name: Upload diagnostic evidence
         if: always()
@@ -237,7 +246,8 @@ jobs:
             -name 'library-after-interaction.png' -o -name 'launch-9s.png' -o \
             -name 'blue-dark.png' -o -name 'blue-light.png' -o \
             -name '*interaction.log' -o -name 'native-checks.log' -o -name 'xctest.log' -o \
-            -name 'save-state-files.txt' -o -name 'process.csv' -o -name 'process-failure.txt' \
+            -name 'save-state-files.txt' -o -name 'process.csv' -o -name 'process-failure.txt' -o \
+            -name 'stock-rate.json' -o -name 'stock-timing*.log' -o -name 'stock-timing.stderr' \
           \) -print0)
 
           for bundle in smoke/startup-interaction.xcresult smoke/guest-interaction.xcresult \

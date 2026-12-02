@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+import Darwin
 import UIKit
 import Vision
 import XCTest
@@ -159,7 +160,13 @@ final class NativeChecks: XCTestCase {
         var previous = try waitForFlightFrame(in: app, artifact: "sustained-first-flight", timeout: 60) {
             $0.activeHUD != nil
         }.activeHUD
-        let start = ProcessInfo.processInfo.systemUptime
+        let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let startUTC = Int64(Date().timeIntervalSince1970 * 1_000)
+        let rateRun = UUID().uuidString
+        func rateMarker(_ phase: String, at ns: UInt64, utcMs: Int64) {
+            print("gravity-rate-marker run=\(rateRun) test_pid=\(getpid()) phase=\(phase) clock=uptime-raw ns=\(ns) utc_ms=\(utcMs)")
+        }
+        rateMarker("begin", at: start, utcMs: startUTC)
         var lastProgress: TimeInterval = 0
         var nextCheckpoint: TimeInterval = 60
         var steerLeft = true
@@ -173,11 +180,18 @@ final class NativeChecks: XCTestCase {
             }
             let screenshot = app.windows.firstMatch.screenshot()
             let frame = try recognizeFlightFrame(in: screenshot)
-            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let observedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let observedUTC = Int64(Date().timeIntervalSince1970 * 1_000)
+            let elapsed = TimeInterval(observedAt - start) / 1_000_000_000
             if elapsed - lastProgress > 65 {
                 attach(screenshot, "failed-sustained-live-progress")
                 print("failed-sustained-live-progress: \(frame.evidence)")
                 throw CheckError.missingFlightFrame("sustained-live-progress")
+            }
+            if frame.isTitle {
+                rateMarker("title", at: observedAt, utcMs: observedUTC)
+            } else if frame.isPaused || frame.contains("READY TO PLAY") || frame.contains("CHOOSE GAME FOLDER") {
+                rateMarker("menu", at: observedAt, utcMs: observedUTC)
             }
             if frame.isDefeat {
                 if !recovering {
@@ -195,7 +209,10 @@ final class NativeChecks: XCTestCase {
                     if elapsed >= nextCheckpoint {
                         attach(screenshot, "sustained-flight-\(Int(elapsed))")
                         print("sustained-progress seconds=\(Int(elapsed)) score=\(hud.score) distance_tenths_km=\(hud.distance)")
-                        if elapsed >= 1500 { return }
+                        if elapsed >= 1500 {
+                            rateMarker("end", at: observedAt, utcMs: observedUTC)
+                            return
+                        }
                         nextCheckpoint += 60
                     }
                 } else if previous == nil {
