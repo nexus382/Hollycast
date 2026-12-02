@@ -119,5 +119,7 @@ def read_trial(path, manifest=None):
                   screenshot_sha256=hashlib.sha256(png).hexdigest(),
                   controls_through_window_sha256=hashlib.sha256(
                       " ".join(r["controls"] for r in through_end).encode()).hexdigest(),
+                  vblank_cycle_offsets_sha256=hashlib.sha256(
+                      " ".join(str(int(r["cycles"]) - int(first["cycles"])) for r in through_end).encode()).hexdigest(),
                   control_sequence_sha256=hashlib.sha256(" ".join(controls).encode()).hexdigest())
     return result

@@ -11,6 +11,8 @@ import subprocess
 import time
 
 from analyze import read_trial
+from pc_comparison import compare_set
+from native_seed import create as create_native_seed
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("device")
@@ -147,53 +149,56 @@ assert booted() == [args.device]
 for filename, command in (("host.txt", ("/usr/bin/sw_vers",)), ("xcode.txt", ("xcodebuild", "-version")),
                           ("simulator.json", ("xcrun", "simctl", "list", "devices", "booted", "-j"))):
     (out/filename).write_text(tool(*command).stdout)
-products = {"interpreter": build/"ios.app/Hollycast", "jit": build/"mac/Hollycast.app/Contents/MacOS/Hollycast"}
+products = {"canonical": build/"ios.app/Hollycast", "candidate": build/"ios-candidate.app/Hollycast",
+            "jit": build/"mac/Hollycast.app/Contents/MacOS/Hollycast"}
+provenance = json.loads((build/"pc-provenance.json").read_text())
+assert provenance["products"] == {str(path.relative_to(build)): sha(path) for path in products.values()}
 for line in (build/"products.sha256").read_text().splitlines():
     expected, name = line.split("  ", 1)
     assert sha(Path(name)) == expected
 overlay = json.loads(args.overlay_manifest.read_text())
 shutil.copyfile(args.overlay_manifest, out/"overlay.json")
+assert provenance["source_revision"] == overlay["revision"] and provenance["source_tree"] == overlay["source_tree"]
+assert provenance["hook_sha256"] == overlay["hook_sha256"]
 disc = out/DISC
 tool("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "2", "--max-time", "90",
      CDI_URL, "--output", str(disc), timeout=110)
 assert sha(disc) == CDI_SHA
 
-sim("install", args.device, str(build/"ios.app"), timeout=90)
-docs = data()/"Documents"
-docs.mkdir(exist_ok=True)
-assert not list(docs.iterdir()), "Seed test requires a fresh task-owned simulator app container"
-shutil.copyfile(disc, docs/DISC)
-ios_binary = Path(sim("get_app_container", args.device, BUNDLE, "app"))/"Hollycast"
-assert sha(ios_binary) == sha(products["interpreter"])
-runner, = (build/"native-checks/Build/Products").glob("NativeChecks_iphonesimulator*.xctestrun")
 seed = out/"seed"
 seed.mkdir()
-print("Launching the ordinary iPad app to create the verified flight seed", flush=True)
-pid = launch_ios(timeout=120)
-try:
-    print(f"Running the native flight seed test on app PID {pid}", flush=True)
-    command = ["xcodebuild", "test-without-building", "-xctestrun", str(runner), "-destination",
-               f"platform=iOS Simulator,id={args.device}", "-parallel-testing-enabled", "NO",
-               "-only-testing:NativeChecks/NativeChecks/testSavePortableGravityFlight",
-               "-resultBundlePath", str(seed/"native.xcresult")]
-    with (seed/"native.log").open("w") as log:
-        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=clean_env,
-                                timeout=320, check=False)
-    assert not result.returncode, "The native seed test failed before completing the verified save"
-    assert tool("/bin/ps", "-p", pid, "-o", "pid=").stdout.strip() == pid
-finally:
-    stop_ios(pid)
-states = sorted(docs.glob("*.state"))
-assert len(states)==1 and states[0].name == TITLE+".state" and states[0].stat().st_size>0, states
-assert (docs/CARD).stat().st_size == 131072
-shutil.copyfile(states[0], seed/"flight.state")
-shutil.copyfile(docs/CARD, seed/CARD)
-(out/"fixture.json").write_text(json.dumps({"media_url": CDI_URL, "source": CDI_SOURCE, "license": "MIT", "disc_sha256": CDI_SHA, "state_sha256": sha(seed/"flight.state"),
-                                           "initial_A1_sha256": sha(seed/CARD)}, indent=2)+"\n")
+print("Creating a fresh flight seed with real native VBlank input and a normal save/readback", flush=True)
+create_native_seed(build, seed, disc, config("jit"), clean_env, CDI_SHA, CARD)
+assert (seed/CARD).stat().st_size == 131072
+seed_receipt = json.loads((seed/"native-seed.json").read_text())
+fixture = {"seed_method": "native-mac-diagnostic", "media_url": CDI_URL, "source": CDI_SOURCE,
+           "license": "MIT", "disc_sha256": CDI_SHA, "state_sha256": sha(seed/"flight.state"),
+           "initial_A1_sha256": sha(seed/CARD)}
+assert seed_receipt["method"] == fixture["seed_method"] and seed_receipt["media_sha256"] == CDI_SHA
+assert all(seed_receipt[key] == fixture[key] for key in ("state_sha256", "initial_A1_sha256"))
+(out/"fixture.json").write_text(json.dumps(fixture, indent=2)+"\n")
+ios_installed = False
 
 
-def trial(pair, order, backend):
-    evidence=out/f"pair-{pair}-{backend}"; evidence.mkdir()
+def trial(pair, order, lane):
+    global ios_installed
+    backend = "jit" if lane == "jit" else "interpreter"
+    evidence=out/f"pair-{pair}-{lane}"; evidence.mkdir()
+    print(f"Set {pair}: starting {lane}", flush=True)
+    if backend == "interpreter":
+        # Canonical and candidate each begin in a newly installed app container.
+        # Keep and restore the same seed outside the Simulator for every trial.
+        if ios_installed:
+            sim("uninstall", args.device, BUNDLE, timeout=90)
+        sim("install", args.device, str(products[lane].parent), timeout=90)
+        ios_installed = True
+        docs = data()/"Documents"
+        docs.mkdir(exist_ok=True)
+        assert not list(docs.iterdir()), "Replay requires a clean app container"
+        installed = Path(sim("get_app_container", args.device, BUNDLE, "app"))/"Hollycast"
+        assert sha(installed) == sha(products[lane])
+        shutil.copyfile(disc, docs/DISC)
+        assert sha(docs/DISC) == CDI_SHA
     profile=evidence/"profile"; profile.mkdir()
     content = docs if backend=="interpreter" else profile/"data"
     content.mkdir(exist_ok=True)
@@ -207,11 +212,14 @@ def trial(pair, order, backend):
     metadata={"scene":"gravity-flight","pair":pair,"order":order,"expected_backend":backend,
               "loaded_state": str(state), "loaded_content": str(docs/DISC if backend=="interpreter" else disc),
               "source_tree": overlay["source_tree"], "hook_sha256":overlay["hook_sha256"],
-              "executable_sha256":sha(products[backend]),"state_sha256":sha(state),"initial_vmu_a1_sha256":sha(content/CARD),
+              "lane": lane, "executable_sha256":sha(products[lane]),
+              "mapped_header_sha256": (provenance["candidate_header_sha256"] if lane == "candidate"
+                                        else provenance["canonical_header_sha256"] if lane == "canonical" else None),
+              "state_sha256":sha(state),"initial_vmu_a1_sha256":sha(content/CARD),
               "disc_sha256":CDI_SHA,"config_sha256":sha(config_path)}
     (evidence/"manifest.json").write_text(json.dumps(metadata,indent=2)+"\n")
     if backend=="interpreter":
-        observed=data()/"tmp"/f"portable-replay-{pair}"
+        observed=data()/"tmp"/f"portable-replay-{pair}-{lane}"
         observed.mkdir(parents=True)
         pid=None
         started=time.strftime("%Y-%m-%d %H:%M:%S%z")
@@ -220,6 +228,9 @@ def trial(pair, order, backend):
                             "SIMCTL_CHILD_HOLLYCAST_PRIVATE_REPLAY_GAME":"gravity-wave",
                             "SIMCTL_CHILD_HOLLYCAST_FPS_PARITY_STATE":str(state),"SIMCTL_CHILD_HOLLYCAST_FPS_PARITY_OUT":str(observed)}, timeout=120)
             wait_result(observed)
+            assert sha(installed) == metadata["executable_sha256"]
+            metadata["app_pid"] = int(pid)
+            (evidence/"manifest.json").write_text(json.dumps(metadata,indent=2)+"\n")
             for name in ("trace.tsv","guest-frame-native.png"):
                 shutil.copyfile(observed/name,evidence/name)
             assert sha(docs/DISC)==CDI_SHA
@@ -230,7 +241,7 @@ def trial(pair, order, backend):
         env={**clean_env,"HOLLYCAST_FPS_PARITY_ROOT":str(profile),"HOLLYCAST_FPS_PARITY_STATE":str(state),
              "HOLLYCAST_FPS_PARITY_OUT":str(evidence)}
         with (evidence/"app.log").open("w") as log:
-            proc=subprocess.Popen([str(products[backend]),str(disc)],cwd=profile,env=env,stdout=log,stderr=subprocess.STDOUT)
+            proc=subprocess.Popen([str(products[lane]),str(disc)],cwd=profile,env=env,stdout=log,stderr=subprocess.STDOUT)
             try:
                 wait_result(evidence,proc)
             finally:
@@ -250,26 +261,11 @@ def trial(pair, order, backend):
     return analysis
 
 
-print("Native save and readback verified; starting the six timed replays", flush=True)
-results=[]
-for pair in range(1,4):
-    order=("jit","interpreter") if pair%2 else ("interpreter","jit")
-    variants={backend:trial(pair,order,backend) for backend in order}
-    native, ios=variants["jit"],variants["interpreter"]
-    for key in ("guest_cycles", "control_sequence_sha256", "controls_through_window_sha256"):
-        assert native[key]==ios[key],key
-    for key in ("state_sha256","initial_vmu_a1_sha256","disc_sha256"):
-        assert native["manifest"][key]==ios["manifest"][key],key
-    result={"pair":pair,"jit":native,"interpreter":ios,
-            "stock_execution_pass":ios["guest_mhz"]>=200,
-            "same_scene_pattern":native["source_cohort"]["scenes_per_source_vblank"]==ios["source_cohort"]["scenes_per_source_vblank"],
-            "same_capture_point":all(native["source_cohort"][k]==ios["source_cohort"][k] for k in ("capture_source_vblank","capture_scene_index_at_vblank")),
-            "same_capture_bytes":native["screenshot_sha256"]==ios["screenshot_sha256"]}
-    result["jit_frame_rate_pass"] = (
-        ios["processed"]["fps"] >= native["processed"]["fps"]
-        and ios["source_cohort"]["processed_scenes_per_second"] >= native["source_cohort"]["processed_scenes_per_second"]
-    )
-    assert ios["direct_framebuffer_count"] == native["direct_framebuffer_count"] == 0, "Expected PVR scenes"
-    results.append(result)
-    (out/"comparisons.json").write_text(json.dumps(results,indent=2)+"\n")
-    print(f"Completed pair {pair}",flush=True)
+print("Native save and readback verified; starting nine timed replays", flush=True)
+results = []
+for pair in range(1, 4):
+    order = ("canonical", "candidate", "jit") if pair % 2 else ("jit", "candidate", "canonical")
+    variants = {lane: trial(pair, order, lane) for lane in order}
+    results.append(compare_set(pair, order, variants))
+    (out/"comparisons.json").write_text(json.dumps(results, indent=2)+"\n")
+    print(f"Completed set {pair}", flush=True)

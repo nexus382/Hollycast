@@ -1,0 +1,115 @@
+name: Gravity Wave PC-local comparison
+
+on:
+  push:
+    branches: [codex/gravity-pc-local-diagnostic]
+    paths: ['.github/workflows/ios-gravity-pc-comparison.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  game-fps:
+    name: Gravity Wave canonical and PC-local iPad versus native JIT
+    runs-on: macos-26
+    timeout-minutes: 140
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify checked-out source and restore pinned dependencies
+        env:
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          revision="$(git rev-parse HEAD)"
+          test "$revision" = "$PUSH_SHA"
+          test "$(git rev-parse HEAD^)" = cdb742043754fe96a24828a69cdd467bc9ea08d7
+          git diff --name-only HEAD^ HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-task-files.txt"
+          diff -u "$RUNNER_TEMP/gravity-task-files.txt" - <<'EXPECTED'
+          .github/workflows/ios-gravity-pc-comparison.yml
+          tools/testing/ios/gravity-replay/analyze.py
+          tools/testing/ios/gravity-replay/build-pc-local.sh
+          tools/testing/ios/gravity-replay/native-seed-hook.h
+          tools/testing/ios/gravity-replay/native_seed.py
+          tools/testing/ios/gravity-replay/pc-local.patch
+          tools/testing/ios/gravity-replay/pc-provenance.py
+          tools/testing/ios/gravity-replay/pc_comparison.py
+          tools/testing/ios/gravity-replay/publish_pc.py
+          tools/testing/ios/gravity-replay/run.py
+          tools/testing/ios/gravity-replay/stage-native-seed.py
+          EXPECTED
+          printf '%s\n' "$revision" > "$RUNNER_TEMP/gravity-checkout.txt"
+          git submodule update --init --recursive --depth 1 --jobs 4 -- \
+            core/deps/{SDL,Syphon,asio,basis_universal,freetype,glslang,harfbuzz,libchdr,libjuice,rcheevos,tinygettext,websocketpp}
+
+      - name: Build frozen canonical iPad, PC-local iPad, and native JIT
+        timeout-minutes: 95
+        run: |
+          test "$(uname -m)" = arm64
+          bash tools/testing/ios/gravity-replay/build-pc-local.sh "$PWD" "$RUNNER_TEMP/gravity-build" \
+            "$RUNNER_TEMP/gravity-overlay.json" "$(cat "$RUNNER_TEMP/gravity-checkout.txt")"
+
+      - name: Boot a fresh iPad from the preinstalled runtime
+        timeout-minutes: 7
+        run: |
+          runtime="$(xcrun simctl list runtimes -j | python3 -c '
+          import json, sys
+          available = [item for item in json.load(sys.stdin)["runtimes"]
+                       if item["isAvailable"] and item["identifier"].endswith("iOS-26-5")]
+          assert len(available) == 1
+          print(available[0]["identifier"])
+          ')"
+          device_type="$(xcrun simctl list devicetypes -j | python3 -c '
+          import json, sys
+          matches = [item for item in json.load(sys.stdin)["devicetypes"] if item["name"] == "iPad (A16)"]
+          assert len(matches) == 1
+          print(matches[0]["identifier"])
+          ')"
+          test "$(xcrun simctl list devices booted -j | python3 -c 'import json,sys; print(sum(map(len,json.load(sys.stdin)["devices"].values())))')" = 0
+          simulator="$(xcrun simctl create "Hollycast Gravity FPS" "$device_type" "$runtime")"
+          echo "GRAVITY_SIMULATOR=$simulator" >> "$GITHUB_ENV"
+          xcrun simctl boot "$simulator"
+          xcrun simctl bootstatus "$simulator" -b
+
+      - name: Create native flight seed and validate nine alternating game replays
+        timeout-minutes: 28
+        run: |
+          set -o pipefail
+          python3 tools/testing/ios/gravity-replay/run.py "$GRAVITY_SIMULATOR" \
+            "$RUNNER_TEMP/gravity-build" "$RUNNER_TEMP/gravity-overlay.json" \
+            "$RUNNER_TEMP/gravity-evidence" 2>&1 | tee "$RUNNER_TEMP/gravity-run.log"
+
+      - name: Publish measurement validity and thresholds
+        if: always()
+        run: |
+          python3 tools/testing/ios/gravity-replay/publish_pc.py publish \
+            "$RUNNER_TEMP/gravity-build" "$RUNNER_TEMP/gravity-evidence" "$RUNNER_TEMP/gravity-upload" \
+            "$RUNNER_TEMP/gravity-overlay.json" "$RUNNER_TEMP/gravity-checkout.txt"
+          if test -f "$RUNNER_TEMP/gravity-run.log"; then
+            cp "$RUNNER_TEMP/gravity-run.log" "$RUNNER_TEMP/gravity-upload/run.log"
+          fi
+
+      - name: Upload Gravity Wave evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gravity-wave-pc-local-comparison
+          path: ${{ runner.temp }}/gravity-upload/
+          if-no-files-found: ignore
+
+      - name: Require matched PC-local work, 200 MHz, and native JIT FPS
+        if: always()
+        run: |
+          python3 tools/testing/ios/gravity-replay/publish_pc.py gate "$RUNNER_TEMP/gravity-upload/thresholds.json"
+
+      - name: Shut down the diagnostic iPad
+        if: always() && env.GRAVITY_SIMULATOR != ''
+        run: xcrun simctl shutdown "$GRAVITY_SIMULATOR" || true

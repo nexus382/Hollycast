@@ -1,0 +1,238 @@
+--- a/core/hw/sh4/interpr/sh4_mapped.h
++++ b/core/hw/sh4/interpr/sh4_mapped.h
+@@ -126,112 +126,89 @@
+ 	}
+ }
+ 
+-class Slice
+-{
+-public:
+-	Slice(Sh4Context& context, Sh4Cycles& timing, const u8 *code)
+-		: cpu(context), cycles(timing), bytes(code), pc(context.pc),
+-		  codePage(pc & ~(PageSize - 1)) {}
+-
+-	u16 fetch() const { return fetchAt(pc); }
+-
+-	bool next()
+-	{
++inline u16 fetchOpcode(const u8 *bytes, u32 pc)
++{
++	u16 instruction;
++	std::memcpy(&instruction, bytes + (pc & (PageSize - 1)), sizeof(instruction));
++	return instruction;
++}
++
++inline void executeMappedSlot(Sh4Context& cpu, Sh4Cycles& cycles, u16 op)
++{
++	cpu.pc += 2;
++	try {
++		OpPtr[op](&cpu, op);
++		cycles.executeCycles(op);
++	} catch (SH4ThrownException& error) {
++		AdjustDelaySlotException(error);
++		throw;
++	} catch (const debugger::Stop&) {
++		cpu.pc -= 2;
++		throw;
++	}
++}
++
++template<Category Kind, u16 Encoding, sh4_eu Unit, int Cost, bool Floating, Condition BranchTest, typename Body>
++__attribute__((always_inline)) bool executeMapped(Sh4Context& cpu, Sh4Cycles& cycles,
++		const u8 *bytes, u32& pc, u16 op, const std::array<Slot, 65536>& eligibleSlots, Body body)
++{
++	if constexpr (Floating)
++		if (cpu.sr.FD)
++			return false;
++
++	if constexpr (Kind == Category::Delayed)
++	{
++		if (BranchTest == Condition::Always
++				|| (BranchTest == Condition::Set && cpu.sr.T != 0)
++				|| (BranchTest == Condition::Clear && cpu.sr.T == 0))
++		{
++			if ((pc & (PageSize - 1)) > PageSize - 4)
++				return false;
++			const u16 slot = fetchOpcode(bytes, pc + 2);
++			const Slot eligibility = eligibleSlots[slot];
++			if (eligibility == Slot::Unsupported || (eligibility == Slot::Floating && cpu.sr.FD))
++				return false;
++			if constexpr (Encoding == 0xa000)
++				if ((op & 0x0800) && slot == 0x0009 && cpu.cycle_counter > 5)
++				{
++					cpu.pc = pc;
++					if (executeIntegerGroups(cpu, cycles))
++					{
++						pc = cpu.pc;
++						return true;
++					}
++				}
++
++			cpu.pc = pc + 2;
++			body(&cpu, op, [&cpu, &cycles, slot] { executeMappedSlot(cpu, cycles, slot); });
++			pc = cpu.pc;
++		}
++		else
++			pc += 2;
++	}
++	else if constexpr (Kind == Category::Register || Kind == Category::ObservesPc || Kind == Category::Branch)
++	{
++		if constexpr (Kind != Category::Register)
++			cpu.pc = pc + 2;
++		body(&cpu, op);
++		if constexpr (Kind == Category::Branch)
++			pc = cpu.pc;
++		else
++			pc += 2;
++	}
++	else
++	{
++		if (!transfer<Kind, Encoding>(cpu, op, pc))
++			return false;
+ 		pc += 2;
+-		return cpu.cycle_counter > 0 && (pc & (~(PageSize - 1) | 1)) == codePage;
+-	}
+-
+-	void installCurrentPc() { cpu.pc = pc + 2; }
+-	void installNextPc() { cpu.pc = pc; }
+-
+-	// Keep each operation at its dispatch label. A call per instruction
+-	// adds measurable overhead in the continuous interpreter.
+-	template<Category Kind, u16 Encoding, sh4_eu Unit, int Cost, bool Floating, Condition BranchTest, typename Body>
+-	__attribute__((always_inline)) bool execute(u16 op, const std::array<Slot, 65536>& eligibleSlots, Body body)
+-	{
+-		if constexpr (Floating)
+-			if (cpu.sr.FD)
+-				return false;
+-
+-		if constexpr (Kind == Category::Delayed)
+-		{
+-			if (BranchTest == Condition::Always
+-					|| (BranchTest == Condition::Set && cpu.sr.T != 0)
+-					|| (BranchTest == Condition::Clear && cpu.sr.T == 0))
+-			{
+-				if ((pc & (PageSize - 1)) > PageSize - 4)
+-					return false;
+-				const u16 slot = fetchAt(pc + 2);
+-				const Slot eligibility = eligibleSlots[slot];
+-				if (eligibility == Slot::Unsupported || (eligibility == Slot::Floating && cpu.sr.FD))
+-					return false;
+-				// A backward BRA with a NOP slot can enter the integer group loop.
+-				// Other code stays in mapped dispatch across individual instructions.
+-				if constexpr (Encoding == 0xa000)
+-					if ((op & 0x0800) && slot == 0x0009 && cpu.cycle_counter > 5)
+-					{
+-						cpu.pc = pc;
+-						if (executeIntegerGroups(cpu, cycles))
+-						{
+-							pc = cpu.pc - 2;
+-							return true;
+-						}
+-					}
+-
+-				installCurrentPc();
+-				body(&cpu, op, [this, slot] { executeSlot(slot); });
+-				pc = cpu.pc - 2;
+-			}
+-		}
+-		else if constexpr (Kind == Category::Register || Kind == Category::ObservesPc || Kind == Category::Branch)
+-		{
+-			if constexpr (Kind != Category::Register)
+-				installCurrentPc();
+-			body(&cpu, op);
+-			if constexpr (Kind == Category::Branch)
+-				pc = cpu.pc - 2;
+-		}
+-		else if (!transfer<Kind, Encoding>(cpu, op, pc))
+-		{
+-			return false;
+-		}
+-
+-		if constexpr (Cost == 1)
+-			cycles.issueGroup<Unit>();
+-		else
+-			cycles.executeCycles(op);
+-		return true;
+-	}
+-
+-private:
+-	u16 fetchAt(u32 address) const
+-	{
+-		u16 instruction;
+-		std::memcpy(&instruction, bytes + (address & (PageSize - 1)), sizeof(instruction));
+-		return instruction;
+-	}
+-
+-	void executeSlot(u16 op)
+-	{
+-		cpu.pc += 2;
+-		try {
+-			OpPtr[op](&cpu, op);
+-			cycles.executeCycles(op);
+-		} catch (SH4ThrownException& error) {
+-			AdjustDelaySlotException(error);
+-			throw;
+-		} catch (const debugger::Stop&) {
+-			cpu.pc -= 2;
+-			throw;
+-		}
+-	}
+-
+-	Sh4Context& cpu;
+-	Sh4Cycles& cycles;
+-	const u8 *bytes;
+-	u32 pc;
+-	const u32 codePage;
+-};
++	}
++
++	if constexpr (Cost == 1)
++		cycles.issueGroup<Unit>();
++	else
++		cycles.executeCycles(op);
++	return true;
++}
+ 
+ template<typename Scalar>
+ __attribute__((noinline)) bool executeSlice(Sh4Context *cpu, Sh4Cycles& cycles, Scalar scalar)
+@@ -254,28 +231,30 @@
+ 	};
+ #undef MAPPED_FORM
+ 	static const Dispatch dispatch(&&fallback, forms);
+-	Slice slice(*cpu, cycles, bytes);
+-	u16 op = slice.fetch();
++	u32 pc = cpu->pc;
++	const u32 codePage = pc & ~(PageSize - 1);
++	u16 op = fetchOpcode(bytes, pc);
+ 	goto *dispatch.jump[op];
+ 
+ #define MAPPED_FORM(encoding, mask, descriptor, body, category, unit, issue, slot, floating, condition) \
+ opcode_##encoding: \
+-	if (!slice.execute<Category::category, encoding, unit, issue, floating, Condition::condition>(op, dispatch.slots, \
++	if (!executeMapped<Category::category, encoding, unit, issue, floating, Condition::condition>(\
++			*cpu, cycles, bytes, pc, op, dispatch.slots, \
+ 			[](auto *ctx, u32 instruction, auto&&... args) { body(ctx, instruction, args...); })) \
+ 		goto fallback; \
+-	if (!slice.next()) \
++	if (cpu->cycle_counter <= 0 || (pc & (~(PageSize - 1) | 1)) != codePage) \
+ 		goto done; \
+-	op = slice.fetch(); \
++	op = fetchOpcode(bytes, pc); \
+ 	goto *dispatch.jump[op];
+ #include "sh4_mapped_forms.inc"
+ #undef MAPPED_FORM
+ 
+ fallback:
+-	slice.installCurrentPc();
++	cpu->pc = pc + 2;
+ 	scalar(op);
+ 	return true;
+ done:
+-	slice.installNextPc();
+-	return true;
+-}
+-}
++	cpu->pc = pc;
++	return true;
++}
++}
