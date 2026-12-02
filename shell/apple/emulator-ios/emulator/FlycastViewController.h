@@ -17,9 +17,17 @@
 	along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #import <UIKit/UIKit.h>
-#import <GLKit/GLKit.h>
 #import "iCade-iOS/iCadeReaderView.h"
 
+#ifdef USE_METAL
+#import <MetalKit/MetalKit.h>
+@interface FlycastViewController : UIViewController <MTKViewDelegate, iCadeEventDelegate>
+- (void)setMetalSceneActive:(BOOL)active;
+#else
+#import <GLKit/GLKit.h>
 @interface FlycastViewController : GLKViewController <iCadeEventDelegate>
+#endif
+
+@property (nonatomic, readonly) BOOL readyForContent;
 
 @end

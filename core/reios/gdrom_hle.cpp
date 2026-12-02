@@ -665,9 +665,9 @@ static void GD_HLE_Command(gd_command cc)
 
 #define r Sh4cntx.r
 
-void gdrom_hle_op()
+static void gdrom_hle_dispatch(bool direct)
 {
-	if (SYSCALL_GDROM == r[6])		// GDROM SYSCALL
+	if (direct || SYSCALL_GDROM == r[6])		// GDROM SYSCALL
 	{
 		switch(r[7])				// COMMAND CODE
 		{
@@ -892,12 +892,17 @@ void gdrom_hle_op()
 			break;
 
 		case GDROM_REQ_DMA_TRANS:
+			if (r[4] != gd_hle_state.last_request_id || gd_hle_state.status != GDC_CONTINUE)
+			{
+				r[0] = GDC_ERR;
+				break;
+			}
 			gd_hle_state.params[0] = ReadMem32(r[5]);		// buffer
 			gd_hle_state.params[1] = ReadMem32(r[5] + 4);	// size
 			DEBUG_LOG(REIOS, "GDROM: REQ_DMA_TRANS req_id %x dest %x size %x",
 					r[4], gd_hle_state.params[0], gd_hle_state.params[1]);
 
-			if (gd_hle_state.status != GDC_CONTINUE || gd_hle_state.params[1] > gd_hle_state.multi_read_count || gd_hle_state.params[1] == 0)
+			if (gd_hle_state.params[1] > gd_hle_state.multi_read_count || gd_hle_state.params[1] == 0)
 			{
 				r[0] = GDC_ERR;
 			}
@@ -926,18 +931,16 @@ void gdrom_hle_op()
 
 		case GDROM_CHECK_DMA_TRANS:
 			{
-				// r4 handle
+				if (r[4] != gd_hle_state.last_request_id
+					|| gd_hle_state.status == GDC_OK || gd_hle_state.status == GDC_ERR)
+				{
+					r[0] = GDC_ERR;
+					break;
+				}
 				u32 len_addr = r[5];
 				DEBUG_LOG(REIOS, "GDROM: CHECK_DMA_TRANS req_id %x len_addr %x -> %x", r[4], len_addr, gd_hle_state.multi_read_count);
 				WriteMem32(len_addr, gd_hle_state.multi_read_count);
-				if (gd_hle_state.status == GDC_CONTINUE)
-				{
-					r[0] = GDC_OK;
-				}
-				else
-				{
-					r[0] = GDC_BUSY;
-				}
+				r[0] = gd_hle_state.status == GDC_BUSY ? GDC_BUSY : GDC_OK;
 			}
 			break;
 
@@ -996,4 +999,15 @@ void gdrom_hle_op()
 			break;
 		}
 	}
+}
+
+void gdrom_hle_op()
+{
+	gdrom_hle_dispatch(false);
+}
+
+void gdrom_hle_direct_op()
+{
+	// The separate GD-ROM vector selects the subsystem without using r6.
+	gdrom_hle_dispatch(true);
 }

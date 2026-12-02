@@ -176,30 +176,6 @@ int main(int argc, char *argv[])
 }
 #endif
 
-bool fullMmuNeeded(int index)
-{
-	const unsigned start = index < 0 ? 0 : index;
-	const unsigned end = index < 0 ? std::size(UTLB) : index + 1;
-	for (unsigned i = start; i < end; i++)
-	{
-		const TLB_Entry& entry = UTLB[i];
-		if (entry.Data.V == 1
-				// ignore many arcade and Visual Concepts games presumably bogus mappings
-				&& entry.Address.VPN != 0x30040 && entry.Address.VPN != 0x30000
-				// ignore identity mapping
-				&& entry.Address.VPN != entry.Data.PPN
-				// ignore store queue mapping
-				&& (entry.Address.VPN & (0xFC000000 >> 10)) != (0xE0000000 >> 10))
-		{
-			INFO_LOG(SH4, "fullMmuNeeded[%d]: VPN %x PPN %x ASID %d sz %d", i,
-					entry.Address.VPN << 10, entry.Data.PPN << 10,
-					entry.Address.ASID, entry.Data.SZ1 * 2 + entry.Data.SZ0);
-			return true;
-		}
-	}
-	return false;
-}
-
 void UTLB_Sync(u32 entry)
 {
 	TLB_Entry& tlb_entry = UTLB[entry];

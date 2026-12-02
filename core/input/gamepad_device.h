@@ -229,6 +229,8 @@ protected:
 	virtual std::shared_ptr<InputMapping> getArcadeGamepadMapping() { return {}; }
 	void setGamepadPreset(bool enabled);
 
+	void releaseMappedInputs();
+
 	virtual void registered() {}
 	virtual void refreshName() {}
 
@@ -243,7 +245,6 @@ protected:
 private:
 	void applyGamepadPreset();
 	std::shared_ptr<InputMapping> gameplayMapping();
-	void releaseMappedInputs();
 	void resetAxisInput(u32 port, DreamcastKey key);
 	std::shared_ptr<InputMapping> gamepadPreset;
 	std::atomic<bool> gamepadPresetRequested{false};

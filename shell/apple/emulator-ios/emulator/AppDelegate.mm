@@ -21,105 +21,126 @@
 //  Created by Lounge Katt on 2/6/14.
 //
 #import "AppDelegate.h"
+#import "FlycastViewController.h"
 #import <AVFoundation/AVFoundation.h>
 
-#include <mach/task.h>
-#include <mach/mach_init.h>
 #include "emulator.h"
 #include "log/LogManager.h"
 #include "cfg/option.h"
 #include "ui/gui.h"
 
-static bool emulatorRunning;
-
-@implementation AppDelegate {
-	NSURL *openedURL;
-}
+@implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
 {
-	// Allow audio playing AND recording
+	// Ambient playback mixes with other audio. The controller enables input
+	// separately when a guest microphone is connected.
 	AVAudioSession *session = [AVAudioSession sharedInstance];
 	NSError *error = nil;
-	[session setCategory:AVAudioSessionCategoryAmbient
-			 withOptions:AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker
-						| AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionAllowBluetoothA2DP
-						| AVAudioSessionCategoryOptionAllowAirPlay
-				   error:&error];
-	if (error != nil)
+	if (![session setCategory:AVAudioSessionCategoryAmbient error:&error])
 		NSLog(@"AVAudioSession.setCategory:  %@", error);
-	[session setActive:YES error:&error];
-	if (error != nil)
+	if (![session setActive:YES error:&error])
 		NSLog(@"AVAudioSession.setActive:  %@", error);
-
-    if (getppid() != 1) {
-        /* Make LLDB ignore EXC_BAD_ACCESS for debugging */
-        task_set_exception_ports(mach_task_self(), EXC_MASK_BAD_ACCESS, MACH_PORT_NULL, EXCEPTION_DEFAULT, 0);
-    }
 
     return YES;
 }
-							
-- (void)applicationWillResignActive:(UIApplication *)application
+
+- (void)applicationWillTerminate:(UIApplication *)application
 {
-    // Sent when the application is about to move from active to inactive state. This can occur for certain types of temporary interruptions (such as an incoming phone call or SMS message) or when the user quits the application and it begins the transition to the background state.
-    // Use this method to pause ongoing tasks, disable timers, and throttle down OpenGL ES frame rates. Games should use this method to pause the game.
-	emulatorRunning = emu.running();
-	if (emulatorRunning)
+	flycast_term();
+	LogManager::Shutdown();
+}
+
+@end
+
+@interface HollycastSceneDelegate : UIResponder <UIWindowSceneDelegate>
+
+@property (strong, nonatomic) UIWindow *window;
+
+@end
+
+@implementation HollycastSceneDelegate {
+	NSURL *openedURL;
+	bool resumeEmulator;
+}
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session
+	options:(UISceneConnectionOptions *)connectionOptions
+{
+	[self scene:scene openURLContexts:connectionOptions.URLContexts];
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene
+{
+#ifdef USE_METAL
+	[(FlycastViewController *)self.window.rootViewController setMetalSceneActive:NO];
+#endif
+	if (emu.running())
 	{
 		try {
 			emu.stop();
+			resumeEmulator = true;
 		} catch (const FlycastException& e) {
-			emulatorRunning = false;
+			resumeEmulator = false;
+			NSLog(@"Hollycast could not pause the game: %s", e.what());
 			emu.unloadGame();
 		}
 	}
 }
 
-- (void)applicationDidEnterBackground:(UIApplication *)application
+- (void)sceneDidEnterBackground:(UIScene *)scene
 {
-    // Use this method to release shared resources, save user data, invalidate timers, and store enough application state information to restore your application to its current state in case it is terminated later. 
-    // If your application supports background execution, this method is called instead of applicationWillTerminate: when the user quits.
-	if (config::AutoSaveState && !settings.content.path.empty())
+	// The asynchronous loader can set the content path before it has finished
+	// initializing the machine. The UI leaves Loading after the worker completes.
+	if (gui_state != GuiState::Loading && config::AutoSaveState)
 		dc_savestate(config::SavestateSlot);
 }
 
-- (void)applicationWillEnterForeground:(UIApplication *)application
+- (void)sceneDidBecomeActive:(UIScene *)scene
 {
-    // Called as part of the transition from the background to the inactive state; here you can undo many of the changes made on entering the background.
-}
-
-- (void)applicationDidBecomeActive:(UIApplication *)application
-{
-    // Restart any tasks that were paused (or not yet started) while the application was inactive. If the application was previously in the background, optionally refresh the user interface.
-	if (emulatorRunning)
+#ifdef USE_METAL
+	[(FlycastViewController *)self.window.rootViewController setMetalSceneActive:YES];
+#endif
+	if (resumeEmulator)
 	{
+		resumeEmulator = false;
 		emu.start();
-		emulatorRunning = false;
 	}
 }
 
-- (void)applicationWillTerminate:(UIApplication *)application
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts
 {
-    // Called when the application is about to terminate. Save data if appropriate. See also applicationDidEnterBackground:.
-	flycast_term();
-	LogManager::Shutdown();
-}
-
-- (BOOL)application:(UIApplication *)application openURL:(nonnull NSURL *)url options:(nonnull NSDictionary<UIApplicationOpenURLOptionsKey,id> *)options
-{
-	if (!url.fileURL)
-		return false;
-	if (openedURL != nil)
+	for (UIOpenURLContext *context in URLContexts)
 	{
-		[openedURL stopAccessingSecurityScopedResource];
-		openedURL = nil;
-	}
-	if ([url startAccessingSecurityScopedResource])
-		openedURL = url;
-	gui_start_game(url.fileSystemRepresentation);
+		NSURL *url = context.URL;
+		if (!url.fileURL)
+			continue;
 
-	return true;
+		// Cold opens can arrive before the storyboard controller's view is loaded.
+		FlycastViewController *controller = (FlycastViewController *)self.window.rootViewController;
+		[controller loadViewIfNeeded];
+		if (!controller.readyForContent)
+			return;
+
+		const char *path = url.fileSystemRepresentation;
+		if (path == nullptr)
+			return;
+		NSURL *newScope = [url startAccessingSecurityScopedResource] ? url : nil;
+		if (gui_try_start_game(path))
+		{
+			[openedURL stopAccessingSecurityScopedResource];
+			openedURL = newScope;
+			resumeEmulator = false;
+		}
+		else
+			[newScope stopAccessingSecurityScopedResource];
+		return;
+	}
+}
+
+- (void)dealloc
+{
+	[openedURL stopAccessingSecurityScopedResource];
 }
 
 @end

@@ -126,17 +126,17 @@ class RamWatcher : public Watcher<RamWatcher>
 protected:
 	void protectMem(u32 addr, u32 size)
 	{
-		bm_LockPage(addr, std::min(RAM_SIZE - addr, size) & ~PAGE_MASK);
+		addrspace::protectRam(addr, std::min(RAM_SIZE - addr, size) & ~PAGE_MASK);
 	}
 
 	void unprotectMem(u32 addr, u32 size)
 	{
-		bm_UnlockPage(addr, std::min(RAM_SIZE - addr, size) & ~PAGE_MASK);
+		addrspace::unprotectRam(addr, std::min(RAM_SIZE - addr, size) & ~PAGE_MASK);
 	}
 
 	u32 getMemOffset(void *p)
 	{
-		return bm_getRamOffset(p);
+		return addrspace::getRamOffset(p);
 	}
 
 public:

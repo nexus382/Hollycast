@@ -802,26 +802,38 @@ static void executeDelaySlot() {
 }
 
 //braf <REG_N>
-sh4op(i0000_nnnn_0010_0011)
+template<typename Delay>
+static void branchRegister(Sh4Context *ctx, u32 op, Delay delay)
 {
 	u32 n = GetN(op);
 	u32 newpc = ctx->r[n] + ctx->pc + 2;
-	executeDelaySlot();	//WARN : r[n] can change here
+	delay();	//WARN : r[n] can change here
 	ctx->pc = newpc;
 }
 
+sh4op(i0000_nnnn_0010_0011)
+{
+	branchRegister(ctx, op, executeDelaySlot);
+}
+
 //bsrf <REG_N>
-sh4op(i0000_nnnn_0000_0011)
+template<typename Delay>
+static void branchRegisterSubroutine(Sh4Context *ctx, u32 op, Delay delay)
 {
 	u32 n = GetN(op);
 	u32 newpc = ctx->r[n] + ctx->pc +2;
 	u32 newpr = ctx->pc + 2;
 	
-	executeDelaySlot(); //WARN : pr and r[n] can change here
+	delay(); //WARN : pr and r[n] can change here
 	
 	ctx->pr = newpr;
 	ctx->pc = newpc;
 	debugger::subroutineCall();
+}
+
+sh4op(i0000_nnnn_0000_0011)
+{
+	branchRegisterSubroutine(ctx, op, executeDelaySlot);
 }
 
 
@@ -838,12 +850,18 @@ sh4op(i0000_0000_0010_1011)
 
 
 //rts
-sh4op(i0000_0000_0000_1011)
+template<typename Delay>
+static void returnFromSubroutine(Sh4Context *ctx, u32 op, Delay delay)
 {
 	u32 newpc = ctx->pr;
-	executeDelaySlot(); //WARN : pr can change here
+	delay(); //WARN : pr can change here
 	ctx->pc = newpc;
 	debugger::subroutineReturn();
+}
+
+sh4op(i0000_0000_0000_1011)
+{
+	returnFromSubroutine(ctx, op, executeDelaySlot);
 }
 
 u32 branch_target_s8(Sh4Context *ctx, u32 op)
@@ -863,15 +881,21 @@ sh4op(i1000_1011_iiii_iiii)
 
 
 // bf.s <bdisp8>
-sh4op(i1000_1111_iiii_iiii)
+template<typename Delay>
+static void branchFalseDelayed(Sh4Context *ctx, u32 op, Delay delay)
 {
 	if (ctx->sr.T == 0)
 	{
 		//delay 1 instruction
 		u32 newpc = branch_target_s8(ctx, op);
-		executeDelaySlot();
+		delay();
 		ctx->pc = newpc;
 	}
+}
+
+sh4op(i1000_1111_iiii_iiii)
+{
+	branchFalseDelayed(ctx, op, executeDelaySlot);
 }
 
 
@@ -887,15 +911,21 @@ sh4op(i1000_1001_iiii_iiii)
 
 
 // bt.s <bdisp8>
-sh4op(i1000_1101_iiii_iiii)
+template<typename Delay>
+static void branchTrueDelayed(Sh4Context *ctx, u32 op, Delay delay)
 {
 	if (ctx->sr.T != 0)
 	{
 		//delay 1 instruction
 		u32 newpc = branch_target_s8(ctx, op);
-		executeDelaySlot();
+		delay();
 		ctx->pc = newpc;
 	}
+}
+
+sh4op(i1000_1101_iiii_iiii)
+{
+	branchTrueDelayed(ctx, op, executeDelaySlot);
 }
 
 static u32 branch_target_s12(Sh4Context *ctx, u32 op)
@@ -904,23 +934,35 @@ static u32 branch_target_s12(Sh4Context *ctx, u32 op)
 }
 
 // bra <bdisp12>
-sh4op(i1010_iiii_iiii_iiii)
+template<typename Delay>
+static void branchAlways(Sh4Context *ctx, u32 op, Delay delay)
 {
 	u32 newpc = branch_target_s12(ctx, op);
-	executeDelaySlot();
+	delay();
 	ctx->pc = newpc;
 }
 
+sh4op(i1010_iiii_iiii_iiii)
+{
+	branchAlways(ctx, op, executeDelaySlot);
+}
+
 // bsr <bdisp12>
-sh4op(i1011_iiii_iiii_iiii)
+template<typename Delay>
+static void branchSubroutine(Sh4Context *ctx, u32 op, Delay delay)
 {
 	u32 newpr = ctx->pc + 2; //return after delayslot
 	u32 newpc = branch_target_s12(ctx, op);
-	executeDelaySlot();
+	delay();
 
 	ctx->pr = newpr;
 	ctx->pc = newpc;
 	debugger::subroutineCall();
+}
+
+sh4op(i1011_iiii_iiii_iiii)
+{
+	branchSubroutine(ctx, op, executeDelaySlot);
 }
 
 // trapa #<imm>
@@ -933,27 +975,39 @@ sh4op(i1100_0011_iiii_iiii)
 }
 
 //jmp @<REG_N>
-sh4op(i0100_nnnn_0010_1011)
+template<typename Delay>
+static void jumpRegister(Sh4Context *ctx, u32 op, Delay delay)
 {
 	u32 n = GetN(op);
 
 	u32 newpc = ctx->r[n];
-	executeDelaySlot(); //r[n] can change here
+	delay(); //r[n] can change here
 	ctx->pc = newpc;
 }
 
+sh4op(i0100_nnnn_0010_1011)
+{
+	jumpRegister(ctx, op, executeDelaySlot);
+}
+
 //jsr @<REG_N>
-sh4op(i0100_nnnn_0000_1011)
+template<typename Delay>
+static void jumpSubroutine(Sh4Context *ctx, u32 op, Delay delay)
 {
 	u32 n = GetN(op);
 
 	u32 newpr = ctx->pc + 2;   //return after delayslot
 	u32 newpc = ctx->r[n];
-	executeDelaySlot(); //r[n]/pr can change here
+	delay(); //r[n]/pr can change here
 
 	ctx->pr = newpr;
 	ctx->pc = newpc;
 	debugger::subroutineCall();
+}
+
+sh4op(i0100_nnnn_0000_1011)
+{
+	jumpSubroutine(ctx, op, executeDelaySlot);
 }
 
 //sleep

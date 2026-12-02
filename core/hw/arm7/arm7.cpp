@@ -329,6 +329,7 @@ static void resetState()
 	e68k_reg_M = 0;
 
 	Arm7Enabled = false;
+	arm7ClockTicks = 0;
 	// clean registers
 	memset(&arm_Reg[0], 0, sizeof(arm_Reg));
 
@@ -365,7 +366,6 @@ void reset()
 void resetInterpreter()
 {
 	resetState();
-	arm7ClockTicks = 0;
 }
 
 void CPUFiq()

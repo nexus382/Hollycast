@@ -1,8 +1,12 @@
 #include "gtest/gtest.h"
 #include "types.h"
+#include "sh4_test_fenv.h"
 #include "hw/mem/addrspace.h"
+#include "hw/sh4/sh4_mem.h"
+#include "cfg/option.h"
 #include "emulator.h"
 
+#if FEAT_SHREC != DYNAREC_NONE
 #include "hw/sh4/sh4_core.h"
 #include "hw/sh4/dyna/shil.h"
 #define SHIL_MODE 2
@@ -214,5 +218,103 @@ TEST_F(Div32Test, Div32uTest)
 	div32u(3499805483u, 1401792939, 29611);
 
 	div32u(0x80000000u, 0x80000000u, 0);
+}
+#endif
+
+class Div32InterpreterTest : public ::testing::Test
+{
+	ScopedSh4TestFenv hostFenv;
+protected:
+	static constexpr u32 StartPc = 0xac000000;
+	static constexpr u16 RotclR1 = 0x4124;
+	static constexpr u16 Div1R2R3 = 0x3324;
+
+	void SetUp() override
+	{
+		ASSERT_TRUE(addrspace::reserve());
+		config::DynarecEnabled = false;
+		emu.init();
+		mem_map_default();
+		emu.dc_reset(true);
+		cpu = emu.getSh4Executor();
+	}
+
+	void TearDown() override
+	{
+		config::DynarecEnabled = previousDynarecEnabled;
+	}
+
+	Sh4Executor *cpu = nullptr;
+
+private:
+	const bool previousDynarecEnabled = config::DynarecEnabled;
+};
+
+TEST_F(Div32InterpreterTest, UnsignedDivisionMatchesQuotientAndRemainder)
+{
+	addrspace::write16(StartPc, 0x0019); // div0u
+	for (u32 i = 0; i < 32; i++)
+	{
+		addrspace::write16(StartPc + 2 + 4 * i, RotclR1);
+		addrspace::write16(StartPc + 4 + 4 * i, Div1R2R3);
+	}
+	addrspace::write16(StartPc + 130, RotclR1); // shift in the final quotient bit
+
+	const struct {
+		u64 dividend;
+		u32 divisor;
+	} cases[] = {
+		{0, 1},
+		{37, 5},
+		{42, 5},
+		{0x80000000, 0x80000000},
+		{0x123456789abcdefULL, 0x23456789},
+	};
+	for (const auto& [dividend, divisor] : cases)
+	{
+		SCOPED_TRACE(::testing::Message() << dividend << " / " << divisor);
+		Sh4cntx.pc = StartPc;
+		Sh4cntx.r[1] = static_cast<u32>(dividend);
+		Sh4cntx.r[2] = divisor;
+		Sh4cntx.r[3] = static_cast<u32>(dividend >> 32);
+		for (int i = 0; i < 65; i++)
+			cpu->Step();
+
+		const u32 quotient = static_cast<u32>(dividend / divisor);
+		const u32 remainder = static_cast<u32>(dividend % divisor);
+		// Non-restoring division leaves the remainder one divisor below its
+		// final value when the last quotient bit is clear.
+		EXPECT_EQ(Sh4cntx.sr.T, quotient & 1u);
+		EXPECT_EQ(Sh4cntx.r[3], remainder - ((quotient & 1u) ? 0 : divisor));
+		EXPECT_EQ(Sh4cntx.r[2], divisor);
+		cpu->Step();
+		EXPECT_EQ(Sh4cntx.r[1], quotient);
+	}
+}
+
+TEST_F(Div32InterpreterTest, SignedDivisionSeedsAndConsumesSignBits)
+{
+	addrspace::write16(StartPc, 0x2327); // div0s r2, r3
+	addrspace::write16(StartPc + 2, RotclR1);
+	addrspace::write16(StartPc + 4, Div1R2R3);
+
+	Sh4cntx.pc = StartPc;
+	Sh4cntx.r[1] = 16;
+	Sh4cntx.r[2] = static_cast<u32>(-5);
+	Sh4cntx.r[3] = 0;
+	cpu->Step();
+	EXPECT_EQ(Sh4cntx.sr.M, 1u);
+	EXPECT_EQ(Sh4cntx.sr.Q, 0u);
+	EXPECT_EQ(Sh4cntx.sr.T, 1u);
+
+	cpu->Step();
+	EXPECT_EQ(Sh4cntx.r[1], 33u);
+	EXPECT_EQ(Sh4cntx.sr.T, 0u);
+
+	cpu->Step();
+	EXPECT_EQ(Sh4cntx.r[3], static_cast<u32>(-5));
+	EXPECT_EQ(Sh4cntx.sr.M, 1u);
+	EXPECT_EQ(Sh4cntx.sr.Q, 1u);
+	EXPECT_EQ(Sh4cntx.sr.T, 1u);
 }
 

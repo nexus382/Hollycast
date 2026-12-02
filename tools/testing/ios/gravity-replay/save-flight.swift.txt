@@ -1,0 +1,26 @@
+    @MainActor
+    func testSavePortableGravityFlight() throws {
+        continueAfterFailure = false
+        let app = activateInLandscape()
+        try openGravityWave(in: app)
+        try pressA(in: app)
+        let first = try waitForFlightFrame(in: app, artifact: "fps-seed-initial-flight", timeout: 45) {
+            guard let hud = $0.activeHUD else { return false }
+            return hud.score > 0 && hud.distance >= 5
+        }.activeHUD!
+        let progressed = try waitForFlightFrame(in: app, artifact: "fps-seed-progressed-flight", timeout: 20) {
+            guard let hud = $0.activeHUD else { return false }
+            return hud.score > first.score && hud.distance > first.distance
+        }.activeHUD!
+        try useStateMenu("Save State", in: app)
+        let later = try waitForFlightFrame(in: app, artifact: "fps-seed-later-flight", timeout: 20) {
+            guard let hud = $0.activeHUD else { return false }
+            return hud.score > progressed.score && hud.distance >= progressed.distance + 8
+        }.activeHUD!
+        try useStateMenu("Load State", in: app)
+        _ = try waitForFlightFrame(in: app, artifact: "fps-seed-readback", timeout: 12) {
+            guard let hud = $0.activeHUD else { return false }
+            return hud.score >= progressed.score && hud.distance >= progressed.distance
+                && hud.distance < later.distance
+        }
+    }

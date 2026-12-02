@@ -63,6 +63,16 @@
 	[super touchesEnded:touches withEvent:event];
 }
 
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
+{
+	// A cancelled contact must release any held UI button without completing
+	// the click at its last position, including during an interruption.
+	float scale = self.contentScaleFactor;
+	mouse->setAbsPos(-1, -1, self.bounds.size.width * scale, self.bounds.size.height * scale);
+	mouse->setButton(Mouse::LEFT_BUTTON, false);
+	[super touchesCancelled:touches withEvent:event];
+}
+
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event;
 {
 	UITouch *touch = [touches anyObject];

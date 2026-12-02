@@ -321,18 +321,52 @@ GLenum glBlendOperation(postprocess::ShaderBlendOperation operation)
 	return GL_FUNC_ADD;
 }
 
+#ifndef GLES2
+#ifdef GLES
+// EXT_texture_norm16 tokens, which are absent from Apple's OpenGL ES headers.
+constexpr GLenum R16Unorm = 0x822A;
+constexpr GLenum Rg16Unorm = 0x822C;
+constexpr GLenum Rgba16Unorm = 0x805B;
+#else
+constexpr GLenum R16Unorm = GL_R16;
+constexpr GLenum Rg16Unorm = GL_RG16;
+constexpr GLenum Rgba16Unorm = GL_RGBA16;
+#endif
+
+bool glNorm16TargetFormat(const std::string& name, GLenum sizedFormat, GLenum baseFormat,
+		GLenum& internalFormat, GLenum& pixelFormat, GLenum& pixelType, std::string& error)
+{
+	if (gl.gl_major < 3 && (gl.is_gles || baseFormat == GL_RGBA)) {
+		error = "OpenGL post-processing 16-bit targets require OpenGL or GLES 3.0.";
+		return false;
+	}
+	if (gl.is_gles && !hasGlExtension("GL_EXT_texture_norm16")) {
+		error = "OpenGL ES post-processing target format '" + name + "' requires GL_EXT_texture_norm16.";
+		return false;
+	}
+	internalFormat = sizedFormat;
+	pixelFormat = baseFormat;
+	pixelType = GL_UNSIGNED_SHORT;
+	return true;
+}
+#endif
+
 bool glTargetFormat(const postprocess::ShaderPass& pass, GLenum& internalFormat, GLenum& pixelFormat,
 		GLenum& pixelType, std::string& error)
 {
 #ifndef GLES2
+	if (pass.targetFormatName == "R16_UNORM")
+		return glNorm16TargetFormat(pass.targetFormatName, R16Unorm, GL_RED, internalFormat, pixelFormat, pixelType, error);
+	if (pass.targetFormatName == "R16G16_UNORM")
+		return glNorm16TargetFormat(pass.targetFormatName, Rg16Unorm, GL_RG, internalFormat, pixelFormat, pixelType, error);
+	if (pass.targetFormatName == "R16G16B16A16_UNORM")
+		return glNorm16TargetFormat(pass.targetFormatName, Rgba16Unorm, GL_RGBA, internalFormat, pixelFormat, pixelType, error);
 	if (pass.targetFormatName == "R8_UNORM") { internalFormat = GL_R8; pixelFormat = GL_RED; pixelType = GL_UNSIGNED_BYTE; return true; }
-	if (pass.targetFormatName == "R16_UNORM") { internalFormat = GL_R16; pixelFormat = GL_RED; pixelType = GL_UNSIGNED_SHORT; return true; }
 	if (pass.targetFormatName == "R16_SFLOAT") { internalFormat = GL_R16F; pixelFormat = GL_RED; pixelType = GL_HALF_FLOAT; return true; }
 	if (pass.targetFormatName == "R32_SFLOAT") { internalFormat = GL_R32F; pixelFormat = GL_RED; pixelType = GL_FLOAT; return true; }
 	if (pass.targetFormatName == "R32_SINT") { internalFormat = GL_R32I; pixelFormat = GL_RED_INTEGER; pixelType = GL_INT; return true; }
 	if (pass.targetFormatName == "R32_UINT") { internalFormat = GL_R32UI; pixelFormat = GL_RED_INTEGER; pixelType = GL_UNSIGNED_INT; return true; }
 	if (pass.targetFormatName == "R8G8_UNORM") { internalFormat = GL_RG8; pixelFormat = GL_RG; pixelType = GL_UNSIGNED_BYTE; return true; }
-	if (pass.targetFormatName == "R16G16_UNORM") { internalFormat = GL_RG16; pixelFormat = GL_RG; pixelType = GL_UNSIGNED_SHORT; return true; }
 	if (pass.targetFormatName == "R16G16_SFLOAT") { internalFormat = GL_RG16F; pixelFormat = GL_RG; pixelType = GL_HALF_FLOAT; return true; }
 	if (pass.targetFormatName == "R32G32_SFLOAT") { internalFormat = GL_RG32F; pixelFormat = GL_RG; pixelType = GL_FLOAT; return true; }
 	if (pass.targetFormatName == "R32G32B32A32_SINT") { internalFormat = GL_RGBA32I; pixelFormat = GL_RGBA_INTEGER; pixelType = GL_INT; return true; }
@@ -342,7 +376,7 @@ bool glTargetFormat(const postprocess::ShaderPass& pass, GLenum& internalFormat,
 #endif
 	if (!pass.targetFormatName.empty() && pass.targetFormatName != "R8G8B8A8_UNORM"
 			&& pass.targetFormatName != "R8G8B8A8_SRGB" && pass.targetFormatName != "R16G16B16A16_SFLOAT"
-			&& pass.targetFormatName != "R16G16B16A16_UNORM" && pass.targetFormatName != "R32G32B32A32_SFLOAT") {
+			&& pass.targetFormatName != "R32G32B32A32_SFLOAT") {
 		error = "OpenGL does not support post-processing target format '" + pass.targetFormatName + "'.";
 		return false;
 	}
@@ -350,16 +384,6 @@ bool glTargetFormat(const postprocess::ShaderPass& pass, GLenum& internalFormat,
 			|| pass.targetFormatName == "R16G16B16A16_SFLOAT" || pass.targetFormatName == "R32G32B32A32_SFLOAT";
 	const bool wantsSrgb = pass.targetFormat == postprocess::ShaderTargetFormat::Srgb
 			|| pass.targetFormatName == "R8G8B8A8_SRGB";
-	if (pass.targetFormatName == "R16G16B16A16_UNORM") {
-		if (gl.gl_major < 3) {
-			error = "OpenGL post-processing 16-bit targets require OpenGL or GLES 3.0.";
-			return false;
-		}
-		internalFormat = GL_RGBA16;
-		pixelFormat = GL_RGBA;
-		pixelType = GL_UNSIGNED_SHORT;
-		return true;
-	}
 	if (wantsFloat || wantsSrgb) {
 		if (gl.gl_major < 3) {
 			error = "OpenGL post-processing float and sRGB targets require OpenGL or GLES 3.0.";

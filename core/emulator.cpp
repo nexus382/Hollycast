@@ -614,17 +614,24 @@ void Emulator::init()
 		INFO_LOG(INTERPRETER, "Using Interpreter");
 	interpreter = Get_Sh4Interpreter();
 	interpreter->Init();
+#ifdef TARGET_NO_REC
+	NOTICE_LOG(BOOT, "Guest backends: SH4=interpreter ARM7=interpreter DSP=interpreter");
+#endif
 	state = Init;
+}
+
+bool Emulator::usesSh4Recompiler()
+{
+#if FEAT_SHREC != DYNAREC_NONE
+	return config::DynarecEnabled && !assembly_debugger::active();
+#else
+	return false;
+#endif
 }
 
 Sh4Executor *Emulator::getSh4Executor()
 {
-#if FEAT_SHREC != DYNAREC_NONE
-	if(config::DynarecEnabled && !assembly_debugger::active())
-		return recompiler;
-	else
-#endif
-		return interpreter;
+	return usesSh4Recompiler() ? recompiler : interpreter;
 }
 
 void Emulator::runIn(u64 sh4Duration, const std::function<void()>& func)
@@ -1106,7 +1113,9 @@ void loadGameSpecificSettings()
 	if (settings.raHardcoreMode)
 	{
 		config::WidescreenGameHacks.override(false);
+#if FEAT_SHREC != DYNAREC_NONE
 		config::DynarecEnabled.override(true);
+#endif
 	}
 }
 

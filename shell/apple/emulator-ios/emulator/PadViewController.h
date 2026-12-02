@@ -26,6 +26,7 @@
 
 - (void) showController:(UIView *)parentView;
 - (void) hideController;
+- (int) maplePort;
 - (BOOL) isControllerVisible;
 
 @end

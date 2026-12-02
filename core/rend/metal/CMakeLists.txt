@@ -21,6 +21,11 @@ find_library(HOLLYCAST_QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
 target_link_libraries(${PROJECT_NAME} PRIVATE
     ${HOLLYCAST_METAL_FRAMEWORK} ${HOLLYCAST_QUARTZCORE_FRAMEWORK})
 
+# Metal validation executables below are standalone macOS programs.
+if(IOS)
+    return()
+endif()
+
 # Explicit target: offscreen GPU checks are not part of release builds.
 foreach(check texture_upload regular_shader modifier_shader)
     add_executable(metal_${check}_smoke EXCLUDE_FROM_ALL

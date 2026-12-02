@@ -1,0 +1,384 @@
+name: JITless iOS
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened, edited]
+    paths:
+      - '.github/workflows/ios-jitless.yml'
+      - '.gitmodules'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'core/**'
+      - 'resources/**'
+      - 'shell/apple/**'
+      - 'tools/testing/ios/**'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ios-jitless-${{ github.event.action == 'edited' && contains(github.event.pull_request.body, '[run-ios-fps]') && !contains(github.event.changes.body.from, '[run-ios-fps]') && (contains(github.event.changes.body.from, '[run-ios-sustained]') || !contains(github.event.pull_request.body, '[run-ios-sustained]')) && format('{0}-fps', github.event.pull_request.number) || github.event.action == 'edited' && format('{0}-sustained', github.event.pull_request.number) || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    if: github.event.action != 'edited' || (contains(github.event.pull_request.body, '[run-ios-sustained]') && !(github.event.action == 'edited' && contains(github.event.pull_request.body, '[run-ios-fps]') && !contains(github.event.changes.body.from, '[run-ios-fps]') && (contains(github.event.changes.body.from, '[run-ios-sustained]') || !contains(github.event.pull_request.body, '[run-ios-sustained]'))))
+    name: ${{ matrix.build == 'ios-device' && 'iOS device Release (no provisioning)' || matrix.build == 'ios-simulator-debug' && 'iOS Simulator Debug' || 'iOS Simulator Release' }}
+    # The macos-26 arm64 image includes Xcode 26.5, the iOS 26.5 runtime,
+    # and iPhone 17 simulators. No Xcode or runtime download is needed.
+    runs-on: macos-26
+    timeout-minutes: ${{ matrix.build == 'ios-device' && 50 || matrix.build == 'ios-simulator' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body || '', '[run-ios-sustained]')) && 110 || 70 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.event.action == 'edited') && '["ios-simulator"]' || '["ios-simulator-debug", "ios-simulator", "ios-device"]') }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      APP: ${{ matrix.build == 'ios-device' && 'build-ios-device/Release-iphoneos/Hollycast.app' || matrix.build == 'ios-simulator-debug' && 'build-ios-simulator/Debug-iphonesimulator/Hollycast.app' || 'build-ios-simulator/Release-iphonesimulator/Hollycast.app' }}
+      IOS_TARGET: ${{ matrix.build == 'ios-device' && 'device' || 'simulator' }}
+      CONFIGURE_PRESET: ${{ matrix.build == 'ios-device' && 'ios-device' || 'ios-simulator' }}
+      BUILD_PRESET: ${{ matrix.build }}
+      SUSTAINED_RUN: ${{ matrix.build == 'ios-simulator' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body || '', '[run-ios-sustained]')) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Restore pinned iOS dependencies
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ios-evidence"
+          git submodule update --init --recursive --depth 1 --jobs 4 -- \
+            core/deps/asio \
+            core/deps/basis_universal \
+            core/deps/freetype \
+            core/deps/glslang \
+            core/deps/harfbuzz \
+            core/deps/libchdr \
+            core/deps/libjuice \
+            core/deps/rcheevos \
+            core/deps/tinygettext \
+            core/deps/websocketpp
+          git submodule status | tee "${RUNNER_TEMP}/ios-evidence/submodules.txt"
+
+      - name: Configure and build
+        timeout-minutes: 42
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          {
+            sw_vers
+            uname -m
+            xcodebuild -version
+            xcodebuild -showsdks
+            cmake --version
+          } | tee "$evidence/tools.txt"
+          arch=arm64
+          if [[ "$IOS_TARGET" == simulator ]]; then
+            arch="$(uname -m)"
+          fi
+          cmake --preset "$CONFIGURE_PRESET" -DCMAKE_OSX_ARCHITECTURES="$arch" \
+            -DHOLLYCAST_REQUIRE_SCREENSCRAPER=OFF -DENABLE_OPT=OFF \
+            2>&1 | tee "$evidence/configure.log"
+          cmake --build --preset "$BUILD_PRESET" --parallel 3 2>&1 | tee "$evidence/build.log"
+
+      - name: Inspect the built bundle
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          project_dir="${APP%%/*}"
+          configuration_and_sdk="${APP%/*}"
+          configuration_and_sdk="${configuration_and_sdk##*/}"
+          xcodebuild -project "$project_dir/Hollycast.xcodeproj" -target Hollycast \
+            -configuration "${configuration_and_sdk%%-*}" -sdk "${configuration_and_sdk#*-}" \
+            -showBuildSettings | sed -nE \
+              '/^[[:space:]]*(CODE_SIGNING_ALLOWED|TARGET_TEMP_DIR|LD_MAP_FILE_PATH|LD_GENERATE_MAP_FILE) = /p' \
+              > "$evidence/build-settings.txt"
+          target_temp="$(sed -nE 's/^[[:space:]]*TARGET_TEMP_DIR = //p' "$evidence/build-settings.txt")"
+          find "$target_temp" -name 'Hollycast-LinkMap-*.txt' -type f > "$evidence/link-map-paths.txt"
+          if [[ ! -s "$evidence/link-map-paths.txt" ]]; then
+            echo "Xcode did not produce a Hollycast linker map."
+            exit 1
+          fi
+          while IFS= read -r map; do
+            cp "$map" "$evidence/"
+            tools/testing/ios/check-link-map.sh "$map"
+          done < "$evidence/link-map-paths.txt"
+
+          executable="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")"
+          cp "$APP/Info.plist" "$evidence/Info.plist"
+          file "$APP/$executable" | tee "$evidence/binary-file.txt"
+          shasum -a 256 "$APP/$executable" | tee "$evidence/binary.sha256"
+          xcrun vtool -show-build "$APP/$executable" | tee "$evidence/binary-platform.txt"
+          xcrun otool -L "$APP/$executable" > "$evidence/linked-frameworks.txt"
+          if ! grep -Eq '^[[:space:]]+/System/Library/Frameworks/Metal\.framework/Metal[[:space:]]' "$evidence/linked-frameworks.txt"; then
+            echo "The standard iOS app does not link the Metal framework."
+            exit 1
+          fi
+          xcrun nm -u "$APP/$executable" > "$evidence/undefined-symbols.txt"
+          if grep -E '(_ptrace|_csops|_pthread_jit_write_protect_np)$|AltKit' "$evidence/undefined-symbols.txt"; then
+            echo "Unexpected JIT activation or AltKit import."
+            exit 1
+          fi
+          if [[ "$IOS_TARGET" == device ]]; then
+            grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$' "$evidence/binary-platform.txt"
+            grep -Eq '^[[:space:]]*CODE_SIGNING_ALLOWED = NO$' "$evidence/build-settings.txt"
+            codesign --display --verbose=4 "$APP/$executable" > "$evidence/device-signature.txt" 2>&1 || true
+            if codesign --display --entitlements :- "$APP/$executable" \
+                  > "$evidence/device-entitlements.plist" 2> "$evidence/device-entitlements.log"; then
+              grep -Fxq 'Signature=adhoc' "$evidence/device-signature.txt"
+              if [[ -s "$evidence/device-entitlements.plist" ]]; then
+                plutil -convert json -o - "$evidence/device-entitlements.plist" \
+                  | node -e 'const x=JSON.parse(require("node:fs").readFileSync(0)); process.exit(Object.keys(x).length ? 1 : 0)'
+              fi
+            else
+              grep -Fq 'code object is not signed at all' "$evidence/device-signature.txt"
+            fi
+          fi
+
+      - name: Boot the preinstalled Simulator
+        id: simulator-boot
+        if: matrix.build != 'ios-device'
+        timeout-minutes: 6
+        env:
+          SIMULATOR_NAME: ${{ env.SUSTAINED_RUN == 'true' && 'iPad (A16)' || 'iPhone 17' }}
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          xcrun simctl list devices available -j > "$evidence/simulators.json"
+          simulator="$(
+            node - "$evidence/simulators.json" <<'NODE'
+          const list = require(process.argv[2]);
+          const name = process.env.SIMULATOR_NAME;
+          const match = list.devices["com.apple.CoreSimulator.SimRuntime.iOS-26-5"]
+            ?.find(device => device.name === name && device.isAvailable);
+          if (!match) {
+            console.error("The hosted runner has no available " + name + " with iOS 26.5.");
+            process.exit(1);
+          }
+          process.stdout.write(match.udid);
+          NODE
+          )"
+          printf 'SIMULATOR_UDID=%s\n' "$simulator" >> "$GITHUB_ENV"
+          if ! xcrun simctl list devices booted | grep -F "($simulator) (Booted)"; then
+            xcrun simctl boot "$simulator"
+          fi
+          xcrun simctl bootstatus "$simulator" -b 2>&1 | tee "$evidence/bootstatus.log"
+
+      - name: Cold-launch Hollycast and verify Color Test diagnostics
+        id: cold-smoke
+        if: matrix.build != 'ios-device'
+        timeout-minutes: 15
+        run: |
+          tools/testing/ios/run-hosted-smoke.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/smoke"
+
+      - name: Run Color Test touch, background and save-state diagnostics
+        if: env.SUSTAINED_RUN == 'true'
+        timeout-minutes: 9
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")"
+          container="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$bundle_id" data)"
+          find "$container/Documents" -name 'Hollycast Color Test*.state' -type f > "$evidence/prior-save-state-files.txt"
+          if [[ -s "$evidence/prior-save-state-files.txt" ]]; then
+            echo "The fixture already has a manual save state. Use a fresh Simulator."
+            exit 1
+          fi
+          xcodebuild test -project tools/testing/ios/NativeChecks.xcodeproj \
+            -scheme NativeChecks -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -parallel-testing-enabled NO -derivedDataPath "${RUNNER_TEMP}/hollycast-xctest" \
+            -only-testing:NativeChecks/NativeChecks/testTouchBackgroundAndSaveState \
+            -resultBundlePath "$evidence/native-checks.xcresult" \
+            2>&1 | tee "$evidence/native-checks.log"
+          (
+            cd "$container/Documents"
+            find . -name 'Hollycast Color Test*.state' -type f -size +0c -exec shasum -a 256 {} +
+          ) > "$evidence/save-state-files.txt"
+          test -s "$evidence/save-state-files.txt"
+
+      - name: Install the Release app for independent Gravity Wave checks
+        id: gravity-install
+        if: ${{ !cancelled() && matrix.build == 'ios-simulator' && steps.simulator-boot.outcome == 'success' }}
+        timeout-minutes: 3
+        run: xcrun simctl install "$SIMULATOR_UDID" "$APP"
+
+      - name: Verify real Gravity Wave flight with native touch
+        if: ${{ !cancelled() && matrix.build == 'ios-simulator' && steps.simulator-boot.outcome == 'success' && steps.gravity-install.outcome == 'success' }}
+        timeout-minutes: 9
+        run: |
+          tools/testing/ios/run-gravity-wave.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/gravity-wave"
+
+      - name: Verify 25 minutes of real Gravity Wave play on one process
+        id: sustained-flight
+        if: ${{ !cancelled() && env.SUSTAINED_RUN == 'true' && steps.simulator-boot.outcome == 'success' && steps.gravity-install.outcome == 'success' }}
+        timeout-minutes: 34
+        run: |
+          tools/testing/ios/run-gravity-wave.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/gravity-wave-sustained" --sustained
+
+      - name: Report sustained Gravity Wave FPS and stock execution
+        if: ${{ !cancelled() && steps.sustained-flight.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          flight="${RUNNER_TEMP}/ios-evidence/gravity-wave-sustained"
+          python3 tools/testing/ios/report-sustained.py "$flight/xctest.log" "$flight/stock-timing.log" \
+            "$(cat "$flight/launch-pid.txt")" "$flight/stock-timing-selected.log" | tee "$flight/stock-rate.json"
+
+      - name: Upload diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.build }}-evidence
+          path: ${{ runner.temp }}/ios-evidence
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Collect Simulator screenshots and test summaries
+        if: ${{ always() && matrix.build != 'ios-device' }}
+        run: |
+          evidence="${RUNNER_TEMP}/ios-evidence"
+          compact="${RUNNER_TEMP}/ios-review"
+          mkdir -p "$compact"
+          if [[ ! -d "$evidence" ]]; then
+            exit 0
+          fi
+          cd "$evidence"
+
+          while IFS= read -r -d '' file; do
+            mkdir -p "$compact/$(dirname "$file")"
+            cp "$file" "$compact/$file"
+          done < <(find . -maxdepth 3 -type f \( \
+            -name 'failure.png' -o -name '*-checkpoint.png' -o \
+            -name 'library-after-interaction.png' -o -name 'launch-9s.png' -o \
+            -name 'blue-dark.png' -o -name 'blue-light.png' -o \
+            -name '*interaction.log' -o -name 'native-checks.log' -o -name 'xctest.log' -o \
+            -name 'save-state-files.txt' -o -name 'process.csv' -o -name 'process-failure.txt' -o \
+            -name 'stock-rate.json' -o -name 'stock-timing*.log' -o -name 'stock-timing.stderr' \
+          \) -print0)
+
+          for bundle in smoke/startup-interaction.xcresult smoke/guest-interaction.xcresult \
+            native-checks.xcresult gravity-wave/gravity-wave.xcresult \
+            gravity-wave-sustained/gravity-wave.xcresult; do
+            [[ -d "$bundle" ]] || continue
+            destination="$compact/${bundle%.xcresult}"
+            mkdir -p "$destination/screenshots"
+            if ! xcrun xcresulttool get test-results summary --path "$bundle" > "$destination/summary.json"; then
+              echo "::warning::Could not export test summary for $bundle"
+            fi
+            filter='*.png'
+            if [[ "$bundle" == gravity-wave-sustained/* ]]; then
+              filter='failed-*.png'
+            fi
+            if ! xcrun xcresulttool export attachments --path "$bundle" --filter "$filter" \
+              --output-path "$destination/screenshots" > "$destination/attachment-export.log" 2>&1; then
+              echo "::warning::Could not export screenshots for $bundle"
+            fi
+            # Xcode can export the test recording despite an image-only filter.
+            find "$destination/screenshots" -type f ! -name '*.png' ! -name 'manifest.json' -delete
+          done
+
+      - name: Upload Simulator screenshots and test summaries
+        if: ${{ always() && matrix.build != 'ios-device' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.build }}-review
+          path: ${{ runner.temp }}/ios-review
+          if-no-files-found: ignore
+          retention-days: 7
+
+  game-fps:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[run-ios-fps]') && (github.event.action != 'edited' || !contains(github.event.changes.body.from, '[run-ios-fps]'))
+    name: Gravity Wave game FPS and stock SH-4
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out source and restore pinned dependencies
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          revision="$(git rev-parse HEAD)"
+          test "$revision" = "$PR_HEAD_SHA"
+          printf '%s\n' "$revision" > "$RUNNER_TEMP/gravity-checkout.txt"
+          git submodule update --init --recursive --depth 1 --jobs 4 -- \
+            core/deps/{SDL,Syphon,asio,basis_universal,freetype,glslang,harfbuzz,libchdr,libjuice,rcheevos,tinygettext,websocketpp}
+
+      - name: Build isolated iOS JITless and native macOS JIT diagnostics
+        timeout-minutes: 82
+        run: |
+          test "$(uname -m)" = arm64
+          bash tools/testing/ios/gravity-replay/build.sh "$PWD" "$RUNNER_TEMP/gravity-build" \
+            "$RUNNER_TEMP/gravity-overlay.json" "$(cat "$RUNNER_TEMP/gravity-checkout.txt")"
+
+      - name: Boot a fresh iPad from the preinstalled runtime
+        timeout-minutes: 7
+        run: |
+          runtime="$(xcrun simctl list runtimes -j | python3 -c '
+          import json, sys
+          available = [item for item in json.load(sys.stdin)["runtimes"]
+                       if item["isAvailable"] and item["identifier"].endswith("iOS-26-5")]
+          assert len(available) == 1
+          print(available[0]["identifier"])
+          ')"
+          device_type="$(xcrun simctl list devicetypes -j | python3 -c '
+          import json, sys
+          matches = [item for item in json.load(sys.stdin)["devicetypes"] if item["name"] == "iPad (A16)"]
+          assert len(matches) == 1
+          print(matches[0]["identifier"])
+          ')"
+          test "$(xcrun simctl list devices booted -j | python3 -c 'import json,sys; print(sum(map(len,json.load(sys.stdin)["devices"].values())))')" = 0
+          simulator="$(xcrun simctl create "Hollycast Gravity FPS" "$device_type" "$runtime")"
+          echo "GRAVITY_SIMULATOR=$simulator" >> "$GITHUB_ENV"
+          xcrun simctl boot "$simulator"
+          xcrun simctl bootstatus "$simulator" -b
+
+      - name: Capture and validate six alternating game replays
+        timeout-minutes: 21
+        run: |
+          set -o pipefail
+          python3 tools/testing/ios/gravity-replay/run.py "$GRAVITY_SIMULATOR" \
+            "$RUNNER_TEMP/gravity-build" "$RUNNER_TEMP/gravity-overlay.json" \
+            "$RUNNER_TEMP/gravity-evidence" 2>&1 | tee "$RUNNER_TEMP/gravity-run.log"
+
+      - name: Archive the native flight seed screenshots
+        if: always()
+        timeout-minutes: 4
+        run: |
+          seed="$RUNNER_TEMP/gravity-evidence/seed"
+          if test -f "$seed/native.xcresult/Info.plist"; then
+            python3 tools/testing/ios/gravity-replay/seed_captures.py "$seed"
+          fi
+
+      - name: Publish measurement validity and thresholds
+        if: always()
+        run: |
+          python3 tools/testing/ios/gravity-replay/publish.py publish \
+            "$RUNNER_TEMP/gravity-build" "$RUNNER_TEMP/gravity-evidence" "$RUNNER_TEMP/gravity-upload" \
+            "$RUNNER_TEMP/gravity-overlay.json" "$RUNNER_TEMP/gravity-checkout.txt"
+          if test -f "$RUNNER_TEMP/gravity-run.log"; then
+            cp "$RUNNER_TEMP/gravity-run.log" "$RUNNER_TEMP/gravity-upload/run.log"
+          fi
+
+      - name: Upload Gravity Wave evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gravity-wave-game-fps
+          path: ${{ runner.temp }}/gravity-upload/
+          if-no-files-found: ignore
+
+      - name: Require 200 MHz stock execution and the native JIT FPS rate
+        if: always()
+        run: |
+          python3 tools/testing/ios/gravity-replay/publish.py gate "$RUNNER_TEMP/gravity-upload/thresholds.json"
+
+      - name: Shut down the diagnostic iPad
+        if: always() && env.GRAVITY_SIMULATOR != ''
+        run: xcrun simctl shutdown "$GRAVITY_SIMULATOR" || true

@@ -71,6 +71,7 @@ bool region_unlock(void *start, size_t len)
 	return true;
 }
 
+#ifndef TARGET_NO_REC
 bool region_set_exec(void *start, size_t len)
 {
 	size_t inpage = (uintptr_t)start & PAGE_MASK;
@@ -85,6 +86,8 @@ bool region_set_exec(void *start, size_t len)
 	}
 	return true;
 }
+
+#endif
 
 static void *mem_region_reserve(void *start, size_t len)
 {
@@ -245,6 +248,7 @@ void create_mappings(const Mapping *vmem_maps, unsigned nummaps) {
 	}
 }
 
+#ifndef TARGET_NO_REC
 // Prepares the code region for JIT operations, thus marking it as RWX
 bool prepare_jit_block(void *code_area, size_t size, void **code_area_rwx)
 {
@@ -323,10 +327,13 @@ void release_jit_block(void *code_area1, void *code_area2, size_t size)
 	munmap(code_area2, size);
 }
 
+#endif // !TARGET_NO_REC
+
 } // namespace virtmem
 
 #endif // !__SWITCH__
 
+#ifndef TARGET_NO_REC
 namespace virtmem
 {
 
@@ -535,3 +542,4 @@ void flush_cache(void *icache_start, void *icache_end, void *dcache_start, void 
 } // namespace virtmem
 
 #endif // #if HOST_CPU == CPU_ARM
+#endif // !TARGET_NO_REC

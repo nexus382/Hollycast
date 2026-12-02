@@ -170,18 +170,22 @@ if [ ! -f core/deps/glslang/CMakeLists.txt ]; then
 fi
 
 echo "1) macOS ($(uname -m))"
-echo "2) iOS"
+echo "2) iOS device"
+echo "3) iOS Simulator ($(uname -m))"
 read -p "Choose your target platform: " x
 
-if [ "${x:-1}" = "2" ]; then
-    if [ "$(uname -m)" = "arm64" ]; then
-        option="-DCMAKE_SYSTEM_NAME=iOS"
+if [ "${x:-1}" = "2" ] || [ "${x:-1}" = "3" ]; then
+    if [ "$x" = "2" ]; then
+        preset=ios-device
+        cmake --preset "$preset"
     else
-        option="-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+        preset=ios-simulator
+        cmake --preset "$preset" -DCMAKE_OSX_ARCHITECTURES="$(uname -m)"
     fi
-    lldbinitfolder="emulator-ios"
-    echo 'Building iOS xcodeproj for debugging'
-    echo 'Remove CODE_SIGNING_ALLOWED=NO in Build Settings if you are using your Apple Developer Certificate for signing'
+    open "build-$preset/Hollycast.xcodeproj"
+    if [ "$preset" = "ios-device" ]; then
+        echo 'Select your development team in Xcode before running on an iOS device.'
+    fi
 else
     if find_molten_vk; then
         echo "Using MoltenVK from $moltenvk_root"
@@ -206,11 +210,11 @@ else
     fi
     lldbinitfolder="emulator-osx"
     echo 'Building macOS xcodeproj for debugging'
+
+    cmake -B build -DCMAKE_BUILD_TYPE=Release $option -DUSE_BREAKPAD=NO -DCMAKE_XCODE_GENERATE_SCHEME=YES -G "Xcode"
+
+    nl=$'\n'
+    /usr/bin/sed -i '' -E "s/launchStyle/customLLDBInitFile = \"\$(SRCROOT)\/shell\/apple\/\\${lldbinitfolder}\/LLDBInitFile\"\\${nl}launchStyle/g" build/flycast.xcodeproj/xcshareddata/xcschemes/flycast.xcscheme
+    open build/flycast.xcodeproj
 fi
-
-cmake -B build -DCMAKE_BUILD_TYPE=Release $option -DUSE_BREAKPAD=NO -DCMAKE_XCODE_GENERATE_SCHEME=YES -G "Xcode"
-
-nl=$'\n'
-/usr/bin/sed -i '' -E "s/launchStyle/customLLDBInitFile = \"\$(SRCROOT)\/shell\/apple\/\\${lldbinitfolder}\/LLDBInitFile\"\\${nl}launchStyle/g" build/flycast.xcodeproj/xcshareddata/xcschemes/flycast.xcscheme
-open build/flycast.xcodeproj
 printf '\033[1;32m%s\033[0m\n' 'Once the project opens in Xcode, press Cmd+R to build and run.'

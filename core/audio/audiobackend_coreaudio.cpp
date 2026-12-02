@@ -22,6 +22,73 @@
 
 #include <AudioUnit/AudioUnit.h>
 #include <AudioToolbox/AudioQueue.h>
+#include <TargetConditionals.h>
+
+#if defined(TARGET_IPHONE)
+#include "emulator.h"
+#endif
+
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+#include <cstdlib>
+#include <cstring>
+#include <os/log.h>
+
+namespace {
+
+struct RemoteIoOutputTotals
+{
+	u64 requested = 0;
+	u64 nonzero = 0;
+	u64 zero = 0;
+	u64 underrun = 0;
+	u64 unmeasuredCallbacks = 0;
+
+	void countCopied(const u8 *data, int bytes)
+	{
+		for (int i = 0; i < bytes; i += 4)
+			if ((data[i] | data[i + 1] | data[i + 2] | data[i + 3]) != 0)
+				++nonzero;
+			else
+				++zero;
+	}
+};
+
+// A single RemoteIO render callback publishes a coherent lifetime snapshot.
+// All of these atomic types are lock-free on the Simulator.
+struct RemoteIoOutputEvidence
+{
+	static_assert(std::atomic<u64>::is_always_lock_free);
+	std::atomic<u64> sequence { 0 }, requested { 0 }, nonzero { 0 }, zero { 0 },
+			underrun { 0 }, unmeasuredCallbacks { 0 };
+
+	void add(const RemoteIoOutputTotals& totals)
+	{
+		++sequence;
+		requested += totals.requested;
+		nonzero += totals.nonzero;
+		zero += totals.zero;
+		underrun += totals.underrun;
+		unmeasuredCallbacks += totals.unmeasuredCallbacks;
+		++sequence;
+	}
+
+	bool read(RemoteIoOutputTotals& totals) const
+	{
+		for (int attempt = 0; attempt < 3; ++attempt)
+		{
+			const u64 before = sequence.load();
+			if ((before & 1) != 0)
+				continue;
+			totals = {requested.load(), nonzero.load(), zero.load(), underrun.load(), unmeasuredCallbacks.load()};
+			if (sequence.load() == before)
+				return true;
+		}
+		return false;
+	}
+};
+
+}
+#endif
 
 class CoreAudioBackend : public AudioBackend
 {
@@ -36,6 +103,31 @@ class CoreAudioBackend : public AudioBackend
 	// Captured before the callback starts; DC keeps its original output path.
 	bool hikaruOutput = false;
 
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+	bool outputEvidenceEnabled = false;
+	u64 outputInstance = 0;
+	u64 outputGeneration = 0;
+	RemoteIoOutputEvidence outputEvidence;
+	std::chrono::steady_clock::time_point nextOutputReport;
+
+	void reportOutput(const char *event, OSStatus status = noErr, const RemoteIoOutputTotals *boundary = nullptr)
+	{
+		RemoteIoOutputTotals totals;
+		if (boundary != nullptr || outputEvidence.read(totals))
+		{
+			if (boundary != nullptr)
+				totals = *boundary;
+			os_log(OS_LOG_DEFAULT, "RemoteIO output supplied event=%{public}s instance=%llu generation=%llu status=%d "
+					"requested=%llu copied_nonzero=%llu copied_zero=%llu underrun_zero=%llu unmeasured_callbacks=%llu",
+					event, (unsigned long long)outputInstance, (unsigned long long)outputGeneration, (int)status,
+					(unsigned long long)totals.requested, (unsigned long long)totals.nonzero,
+					(unsigned long long)totals.zero, (unsigned long long)totals.underrun,
+					(unsigned long long)totals.unmeasuredCallbacks);
+		}
+		nextOutputReport = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+	}
+#endif
+
 	// input buffer and indexes
 	u8 samples_input[2400];
 	static constexpr size_t InputBufSize = sizeof(samples_input);
@@ -43,11 +135,32 @@ class CoreAudioBackend : public AudioBackend
 	std::atomic<int> input_rptr;
 	AudioQueueRef recordQueue;
 
+	void waitForOutputSpace()
+	{
+#if defined(TARGET_IPHONE)
+		// RemoteIO may stop calling back as the audio session deactivates.
+		// Poll only while the queue is full so stop() can join the producer.
+		bufferEmpty.Wait(20);
+#else
+		bufferEmpty.Wait();
+#endif
+	}
+
 	static OSStatus renderCallback(void* ctx, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* ts,
 								UInt32 bus, UInt32 frames, AudioBufferList* abl)
 	{
 		CoreAudioBackend *backend = (CoreAudioBackend *)ctx;
 		if (backend->hikaruOutput) audioOutputRequested(frames);
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+		RemoteIoOutputTotals totals;
+		const bool measure = backend->outputEvidenceEnabled && abl->mNumberBuffers == 1
+				&& abl->mBuffers[0].mNumberChannels == 2 && abl->mBuffers[0].mDataByteSize == u64(frames) * 4;
+		if (backend->outputEvidenceEnabled)
+		{
+			totals.requested = frames;
+			totals.unmeasuredCallbacks = !measure;
+		}
+#endif
 		for (int i = 0; i < abl->mNumberBuffers; i++)
 		{
 			int size = abl->mBuffers[i].mDataByteSize;
@@ -60,11 +173,23 @@ class CoreAudioBackend : public AudioBackend
 					if (backend->hikaruOutput) audioOutputUnderrun(size / 4);
 					//printf("Core Audio: buffer underrun %d bytes (%d)", size, abl->mBuffers[i].mDataByteSize);
 					memset(outBuffer, '\0', size);
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+					if (backend->outputEvidenceEnabled)
+					{
+						if (measure)
+							totals.underrun += size / 4;
+						backend->outputEvidence.add(totals);
+					}
+#endif
 					return noErr;
 				}
 				avail = std::min(avail, size);
 				avail = std::min(avail, (int)backend->BUFSIZE - backend->samples_rptr);
 				memcpy(outBuffer, backend->samples_temp + backend->samples_rptr, avail);
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+				if (measure)
+					totals.countCopied(outBuffer, avail);
+#endif
 				backend->samples_rptr = (backend->samples_rptr + avail) % backend->BUFSIZE;
 				size -= avail;
 				outBuffer += avail;
@@ -73,6 +198,10 @@ class CoreAudioBackend : public AudioBackend
 			}
 		}
 
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+		if (backend->outputEvidenceEnabled)
+			backend->outputEvidence.add(totals);
+#endif
 		return noErr;
 	}
 
@@ -157,6 +286,13 @@ public:
 		samples_rptr = 0;
 		samples_wptr = 0;
 		hikaruOutput = settings.platform.isHikaru();
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+		const char *optIn = std::getenv("HOLLYCAST_IOS_AUDIO_EVIDENCE");
+		outputEvidenceEnabled = optIn != nullptr && std::strcmp(optIn, "1") == 0;
+		// Take the baseline before RemoteIO can request the first frames.
+		RemoteIoOutputTotals startBaseline;
+		const bool haveStartBaseline = outputEvidenceEnabled && outputEvidence.read(startBaseline);
+#endif
 
 		err = AudioOutputUnitStart(audioUnit);
 		if (err != noErr)
@@ -166,6 +302,14 @@ public:
 			AudioComponentInstanceDispose(audioUnit);
 			return false;
 		}
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+		if (outputEvidenceEnabled)
+		{
+			++outputInstance;
+			++outputGeneration;
+			reportOutput("start", err, haveStartBaseline ? &startBaseline : nullptr);
+		}
+#endif
 
 		bufferEmpty.Set();
 
@@ -182,12 +326,16 @@ public:
 			{
 				if (!wait)
 					break;
+#if defined(TARGET_IPHONE)
+				if (!emu.running())
+					break;
+#endif
 				if (hikaruOutput) {
 					const auto start = std::chrono::steady_clock::now();
-					bufferEmpty.Wait();
+					waitForOutputSpace();
 					audioOutputWaited(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
 				} else
-					bufferEmpty.Wait();
+					waitForOutputSpace();
 				continue;
 			}
 			avail = std::min(avail, size);
@@ -198,14 +346,26 @@ public:
 			size -= avail;
 		}
 	
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+		if (outputEvidenceEnabled && std::chrono::steady_clock::now() >= nextOutputReport)
+			reportOutput("progress");
+#endif
 		return 1;
 	}
 
 	void term() override
 	{
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+		const OSStatus stopStatus = AudioOutputUnitStop(audioUnit);
+#else
 		AudioOutputUnitStop(audioUnit);
+#endif
 		AudioUnitUninitialize(audioUnit);
 		AudioComponentInstanceDispose(audioUnit);
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+		if (outputEvidenceEnabled)
+			reportOutput("stop", stopStatus);
+#endif
 		bufferEmpty.Set();
 		delete [] samples_temp;
 		samples_temp = nullptr;
@@ -213,10 +373,28 @@ public:
 
 	void clear() override
 	{
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+		const OSStatus stopStatus = AudioOutputUnitStop(audioUnit);
+		if (outputEvidenceEnabled)
+			reportOutput("clear-stop", stopStatus);
+#else
 		AudioOutputUnitStop(audioUnit);
+#endif
 		samples_rptr = samples_wptr.load();
 		bufferEmpty.Set();
+#if defined(TARGET_IPHONE) && TARGET_OS_SIMULATOR
+		RemoteIoOutputTotals startBaseline;
+		const bool haveStartBaseline = outputEvidenceEnabled && outputEvidence.read(startBaseline);
+		const OSStatus startStatus = AudioOutputUnitStart(audioUnit);
+		if (outputEvidenceEnabled)
+		{
+			if (startStatus == noErr)
+				++outputGeneration;
+			reportOutput("clear-start", startStatus, haveStartBaseline ? &startBaseline : nullptr);
+		}
+#else
 		AudioOutputUnitStart(audioUnit);
+#endif
 	}
 
 	u32 queuedFrames() override

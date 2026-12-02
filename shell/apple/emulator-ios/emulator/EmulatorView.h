@@ -17,8 +17,12 @@
 	You should have received a copy of the GNU General Public License
 	along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
+#ifdef USE_METAL
+#import <MetalKit/MetalKit.h>
+@interface EmulatorView : MTKView
+#else
 #import <GLKit/GLKit.h>
-
 @interface EmulatorView : GLKView
+#endif
 
 @end

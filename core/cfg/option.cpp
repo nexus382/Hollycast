@@ -26,7 +26,7 @@ namespace config {
 
 // Dynarec
 
-Option<bool> DynarecEnabled("Dynarec.Enabled", true);
+Option<bool> DynarecEnabled("Dynarec.Enabled", FEAT_SHREC != DYNAREC_NONE);
 Option<int> Sh4Clock("Sh4Clock", 200);
 Option<int> FastForwardSpeedLimit("FastForwardSpeedLimit", 300);
 Option<bool> FastForwardAudio("FastForwardAudio", false);
@@ -70,7 +70,11 @@ Option<int, false> MenuBarVisibility("MenuBarVisibility", static_cast<int>(MenuB
 
 // Sound
 
+#if defined(TARGET_IPHONE) && defined(HOLLYCAST_JITLESS)
+Option<bool> DSPEnabled("aica.DSPEnabled", true);
+#else
 Option<bool> DSPEnabled("aica.DSPEnabled", false);
+#endif
 #if HOST_CPU == CPU_ARM
 Option<int> AudioBufferSize("aica.BufferSize", 5644);	// 128 ms
 #else

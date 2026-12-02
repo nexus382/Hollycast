@@ -1,6 +1,6 @@
 # Portions Copyright 2026 The Hollycast Authors
 
-if(APPLE AND NOT LIBRETRO)
+if((APPLE OR CMAKE_SYSTEM_NAME STREQUAL "iOS") AND NOT LIBRETRO)
 	# Requirement from SDL
 	# Minimum version for $<LINK_LIBRARY:feature,library-list>
 	cmake_minimum_required(VERSION 3.24)
@@ -27,11 +27,12 @@ if(MINGW)
 	add_link_options("-Wl,--subsystem,windows:6.1")
 endif()
 
-if(APPLE)
-	if(CMAKE_SYSTEM_NAME STREQUAL iOS)
-		set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum iOS deployment version")
-		set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "")
-	elseif(CMAKE_SYSTEM_NAME STREQUAL tvOS)
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+	# Xcode 27 requires iOS 15 or newer for both iPhone and Simulator builds.
+	set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum iOS deployment version")
+	set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iOS target architectures")
+elseif(APPLE)
+	if(CMAKE_SYSTEM_NAME STREQUAL tvOS)
 		set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum tvOS deployment version")
 		set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "")
 	else()
@@ -96,13 +97,19 @@ option(USE_VULKAN "Build with Vulkan support" ON)
 set(USE_METAL_DEFAULT OFF)
 if(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT IOS AND NOT LIBRETRO)
 	set(USE_METAL_DEFAULT ON)
+elseif(IOS AND NOT LIBRETRO AND NOT USE_OPENGL)
+	set(USE_METAL_DEFAULT ON)
 endif()
-option(USE_METAL "Build the experimental native Metal renderer (standalone macOS)" ${USE_METAL_DEFAULT})
+option(USE_METAL "Build the experimental native Metal renderer (standalone Apple platforms)" ${USE_METAL_DEFAULT})
 set(MOLTENVK_DYLIB "" CACHE FILEPATH "Path to macOS MoltenVK dylib for macOS Vulkan builds")
 option(USE_DX9 "Build with Direct3D 9 support" ON)
 option(USE_DX11 "Build with Direct3D 11 support" ON)
 option(LIBRETRO "Build libretro core" OFF)
-option(USE_OPENGL "Use OpenGL API" ON)
+set(USE_OPENGL_DEFAULT ON)
+if(IOS AND USE_METAL AND NOT LIBRETRO)
+	set(USE_OPENGL_DEFAULT OFF)
+endif()
+option(USE_OPENGL "Use OpenGL API" ${USE_OPENGL_DEFAULT})
 if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND USE_OPENGL
    AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
 	set(HOLLYCAST_HAVE_REMOTE_PLAY ON)
@@ -134,18 +141,30 @@ option(ENABLE_FC_PROFILER "Build with support for host app (Hollycast) profiler"
 option(USE_DISCORD "Use Discord Presence API" OFF)
 option(USE_LIBCDIO "Use libcdio for CDROM access" OFF)
 option(USE_DREAMLINK_DEVICES "Use DreamLink devices" ON)
+option(HOLLYCAST_JITLESS "Use interpreter backends for SH-4, ARM7 and DSP" ${IOS})
 
 if(ASAN AND MSVC)
 	add_compile_options(/fsanitize=address)
 	add_link_options(/INCREMENTAL:NO)
 endif()
 
-if(IOS AND NOT LIBRETRO)
-	set(USE_VULKAN OFF CACHE BOOL "Force vulkan off" FORCE)
+if(IOS)
+	if(NOT HOLLYCAST_JITLESS)
+		message(FATAL_ERROR "iOS requires HOLLYCAST_JITLESS=ON")
+	endif()
+	if(NOT LIBRETRO)
+		set(USE_VULKAN OFF CACHE BOOL "Force vulkan off" FORCE)
+		if((NOT USE_OPENGL AND NOT USE_METAL) OR (USE_OPENGL AND USE_METAL))
+			message(FATAL_ERROR "Select exactly one standalone iOS graphics backend: USE_OPENGL or USE_METAL")
+		endif()
+	endif()
+endif()
+if(HOLLYCAST_JITLESS)
+	message(STATUS "CPU backends: SH-4 interpreter, ARM7 interpreter, DSP interpreter")
 endif()
 
-if(USE_METAL AND (NOT APPLE OR IOS OR LIBRETRO))
-	message(FATAL_ERROR "USE_METAL is supported only by standalone macOS builds")
+if(USE_METAL AND (NOT APPLE OR LIBRETRO))
+	message(FATAL_ERROR "USE_METAL is supported only by standalone Apple builds")
 endif()
 if(USE_METAL)
 	enable_language(OBJC OBJCXX)
@@ -186,8 +205,9 @@ if(ENABLE_CTEST AND NOT BUILD_TESTING)
 endif()
 
 if(IOS AND NOT LIBRETRO)
-	set(CMAKE_Swift_LANGUAGE_VERSION 5.0)
-	enable_language(Swift)
+	enable_language(OBJC OBJCXX)
+	set(CMAKE_OBJCXX_STANDARD ${CMAKE_CXX_STANDARD})
+	set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 endif()
 
 find_package(Git)
@@ -383,7 +403,9 @@ if(WINDOWS_STORE)
 	set(USE_VULKAN OFF)
 endif()
 
-set_target_properties(${PROJECT_NAME} PROPERTIES LINK_FLAGS_RELEASE -s)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+	set_target_properties(${PROJECT_NAME} PROPERTIES LINK_FLAGS_RELEASE -s)
+endif()
 if(MSVC)
 	target_compile_options(${PROJECT_NAME} PRIVATE /GR /GS- /utf-8 /MP)
 	if(WINDOWS_STORE)
@@ -403,10 +425,12 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
 		$<$<BOOL:${APPLE}>:GL_SILENCE_DEPRECATION>
 		$<$<BOOL:${ENABLE_LOG}>:DEBUGFAST>
 		$<$<BOOL:${IOS}>:TARGET_IPHONE>
+		$<$<BOOL:${HOLLYCAST_JITLESS}>:TARGET_NO_REC>
+		$<$<BOOL:${HOLLYCAST_JITLESS}>:HOLLYCAST_JITLESS>
 		$<$<BOOL:${TARGET_MAC}>:TARGET_MAC>
-		$<$<BOOL:${IOS}>:GLES>
-		$<$<BOOL:${IOS}>:GLES3>
-		$<$<BOOL:${IOS}>:GLES_SILENCE_DEPRECATION>
+		$<$<AND:$<BOOL:${IOS}>,$<NOT:$<BOOL:${USE_METAL}>>>:GLES>
+		$<$<AND:$<BOOL:${IOS}>,$<NOT:$<BOOL:${USE_METAL}>>>:GLES3>
+		$<$<AND:$<BOOL:${IOS}>,$<NOT:$<BOOL:${USE_METAL}>>>:GLES_SILENCE_DEPRECATION>
 		$<$<BOOL:${MSVC}>:_CRT_NONSTDC_NO_WARNINGS>
 		$<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS>
 		$<$<BOOL:${MSVC}>:_WINSOCK_DEPRECATED_NO_WARNING>
@@ -548,7 +572,7 @@ add_subdirectory(core/deps/glm)
 target_link_libraries(${PROJECT_NAME} PRIVATE glm::glm)
 
 if(USE_VULKAN OR NOT LIBRETRO)
-	if(USE_HOST_GLSLANG)
+	if(USE_HOST_GLSLANG AND NOT IOS)
 		find_package(glslang REQUIRED)
 	else()
 		option(BUILD_EXTERNAL "Build external dependencies in /External" OFF)
@@ -696,7 +720,7 @@ if(NOT WITH_SYSTEM_ZLIB)
 	set(ZLIB_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${ZLIB_RELATIVE_PATH}" "${CMAKE_CURRENT_BINARY_DIR}/${ZLIB_RELATIVE_PATH}")
 endif()
 
-if(PKG_CONFIG_FOUND AND USE_HOST_LIBCHDR)
+if(PKG_CONFIG_FOUND AND USE_HOST_LIBCHDR AND NOT IOS)
 	pkg_check_modules(LIBCHDR IMPORTED_TARGET libchdr)
 	target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::LIBCHDR)
 else()
@@ -830,6 +854,9 @@ if(ASAN)
 	elseif(ANDROID)
 		target_compile_options(${PROJECT_NAME} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
 		set_target_properties(${PROJECT_NAME} PROPERTIES LINK_FLAGS -fsanitize=address)
+	elseif(APPLE)
+		target_compile_options(${PROJECT_NAME} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+		target_link_options(${PROJECT_NAME} PRIVATE -fsanitize=address)
 	else()
 		target_compile_options(${PROJECT_NAME} PRIVATE -fsanitize=address -static-libasan)
 		set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=address -static-libasan")
@@ -1280,7 +1307,7 @@ if(ENABLE_GDB_SERVER)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE GDB_SERVER)
 endif()
 
-if("arm" IN_LIST ARCHITECTURE AND NOT APPLE)
+if("arm" IN_LIST ARCHITECTURE AND NOT APPLE AND NOT HOLLYCAST_JITLESS)
 	if(MSVC)
 		target_compile_options(${PROJECT_NAME} PRIVATE "/Zc:__cplusplus")
 	endif()
@@ -1316,7 +1343,7 @@ if("arm" IN_LIST ARCHITECTURE AND NOT APPLE)
 		core/deps/vixl/utils-vixl.cc
 		core/deps/vixl/utils-vixl.h)
 endif()
-if("arm64" IN_LIST ARCHITECTURE)
+if("arm64" IN_LIST ARCHITECTURE AND NOT HOLLYCAST_JITLESS)
 	if(MSVC)
 		target_compile_options(${PROJECT_NAME} PRIVATE "/Zc:__cplusplus")
 	endif()
@@ -1356,7 +1383,7 @@ if("arm64" IN_LIST ARCHITECTURE)
 		core/deps/vixl/utils-vixl.h)
 	target_sources(${PROJECT_NAME} PRIVATE core/rec-ARM64/rec_arm64.cpp core/rec-ARM64/arm64_regalloc.h)
 endif()
-if("x86" IN_LIST ARCHITECTURE OR "x86_64" IN_LIST ARCHITECTURE)
+if(("x86" IN_LIST ARCHITECTURE OR "x86_64" IN_LIST ARCHITECTURE) AND NOT HOLLYCAST_JITLESS)
 	add_subdirectory(core/deps/xbyak EXCLUDE_FROM_ALL)
 	target_link_libraries(${PROJECT_NAME} PRIVATE xbyak::xbyak)
 	if(CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -1374,7 +1401,7 @@ if("x86" IN_LIST ARCHITECTURE OR "x86_64" IN_LIST ARCHITECTURE)
 	endif()
 endif()
 
-if((USE_OPENGL OR USE_GLES2 OR USE_GLES) AND NOT LIBRETRO)
+if((USE_OPENGL OR USE_GLES2 OR USE_GLES) AND NOT LIBRETRO AND NOT IOS)
 	add_library(glad STATIC core/deps/glad/src/gl.c)
 	if(NOT APPLE AND NOT WIN32 AND NOT SDL2_FOUND)
 		# When SDL2 is not found, we can use EGL with ANativeWindow (Android) or X11
@@ -1443,9 +1470,13 @@ if(NOT LIBRETRO)
 		string(TIMESTAMP YEAR "%Y")
 		string(REGEX MATCH "^[^-]+" TAG_VERSION ${GIT_VERSION})
 		if(IOS)
-			set_property(TARGET ${PROJECT_NAME} PROPERTY XCODE_ATTRIBUTE_SWIFT_VERSION "5.0")
-			add_subdirectory(shell/apple/emulator-ios/AltKit)
-			target_link_libraries(${PROJECT_NAME} PRIVATE AltKit)
+			string(REGEX MATCH "^[vV]?([0-9]+\\.[0-9]+\\.[0-9]+)(-|$)" IOS_VERSION_TAG "${GIT_VERSION}")
+			if(IOS_VERSION_TAG)
+				set(IOS_MARKETING_VERSION "${CMAKE_MATCH_1}")
+			else()
+				set(IOS_MARKETING_VERSION "0.0.0")
+			endif()
+			set(HOLLYCAST_IOS_BUILD_NUMBER "1" CACHE STRING "Numeric iOS bundle build number")
 
 			target_sources(${PROJECT_NAME} PRIVATE
 					shell/apple/common/http_client.mm
@@ -1468,8 +1499,6 @@ if(NOT LIBRETRO)
 					shell/apple/emulator-ios/emulator/iCade-iOS/iCadeReaderView.h
 					shell/apple/emulator-ios/emulator/iCade-iOS/iCadeReaderView.m
 					shell/apple/emulator-ios/emulator/iCade-iOS/iCadeState.h)
-			target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fobjc-arc -fmodules>)
-			set_source_files_properties(shell/apple/emulator-ios/emulator/FlycastViewController.mm PROPERTIES COMPILE_OPTIONS -fcxx-modules)
 			set_source_files_properties(shell/apple/emulator-ios/emulator/iCade-iOS/iCadeReaderView.m PROPERTIES COMPILE_OPTIONS -fno-objc-arc)
 
 			set(IOS_RESOURCES
@@ -1490,47 +1519,39 @@ if(NOT LIBRETRO)
 				MACOSX_BUNDLE_GUI_IDENTIFIER "org.hollycast.Hollycast"
 				MACOSX_BUNDLE_BUNDLE_NAME "Hollycast"
 				MACOSX_BUNDLE_LONG_VERSION_STRING "${GIT_VERSION}"
-				MACOSX_BUNDLE_SHORT_VERSION_STRING "${TAG_VERSION}"
-				MACOSX_BUNDLE_BUNDLE_VERSION "${GIT_HASH}"
+				MACOSX_BUNDLE_SHORT_VERSION_STRING "${IOS_MARKETING_VERSION}"
+				MACOSX_BUNDLE_BUNDLE_VERSION "${HOLLYCAST_IOS_BUILD_NUMBER}"
 				MACOSX_BUNDLE_COPYRIGHT "Copyright © ${YEAR} The Hollycast Authors. All rights reserved."
 				MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/shell/apple/emulator-ios/plist.in
 
 				XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT "dwarf-with-dsym"
+				XCODE_ATTRIBUTE_GCC_GENERATE_DEBUGGING_SYMBOLS YES
+				XCODE_ATTRIBUTE_CLANG_DEBUG_INFORMATION_LEVEL[variant=Release] "line-tables-only"
 				XCODE_ATTRIBUTE_GCC_PREFIX_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/shell/apple/emulator-ios/emulator/flycast-ios-Prefix.pch"
 				XCODE_ATTRIBUTE_GCC_PRECOMPILE_PREFIX_HEADER "YES"
-				XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
-				XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
 				XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
+				XCODE_ATTRIBUTE_LD_GENERATE_MAP_FILE YES
+				XCODE_ATTRIBUTE_SUPPORTS_MACCATALYST "NO"
 				XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC YES
 				XCODE_ATTRIBUTE_COMBINE_HIDPI_IMAGES NO
 				XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
 				XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.hollycast.Hollycast")
 
-			find_library(UIKIT UIKit)
-			find_library(FOUNDATION Foundation)
-			find_library(GLKIT GLKit)
-			find_library(GAMECONTROLLER GameController)
-			find_library(AUDIOTOOLBOX AudioToolbox)
-			find_library(AVFOUNDATION AVFoundation)
 			target_link_libraries(${PROJECT_NAME} PRIVATE
-				${UIKIT}
-				${FOUNDATION}
-				${GLKIT}
-				${GAMECONTROLLER}
-				${AUDIOTOOLBOX}
-				${AVFOUNDATION})
-
-			add_custom_target(Hollycast.IPA ALL
-				DEPENDS ${PROJECT_NAME}
-				COMMENT "Building IPA"
-				COMMAND mkdir -p ${CMAKE_CURRENT_BINARY_DIR}/Payload
-				COMMAND rm -rf ${CMAKE_CURRENT_BINARY_DIR}/Payload/*
-				COMMAND cp -r ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>-${CMAKE_OSX_SYSROOT}/Hollycast.app ${CMAKE_CURRENT_BINARY_DIR}/Payload
-				COMMAND for lib in ${CMAKE_CURRENT_BINARY_DIR}/Payload/Hollycast.app/Frameworks/*.dylib
-				COMMAND do xcrun bitcode_strip -r $lib -o $lib
-				COMMAND done
-				COMMAND ldid -S${CMAKE_CURRENT_SOURCE_DIR}/shell/apple/emulator-ios/emulator/flycast.entitlements ${CMAKE_CURRENT_BINARY_DIR}/Payload/Hollycast.app/Hollycast
-				COMMAND ${CMAKE_COMMAND} -E tar "cfv" "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>-${CMAKE_OSX_SYSROOT}/Hollycast.ipa" --format=zip ${CMAKE_CURRENT_BINARY_DIR}/Payload)
+				"-framework AudioToolbox"
+				"-framework AVFoundation"
+				"-framework CoreGraphics"
+				"-framework CoreHaptics"
+				"-framework Foundation"
+				"-framework GameController"
+				"-framework UIKit")
+			if(USE_METAL)
+				target_link_libraries(${PROJECT_NAME} PRIVATE "-framework MetalKit")
+			else()
+				target_link_libraries(${PROJECT_NAME} PRIVATE "-framework GLKit" "-framework OpenGLES")
+			endif()
+			target_link_options(${PROJECT_NAME} PRIVATE
+				"SHELL:-weak_framework UniformTypeIdentifiers")
 		else()
 
 			target_sources(${PROJECT_NAME} PRIVATE
@@ -1695,8 +1716,8 @@ if(NINTENDO_SWITCH)
 	endif()
 endif()
 
-if(IOS)
-	install(FILES "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>-${CMAKE_OSX_SYSROOT}/Hollycast.ipa" TYPE BIN)
+if(IOS AND NOT LIBRETRO)
+	install(TARGETS ${PROJECT_NAME} BUNDLE DESTINATION ".")
 elseif(NINTENDO_SWITCH AND NOT LIBRETRO)
 	install(FILES ${CMAKE_BINARY_DIR}/Hollycast.nro DESTINATION "${CMAKE_INSTALL_BINDIR}")
 elseif(LIBRETRO)

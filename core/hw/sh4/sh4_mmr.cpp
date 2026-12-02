@@ -685,7 +685,11 @@ void serialize(Serializer& ser)
 
 	interrupts_serialize(ser);
 
-	ser << (*p_sh4rcb).cntx;
+	// Keep the existing context layout in save states. The store-queue
+	// function belongs to this process and is selected from the guest QACRs.
+	Sh4Context savedContext = Sh4cntx;
+	savedContext.doSqWrite = nullptr;
+	ser << savedContext;
 
 	sh4_sched_serialize(ser);
 }
@@ -717,7 +721,12 @@ void deserialize(Deserializer& deser)
 	CCN_QACR_write<0>(0, CCN_QACR0.reg_data);
 	CCN_QACR_write<1>(0, CCN_QACR1.reg_data);
 
-	deser >> (*p_sh4rcb).cntx;
+	Sh4Context restoredContext;
+	deser >> restoredContext;
+	// The QACR writes above installed the handler for the restored registers.
+	// Older states contain the address from the process that created them.
+	restoredContext.doSqWrite = Sh4cntx.doSqWrite;
+	Sh4cntx = restoredContext;
 
 	sh4_sched_deserialize(deser);
 	// let the serial port reschedule its callback after the scheduler has been deserialized

@@ -237,6 +237,7 @@ void create_mappings(const Mapping *vmem_maps, unsigned nummaps)
 	}
 }
 
+#ifndef TARGET_NO_REC
 // Prepares the code region for JIT operations, thus marking it as RWX
 bool prepare_jit_block(void *code_area, size_t size, void **code_area_rwx)
 {
@@ -280,6 +281,8 @@ void release_jit_block(void *code_area1, void *code_area2, size_t size)
 	svcUnmapProcessMemory(code_area2, envGetOwnProcessHandle(), (u64)code_area1, size_aligned);
 	virtmemUnlock();
 }
+
+#endif // !TARGET_NO_REC
 
 } // namespace virtmem
 

@@ -70,6 +70,7 @@ enum misc_command {
 };
 
 void gdrom_hle_op();
+void gdrom_hle_direct_op();
 void gdrom_hle_reset();
 
 typedef enum : int32_t {

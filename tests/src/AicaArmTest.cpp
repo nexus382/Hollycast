@@ -1,90 +1,195 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "types.h"
 
-#if FEAT_AREC != DYNAREC_NONE
 #include "hw/mem/addrspace.h"
 #include "hw/arm7/arm7.h"
 #include "hw/aica/aica_if.h"
 #include "hw/aica/aica_mem.h"
 #include "hw/aica/board_state.h"
+#if FEAT_AREC != DYNAREC_NONE
 #include "hw/arm7/arm7_rec.h"
+#endif
 #include "hw/arm7/arm_mem.h"
 #ifdef USE_HIKARU
 #include "hw/hikaru/sound.h"
 #endif
 #include "emulator.h"
+#include "cfg/option.h"
 
 #include "gtest/gtest.h"
 #include <array>
 #include <cstdlib>
 #include <fstream>
 
-static const u32 N_FLAG = 1 << 31;
-static const u32 Z_FLAG = 1 << 30;
-static const u32 C_FLAG = 1 << 29;
-static const u32 V_FLAG = 1 << 28;
-static const u32 NZCV_MASK = N_FLAG | Z_FLAG | C_FLAG | V_FLAG;
+namespace aica {
+
+#ifdef USE_HIKARU
 static unsigned boardTestMidiCalls;
 static void boardTestMidiReceiver(u8) { ++boardTestMidiCalls; }
+#endif
 
-
-namespace aica::arm::recompiler {
-
-extern void (*EntryPoints[])();
-
-class AicaArmTest : public ::testing::Test {
+class AicaInterpreterTest : public ::testing::Test {
 protected:
 	void SetUp() override
 	{
-		if (!addrspace::reserve())
-			die("addrspace::reserve failed");
+		ASSERT_TRUE(addrspace::reserve());
 		emu.init();
 		emu.dc_reset(true);
-		Arm7Enabled = true;
-	}
-
-	void PrepareOp(u32 op)
-	{
-		PrepareOps(1, &op);
-	}
-
-	void PrepareOps(int count, u32 *ops)
-	{
-		arm_Reg[R15_ARM_NEXT].I = 0x1000;
-		for (int i = 0; i < count; i++)
-			*(u32*)&aica_ram[0x1000 + i * 4] = ops[i];
-		*(u32*)&aica_ram[0x1000 + count * 4] = 0xea000000 | ((u32)(-count * 4 - 8) << 2);	// b pc+8-12
-		flush();
-		compile();
-	}
-
-	void RunOp()
-	{
-		arm_Reg[R15_ARM_NEXT].I = 0x1000;
-		arm_Reg[CYCL_CNT].I = 1;
-		arm_mainloop(arm_Reg, EntryPoints);
-	}
-	void ResetNZCV()
-	{
-		arm_Reg[RN_PSR_FLAGS].I &= ~NZCV_MASK;
+		arm::resetInterpreter();
 	}
 };
-#define ASSERT_NZCV_EQ(expected) ASSERT_EQ(arm_Reg[RN_PSR_FLAGS].I & NZCV_MASK, (expected));
 
-TEST_F(AicaArmTest, ZeroCycleBudgetDoesNotDispatch)
+using namespace arm;
+
+TEST_F(AicaInterpreterTest, CycleBudgetAndConditionalStore)
 {
-	PrepareOp(0xe2800001);	// add r0, r0, #1
-	arm_Reg[0].I = 0;
+	*(u32*)&aica_ram[0x1000] = 0xe2500001; // subs r0, r0, #1
+	*(u32*)&aica_ram[0x1004] = 0x15810000; // strne r0, [r1]
+	*(u32*)&aica_ram[0x1008] = 0x05812000; // streq r2, [r1]
 	arm_Reg[R15_ARM_NEXT].I = 0x1000;
-	arm_Reg[CYCL_CNT].I = 0;
-
-	arm_mainloop(arm_Reg, EntryPoints);
-
-	EXPECT_EQ(arm_Reg[0].I, 0u);
+	arm_Reg[0].I = 1;
+	arm_Reg[1].I = 0x2000;
+	arm_Reg[2].I = 0x12345678;
+	u32& result = *(u32*)&aica_ram[0x2000];
+	result = 0xfeedbeef;
+	runInterpreterCycles(1);
 	EXPECT_EQ(arm_Reg[R15_ARM_NEXT].I, 0x1000u);
+	EXPECT_EQ(arm_Reg[0].I, 1u);
+
+	Arm7Enabled = true;
+	runInterpreterCycles(0);
+	EXPECT_EQ(arm_Reg[R15_ARM_NEXT].I, 0x1000u);
+	runInterpreterCycles(1);
+	EXPECT_EQ(arm_Reg[R15_ARM_NEXT].I, 0x1004u);
+	EXPECT_EQ(arm_Reg[0].I, 0u);
+	EXPECT_EQ(arm_Reg[RN_PSR_FLAGS].FLG.NZCV, 6u); // Z and C
+	EXPECT_EQ(result, 0xfeedbeefu);
+
+	runInterpreterCycles(5); // Use the remainder of SUBS's six-cycle budget.
+	EXPECT_EQ(arm_Reg[R15_ARM_NEXT].I, 0x1004u);
+	runInterpreterCycles(1);
+	EXPECT_EQ(arm_Reg[R15_ARM_NEXT].I, 0x1008u);
+	EXPECT_EQ(result, 0xfeedbeefu);
+	runInterpreterCycles(6);
+	EXPECT_EQ(arm_Reg[R15_ARM_NEXT].I, 0x100cu);
+	EXPECT_EQ(result, 0x12345678u);
 }
 
-TEST_F(AicaArmTest, InterpreterExecutionStateIsIndependent)
+#if FEAT_AREC == DYNAREC_NONE
+TEST_F(AicaInterpreterTest, NativeResetDiscardsPastArmCycleDebt)
+{
+	// The native Dreamcast sample path runs 512 ARM cycles. Straight-line
+	// ADD instructions run in six cycles each, leaving a four-cycle remainder.
+	for (u32 address = 0; address < 512; address += 4)
+		writeMem<u32>(address, 0xe2800001); // add r0, r0, #1
+
+	Arm7Enabled = true;
+	avoidRaceCondition();
+	ASSERT_LT(arm7ClockTicks, 0);
+	writeAicaReg<u16>(0x2c00, 1); // assert ARM reset
+	writeAicaReg<u16>(0x2c00, 0); // release ARM reset using the native path
+	ASSERT_TRUE(Arm7Enabled);
+	EXPECT_EQ(arm7ClockTicks, 0);
+
+	run(1);
+	EXPECT_EQ(arm_Reg[0].I, 86u);
+	EXPECT_EQ(arm_Reg[R15_ARM_NEXT].I, 86u * 4);
+	EXPECT_EQ(arm7ClockTicks, 4);
+}
+
+TEST_F(AicaInterpreterTest, NativeAicaStateRestoresArmCycleRemainder)
+{
+	for (u32 address = 0; address < 1024; address += 4)
+		writeMem<u32>(address, 0xe2800001); // add r0, r0, #1
+	writeAicaReg<u16>(0x2c00, 0);
+	run(1);
+	ASSERT_EQ(arm7ClockTicks, 4);
+
+	Serializer measure;
+	aica::serialize(measure);
+	std::vector<u8> bytes(measure.size());
+	Serializer serializer(bytes.data(), bytes.size());
+	aica::serialize(serializer);
+
+	writeAicaReg<u16>(0x2c00, 1);
+	writeAicaReg<u16>(0x2c00, 0);
+	ASSERT_EQ(arm7ClockTicks, 0);
+	Deserializer restored(bytes.data(), bytes.size());
+	aica::deserialize(restored);
+	EXPECT_EQ(restored.size(), bytes.size());
+	ASSERT_EQ(arm7ClockTicks, 4);
+
+	// The restored four-cycle remainder changes the next sample's dispatch
+	// from 86 instructions to 85.
+	run(1);
+	EXPECT_EQ(arm_Reg[0].I, 171u);
+	EXPECT_EQ(arm_Reg[R15_ARM_NEXT].I, 171u * 4);
+	EXPECT_EQ(arm7ClockTicks, 2);
+}
+#endif
+
+TEST_F(AicaInterpreterTest, BoardDspProcessesExternalInputOnEachSample)
+{
+	BoardState original, board;
+	original.save();
+	const bool savedDspEnabled = config::DSPEnabled;
+	config::DSPEnabled = true;
+	board.initialize();
+	// Feed EXTS0 through a 1/2 gain to effect 0. The output stage reads
+	// the preceding microinstruction's accumulator.
+	DSPData->MPRO[1] = 0x8000 | (1 << 13) | (0x30 << 7);
+	DSPData->MPRO[2] = 0x0002; // ZERO: no accumulator addend
+	DSPData->MPRO[6] = 0x1000; // EWT to EFREG[0]
+	DSPData->COEF[0] = 0x4000;
+	writeAicaReg<u16>(0x2000, 0x0f00); // Effect 0 output at full volume
+	writeAicaReg<u16>(0x2800, 0x000f); // Master volume at full volume
+
+	s16 left = 0, right = 0;
+	sgc::setBoardExternalInput(1024, 0);
+	boardTimeStep(left, right);
+	EXPECT_EQ(DSPData->EFREG[0], 512u);
+	EXPECT_EQ(left, 512);
+	EXPECT_EQ(right, 512);
+	EXPECT_EQ(dsp::state.MDEC_CT, 0x8000u);
+
+	sgc::setBoardExternalInput(256, 0);
+	boardTimeStep(left, right);
+	EXPECT_EQ(DSPData->EFREG[0], 128u);
+	EXPECT_EQ(left, 128);
+	EXPECT_EQ(right, 128);
+	EXPECT_EQ(dsp::state.MDEC_CT, 0x7fffu);
+	original.load();
+	config::DSPEnabled = savedDspEnabled;
+}
+
+#if FEAT_DSPREC != DYNAREC_NONE
+TEST_F(AicaInterpreterTest, DreamcastDspRecompilerMatchesInterpreter)
+{
+	BoardState original;
+	original.save();
+	std::fill(std::begin(DSPData->MPRO), std::end(DSPData->MPRO), 0);
+	DSPData->MPRO[1] = 0x8000 | (1 << 13) | (0x30 << 7);
+	DSPData->MPRO[6] = 0x1000;
+	DSPData->COEF[0] = 0x4000;
+	DSPData->EXTS[0] = 1024;
+	DSPData->EFREG[0] = 0;
+	dsp::state.dirty = true;
+	const auto initialState = dsp::state;
+	dsp::stepInterpreter();
+	const u32 expected = DSPData->EFREG[0];
+	const auto interpretedState = dsp::state;
+	EXPECT_EQ(expected, 512u);
+	dsp::state = initialState;
+	DSPData->EFREG[0] = 0;
+	dsp::step();
+	EXPECT_EQ(DSPData->EFREG[0], expected);
+	EXPECT_EQ(dsp::state.MDEC_CT, interpretedState.MDEC_CT);
+	EXPECT_EQ(dsp::state.stopped, interpretedState.stopped);
+	original.load();
+}
+#endif
+
+TEST_F(AicaInterpreterTest, InterpreterExecutionStateIsIndependent)
 {
 	// Two independent RAM views and programs exercise switching without copying RAM.
 	RamRegion previousRam = aica_ram;
@@ -95,7 +200,7 @@ TEST_F(AicaArmTest, InterpreterExecutionStateIsIndependent)
 	ramA[0x1004 / 4] = ramB[0x1004 / 4] = 0xeafffffd; // b 0x1000
 	aica_ram.setRegion(reinterpret_cast<u8*>(ramA.data()), ramA.size() * sizeof(u32));
 	ExecutionState first, second;
-	reset();
+	resetInterpreter();
 	Arm7Enabled = true;
 	arm_Reg[R15_ARM_NEXT].I = 0x1000;
 	arm7ClockTicks = 0;
@@ -130,32 +235,7 @@ TEST_F(AicaArmTest, InterpreterExecutionStateIsIndependent)
 	aica_ram = previousRam;
 }
 
-TEST_F(AicaArmTest, DreamcastDspRecompilerMatchesInterpreter)
-{
-	BoardState original;
-	original.save();
-	std::fill(std::begin(DSPData->MPRO), std::end(DSPData->MPRO), 0);
-	DSPData->MPRO[1] = 0x8000 | (1 << 13) | (0x30 << 7);
-	DSPData->MPRO[6] = 0x1000;
-	DSPData->COEF[0] = 0x4000;
-	DSPData->EXTS[0] = 1024;
-	DSPData->EFREG[0] = 0;
-	dsp::state.dirty = true;
-	const auto initialState = dsp::state;
-	dsp::stepInterpreter();
-	const u32 expected = DSPData->EFREG[0];
-	const auto interpretedState = dsp::state;
-	ASSERT_NE(expected, 0u);
-	dsp::state = initialState;
-	DSPData->EFREG[0] = 0;
-	dsp::step();
-	EXPECT_EQ(DSPData->EFREG[0], expected);
-	EXPECT_EQ(dsp::state.MDEC_CT, interpretedState.MDEC_CT);
-	EXPECT_EQ(dsp::state.stopped, interpretedState.stopped);
-	original.load();
-}
-
-TEST_F(AicaArmTest, BoardSnapshotsKeepRegistersTimersAndCpuSeparate)
+TEST_F(AicaInterpreterTest, BoardSnapshotsKeepRegistersTimersAndCpuSeparate)
 {
 	BoardState original, first, second;
 	original.save();
@@ -182,25 +262,38 @@ TEST_F(AicaArmTest, BoardSnapshotsKeepRegistersTimersAndCpuSeparate)
 	original.load();
 }
 
-TEST_F(AicaArmTest, InterpreterUsesFullAttachedSoundRam)
+TEST_F(AicaInterpreterTest, InterpreterStoreHonorsSoundRamAperture)
 {
-	RamRegion previousRam = aica_ram;
-	std::vector<u32> ram(0x800000 / sizeof(u32));
-	ram[0x1000 / 4] = 0xe5810000; // str r0, [r1]
-	aica_ram.setRegion(reinterpret_cast<u8*>(ram.data()), ram.size() * sizeof(u32));
-	reset();
-	Arm7Enabled = true;
-	arm7ClockTicks = 0;
-	arm_Reg[R15_ARM_NEXT].I = 0x1000;
-	arm_Reg[0].I = 0x60006000;
-	arm_Reg[1].I = 0x7e0000;
-	runInterpreterCycles(1);
-	EXPECT_EQ(ram[0x7e0000 / 4], 0x60006000u);
-	EXPECT_EQ(ram[0x1e0000 / 4], 0u);
-	aica_ram = previousRam;
+	const RamRegion previousRam = aica_ram;
+	const struct {
+		u32 aperture;
+		u32 writtenAddress;
+		u32 untouchedAddress;
+	} cases[] = {
+		{2_MB, 0x1e0000, 0x7e0000},
+#ifdef USE_HIKARU
+		{8_MB, 0x7e0000, 0x1e0000},
+#endif
+	};
+	for (const auto& [aperture, writtenAddress, untouchedAddress] : cases)
+	{
+		SCOPED_TRACE(aperture);
+		std::vector<u32> ram(8_MB / sizeof(u32));
+		ram[0x1000 / 4] = 0xe5810000; // str r0, [r1]
+		aica_ram.setRegion(reinterpret_cast<u8*>(ram.data()), aperture);
+		resetInterpreter();
+		Arm7Enabled = true;
+		arm_Reg[R15_ARM_NEXT].I = 0x1000;
+		arm_Reg[0].I = 0x60006000;
+		arm_Reg[1].I = 0x7e0000;
+		runInterpreterCycles(1);
+		EXPECT_EQ(ram[writtenAddress / 4], 0x60006000u);
+		EXPECT_EQ(ram[untouchedAddress / 4], 0u);
+		aica_ram = previousRam;
+	}
 }
 
-TEST_F(AicaArmTest, BoardSampleInterruptIsLevelSensitiveAndIsolated)
+TEST_F(AicaInterpreterTest, BoardSampleInterruptIsLevelSensitiveAndIsolated)
 {
 	BoardState previous, first, second;
 	previous.save();
@@ -227,7 +320,7 @@ TEST_F(AicaArmTest, BoardSampleInterruptIsLevelSensitiveAndIsolated)
 }
 
 #ifdef USE_HIKARU
-TEST_F(AicaArmTest, HikaruSoundAdapterKeepsBoardsIndependent)
+TEST_F(AicaInterpreterTest, HikaruSoundAdapterKeepsBoardsIndependent)
 {
 	std::vector<u8> first(0x800000), second(0x800000);
 	unsigned samples = 0;
@@ -282,7 +375,7 @@ TEST_F(AicaArmTest, HikaruSoundAdapterKeepsBoardsIndependent)
 	cb.detach(cb.opaque);
 }
 
-TEST_F(AicaArmTest, HikaruBatchedSamplesMatchSingleSampleSlices)
+TEST_F(AicaInterpreterTest, HikaruBatchedSamplesMatchSingleSampleSlices)
 {
 	struct Result {
 		std::vector<std::array<s16, 2>> samples;
@@ -358,27 +451,44 @@ TEST_F(AicaArmTest, HikaruBatchedSamplesMatchSingleSampleSlices)
 }
 #endif
 
-TEST_F(AicaArmTest, BoardDmaDoesNotWritePastWaveRam)
+TEST_F(AicaInterpreterTest, DmaDoesNotWritePastWaveRamAperture)
 {
-	RamRegion previousRam = aica_ram;
+	const RamRegion previousRam = aica_ram;
 	BoardState previous, board;
 	previous.save();
 	const bool oldHost = setBoardHost(true);
-	std::vector<u8> ram(0x800000 + 16, 0xaa);
-	aica_ram.setRegion(ram.data(), 0x800000);
-	board.initialize();
-	CommonData->DMEA_hi = 0x7f;
-	CommonData->DMEA_lo = 0x3fff;
-	CommonData->DGATE = 1;
-	writeTimerAndIntReg<u16>(0x288c, 0x8011); // clear 4 words to wave RAM
-	for (size_t i = 0x7ffffc; i < 0x800000; ++i) EXPECT_EQ(ram[i], 0);
-	for (size_t i = 0x800000; i < ram.size(); ++i) EXPECT_EQ(ram[i], 0xaa);
+	const u32 apertures[] = {
+		2_MB,
+#ifdef USE_HIKARU
+		8_MB,
+#endif
+	};
+	for (const u32 aperture : apertures)
+	{
+		SCOPED_TRACE(aperture);
+		std::vector<u8> ram(aperture + 16, 0xaa);
+		aica_ram.setRegion(ram.data(), aperture);
+		board.initialize();
+		CommonData->DMEA_hi = 0x7f;
+		CommonData->DMEA_lo = 0x3fff;
+		CommonData->DGATE = 1;
+		writeTimerAndIntReg<u16>(0x288c, 0x8011); // clear 4 words to wave RAM
+		// The starting address aliases to the last word of either aperture.
+		// DMA must stop there without wrapping to address zero.
+		EXPECT_EQ(ram[aperture - 5], 0xaa);
+		for (u32 i = aperture - 4; i < aperture; ++i)
+			EXPECT_EQ(ram[i], 0);
+		for (u32 i = aperture; i < ram.size(); ++i)
+			EXPECT_EQ(ram[i], 0xaa);
+		for (u32 i = 0; i < 12; ++i)
+			EXPECT_EQ(ram[i], 0xaa);
+		aica_ram = previousRam;
+	}
 	setBoardHost(oldHost);
 	previous.load();
-	aica_ram = previousRam;
 }
 
-TEST_F(AicaArmTest, BoardDmaArmResetDoesNotTouchDreamcastReset)
+TEST_F(AicaInterpreterTest, BoardDmaArmResetDoesNotTouchDreamcastReset)
 {
 	RamRegion previousRam = aica_ram;
 	BoardState previous, board;
@@ -398,7 +508,7 @@ TEST_F(AicaArmTest, BoardDmaArmResetDoesNotTouchDreamcastReset)
 	aica_ram = previousRam;
 }
 
-TEST_F(AicaArmTest, AirTrixSoundFirmwareInitializesWhenProvided)
+TEST_F(AicaInterpreterTest, AirTrixSoundFirmwareInitializesWhenProvided)
 {
 	const char* path = std::getenv("HOLLYCAST_HIKARU_SOUND_RAM_IMAGE");
 	if (!path || !*path)
@@ -439,7 +549,7 @@ TEST_F(AicaArmTest, AirTrixSoundFirmwareInitializesWhenProvided)
 }
 
 #ifdef USE_HIKARU
-TEST_F(AicaArmTest, HikaruAdapterRunsAirTrixFirmwareWhenProvided)
+TEST_F(AicaInterpreterTest, HikaruAdapterRunsAirTrixFirmwareWhenProvided)
 {
 	const char* path = std::getenv("HOLLYCAST_HIKARU_SOUND_RAM_IMAGE");
 	if (!path || !*path)
@@ -468,6 +578,70 @@ TEST_F(AicaArmTest, HikaruAdapterRunsAirTrixFirmwareWhenProvided)
 	cb.detach(cb.opaque);
 }
 #endif
+
+} // namespace aica
+
+#if FEAT_AREC != DYNAREC_NONE
+static const u32 N_FLAG = 1 << 31;
+static const u32 Z_FLAG = 1 << 30;
+static const u32 C_FLAG = 1 << 29;
+static const u32 V_FLAG = 1 << 28;
+static const u32 NZCV_MASK = N_FLAG | Z_FLAG | C_FLAG | V_FLAG;
+namespace aica::arm::recompiler {
+
+extern void (*EntryPoints[])();
+
+class AicaArmTest : public ::testing::Test {
+protected:
+	void SetUp() override
+	{
+		if (!addrspace::reserve())
+			die("addrspace::reserve failed");
+		emu.init();
+		emu.dc_reset(true);
+		Arm7Enabled = true;
+	}
+
+	void PrepareOp(u32 op)
+	{
+		PrepareOps(1, &op);
+	}
+
+	void PrepareOps(int count, u32 *ops)
+	{
+		arm_Reg[R15_ARM_NEXT].I = 0x1000;
+		for (int i = 0; i < count; i++)
+			*(u32*)&aica_ram[0x1000 + i * 4] = ops[i];
+		*(u32*)&aica_ram[0x1000 + count * 4] = 0xea000000 | ((u32)(-count * 4 - 8) << 2);	// b pc+8-12
+		flush();
+		compile();
+	}
+
+	void RunOp()
+	{
+		arm_Reg[R15_ARM_NEXT].I = 0x1000;
+		arm_Reg[CYCL_CNT].I = 1;
+		arm_mainloop(arm_Reg, EntryPoints);
+	}
+	void ResetNZCV()
+	{
+		arm_Reg[RN_PSR_FLAGS].I &= ~NZCV_MASK;
+	}
+};
+#define ASSERT_NZCV_EQ(expected) ASSERT_EQ(arm_Reg[RN_PSR_FLAGS].I & NZCV_MASK, (expected));
+
+TEST_F(AicaArmTest, ZeroCycleBudgetDoesNotDispatch)
+{
+	PrepareOp(0xe2800001);	// add r0, r0, #1
+	arm_Reg[0].I = 0;
+	arm_Reg[R15_ARM_NEXT].I = 0x1000;
+	arm_Reg[CYCL_CNT].I = 0;
+
+	arm_mainloop(arm_Reg, EntryPoints);
+
+	EXPECT_EQ(arm_Reg[0].I, 0u);
+	EXPECT_EQ(arm_Reg[R15_ARM_NEXT].I, 0x1000u);
+}
 
 TEST_F(AicaArmTest, ArithmeticOpsTest)
 {

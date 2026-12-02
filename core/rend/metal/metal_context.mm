@@ -7,7 +7,6 @@
 #include "metal_fx.h"
 #include "metal_common.h"
 #include "metal_overlay.h"
-#include "sdl/sdl.h"
 #include "ui/imgui_driver.h"
 #include "ui/gui.h"
 #include "ui/performance_overlay.h"
@@ -19,8 +18,11 @@
 #include <cstdlib>
 #include <cstring>
 #endif
+#if !TARGET_OS_IPHONE
+#include "sdl/sdl.h"
 #include <SDL.h>
 #include <SDL_metal.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -35,12 +37,14 @@ void os_VideoRoutingTermMetal();
 
 struct MetalContext::Impl
 {
+#if !TARGET_OS_IPHONE
 	SDL_MetalView view = nullptr;
 	~Impl()
 	{
 		if (view)
 			SDL_Metal_DestroyView(view);
 	}
+#endif
 	static constexpr NSUInteger drawableCount = 3;
 	dispatch_semaphore_t slots = dispatch_semaphore_create(drawableCount);
 	int swapInterval = 1;
@@ -48,7 +52,11 @@ struct MetalContext::Impl
 	CFTimeInterval nextPresentationTime = 0;
 	CFTimeInterval lastGameFrameTime = 0;
 	bool gameFramePending = false;
+#if TARGET_OS_IPHONE
+	__weak CAMetalLayer *layer = nil;
+#else
 	CAMetalLayer *layer = nil;
+#endif
 	id<MTLRenderPipelineState> pipeline = nil;
 	id<MTLSamplerState> sampler = nil;
 	id<MTLSamplerState> pointSampler = nil;
@@ -163,20 +171,26 @@ void MetalContext::Create(void *window, void *display) { new MetalContext(window
 MetalContext::MetalContext(void *window, void *display)
 	: GraphicsContext(window, display), impl(std::make_unique<Impl>()), device(nil), queue(nil)
 {
+#if TARGET_OS_IPHONE
+	impl->layer = (__bridge CAMetalLayer *)window;
+	if (impl->layer == nil)
+		throw FlycastException("Metal initialization failed: no presentation layer");
+#else
 	if (!sdl_recreate_window(SDL_WINDOW_METAL))
 	{
 		throw FlycastException(std::string("Metal window creation failed: ") + SDL_GetError());
 	}
 	impl->view = SDL_Metal_CreateView((SDL_Window *)this->window);
-	device = MTLCreateSystemDefaultDevice();
-	queue = [device newCommandQueue];
 	if (!impl->view)
 		throw FlycastException(std::string("Metal view creation failed: ") + SDL_GetError());
+	impl->layer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(impl->view);
+#endif
+	device = impl->layer.device ?: MTLCreateSystemDefaultDevice();
 	if (!device)
 		throw FlycastException("Metal initialization failed: no Metal device available");
+	queue = [device newCommandQueue];
 	if (!queue)
 		throw FlycastException("Metal initialization failed: command queue creation failed");
-	impl->layer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(impl->view);
 	impl->layer.device = device;
 	impl->layer.maximumDrawableCount = 2;
 	impl->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -239,6 +253,16 @@ void MetalContext::setVideoMode(bool pal)
 }
 void MetalContext::resize()
 {
+#if TARGET_OS_IPHONE
+	const CGSize size = impl->layer.drawableSize;
+	// UIKit input is already converted to drawable pixels by EmulatorView.
+	settings.display.pointScale = 1.f;
+	if (size.width > 0 && size.height > 0)
+	{
+		settings.display.width = (int)size.width;
+		settings.display.height = (int)size.height;
+	}
+#else
 	int w = 0, h = 0;
 	SDL_Metal_GetDrawableSize((SDL_Window *)window, &w, &h);
 	if (w <= 0 || h <= 0)
@@ -250,6 +274,7 @@ void MetalContext::resize()
 	SDL_GetWindowSize((SDL_Window *)window, &ww, &wh);
 	if (ww > 0)
 		settings.display.pointScale = (float)w / ww;
+#endif
 }
 std::string MetalContext::getDriverName() { return device.name.UTF8String ?: "Metal"; }
 std::string MetalContext::getDriverVersion() { return "Metal"; }
@@ -312,7 +337,12 @@ void MetalContext::PresentLastFrame()
 		if (backgroundTest != nullptr && std::strcmp(backgroundTest, "1") == 0)
 			return;
 #endif
+#if TARGET_OS_IPHONE
+		const CGSize drawableSize = impl->layer.drawableSize;
+		if (impl->layer.hidden || drawableSize.width <= 0 || drawableSize.height <= 0)
+#else
 		if (SDL_GetWindowFlags((SDL_Window *)window) & SDL_WINDOW_MINIMIZED)
+#endif
 		{
 			impl->nextPresentationTime = 0;
 			impl->lastGameFrameTime = 0;
@@ -326,8 +356,10 @@ void MetalContext::PresentLastFrame()
 			return;
 		}
 		const bool synchronized = config::VSync && !settings.input.fastForwardMode && impl->swapInterval > 0;
+#if !TARGET_OS_IPHONE
 		if (impl->layer.displaySyncEnabled != synchronized)
 			impl->layer.displaySyncEnabled = synchronized;
+#endif
 		const bool paceGame = synchronized && impl->swapInterval > 1 && !gui_is_open();
 		const NSUInteger drawableCount = paceGame ? Impl::drawableCount : 2;
 		if (impl->layer.maximumDrawableCount != drawableCount)
@@ -570,10 +602,16 @@ void MetalContext::PresentLastFrame()
 			impl->nextPresentationTime = 0;
 			[cmd presentDrawable:drawable];
 		}
+		// Simulator's Metal SDK does not expose drawable presentation timestamps.
+#if !TARGET_OS_SIMULATOR
+#if TARGET_OS_OSX
 		bool recordsDisplayTime = false;
-		if (@available(macOS 10.15.4, *))
+#endif
+		if (@available(macOS 10.15.4, iOS 10.3, tvOS 10.2, *))
 		{
+#if TARGET_OS_OSX
 			recordsDisplayTime = true;
+#endif
 			const bool collectPresentation = performance_overlay::isPresentationTimingRequested();
 			const std::uint32_t epoch = performance_overlay::getPresentationTimingEpoch();
 			if (collectPresentation)
@@ -584,9 +622,12 @@ void MetalContext::PresentLastFrame()
 						performance_overlay::recordPresentedFrameAt(static_cast<std::uint64_t>(seconds * 1000000.0), epoch);
 				}];
 		}
+#endif
 		[cmd commit];
+#if TARGET_OS_OSX
 		if (!recordsDisplayTime)
 			performance_overlay::recordPresentedFrame();
+#endif
 		impl->gameFramePending = false;
 		if (paceGame && gameFrame)
 			impl->lastGameFrameTime = CACurrentMediaTime();

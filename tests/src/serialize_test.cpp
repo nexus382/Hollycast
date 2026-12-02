@@ -7,6 +7,8 @@
 #include "hw/gdrom/gdrom_if.h"
 #include "hw/gdrom/gdromv3.h"
 #include "hw/sh4/sh4_if.h"
+#include "hw/sh4/sh4_mem.h"
+#include "hw/sh4/sh4_mmr.h"
 #include "hw/sh4/sh4_sched.h"
 #include "emulator.h"
 #include "cfg/option.h"
@@ -18,6 +20,7 @@
 #include "stdclass.h"
 #include "util/tsqueue.h"
 
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <chrono>
@@ -119,6 +122,47 @@ protected:
 	}
 };
 
+TEST_F(SerializeTest, StoreQueueBindingIsRebuiltFromSavedGuestRegisters)
+{
+	mem_map_default();
+	constexpr std::array<u32, 4> marker{0x0cb8a07d, 0x712be499, 0x3685abfa, 0x9f6203dc};
+	std::copy(marker.begin(), marker.end(), Sh4cntx.r);
+	constexpr u32 qacr0 = 0xff000038;
+	WriteMem32(qacr0, 3 << 2); // Main RAM.
+	const auto ramBinding = Sh4cntx.doSqWrite;
+	ASSERT_NE(ramBinding, nullptr);
+
+	// The compact rollback stream uses the same raw SH-4 context layout.
+	Serializer sizing(nullptr, std::numeric_limits<size_t>::max(), true);
+	sh4::serialize(sizing);
+	std::vector<u8> data(sizing.size());
+	Serializer writer(data.data(), data.size(), true);
+	sh4::serialize(writer);
+	const auto *markerBytes = reinterpret_cast<const u8 *>(marker.data());
+	const auto registers = std::search(data.begin(), data.end(), markerBytes, markerBytes + sizeof(marker));
+	ASSERT_NE(registers, data.end());
+	const auto offset = static_cast<size_t>(registers - data.begin())
+			+ offsetof(Sh4Context, doSqWrite) - offsetof(Sh4Context, r);
+	ASSERT_LE(offset + sizeof(ramBinding), data.size());
+	SQWriteFunc *savedBinding;
+	std::memcpy(&savedBinding, data.data() + offset, sizeof(savedBinding));
+	EXPECT_EQ(savedBinding, nullptr);
+	EXPECT_EQ(Sh4cntx.doSqWrite, ramBinding);
+
+	for (bool legacyState : {false, true})
+	{
+		WriteMem32(qacr0, 4 << 2); // TA, with a different host handler.
+		const auto taBinding = Sh4cntx.doSqWrite;
+		ASSERT_NE(taBinding, ramBinding);
+		if (legacyState)
+			std::memcpy(data.data() + offset, &taBinding, sizeof(taBinding));
+		Deserializer reader(data.data(), data.size(), true);
+		sh4::deserialize(reader);
+		EXPECT_EQ(Sh4cntx.doSqWrite, ramBinding);
+		EXPECT_EQ(ReadMem32(qacr0), 3u << 2);
+	}
+}
+
 TEST_F(SerializeTest, SizeTest)
 {
 	using namespace config;
@@ -148,6 +192,62 @@ TEST_F(SerializeTest, DreamcastHeaderMatchesDevV63)
 	EXPECT_EQ(settings.platform.ram_size, ramSize);
 	EXPECT_EQ(2 * sizeof(u32), ser.size());
 }
+
+#if FEAT_SHREC == DYNAREC_NONE && !defined(LIBRETRO)
+TEST_F(SerializeTest, JitlessBackendSurvivesStalePerGameSettingAndStateRestore)
+{
+	struct RestoreConfig
+	{
+		const std::string testGameId = "HOLLYCAST-JITLESS-BACKEND-TEST";
+		config::Settings& options = config::Settings::instance();
+		const std::string previousGameId = settings.content.gameId;
+		const bool previousPerGame = options.hasPerGameConfig();
+		const bool previousDynarec = config::DynarecEnabled;
+
+		~RestoreConfig()
+		{
+			config::deleteSection(testGameId);
+			if (!previousPerGame)
+			{
+				options.setGameId("");
+				options.setPerGameConfig(false);
+				options.load(false);
+			}
+			options.setGameId(previousGameId);
+			config::DynarecEnabled = previousDynarec;
+		}
+	} restore;
+
+	auto *interpreter = emu.getSh4Executor();
+	ASSERT_NE(interpreter, nullptr);
+
+	// The persisted flag remains readable even when no dynarec was built.
+	config::DynarecEnabled = true;
+	restore.options.load(false);
+	EXPECT_FALSE(Emulator::usesSh4Recompiler());
+	EXPECT_EQ(emu.getSh4Executor(), interpreter);
+	config::DynarecEnabled = false;
+	config::setTransient(restore.testGameId, "config.Dynarec.Enabled", "yes");
+	restore.options.setGameId(restore.testGameId);
+	restore.options.load(true);
+	ASSERT_TRUE(config::DynarecEnabled.get());
+	EXPECT_FALSE(Emulator::usesSh4Recompiler());
+
+	emu.dc_reset(true);
+	EXPECT_EQ(emu.getSh4Executor(), interpreter);
+	EXPECT_FALSE(Emulator::usesSh4Recompiler());
+
+	Sh4cntx.r[8] = 0x12345678;
+	auto state = serializeDreamcastState();
+	Sh4cntx.r[8] = 0;
+	Deserializer restored(state.data(), state.size(), false, true);
+	emu.loadstate(restored);
+	EXPECT_EQ(Sh4cntx.r[8], 0x12345678u);
+	EXPECT_TRUE(config::DynarecEnabled.get());
+	EXPECT_EQ(emu.getSh4Executor(), interpreter);
+	EXPECT_FALSE(Emulator::usesSh4Recompiler());
+}
+#endif
 
 TEST_F(SerializeTest, PartialRestoreSuppressesRestartAndAutosave)
 {

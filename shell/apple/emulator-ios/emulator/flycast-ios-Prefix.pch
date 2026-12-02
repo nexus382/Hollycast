@@ -6,8 +6,15 @@
 #define flycast_ios_flycast_ios_Prefix_pch
 
 #ifdef __OBJC__
+    // The Metal renderer's PVR rectangle must coexist with MacTypes.h's Rect.
+    #if defined(__cplusplus) && defined(USE_METAL)
+        #define Rect MacOSRect
+    #endif
     #import <UIKit/UIKit.h>
     #import <Foundation/Foundation.h>
+    #if defined(__cplusplus) && defined(USE_METAL)
+        #undef Rect
+    #endif
 #endif
 
 

@@ -1,5 +1,6 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "addrspace.h"
+#include "direct_read.h"
 #include "hw/aica/aica_if.h"
 #include "hw/pvr/pvr_mem.h"
 #include "hw/pvr/elan.h"
@@ -12,8 +13,8 @@
 namespace addrspace
 {
 
-#define HANDLER_MAX 0x1F
-#define HANDLER_COUNT (HANDLER_MAX+1)
+static constexpr auto HANDLER_MAX = detail::handlerMask;
+static constexpr auto HANDLER_COUNT = HANDLER_MAX + 1;
 
 //top registered handler
 static handler lastRegisteredHandler;
@@ -29,7 +30,8 @@ static ReadMem32FP*  RF32[HANDLER_COUNT];
 static WriteMem32FP* WF32[HANDLER_COUNT];
 
 //upper 8b of the address
-static void* memInfo_ptr[0x100];
+void* detail::memInfo_ptr[0x100];
+using detail::memInfo_ptr;
 
 #define MAP_RAM_START_OFFSET  0
 #define MAP_VRAM_START_OFFSET (MAP_RAM_START_OFFSET+RAM_SIZE)
@@ -475,6 +477,37 @@ void release()
 		unprotectVram(0, VRAM_SIZE);
 		termMappings();
 	}
+}
+
+void protectRam(u32 addr, u32 size)
+{
+	if (size != 0)
+		virtmem::region_lock(&mem_b[addr & (RAM_MASK & ~PAGE_MASK)], size);
+}
+
+void unprotectRam(u32 addr, u32 size)
+{
+	if (size != 0)
+		virtmem::region_unlock(&mem_b[addr & (RAM_MASK & ~PAGE_MASK)], size);
+}
+
+u32 getRamOffset(const void *addr)
+{
+#ifndef __SWITCH__
+	if (virtmemEnabled())
+	{
+		const uintptr_t offset = virtmem::untag(addr) - virtmem::untag(ram_base);
+		if (offset >= 0x20000000 || !IsOnRam(static_cast<u32>(offset)))
+			return -1;
+		return static_cast<u32>(offset) & RAM_MASK;
+	}
+#endif
+	if (mem_b.getSize() == 0)
+		return -1;
+	const uintptr_t offset = virtmem::untag(addr) - virtmem::untag(&mem_b[0]);
+	if (offset >= RAM_SIZE)
+		return -1;
+	return static_cast<u32>(offset);
 }
 
 void protectVram(u32 addr, u32 size)

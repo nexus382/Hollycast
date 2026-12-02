@@ -33,6 +33,7 @@
 	CGPoint joyBias;
 	std::shared_ptr<IOSVirtualGamepad> virtualGamepad;
 	NSMutableDictionary *touchToButton;
+	NSMutableSet<NSValue *> *activeTouches;
 	NSTimer *hideTimer;
 }
 
@@ -46,6 +47,7 @@
 	virtualGamepad = std::make_shared<IOSVirtualGamepad>();
 	GamepadDevice::Register(virtualGamepad);
 	touchToButton = [[NSMutableDictionary alloc] init];
+	activeTouches = [[NSMutableSet alloc] init];
 }
 
 - (void)dealloc
@@ -56,6 +58,10 @@
 
 - (void)showController:(UIView *)parentView
 {
+	self.view.translatesAutoresizingMaskIntoConstraints = YES;
+	self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+	self.view.frame = parentView.bounds;
+	[parentView addSubview:self.view];
 	if (!config::loadBool("help", "PauseGameTip", false))
 	{
 		UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Help Tip"
@@ -68,15 +74,26 @@
 		}];
 		[alert addAction:defaultAction];
 	}
-	[parentView addSubview:self.view];
 	[self startHideTimer];
 }
 
 - (void)hideController
 {
-	[self resetAnalog];
+	if (joyTouch != nil)
+		[self resetAnalog];
+	for (NSNumber *control in touchToButton.objectEnumerator)
+		virtualGamepad->buttonInput(static_cast<vgamepad::ControlId>(control.intValue), false);
+	[touchToButton removeAllObjects];
+	[activeTouches removeAllObjects];
 	[hideTimer invalidate];
+	hideTimer = nil;
+	vgamepad::hide();
 	[self.view removeFromSuperview];
+}
+
+- (int)maplePort
+{
+	return virtualGamepad == nullptr ? -1 : virtualGamepad->maple_port();
 }
 
 - (BOOL)isControllerVisible {
@@ -122,10 +139,13 @@ static CGPoint translateCoords(const CGPoint& pos, const CGSize& size)
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event;
 {
+	if (self.view.superview == nil)
+		return;
 	bool forwardEvent = true;
 	[self startHideTimer];
 	for (UITouch *touch in touches)
 	{
+		[activeTouches addObject:[NSValue valueWithPointer:(const void *)touch]];
 		CGPoint point = [touch locationInView:self.view];
 		point = translateCoords(point, self.view.bounds.size);
 		vgamepad::ControlId control = vgamepad::hitTest(point.x, point.y);
@@ -156,6 +176,7 @@ static CGPoint translateCoords(const CGPoint& pos, const CGSize& size)
 	bool forwardEvent = true;
 	for (UITouch *touch in touches)
 	{
+		[activeTouches removeObject:[NSValue valueWithPointer:(const void *)touch]];
 		if (touch == joyTouch) {
 			[self resetAnalog];
 			forwardEvent = false;
@@ -176,10 +197,15 @@ static CGPoint translateCoords(const CGPoint& pos, const CGSize& size)
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event;
 {
+	if (self.view.superview == nil)
+		return;
 	bool forwardEvent = true;
 	[self startHideTimer];
 	for (UITouch *touch in touches)
 	{
+		NSValue *key = [NSValue valueWithPointer:(const void *)touch];
+		if (![activeTouches containsObject:key])
+			continue;
 		CGPoint point = [touch locationInView:self.view];
 		point = translateCoords(point, self.view.bounds.size);
 		if (touch == joyTouch)
@@ -209,7 +235,6 @@ static CGPoint translateCoords(const CGPoint& pos, const CGSize& size)
 			continue;
 		}
 		vgamepad::ControlId control = vgamepad::hitTest(point.x, point.y);
-		NSValue *key = [NSValue valueWithPointer:(const void *)touch];
 		NSNumber *prevControl = touchToButton[key];
 		if (prevControl.intValue == control)
 			continue;
@@ -230,6 +255,7 @@ static CGPoint translateCoords(const CGPoint& pos, const CGSize& size)
 {
 	bool forwardEvent = true;
 	for (UITouch *touch in touches) {
+		[activeTouches removeObject:[NSValue valueWithPointer:(const void *)touch]];
 		if (touch == joyTouch) {
 			[self resetAnalog];
 			forwardEvent = false;
