@@ -312,7 +312,8 @@ function trackPitch(pitch, sampleTime, now) {
   }
 }
 
-function onMotion(event) {
+)HTML"
+R"HTML(function onMotion(event) {
   if (controls.disabled || document.hidden) return;
   const acceleration = event.acceleration;
   if (![acceleration?.x, acceleration?.y].every(Number.isFinite)) return;

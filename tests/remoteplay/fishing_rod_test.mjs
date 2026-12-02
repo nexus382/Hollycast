@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const page = fs.readFileSync(new URL('../../core/ui/remoteplay/fishing_rod_page.h', import.meta.url), 'utf8');
+const header = fs.readFileSync(new URL('../../core/ui/remoteplay/fishing_rod_page.h', import.meta.url), 'utf8');
+const page = Array.from(header.matchAll(/R"HTML\(([\s\S]*?)\)HTML"/g), match => match[1]).join('');
 const script = page.split('<script>')[1].split('</script>')[0];
 
 function target(properties = {}) {
