@@ -17,6 +17,9 @@
     You should have received a copy of the GNU General Public License
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "network/lan_addresses.h"
+#endif
 #include "settings_new.h"
 #include "settings_new_internal.h"
 #include "shader_preview_layout.h"
@@ -41,6 +44,10 @@
 #include "video_preset.h"
 #include "network/ice.h"
 #include "network/ggpo.h"
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "remoteplay/cloudflare_tunnel.h"
+#include "remoteplay/remote_play.h"
+#endif
 #include "widgets/widgets.h"
 #include "version.h"
 #include "wsi/context.h"
@@ -1649,6 +1656,149 @@ static void renderVmuCardManager()
 	}
 }
 
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+static void renderPhoneFishingRodSettings(int port)
+{
+	struct PortSettings
+	{
+		bool motion = true;
+		std::string error;
+	};
+	static std::array<PortSettings, MAPLE_PORTS> portSettings;
+	static bool cloudAvailable = false;
+	static double refreshCloudAt = 0;
+	const double now = ImGui::GetTime();
+	if (now >= refreshCloudAt)
+	{
+		cloudAvailable = remoteplay::cloudflaredAvailable();
+		refreshCloudAt = now + 3;
+	}
+
+	auto& options = portSettings[port];
+	auto session = remoteplay::rodServerStatus();
+	bool enabled = session.running && session.rodPort == port;
+	const bool remotePlayActive = remoteplay::serverIsRunning();
+	const bool anotherRodActive = session.running && !enabled;
+	ImguiID id(std::to_string(port));
+
+	ImGui::Spacing();
+	ImGui::Text(T("Port %c"), port + 'A');
+	{
+		DisabledScope disabled(enabled || remotePlayActive || anotherRodActive);
+		if (ImGui::RadioButton(T("Motion via Cloudflare"), options.motion))
+		{
+			options.motion = true;
+			options.error.clear();
+		}
+		if (ImGui::RadioButton(T("Local Wi-Fi touch controls"), !options.motion))
+		{
+			options.motion = false;
+			options.error.clear();
+		}
+	}
+	if (options.motion)
+	{
+		ImGui::TextWrapped("%s", T("Motion controls open a temporary public HTTPS link through Cloudflare. Keep the pairing QR private."));
+		if (!cloudAvailable && !enabled)
+			ImGui::TextWrapped("%s", T("Cloudflare Tunnel is unavailable. Select Local Wi-Fi touch controls to pair on your home network."));
+	}
+	else
+		ImGui::TextWrapped("%s", T("Connect your phone to the same Wi-Fi. Browser motion controls need HTTPS, so this local link uses touch controls."));
+
+	if (remotePlayActive)
+		ImGui::TextWrapped("%s", T("Stop Remote Play before connecting a phone fishing rod."));
+	else if (anotherRodActive)
+		ImGui::TextWrapped(T("Turn off the phone fishing rod on Port %c to switch ports."), session.rodPort + 'A');
+
+	{
+		DisabledScope disabled(remotePlayActive || anotherRodActive || (!enabled && options.motion && !cloudAvailable));
+		if (ImGui::Checkbox(T("Use Phone As Fishing Rod Controller"), &enabled))
+		{
+			options.error.clear();
+			if (!enabled)
+				remoteplay::rodServerStop();
+			else if (remoteplay::rodServerStart(!options.motion, port, options.error))
+			{
+				session = remoteplay::rodServerStatus();
+				if (options.motion && !remoteplay::tunnelStart(session.port, options.error))
+					remoteplay::rodServerStop();
+			}
+			session = remoteplay::rodServerStatus();
+		}
+	}
+	if (!options.error.empty())
+		ImGui::TextWrapped("%s", options.error.c_str());
+	if (!session.running || session.rodPort != port)
+		return;
+
+	std::string origin;
+	if (options.motion)
+	{
+		const auto tunnel = remoteplay::tunnelStatus();
+		if (tunnel.state == remoteplay::TunnelState::Starting)
+			ImGui::TextWrapped("%s", T("Opening Cloudflare tunnel..."));
+		else if (tunnel.state == remoteplay::TunnelState::Running && !tunnel.publicUrl.empty())
+			origin = tunnel.publicUrl;
+		else
+		{
+			if (!tunnel.error.empty())
+				ImGui::TextWrapped("%s", tunnel.error.c_str());
+			ImGui::TextWrapped("%s", T("Turn off the phone fishing rod to retry or choose Local Wi-Fi touch controls."));
+		}
+	}
+	else
+	{
+		static std::vector<std::string> addresses;
+		static double refreshAddressesAt = 0;
+		static std::string selectedAddress;
+		if (now >= refreshAddressesAt)
+		{
+			addresses = network::localIPv4Addresses();
+			refreshAddressesAt = now + 3;
+		}
+		if (addresses.empty())
+		{
+			ImGui::TextWrapped("%s", T("No Wi-Fi or Ethernet IPv4 address is available."));
+			return;
+		}
+		if (std::find(addresses.begin(), addresses.end(), selectedAddress) == addresses.end())
+			selectedAddress = addresses.front();
+		if (addresses.size() > 1)
+		{
+			if (ImGui::BeginCombo(T("Network address"), selectedAddress.c_str()))
+			{
+				for (const auto& address : addresses)
+					if (ImGui::Selectable(address.c_str(), address == selectedAddress))
+						selectedAddress = address;
+				ImGui::EndCombo();
+			}
+			ImGui::TextWrapped("%s", T("If the phone cannot connect, choose the address for your Wi-Fi or Ethernet network."));
+		}
+		origin = "http://" + selectedAddress + ":" + std::to_string(session.port);
+	}
+	if (!origin.empty())
+	{
+		const std::string url = origin + "/rod?player=" + std::to_string(port) + "#pin=" + session.pin;
+		ImGui::TextWrapped("%s", T("Scan this QR code with your phone to connect."));
+		RenderPairingQrCode(url);
+		ImGui::Text("%s: %s", T("PIN"), session.pin.c_str());
+		if (ImGui::Button(T("Copy pairing link")))
+		{
+#ifdef __ANDROID__
+			os_CopySensitiveTextToClipboard(url.c_str());
+#else
+			ImGui::SetClipboardText(url.c_str());
+#endif
+		}
+		const auto state = session.players[port];
+		if (state == remoteplay::PlayerState::Connected)
+			ImGui::TextUnformatted(T("Phone connected"));
+		else if (state == remoteplay::PlayerState::Joining)
+			ImGui::TextUnformatted(T("Phone connecting..."));
+	}
+}
+#endif
+
 void renderControlsTab()
 {
 	uiLanguageHandler.init();
@@ -2070,6 +2220,10 @@ void renderControlsTab()
 			}
 		};
 
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+		std::array<bool, MAPLE_PORTS> phoneRodAvailable {};
+		const int activeRodPort = remoteplay::rodServerStatus().rodPort;
+#endif
 		bool is_there_any_xhair = false;
 
 		ImGui::PushFont(settingsTitleFont);
@@ -2200,6 +2354,13 @@ void renderControlsTab()
 #endif
 					ImGui::EndCombo();
 				}
+
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+				phoneRodAvailable[bus] = !has_dream_link && (!game_started || settings.platform.isConsole())
+					&& config::MapleMainDevices[bus] == MDT_FishingController;
+				if (!phoneRodAvailable[bus] && activeRodPort == bus)
+					remoteplay::rodServerStop();
+#endif
 
 				std::list<MapleExpansionDeviceDesc> maple_expansion_device_types = static_maple_expansion_device_types;
 				int port_count = 0;
@@ -2380,6 +2541,12 @@ void renderControlsTab()
 		ImGui::PopStyleColor();
 		ImGui::PopStyleVar(2);
 		ImGui::PopFont();
+
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+		for (int bus = 0; bus < MAPLE_PORTS; ++bus)
+			if (phoneRodAvailable[bus])
+				renderPhoneFishingRodSettings(bus);
+#endif
 
 		// Setting 23: Crosshair Size (10-100)
 		{

@@ -214,6 +214,12 @@ static void renderGgpoInternetAddress()
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 static void renderRemotePlaySettings()
 {
+	if (remoteplay::rodServerStatus().running)
+	{
+		ImGui::TextWrapped("%s", T("The phone fishing rod is using the Remote Play port. Turn it off in Controls before starting Remote Play."));
+		return;
+	}
+
 	static bool internet = false;
 	static std::string tunnelError;
 	const auto session = remoteplay::serverStatus();
