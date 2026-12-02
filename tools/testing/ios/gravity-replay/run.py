@@ -108,29 +108,14 @@ def wait_result(directory, process=None):
     raise TimeoutError(f"Missing replay at {directory}")
 
 
-def export_seed_captures(archive, destination):
-    export = destination / "attachments"
-    tool("xcrun", "xcresulttool", "export", "attachments", "--path", str(archive),
-         "--output-path", str(export))
-    entries = [attachment for result in json.loads((export / "manifest.json").read_text())
-               for attachment in result["attachments"]]
-    for name in ("fps-seed-initial-flight", "fps-seed-progressed-flight", "fps-seed-readback"):
-        matches = [entry["exportedFileName"] for entry in entries
-                   if entry["suggestedHumanReadableName"].startswith(name + "_")
-                   and not entry.get("isAssociatedWithFailure", False)]
-        if len(matches) != 1:
-            raise RuntimeError(f"Expected one successful seed capture for {name}")
-        filename, = matches
-        assert Path(filename).name == filename and filename.endswith(".png")
-        tool("/usr/bin/sips", "-Z", "1180", str(export / filename),
-             "--out", str(destination / (name + ".png")))
-
-
-def launch_ios(environment=None):
-    receipt = sim("launch", args.device, BUNDLE, extra=environment)
-    pid = receipt.split()[-1]
-    assert pid.isdecimal(), receipt
-    return pid
+def launch_ios(environment=None, *, timeout=45):
+    result = tool("xcrun", "simctl", "launch", args.device, BUNDLE, extra=environment,
+                  check=False, timeout=timeout)
+    receipt = result.stdout.strip()
+    matches = re.findall(rf"^{re.escape(BUNDLE)}:[ \t]*(\d+)$", receipt, re.MULTILINE)
+    if result.returncode or len(matches) != 1:
+        raise RuntimeError(f"Simulator did not report the Hollycast process ID: {receipt}")
+    return matches[0]
 
 
 assert tool("/usr/bin/uname", "-m").stdout.strip() == "arm64"
@@ -159,8 +144,10 @@ assert sha(ios_binary) == sha(products["interpreter"])
 runner, = (build/"native-checks/Build/Products").glob("NativeChecks_iphonesimulator*.xctestrun")
 seed = out/"seed"
 seed.mkdir()
-pid = launch_ios()
+print("Launching the ordinary iPad app to create the verified flight seed", flush=True)
+pid = launch_ios(timeout=120)
 try:
+    print(f"Running the native flight seed test on app PID {pid}", flush=True)
     result = tool("xcodebuild", "test-without-building", "-xctestrun", str(runner), "-destination",
                   f"platform=iOS Simulator,id={args.device}", "-parallel-testing-enabled", "NO",
                   "-only-testing:NativeChecks/NativeChecks/testSavePortableGravityFlight",
@@ -170,7 +157,6 @@ try:
     assert tool("/bin/ps", "-p", pid, "-o", "pid=").stdout.strip() == pid
 finally:
     stop_ios(pid)
-export_seed_captures(seed / "native.xcresult", seed)
 states = sorted(docs.glob("*.state"))
 assert len(states)==1 and states[0].name == TITLE+".state" and states[0].stat().st_size>0, states
 assert (docs/CARD).stat().st_size == 131072
@@ -240,6 +226,7 @@ def trial(pair, order, backend):
     return analysis
 
 
+print("Native save and readback verified; starting the six timed replays", flush=True)
 results=[]
 for pair in range(1,4):
     order=("jit","interpreter") if pair%2 else ("interpreter","jit")

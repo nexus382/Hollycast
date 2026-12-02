@@ -7,6 +7,8 @@ from pathlib import Path
 import shutil
 
 
+from seed_captures import SEED_CAPTURES
+
 def load(path, default):
     return json.loads(path.read_text()) if path.is_file() else default
 
@@ -28,7 +30,7 @@ def publish(build, evidence, destination, overlay, recorded_head):
     copy_if_present(overlay, destination / "overlay.json")
     copy_if_present(recorded_head, destination / "checkout.txt")
     copy_if_present(evidence / "seed/native.log", destination / "seed-native.log")
-    for name in ("fps-seed-initial-flight", "fps-seed-progressed-flight", "fps-seed-readback"):
+    for name in SEED_CAPTURES:
         copy_if_present(evidence / "seed" / (name + ".png"), destination / "seed" / (name + ".png"))
     for pair in range(1, 4):
         for backend in ("jit", "interpreter"):
@@ -40,10 +42,12 @@ def publish(build, evidence, destination, overlay, recorded_head):
 def summarize(evidence, destination):
     comparison = load(evidence / "comparisons.json", [])
     complete = len(comparison) == 3 and [row["pair"] for row in comparison] == [1, 2, 3]
+    captures = all((destination / "seed" / (name + ".png")).is_file() for name in SEED_CAPTURES)
     stock = complete and all(row["stock_execution_pass"] for row in comparison)
     fps = complete and all(row["jit_frame_rate_pass"] for row in comparison)
     result = {
-        "valid_evidence": complete,
+        "valid_evidence": complete and captures,
+        "native_seed_captures_complete": captures,
         "stock_200mhz_all_pairs": stock,
         "jit_fps_all_pairs": fps,
         "same_scene_schedule_all_pairs": complete and all(row["same_scene_pattern"] for row in comparison),
@@ -53,12 +57,13 @@ def summarize(evidence, destination):
     summary = [
         "### Gravity Wave same-runner game FPS",
         "",
-        "- Valid evidence requires all three completed, validated pairs.",
+        "- Valid evidence requires all three completed, validated pairs and the native seed captures.",
         "- Stock gate requires at least 200.000 MHz effective iOS SH-4 execution in every pair.",
         "- FPS gate requires iOS to meet both native JIT game FPS rates in every pair. Scene schedule and checkpoint equality are reported separately.",
         "",
         f"Scene schedules **{result['same_scene_schedule_all_pairs']}** · Checkpoints **{result['same_checkpoint_all_pairs']}**",
-        f"Valid evidence **{'yes' if complete else 'no'}** · Stock gate **{'pass' if stock else 'fail'}** · FPS gate **{'pass' if fps else 'fail'}**",
+        f"Native seed captures **{'complete' if captures else 'incomplete'}**",
+        f"Valid evidence **{'yes' if result['valid_evidence'] else 'no'}** · Stock gate **{'pass' if stock else 'fail'}** · FPS gate **{'pass' if fps else 'fail'}**",
         "",
     ]
     if comparison:

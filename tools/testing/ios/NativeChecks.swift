@@ -157,7 +157,7 @@ final class NativeChecks: XCTestCase {
         let app = activateInLandscape()
         try openGravityWave(in: app)
         try pressA(in: app)
-        var previous = try waitForFlightFrame(in: app, artifact: "sustained-first-flight", timeout: 60) {
+        let initialHUD = try waitForFlightFrame(in: app, artifact: "sustained-first-flight", timeout: 60) {
             $0.activeHUD != nil
         }.activeHUD
         let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -167,14 +167,17 @@ final class NativeChecks: XCTestCase {
             print("gravity-rate-marker run=\(rateRun) test_pid=\(getpid()) phase=\(phase) clock=uptime-raw ns=\(ns) utc_ms=\(utcMs)")
         }
         rateMarker("begin", at: start, utcMs: startUTC)
+        if let initialHUD {
+            print("sustained-active seconds=0 score=\(initialHUD.score) distance_tenths_km=\(initialHUD.distance)")
+        }
+        var progressBaseline = initialHUD
+        var lastObservedHUD = initialHUD
         var lastProgress: TimeInterval = 0
         var nextCheckpoint: TimeInterval = 60
         var steerLeft = true
         var recovering = false
 
         repeat {
-            // Start a new flight only after an observed loss. A retry resets the
-            // comparison baseline so a title, defeat screen or new HUD cannot count.
             guard app.state == .runningForeground else {
                 throw CheckError.missingFlightFrame("sustained-app-left-foreground")
             }
@@ -183,41 +186,57 @@ final class NativeChecks: XCTestCase {
             let observedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             let observedUTC = Int64(Date().timeIntervalSince1970 * 1_000)
             let elapsed = TimeInterval(observedAt - start) / 1_000_000_000
-            if elapsed - lastProgress > 65 {
-                attach(screenshot, "failed-sustained-live-progress")
-                print("failed-sustained-live-progress: \(frame.evidence)")
-                throw CheckError.missingFlightFrame("sustained-live-progress")
-            }
-            if frame.isTitle {
-                rateMarker("title", at: observedAt, utcMs: observedUTC)
-            } else if frame.isPaused || frame.contains("READY TO PLAY") || frame.contains("CHOOSE GAME FOLDER") {
-                rateMarker("menu", at: observedAt, utcMs: observedUTC)
-            }
-            if frame.isDefeat {
+            let seconds = Int(elapsed)
+            let menu = frame.isPaused || frame.contains("READY TO PLAY")
+                || frame.contains("CHOOSE GAME FOLDER") || frame.isTrackUpdateModal
+            let hud = frame.activeHUD
+            if frame.isTitle || menu {
+                let phase = frame.isTitle ? "title" : "menu"
+                rateMarker(phase, at: observedAt, utcMs: observedUTC)
+                print("sustained-state seconds=\(seconds) state=\(phase)")
+                progressBaseline = nil
+                lastObservedHUD = nil
+            } else if frame.isDefeat {
                 if !recovering {
-                    attach(screenshot, "sustained-loss-\(Int(elapsed))")
-                    print("sustained-loss seconds=\(Int(elapsed))")
+                    attach(screenshot, "sustained-loss-\(seconds)")
+                    print("sustained-loss seconds=\(seconds)")
                 }
                 recovering = true
-                previous = nil
-                try pressA(in: app)
-            } else if let hud = frame.activeHUD {
+                progressBaseline = nil
+                lastObservedHUD = nil
+            } else if let hud {
                 recovering = false
-                if let before = previous, hud.score > before.score, hud.distance > before.distance {
+                print("sustained-active seconds=\(seconds) score=\(hud.score) distance_tenths_km=\(hud.distance)")
+                if let observed = lastObservedHUD, hud.score < observed.score || hud.distance < observed.distance {
+                    print("sustained-hud-discontinuity seconds=\(seconds) previous_score=\(observed.score) previous_distance_tenths_km=\(observed.distance)")
+                    // A new baseline needs a later HUD with both fields advancing.
+                    progressBaseline = hud
+                } else if let baseline = progressBaseline, hud.score > baseline.score, hud.distance > baseline.distance {
                     lastProgress = elapsed
-                    previous = hud
+                    progressBaseline = hud
                     if elapsed >= nextCheckpoint {
-                        attach(screenshot, "sustained-flight-\(Int(elapsed))")
-                        print("sustained-progress seconds=\(Int(elapsed)) score=\(hud.score) distance_tenths_km=\(hud.distance)")
+                        attach(screenshot, "sustained-flight-\(seconds)")
+                        print("sustained-progress seconds=\(seconds) score=\(hud.score) distance_tenths_km=\(hud.distance)")
                         if elapsed >= 1500 {
                             rateMarker("end", at: observedAt, utcMs: observedUTC)
                             return
                         }
                         nextCheckpoint += 60
                     }
-                } else if previous == nil {
-                    previous = hud
+                } else if progressBaseline == nil {
+                    progressBaseline = hud
                 }
+                lastObservedHUD = hud
+            }
+            if elapsed - lastProgress > 65 {
+                attach(screenshot, "failed-sustained-live-progress")
+                print("failed-sustained-live-progress: \(frame.evidence)")
+                throw CheckError.missingFlightFrame("sustained-live-progress")
+            }
+
+            if frame.isDefeat {
+                try pressA(in: app)
+            } else if hud != nil && !menu && !frame.isTitle {
                 try steerFlight(in: app, left: steerLeft)
                 steerLeft.toggle()
                 try pressA(in: app, duration: 1.5)
@@ -229,8 +248,14 @@ final class NativeChecks: XCTestCase {
     @MainActor
     private func openGravityWave(in app: XCUIApplication) throws {
         // The first-run checklist can cover a library row that OCR can still read.
-        let initial = try waitForFlightFrame(in: app, artifact: "gravity-wave-library", timeout: 40) {
-            $0.contains("READY TO PLAY") || $0.contains("GRAVITY WAVE")
+        var initial = try waitForFlightFrame(in: app, artifact: "gravity-wave-library", timeout: 40) {
+            $0.isTrackUpdateModal || $0.contains("READY TO PLAY") || $0.contains("GRAVITY WAVE")
+        }
+        if initial.isTrackUpdateModal {
+            try tapMenuText("Later", in: app, exact: true)
+            initial = try waitForFlightFrame(in: app, artifact: "gravity-wave-update-dismissed", timeout: 25) {
+                !$0.isTrackUpdateModal && ($0.contains("READY TO PLAY") || $0.contains("GRAVITY WAVE"))
+            }
         }
         if initial.contains("READY TO PLAY") {
             try dismissFirstRunChecklist(in: app)
@@ -287,6 +312,10 @@ final class NativeChecks: XCTestCase {
                 || contains("ONE PILOT ENDLESS SKY") || contains("SOUND TEST"))
         }
 
+        var isTrackUpdateModal: Bool {
+            contains("HOLLYCAST UPDATES") && contains("UPDATE TRACK") && contains("UPDATE AND RESTART")
+        }
+
         var isPaused: Bool {
             contains("PAUSED") && hasResumePrompt
         }
@@ -304,7 +333,7 @@ final class NativeChecks: XCTestCase {
         }
 
         private var parsedHUD: (hud: HUD, source: String)? {
-            guard !contains("START FLIGHT"), !contains("SOUND TEST"),
+            guard !isTrackUpdateModal, !contains("START FLIGHT"), !contains("SOUND TEST"),
                   !contains("PAUSED"), !hasResumePrompt,
                   !contains("FLIGHT LOST"), !contains("FINAL SCORE"),
                   !contains("START OR A RETRY") else { return nil }

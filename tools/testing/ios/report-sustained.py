@@ -56,7 +56,8 @@ def report(xctest, telemetry, pid):
     start, end = first[3], last[3]
     samples = []
     for line in telemetry:
-        if "JITless timing event=" not in line:
+        # Unified logging can echo its own filter expression from the log process.
+        if "Hollycast[" not in line or "JITless timing event=" not in line:
             continue
         timing = TIMING.search(line)
         require(timing, "Timing record lacks shared-clock, backend, or configured-clock evidence")
