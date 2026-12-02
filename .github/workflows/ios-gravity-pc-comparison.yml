@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
 
       - name: Verify checked-out source and restore pinned dependencies
@@ -31,19 +31,23 @@ jobs:
         run: |
           revision="$(git rev-parse HEAD)"
           test "$revision" = "$PUSH_SHA"
-          test "$(git rev-parse HEAD^)" = 5d47bceba98d11f4aa1f111bf9a1b95ad97b38a8
-          test "$(git rev-parse HEAD~2)" = 228f9d98114eb73b19b97426466120541a8142ef
-          test "$(git rev-parse HEAD~3)" = ee2b275f99a451334fe38771040aa84d6085d34f
-          test "$(git rev-parse HEAD~4)" = cdb742043754fe96a24828a69cdd467bc9ea08d7
+          test "$(git rev-parse HEAD^)" = 77b5ddba6495cbce00124e7ce07e6fc8fd9ba2f1
+          test "$(git rev-parse HEAD~2)" = 5d47bceba98d11f4aa1f111bf9a1b95ad97b38a8
+          test "$(git rev-parse HEAD~3)" = 228f9d98114eb73b19b97426466120541a8142ef
+          test "$(git rev-parse HEAD~4)" = ee2b275f99a451334fe38771040aa84d6085d34f
+          test "$(git rev-parse HEAD~5)" = cdb742043754fe96a24828a69cdd467bc9ea08d7
           git diff --name-only HEAD^ HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-retry-files.txt"
           diff -u "$RUNNER_TEMP/gravity-retry-files.txt" - <<'RETRY'
           .github/workflows/ios-gravity-pc-comparison.yml
+          tools/testing/ios/gravity-replay/inspect-flight.swift.txt
+          tools/testing/ios/gravity-replay/native_seed.py
           RETRY
-          git diff --name-only HEAD~4 HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-task-files.txt"
+          git diff --name-only HEAD~5 HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-task-files.txt"
           diff -u "$RUNNER_TEMP/gravity-task-files.txt" - <<'EXPECTED'
           .github/workflows/ios-gravity-pc-comparison.yml
           tools/testing/ios/gravity-replay/analyze.py
           tools/testing/ios/gravity-replay/build-pc-local.sh
+          tools/testing/ios/gravity-replay/inspect-flight.swift.txt
           tools/testing/ios/gravity-replay/native-seed-hook.h
           tools/testing/ios/gravity-replay/native_seed.py
           tools/testing/ios/gravity-replay/pc-local.patch

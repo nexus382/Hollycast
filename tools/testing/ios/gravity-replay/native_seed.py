@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 import time
 
@@ -29,7 +28,6 @@ def create(build, seed, disc, config, clean_env, disc_sha, card):
     app_log = seed / "native.log"
     deadline = time.monotonic() + 165
     seen = set()
-    ocr_input = seed / "ocr-resampled.png"
 
     with app_log.open("w") as log:
         app = subprocess.Popen([str(product), str(disc)], env=env, cwd=profile,
@@ -53,7 +51,7 @@ def create(build, seed, disc, config, clean_env, disc_sha, card):
                 time.sleep(.1)
             return list(map(int, (output / name).read_text().split()))
 
-        def frame(phase, accept, label):
+        def frame(phase, accept):
             while True:
                 check()
                 frames = []
@@ -66,70 +64,69 @@ def create(build, seed, disc, config, clean_env, disc_sha, card):
                 if not frames:
                     time.sleep(.12)
                     continue
-                # This process can lag the game. Drop stale backlog and sample
-                # the newest complete image for the current save/readback phase.
-                index, tick, path = max(frames)
-                seen.update(item[2] for item in frames)
-                # The guest's small pixel font can turn 000.4 into 600.4 in
-                # Vision. Upsample without changing the original evidence PNG.
-                with path.open("rb") as capture:
-                    header = capture.read(24)
-                if len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n":
-                    continue
-                width, height = struct.unpack(">II", header[16:24])
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Native seed OCR exceeded its wall deadline")
-                try:
-                    converted = subprocess.run(["/usr/bin/sips", "-z", str(height * 2), str(width * 2),
-                                                str(path), "--out", str(ocr_input)], capture_output=True,
-                                               timeout=min(3, remaining))
-                    if converted.returncode:
-                        continue
+                # Select the latest two completed captures. Stale backlog cannot
+                # consume the deadline, and one stalled sample cannot kill it.
+                batch = sorted(frames)[-2:]
+                seen.update(frames_item[2] for frames_item in frames)
+                for index, tick, path in batch:
+                    check()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("Native seed OCR exceeded its wall deadline")
-                    ocr = subprocess.run([str(build / "inspect-flight"), str(ocr_input)], text=True,
-                                         capture_output=True, timeout=min(8, remaining))
-                except subprocess.TimeoutExpired:
-                    # One attempt per selected image. Retry the search using
-                    # the newest unexamined frame, within the same deadline.
-                    print(f"Native seed OCR missed {path.name}; advancing to a fresh frame", flush=True)
-                    continue
-                if ocr.returncode:
-                    continue
-                hud = json.loads(ocr.stdout.splitlines()[-1])
-                score, distance = hud["score"], hud["distance_tenths_km"]
-                if score > 0 and distance > 0 and accept(score, distance):
-                    shot = seed / f"fps-seed-{label}.png"
-                    shutil.copyfile(path, shot)
-                    captured = path.stat().st_mtime_ns
-                    print(f"Native seed {label}: score={score} distance_tenths_km={distance} "
-                          f"guest_vblank={tick} capture_mtime_unix_ns={captured}", flush=True)
-                    return {**hud, "guest_vblank": tick, "frame_index": index,
-                            "capture_mtime_unix_ns": captured, "sha256": digest(shot),
-                            "ocr_input_sha256": digest(ocr_input),
-                            "ocr_input_dimensions": [width * 2, height * 2]}
-                time.sleep(.12)
+                    try:
+                        ocr = subprocess.run([str(build / "inspect-flight"), str(path), "--seed-hud"],
+                                             text=True, capture_output=True, timeout=min(8, remaining))
+                    except subprocess.TimeoutExpired:
+                        print(f"Native seed OCR missed {path.name}; advancing to a fresh frame", flush=True)
+                        continue
+                    if ocr.returncode:
+                        continue
+                    hud = json.loads(ocr.stdout.splitlines()[-1])
+                    score, distance = hud["score"], hud["distance_tenths_km"]
+                    # Pinned game source awards 0.055 score per travelled metre
+                    # plus bonuses. The one-decimal km HUD rounds by ±50 m.
+                    # Two points cover float/integer accumulation at the lower edge.
+                    min_score = max(0, (max(0, distance * 100 - 50) * 55) // 1000 - 2)
+                    if score > 0 and distance > 0 and score >= min_score and accept(score, distance):
+                        # Let the caller consume any unprocessed newer sample.
+                        seen.difference_update(item[2] for item in batch if item[0] > index)
+                        return {**hud, "guest_vblank": tick, "frame_index": index,
+                                "capture_mtime_unix_ns": path.stat().st_mtime_ns}, path
+
+        def retain(sample, label):
+            hud, path = sample
+            shot = seed / f"fps-seed-{label}.png"
+            assert not shot.exists()
+            shutil.copyfile(path, shot)
+            print(f"Native seed {label}: {json.dumps(hud)}", flush=True)
+            return {**hud, "sha256": digest(shot)}
 
         try:
-            first = frame(0, lambda score, distance: distance >= 5, "initial-flight")
-            progressed = frame(0, lambda score, distance: score > first["score"]
-                               and distance > first["distance_tenths_km"], "progressed-flight")
+            anchor = frame(0, lambda score, distance: distance >= 5)
+            while True:
+                next_frame = frame(0, lambda score, distance: distance >= 5)
+                earlier, now = anchor[0], next_frame[0]
+                if now["score"] > earlier["score"] and now["distance_tenths_km"] > earlier["distance_tenths_km"]:
+                    first = retain(anchor, "initial-flight")
+                    progressed = retain(next_frame, "progressed-flight")
+                    break
+                # Replace a stale or noisy anchor so it can never permanently
+                # set the threshold for the next recognized image.
+                anchor = next_frame
             request("save")
             saved_phase, saved_tick = marker("saved")
             assert saved_phase == 1 and saved_tick >= progressed["guest_vblank"]
             assert state.is_file() and state.stat().st_size > 0
             state_sha = digest(state)
-            later = frame(1, lambda score, distance: score > progressed["score"]
-                          and distance >= progressed["distance_tenths_km"] + 8, "later-flight")
+            later = retain(frame(1, lambda score, distance: score > progressed["score"]
+                                 and distance >= progressed["distance_tenths_km"] + 8), "later-flight")
             assert later["guest_vblank"] > saved_tick
             request("reload")
             reload_phase, reload_tick = marker("reloaded")
             assert reload_phase == 2 and reload_tick >= later["guest_vblank"]
-            readback = frame(2, lambda score, distance: score >= progressed["score"]
-                             and progressed["distance_tenths_km"] <= distance < later["distance_tenths_km"],
-                             "readback")
+            readback = retain(frame(2, lambda score, distance: score >= progressed["score"]
+                                    and progressed["distance_tenths_km"] <= distance < later["distance_tenths_km"]),
+                              "readback")
             assert readback["guest_vblank"] >= reload_tick
             request("done")
             marker("finished")

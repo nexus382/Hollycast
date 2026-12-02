@@ -1,9 +1,91 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
+import ImageIO
+import CryptoKit
 import Vision
 
-guard CommandLine.arguments.count == 2 else { exit(2) }
+// Fingerprints of the pinned public game's 5×7 glyphs. The decoder samples
+// only original HUD cells and never reconstructs an image from the glyphs.
+private let seedGlyphs: [String: String] = [
+    "550fca283d4f7eee": "0",
+    "25c7682c3e4f1b03": "1",
+    "1b8ca95c012842db": "2",
+    "760351b044df1d64": "3",
+    "5e14579a8f78aca2": "4",
+    "ab9c06b277b55a01": "5",
+    "28625efda59fa386": "6",
+    "f6a030da99cec425": "7",
+    "36350022958f5ce8": "8",
+    "c4f3cb31607fbd03": "9",
+    "043dc1d8b13e7544": "C",
+    "d03740068cea54ff": "E",
+    "4d7e95e235029b49": "K",
+    "ffbd00b80fb73d96": "M",
+    "9ce9193164b49739": "O",
+    "d01b7a68d7c8f161": "R",
+    "8e6ec361f3c8e2a9": "S",
+    "7cc21adaa1617d39": ".",
+]
+
+private func readNativeSeedHUD(_ frameURL: URL) -> [String: Int]? {
+    guard let source = CGImageSourceCreateWithURL(frameURL as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          image.width == 640, image.height == 480 else { return nil }
+    let stride = 640 * 4
+    var pixels = [UInt8](repeating: 0, count: stride * 480)
+    let converted = pixels.withUnsafeMutableBytes { buffer -> Bool in
+        guard let context = CGContext(data: buffer.baseAddress, width: 640, height: 480,
+                                      bitsPerComponent: 8, bytesPerRow: stride,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 640, height: 480))
+        return true
+    }
+    guard converted else { return nil }
+    func word(x: Int, y: Int, count: Int) -> String? {
+        var result = ""
+        for character in 0..<count {
+            var rows = [UInt8]()
+            for row in 0..<7 {
+                var bits: UInt8 = 0
+                for column in 0..<5 {
+                    let pixel = (y + row * 2 + 1) * stride + (x + character * 12 + column * 2 + 1) * 4
+                    // Active white HUD text is nearly full-bright blue. The
+                    // source dims the entire game HUD on pause and defeat.
+                    let bright: UInt8 = pixels[pixel] >= 125 && pixels[pixel + 1] >= 155
+                        && pixels[pixel + 2] >= 185 ? 1 : 0
+                    bits = (bits << 1) | bright
+                }
+                rows.append(bits)
+            }
+            if rows.allSatisfy({ $0 == 0 }) {
+                result += " "
+            } else {
+                let fingerprint = SHA256.hash(data: Data(rows)).prefix(8).map { String(format: "%02x", $0) }.joined()
+                guard let glyph = seedGlyphs[fingerprint] else { return nil }
+                result += glyph
+            }
+        }
+        return result
+    }
+    guard let scoreField = word(x: 28, y: 26, count: 13), scoreField.hasPrefix("SCORE "),
+          let score = Int(scoreField.dropFirst(6)), score > 0,
+          let distanceField = word(x: 455, y: 26, count: 8), distanceField.hasSuffix(" KM"),
+          let split = distanceField.firstIndex(of: "."),
+          let kilometres = Int(distanceField[..<split]),
+          let tenth = Int(distanceField[distanceField.index(after: split)..<distanceField.index(distanceField.endIndex, offsetBy: -3)]),
+          (0...9).contains(tenth) else { return nil }
+    return ["score": score, "distance_tenths_km": kilometres * 10 + tenth]
+}
+
+let nativeSeed = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--seed-hud"
+guard CommandLine.arguments.count == 2 || nativeSeed else { exit(2) }
 let frameURL = URL(fileURLWithPath: CommandLine.arguments[1])
+if nativeSeed {
+    guard let metrics = readNativeSeedHUD(frameURL) else { exit(1) }
+    print(String(decoding: try JSONEncoder().encode(metrics), as: UTF8.self))
+    exit(0)
+}
 let request = VNRecognizeTextRequest()
 request.recognitionLanguages = ["en-US"]
 request.usesLanguageCorrection = false
