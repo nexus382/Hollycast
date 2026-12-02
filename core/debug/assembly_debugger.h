@@ -26,8 +26,8 @@ const std::set<u32>& breakpoints();
 bool parseAddress(std::string_view text, u32& address);
 bool readInstruction(u32 address, u16& opcode);
 
-// Called before executing a top-level instruction. Taken delayed branches and
-// their slots form one stepping unit; a slot breakpoint stops before the branch.
+// During Resume, a breakpoint in a taken branch's delay slot stops before the branch.
+// Step treats the branch and slot as one unit.
 bool checkBreakpoint(u32 pc, u16 opcode, bool t);
 
 }

@@ -1,11 +1,13 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "debug/assembly_debugger.h"
+#include "debug/gdb_server.h"
 #include "emulator.h"
 #include "cfg/option.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_core.h"
 #include "hw/sh4/modules/mmu.h"
+#include "network/net_handshake.h"
 #include <chrono>
 #include <cfenv>
 #include <cmath>
@@ -275,15 +277,54 @@ TEST_F(AssemblyDebuggerTest, BlocksConflictingDebuggerAndOnlineModes)
     verifyRestricted(settings.naomi.multiboard);
 #ifdef GDB_SERVER
     config::GDB = true;
-    EXPECT_FALSE(assembly_debugger::open());
+    EXPECT_TRUE(assembly_debugger::available());
+    debugger::init(debugger::DEFAULT_PORT);
     config::GDB = false;
+    EXPECT_FALSE(assembly_debugger::open());
+    debugger::term();
+    EXPECT_TRUE(assembly_debugger::available());
 #endif
+    verifyRestricted(config::BattleCableEnable);
+    config::BattleCableEnable = true;
+    NetworkHandshake::init();
+    config::BattleCableEnable = false;
+    EXPECT_FALSE(assembly_debugger::available());
+    NetworkHandshake::term();
+    EXPECT_TRUE(assembly_debugger::available());
     config::GGPOEnable = true;
     EXPECT_FALSE(assembly_debugger::open());
     config::GGPOEnable = false;
 }
 
 #ifndef LIBRETRO
+TEST_F(AssemblyDebuggerTest, OnlineTransitionSurfacesPauseMenu)
+{
+    config::ThreadedRendering = false;
+    const GuiState previousState = gui_state;
+    gui_state = GuiState::Closed;
+    assembly_debugger::resume();
+    EXPECT_TRUE(emu.running());
+    settings.network.online = true;
+    gui_poll_debugger();
+    EXPECT_FALSE(assembly_debugger::active());
+    EXPECT_FALSE(emu.running());
+    EXPECT_EQ(gui_state, GuiState::Commands);
+    settings.network.online = false;
+    gui_state = previousState;
+}
+
+TEST_F(AssemblyDebuggerTest, SharedRenderingOwnsGuestWhileStoppedWithoutRewind)
+{
+    config::RewindEnable = false;
+    config::ThreadedRendering = false;
+    emu.start();
+    EXPECT_TRUE(emu.usesSharedRendering());
+    emu.stop();
+    EXPECT_TRUE(emu.usesSharedRendering());
+    emu.unloadGame(false);
+    EXPECT_FALSE(emu.usesSharedRendering());
+}
+
 TEST_F(AssemblyDebuggerTest, FrontendResetReturnsToBootVector)
 {
     program({ 0xAFFE, 0x0009 }); // bra to itself; nop in the delay slot
@@ -363,7 +404,7 @@ TEST_F(AssemblyDebuggerTest, AndroidRewindPauseWaitsForRestoreAndQueuedSave)
     emu.start();
     frontend.actions.post([&] {
         emu.stop();
-        EXPECT_TRUE(emu.usesSharedRewind());
+        EXPECT_TRUE(emu.usesSharedRendering());
         std::thread(&Frontend::requestPause, &frontend).join();
         emu.start();
     });

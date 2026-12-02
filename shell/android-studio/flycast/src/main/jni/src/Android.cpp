@@ -89,7 +89,7 @@ static FrontendInputQueue inputActions;
 
 void os_DispatchInputAction(void (*action)())
 {
-	if (emu.usesSharedRewind())
+	if (emu.usesSharedRendering())
 		inputActions.post(action);
 	else
 		action();
@@ -214,7 +214,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setExter
 
 static bool stopEmu(bool* wasRunning = nullptr)
 {
-	if (emu.usesSharedRewind())
+	if (emu.usesSharedRendering())
 	{
 		try {
 			// A queued save/load can temporarily leave the emulator in Loaded.
@@ -256,16 +256,26 @@ static bool stopEmu(bool* wasRunning = nullptr)
 	return true;
 }
 
+static void *savestateThreadFunc(void *)
+{
+	dc_savestate(dc_getAutoSaveSlot());
+	return nullptr;
+}
+
+static cThread savestateThread(savestateThreadFunc, nullptr, "Flycast-save");
+
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setGameUri(JNIEnv *env, jobject obj, jstring jfileName)
 {
     std::string fileName = jni::String(jfileName, false).to_string();
 	if (!fileName.empty())
 	{
 		NOTICE_LOG(BOOT, "Game Disk URI: '%s'", fileName.c_str());
-		const bool sharedRewind = emu.usesSharedRewind();
-		if (game_started || sharedRewind)
+		// A background autosave still reads the old guest and its save path.
+		savestateThread.WaitToEnd();
+		const bool sharedRendering = emu.usesSharedRendering();
+		if (game_started || sharedRendering)
 		{
-			if (!stopEmu() && sharedRewind)
+			if (!stopEmu() && sharedRendering)
 				return;
 			gui_stop_game();
 		}
@@ -294,14 +304,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setupMic
     stopRecordingMid = env->GetMethodID(env->GetObjectClass(sipemu),"stopRecording","()V");
 }
 
-static void *savestateThreadFunc(void *)
-{
-	dc_savestate(config::SavestateSlot);
-	return nullptr;
-}
-
-static cThread savestateThread(savestateThreadFunc, nullptr, "Flycast-save");
-
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_pause(JNIEnv *env,jobject obj)
 {
 	// A confirmed menu restart must not resume the guest during activity suspension.
@@ -309,10 +311,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_pause(JN
 	bool wasRunning = true;
 	if (config::GGPOEnable)
 	{
-		stopEmu();
-		gui_stop_game();
+		if (stopEmu())
+			gui_stop_game();
 	}
-	else if ((game_started || emu.usesSharedRewind()) && stopEmu(&wasRunning) && wasRunning)
+	else if ((game_started || emu.usesSharedRendering()) && stopEmu(&wasRunning) && wasRunning)
 	{
 		game_started = true; // restart when resumed
 		if (config::AutoSaveState) {
@@ -331,7 +333,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_resume(J
 	}
 	// Keep Restart suspended until the background state writer releases the guest.
 	savestateThread.WaitToEnd();
-	if (emu.usesSharedRewind())
+	if (emu.usesSharedRendering())
 	{
 		inputActions.post([] {
 			// Keep the resume marker until the render thread can consume it.
@@ -350,8 +352,8 @@ void input_term();
 
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_stop(JNIEnv *env,jobject obj)
 {
-	const bool sharedRewind = emu.usesSharedRewind();
-	if (!stopEmu() && sharedRewind)
+	const bool sharedRendering = emu.usesSharedRendering();
+	if (!stopEmu() && sharedRendering)
 		return;
 	savestateThread.WaitToEnd();
 	gui_stop_game();

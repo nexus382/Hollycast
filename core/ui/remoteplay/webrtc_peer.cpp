@@ -215,9 +215,6 @@ void createPeer(int player, const std::shared_ptr<RtcSession>& session)
 				input(*text);
 		}
 	});
-
-	pc->setLocalDescription();
-	keyframeRequested = true;
 }
 
 } // namespace
@@ -229,13 +226,23 @@ void rtcSessionStart(int player, RtcSendCallback send, RtcInputCallback input)
 	auto session = std::make_shared<RtcSession>();
 	session->send = std::move(send);
 	session->input = std::move(input);
-	{
-		std::lock_guard<std::mutex> lock(rtcMutex);
-		rtcSessions[player] = session;
-	}
 	try {
 		createPeer(player, session);
-	} catch (...) {}
+		{
+			// Media workers can visit this peer as soon as it appears in the map.
+			std::lock_guard<std::mutex> lock(rtcMutex);
+			rtcSessions[player] = session;
+		}
+		// Signaling can call back into the session, so start it after publication.
+		session->pc->setLocalDescription();
+		keyframeRequested = true;
+	} catch (...) {
+		WARN_LOG(NETWORK, "Remote Play could not start WebRTC for player %d", player + 1);
+		std::lock_guard<std::mutex> lock(rtcMutex);
+		auto it = rtcSessions.find(player);
+		if (it != rtcSessions.end() && it->second == session)
+			rtcSessions.erase(it);
+	}
 }
 
 void rtcSessionStop(int player)
