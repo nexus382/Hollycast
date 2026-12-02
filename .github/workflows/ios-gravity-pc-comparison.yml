@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Verify checked-out source and restore pinned dependencies
@@ -31,8 +31,14 @@ jobs:
         run: |
           revision="$(git rev-parse HEAD)"
           test "$revision" = "$PUSH_SHA"
-          test "$(git rev-parse HEAD^)" = cdb742043754fe96a24828a69cdd467bc9ea08d7
-          git diff --name-only HEAD^ HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-task-files.txt"
+          test "$(git rev-parse HEAD^)" = ee2b275f99a451334fe38771040aa84d6085d34f
+          test "$(git rev-parse HEAD~2)" = cdb742043754fe96a24828a69cdd467bc9ea08d7
+          git diff --name-only HEAD^ HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-retry-files.txt"
+          diff -u "$RUNNER_TEMP/gravity-retry-files.txt" - <<'RETRY'
+          .github/workflows/ios-gravity-pc-comparison.yml
+          tools/testing/ios/gravity-replay/native_seed.py
+          RETRY
+          git diff --name-only HEAD~2 HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-task-files.txt"
           diff -u "$RUNNER_TEMP/gravity-task-files.txt" - <<'EXPECTED'
           .github/workflows/ios-gravity-pc-comparison.yml
           tools/testing/ios/gravity-replay/analyze.py

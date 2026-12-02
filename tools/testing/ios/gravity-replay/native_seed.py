@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import time
 
@@ -28,6 +29,7 @@ def create(build, seed, disc, config, clean_env, disc_sha, card):
     app_log = seed / "native.log"
     deadline = time.monotonic() + 165
     seen = set()
+    ocr_input = seed / "ocr-resampled.png"
 
     with app_log.open("w") as log:
         app = subprocess.Popen([str(product), str(disc)], env=env, cwd=profile,
@@ -61,18 +63,53 @@ def create(build, seed, disc, config, clean_env, disc_sha, card):
                     _, index, tick = map(int, match.groups())
                     if path not in seen:
                         frames.append((index, tick, path))
-                for index, tick, path in sorted(frames):
-                    seen.add(path)
-                    ocr = subprocess.run([str(build / "inspect-flight"), str(path)], text=True,
-                                         capture_output=True, timeout=min(8, max(.1, deadline - time.monotonic())))
-                    if ocr.returncode:
+                if not frames:
+                    time.sleep(.12)
+                    continue
+                # This process can lag the game. Drop stale backlog and sample
+                # the newest complete image for the current save/readback phase.
+                index, tick, path = max(frames)
+                seen.update(item[2] for item in frames)
+                # The guest's small pixel font can turn 000.4 into 600.4 in
+                # Vision. Upsample without changing the original evidence PNG.
+                with path.open("rb") as capture:
+                    header = capture.read(24)
+                if len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n":
+                    continue
+                width, height = struct.unpack(">II", header[16:24])
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Native seed OCR exceeded its wall deadline")
+                try:
+                    converted = subprocess.run(["/usr/bin/sips", "-z", str(height * 2), str(width * 2),
+                                                str(path), "--out", str(ocr_input)], capture_output=True,
+                                               timeout=min(3, remaining))
+                    if converted.returncode:
                         continue
-                    hud = json.loads(ocr.stdout.splitlines()[-1])
-                    score, distance = hud["score"], hud["distance_tenths_km"]
-                    if score > 0 and distance > 0 and accept(score, distance):
-                        shot = seed / f"fps-seed-{label}.png"
-                        shutil.copyfile(path, shot)
-                        return {**hud, "guest_vblank": tick, "frame_index": index, "sha256": digest(shot)}
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Native seed OCR exceeded its wall deadline")
+                    ocr = subprocess.run([str(build / "inspect-flight"), str(ocr_input)], text=True,
+                                         capture_output=True, timeout=min(8, remaining))
+                except subprocess.TimeoutExpired:
+                    # One attempt per selected image. Retry the search using
+                    # the newest unexamined frame, within the same deadline.
+                    print(f"Native seed OCR missed {path.name}; advancing to a fresh frame", flush=True)
+                    continue
+                if ocr.returncode:
+                    continue
+                hud = json.loads(ocr.stdout.splitlines()[-1])
+                score, distance = hud["score"], hud["distance_tenths_km"]
+                if score > 0 and distance > 0 and accept(score, distance):
+                    shot = seed / f"fps-seed-{label}.png"
+                    shutil.copyfile(path, shot)
+                    captured = path.stat().st_mtime_ns
+                    print(f"Native seed {label}: score={score} distance_tenths_km={distance} "
+                          f"guest_vblank={tick} capture_mtime_unix_ns={captured}", flush=True)
+                    return {**hud, "guest_vblank": tick, "frame_index": index,
+                            "capture_mtime_unix_ns": captured, "sha256": digest(shot),
+                            "ocr_input_sha256": digest(ocr_input),
+                            "ocr_input_dimensions": [width * 2, height * 2]}
                 time.sleep(.12)
 
         try:
