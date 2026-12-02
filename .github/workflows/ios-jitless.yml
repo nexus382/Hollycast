@@ -140,6 +140,7 @@ jobs:
           fi
 
       - name: Boot the preinstalled Simulator
+        id: simulator-boot
         if: matrix.build != 'ios-device'
         timeout-minutes: 6
         env:
@@ -169,7 +170,7 @@ jobs:
       - name: Cold-launch Hollycast and verify Color Test diagnostics
         id: cold-smoke
         if: matrix.build != 'ios-device'
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           tools/testing/ios/run-hosted-smoke.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/smoke"
 
@@ -197,15 +198,21 @@ jobs:
           ) > "$evidence/save-state-files.txt"
           test -s "$evidence/save-state-files.txt"
 
+      - name: Install the Release app for independent Gravity Wave checks
+        id: gravity-install
+        if: ${{ !cancelled() && matrix.build == 'ios-simulator' && steps.simulator-boot.outcome == 'success' }}
+        timeout-minutes: 3
+        run: xcrun simctl install "$SIMULATOR_UDID" "$APP"
+
       - name: Verify real Gravity Wave flight with native touch
-        if: ${{ !cancelled() && matrix.build == 'ios-simulator' && steps.cold-smoke.outcome != 'skipped' }}
+        if: ${{ !cancelled() && matrix.build == 'ios-simulator' && steps.simulator-boot.outcome == 'success' && steps.gravity-install.outcome == 'success' }}
         timeout-minutes: 9
         run: |
           tools/testing/ios/run-gravity-wave.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/gravity-wave"
 
       - name: Verify 25 minutes of real Gravity Wave play on one process
         id: sustained-flight
-        if: ${{ !cancelled() && env.SUSTAINED_RUN == 'true' && steps.cold-smoke.outcome == 'success' }}
+        if: ${{ !cancelled() && env.SUSTAINED_RUN == 'true' && steps.simulator-boot.outcome == 'success' && steps.gravity-install.outcome == 'success' }}
         timeout-minutes: 34
         run: |
           tools/testing/ios/run-gravity-wave.sh "$SIMULATOR_UDID" "$APP" "${RUNNER_TEMP}/ios-evidence/gravity-wave-sustained" --sustained

@@ -288,7 +288,11 @@ final class NativeChecks: XCTestCase {
         }
 
         var isPaused: Bool {
-            contains("PAUSED") && contains("START RESUME")
+            contains("PAUSED") && hasResumePrompt
+        }
+
+        private var hasResumePrompt: Bool {
+            contains("START RESUME") || contains("STARTRESUME")
         }
 
         var isDefeat: Bool {
@@ -301,7 +305,7 @@ final class NativeChecks: XCTestCase {
 
         private var parsedHUD: (hud: HUD, source: String)? {
             guard !contains("START FLIGHT"), !contains("SOUND TEST"),
-                  !contains("PAUSED"), !contains("START RESUME"),
+                  !contains("PAUSED"), !hasResumePrompt,
                   !contains("FLIGHT LOST"), !contains("FINAL SCORE"),
                   !contains("START OR A RETRY") else { return nil }
             // Vision can return both HUD fields as one line. Keep the top
