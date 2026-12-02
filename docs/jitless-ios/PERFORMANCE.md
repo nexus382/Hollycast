@@ -6,8 +6,8 @@ Use one Mac and one fresh, dedicated, booted Simulator for profiling. Use a sepa
 
 ## Run the comparison
 
-1. Use the same locally available single-file Dreamcast image with audible, steady gameplay. Pick a scene that can be reached from a clean launch and left running without input. Write down the scene, how to reach it and any settings that differ from a fresh install. The frame-color smoke fixture can verify rendering and wake-up, but is insufficient for audio or actual game performance.
-2. On each launch, set the Performance Overlay to **Full**. Enable **Show Game FPS and VPS** and **Show Output FPS** and keep the same overlay fields on both builds. Use the same renderer, resolution, threaded rendering, frame-skip, speed and VSync settings. Keep audio enabled with the same backend, latency and host output. Enable the usual 100% speed limit and leave fast-forward off. Apply the same settings from a clean start each time. Compare the saved `emu.cfg` files for meaningful differences. Retain a screenshot if a nondefault setting is material.
+1. Use the same locally available single-file Dreamcast image with audible, steady gameplay. Pick an active scene with a repeatable route or input sequence. Confirm positive gameplay progression during every measured window. Write down the scene, how to reach it and any settings that differ from a fresh install. The frame-color smoke fixture can verify rendering and wake-up, but is insufficient for audio or actual game performance.
+2. On each launch, set the Performance Overlay to **Full**. Enable **Show Game FPS and VPS** and **Show Output FPS** and keep the same overlay fields on both builds. Use the same renderer, resolution, threaded rendering, frame-skip, speed and VSync settings. Keep audio enabled with the same backend, latency and host output. Keep the stock 200 MHz SH-4 clock, 100% speed limit, AICA DSP enabled, and fast-forward off. Use frameskip zero (`ta.skip=0`) and automatic frameskip off (`pvr.AutoSkipFrame=0`) on both builds. Verify the timing log reports `instruction_cost_scale=1` and record the effective DSP setting separately (`dsp=1`). Apply the same settings from a clean start each time. Compare the saved `emu.cfg` files for meaningful differences. Retain a screenshot if a nondefault setting is material.
 3. Open Simulator and run this from the repository root with Xcode selected. The script verifies the Simulator's app inventory before each installation and stops if Hollycast is present or the inventory cannot be verified. It installs and removes its own test copy for each run, including that copy's temporary settings and data.
 
    ```sh
@@ -18,15 +18,85 @@ Use one Mac and one fresh, dedicated, booted Simulator for profiling. Use a sepa
 
 4. At each prompt, reproduce the recorded scene and press Return. For each run the script warms up for 30 seconds, captures the overlay and process CPU/RSS every five seconds for 30 seconds, then uses macOS `sample(1)` on that same Simulator app PID for 15 seconds. It collects the app's logs from the launch timestamp through the profiling window. Keep the game running throughout. Pair order alternates to reduce order effects. If you cannot reach the same scene, or a run is interrupted, repeat the comparison. The script preserves evidence from an interrupted run for diagnosis.
 
+## Reproduce a real-game comparison
+
+A fresh checkout can run Gravity Wave from its publicly available disc image. Build the ordinary Simulator Release and run the following on a dedicated Simulator. The script checks the disc digest and uses native touches to verify the title and advancing flight.
+
+```sh
+tools/testing/ios/run-gravity-wave.sh "$simulator" "$sim_app" "$new_evidence"
+```
+
+For a new JIT control, build the same revision twice for native macOS, using separate build directories and Release, Metal, and `HOLLYCAST_JITLESS=ON` or `OFF`. Enable the recompiler in the JIT build's settings. Load the same game save and memory card on both, replay a recorded route under the settings above, and collect Game FPS from the overlay across three alternating pairs. The timing checker below accepts the measured JIT value. The exact published flight comparison also used a private in-flight state, per-vblank input schedule and frame observer. Those inputs and traces are available in this checkout's `build-verification/game-fps-parity/` directory. A new save or a manual route supplies an independent comparison.
+
+### Automated comparison on a clean Mac
+
+Add `[run-ios-fps]` to the draft pull request body to start the same-runner comparison. The job builds both products, creates one fresh Gravity Wave in-flight save through the iPad app, checks it by reopening it and uses that save and its memory card for all three pairs. It publishes completed guest scene rates, the 95th and 99th percentile and maximum frame gaps, and whether both emulators generated the same scene schedule. A different image or capture ordinal is recorded in the results. The native JIT reference and Simulator use the same Mac. The build, input, source and analysis recipes are included in the [replay instructions](../../tools/testing/ios/gravity-replay/README.md).
+
+Add `[run-ios-sustained]` to measure a separate 25-minute flight in the ordinary Release app. This yields a long-run execution rate and game FPS while a player steers, fights and restarts. It uses its own live route. An exact comparison to JIT uses the saved flight in the paired job.
+
 ## Read the results
 
-- Transcribe the game FPS and VPS from each overlay screenshot separately. Game FPS counts completed non-render-to-texture guest PVR scenes. VPS counts guest video blanks. The resulting rates can legitimately differ. Output FPS counts host presentation when the frontend exposes it. The current iOS GLKit frontend reports that Output FPS is unavailable. Record it as unavailable and do not infer display FPS from the other two metrics.
+- Transcribe the game FPS and VPS from each overlay screenshot separately. Game FPS counts completed non-render-to-texture guest PVR scenes. VPS counts guest video blanks. The resulting rates can legitimately differ. Output FPS counts host presentation when the frontend exposes it. The checked iOS Simulator frontends expose no confirmed output presentation rate. Record it as unavailable and do not infer display FPS from the other two metrics.
 - Use each run's median Game FPS and VPS and its median CPU usage. Retain peak RSS and the per-run spread. The CPU percentage from `ps` can exceed 100% when multiple threads run. Report all three paired deltas and their variability. Treat differences smaller than repeat-to-repeat variation as inconclusive.
 - Review `sample.txt` per thread alongside the FPS, VPS, CPU and RSS observations. Compare symbolized samples in SH-4 dispatch and opcode bodies, PVR/rendering and graphics drivers, AICA and audio, and host/UI work. Record unresolved frames as such. Sample counts show where threads were observed, and can include waits. Keep them separate from CPU measurements and any claim about speedup.
 - Record any audible gaps or crackle. Without an audio observation, record acoustic continuity as unverified. Standard builds use the normal audio path and do not collect sample statistics. Run a separate diagnostic session when you need quantitative evidence from Dreamcast audio.
+
+## Measure stock execution
+
+Launch the installed build with timing evidence enabled. Record the PID from the launch response and the local wall-clock bounds of the active gameplay interval. Use the same timestamps for visible checkpoints, and choose an interval long enough to retain at least 28 seconds of telemetry.
+
+```sh
+SIMCTL_CHILD_HOLLYCAST_IOS_TIMING_EVIDENCE=1 \
+  xcrun simctl launch --terminate-running-process "$simulator" org.hollycast.Hollycast
+
+xcrun simctl spawn "$simulator" log show --start "$from" --end "$to" \
+  --process "$pid" --style compact \
+  --predicate 'eventMessage BEGINSWITH "JITless timing"' > timing.log
+python3 tools/testing/ios/measure-execution.py timing.log --minimum-seconds 28 --require-game-frames
+```
+
+The script derives guest SH-4 throughput from scheduler cycle deltas divided by elapsed monotonic time. It also reports guest VPS and, when present for the entire interval, completed game scene FPS. The output includes the lowest, 5th-percentile and highest game FPS across the roughly one-second sample intervals. Individual frame times require a frame-level trace. Use `--require-game-frames` for titles that produce PVR display scenes. Record pauses, continues and restarts when interpreting a full gameplay session. Historical builds charged eight times the stock SH-4 instruction cost. Use revision `10a188190` or newer for stock throughput. The compatibility flag `--legacy-scheduler-only` admits older logs for diagnostics without establishing stock settings.
+
+To enforce both requirements, pass the actual completed game FPS from a matching JIT run. Restore the same scene and input sequence, with the same guest clocks, renderer, DSP and frameskip settings on both runs. Compare the full-precision rates. The checker emits both outcomes in JSON and exits with status 1 when either misses its threshold.
+
+```sh
+python3 tools/testing/ios/measure-execution.py timing.log --minimum-seconds 28 \
+  --require-full-speed --jit-game-fps "$matched_jit_fps"
+```
+
+## Recorded result
+
+The native, rendered Gravity Wave comparison used the same Apple M1 Pro host, Metal renderer, save and successful flight segment. Both builds ran at stock settings with DSP enabled, 640 × 480 internal resolution, VSync and threaded rendering, and zero fixed and automatic frameskip. The JITless executable SHA-256 was `6cbb56a1100e8199e0b4f4ac0506c8f8e817457337d119b91b7fafb8339159ea`. The JIT control executable SHA-256 was `92b9cf5994f4a655c3105a5fb8c483294175dfea58a77fb345e0a7e0c5c35102`. Local evidence is in `build-verification/game-fps-parity/native-gravity-first-analysis.json` and `gravity-scene-cadence.md` in the same directory.
+
+| Native arm64 Release backend | Raw guest SH-4 MHz | Completed game scenes/s |
+| --- | ---: | ---: |
+| JITless grouped interpreter, source `af8e5f4c3` | 98.356 | 29.480 |
+| JIT reference | 199.823 | 50.310 |
+
+The matching 600-guest-vblank windows contained 600 completed game scenes in JITless and 504 in JIT. The grouped interpreter in that 3D flight ran below both targets. A different matched 2D workload approached the native reference after grouped execution. The result applies to the observed workload and settings. Physical-device rates require a separate run.
+
+### Mapped interpreter on iPad Simulator
+
+The later interpreter handles 134 instruction forms in precompiled code and reads instructions from the live guest mapping. A backward branch with a NOP delay slot can enter the short integer groups. The remaining instructions retain per-instruction cycle charging. In a pilot on the same saved Gravity Wave flight, the original grouped iPad interpreter delivered 28.979 completed game frames/s and 96.684 MHz. The mapped iPad pilot reached 59.400 frames/s and 198.180 MHz, with a p95 game-frame interval of 17.66 ms and a maximum of 22.24 ms. Both processed 600 scenes, advanced exactly 2,001,825,280 guest cycles and ended on identical pixels. These are fixed-work diagnostic builds on the iPad (A16) simulator. The native JIT control above processed 504 scenes in its 600-vblank window. The Simulator exposes Metal drawable submission; compositor display timestamps were unavailable. Reproducibility details and per-frame traces are under the checkout's `build-verification/real-2d/native-parity-ios/` directory.
+
+On December 2, the identical mapped diagnostic executable repeated the same flight at 45.561 game frames/s and 152.008 MHz (76.004% of stock). The p95 and longest completed-frame intervals were 24.39 and 36.95 ms. Both runs recorded identical input, cycles, completed scene counts and final pixels. The Mac was connected to power with Low Power Mode enabled during the second session. The first session had no matching host-power record. The observed 13.839 FPS difference prevents a sustained parity claim from the first pilot. [Local evidence procedure](#run-the-comparison)
+
+### Three matched native Metal runs per scene
+
+On December 2, both native arm64 backends used the same integration source tree (`b0eec575bfff6f179bafebc2b2e29d1097266687`), the same frame observer and the same game image, memory card, save, and scheduled controls for each scene. Capture began after 120 warmup vblanks and ended after 600 more. Runs alternated backend order. The M1 Pro was connected to AC power with Low Power Mode enabled. These rows measure native macOS performance. The separate Simulator timings above measure the iOS app.
+
+| Saved game scene | Native JITless FPS, median (range) | Native JIT FPS, median (range) | JITless stock execution, median | Completed display scenes, JITless / JIT |
+| --- | ---: | ---: | ---: | ---: |
+| Gravity Wave flight | 48.227 (48.022–48.249) | 50.372 (50.317–50.486) | 80.452% | 600 / 504 |
+
+The JITless executable was `67956a5b80dcfc42a08cb28d8e65e3f500a7dac5936427c003a891c4d8d1f8d8`, and the JIT control was `e6256a3fad3fae29326582715227151264a0faa4f8e7c2a9e49b430d2ad0683f`. Per-event traces and build provenance are in the local `build-verification/game-fps-parity/candidate-render/canonical-final-pairs-20261202/` and adjacent `canonical-native-followups-20261202/`. In the flight, the two backends advanced through the same 2,001,825,280 guest cycles and produced different scene counts. Additional locally supplied game scenes and their individual results are documented in the private checkout report.
+
+### Sustained normal Release gameplay
+
+The ordinary iPad (A16) Simulator Release at local revision `e02f4d3ea` completed 25 minutes of Gravity Wave with the stock clock, DSP and native touch controls. Between the first and last timing samples (1,498.401 seconds), it completed 67,946 display scenes at 45.346 game FPS and 75.691842% stock execution (151.384 MHz). The fifth percentile across roughly one-second scene-rate observations was 38.806 FPS and the lowest was 2.817 FPS. The audio callback requested 66,076,618 stereo frames and filled 16,060,237 of them with silence after underruns (24.305%). All 26 checkpoints came from one process. The live flight and boss encounters use different inputs from the saved native JIT segment above. Evidence is under `build-verification/real-2d/normal-gravity-endurance-retry-20261202/sustained/`.
 
 ## Simulator audio diagnostic
 
 Launch the Simulator app with `SIMCTL_CHILD_HOLLYCAST_IOS_AUDIO_EVIDENCE=1` set on `xcrun simctl launch`, or set `HOLLYCAST_IOS_AUDIO_EVIDENCE=1` in the XCTest app launch environment. Use a single app PID and record its launch time. Filter that process's unified log for `RemoteIO output supplied`. The report records frames requested by RemoteIO, frames copied from the game with either stereo channel nonzero, frames copied with both channels zero, and silence inserted when the queue ran short. No PCM samples are stored. Use differences between samples and retain start, stop and generation markers.
 
-For Color Test, compare several seconds in the blue and orange modes, then repeat orange after returning from the Home Screen. Exclude measurement windows where `unmeasured_callbacks` increases. A positive nonzero count after foregrounding demonstrates resumed delivery to the output unit. The host speaker and any external audio route require separate observation. Leave the diagnostic disabled in paired performance comparisons.
+For Color Test, compare several seconds in the blue and orange modes, then repeat orange after returning from the Home Screen. Exclude measurement windows where `unmeasured_callbacks` increases. A positive nonzero count after foregrounding demonstrates resumed delivery to the output unit. The host speaker and any external audio route require separate observation. Keep instrumentation identical across both sides of any audio comparison. Report deltas for nonzero frames, intentional zero frames and underruns within the same callback generation, and exclude failed sessions or intervals with unmeasured callbacks.
