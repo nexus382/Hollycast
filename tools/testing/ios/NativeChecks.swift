@@ -145,10 +145,62 @@ final class NativeChecks: XCTestCase {
             $0.isTitle
         }
         try pressA(in: app)
-        _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-native-a-restarts", timeout: 30) {
-            guard let hud = $0.activeHUD else { return false }
-            return hud.score < resumed.score && hud.distance < resumed.distance
+        let window = app.windows.firstMatch
+        let start = ProcessInfo.processInfo.systemUptime
+        var firstFrames: [XCUIScreenshot] = []
+        // A fast flight can pass the previous score while Vision reads the first image.
+        repeat {
+            firstFrames.append(window.screenshot())
+            if firstFrames.count == 6 || ProcessInfo.processInfo.systemUptime - start >= 2.4 { break }
+            Thread.sleep(forTimeInterval: 0.18)
+        } while true
+
+        var resetHUD: FlightFrame.HUD?
+        func sawRestartProgress(in screenshot: XCUIScreenshot) throws -> Bool {
+            let frame = try recognizeFlightFrame(in: screenshot)
+            print("gravity-wave-restart-observation: \(frame.evidence)")
+            if frame.isDefeat || frame.isPaused || (resetHUD != nil && frame.isTitle) {
+                attach(screenshot, "failed-gravity-wave-restart-interrupted")
+                throw CheckError.missingFlightFrame("gravity-wave-restart-interrupted")
+            }
+            guard let hud = frame.activeHUD else { return false }
+            if let resetHUD {
+                guard hud.score > resetHUD.score && hud.distance > resetHUD.distance else { return false }
+                attach(screenshot, "gravity-wave-native-a-restart-progress")
+                return true
+            }
+            if hud.score < resumed.score && hud.distance < resumed.distance {
+                resetHUD = hud
+                attach(screenshot, "gravity-wave-native-a-restarts")
+            }
+            return false
         }
+
+        for screenshot in firstFrames {
+            if try sawRestartProgress(in: screenshot) { return }
+        }
+        while ProcessInfo.processInfo.systemUptime - start < 30 {
+            if try sawRestartProgress(in: window.screenshot()) { return }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        for (index, screenshot) in firstFrames.enumerated() {
+            attach(screenshot, "failed-gravity-wave-restart-burst-\(index)")
+        }
+        throw CheckError.missingFlightFrame("gravity-wave-native-a-restart-progress")
+    }
+
+    func testGravityWavePausePrompts() {
+        func isPaused(_ text: String) -> Bool {
+            FlightFrame(text: [.init(value: text, bounds: .zero)]).isPaused
+        }
+
+        XCTAssertTrue(isPaused("PAUSED START RESUME"))
+        // The local iPad capture showed PAUSED, but Vision read its A as an R.
+        XCTAssertTrue(isPaused("PRUSED START RESUME BABORT RUN"))
+        XCTAssertFalse(isPaused("SCORE 0000034 000.6 KM SHIELD BOOST"))
+        XCTAssertFalse(isPaused("GRAVITY WAVE START FLIGHT SOUND TEST"))
+        XCTAssertFalse(isPaused("START RESUME"))
+        XCTAssertFalse(isPaused("B ABORT RUN"))
     }
 
     @MainActor
@@ -317,7 +369,8 @@ final class NativeChecks: XCTestCase {
         }
 
         var isPaused: Bool {
-            contains("PAUSED") && hasResumePrompt
+            guard hasResumePrompt else { return false }
+            return contains("PAUSED") || allText.filter(\.isLetter).contains("BABORTRUN")
         }
 
         private var hasResumePrompt: Bool {
