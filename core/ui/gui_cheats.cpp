@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -54,10 +55,15 @@ static void addCheat()
 			if (ImGui::Button(okLbl))
 			{
 				try {
-					cheatManager.addGameSharkCheat(cheatName, cheatCode);
+					const size_t before = cheatManager.cheatCount();
+					const bool complete = cheatManager.addGameSharkCheat(cheatName, cheatCode);
+					if (!complete && cheatManager.cheatCount() == before)
+						throw FlycastException(Ts("This code contains no supported operations."));
 					ImGui::CloseCurrentPopup();
 					cheatName[0] = 0;
 					cheatCode[0] = 0;
+					if (!complete)
+						gui_error(T("Only part of this code was imported. It is available locally and cannot be submitted."));
 				} catch (const FlycastException& e) {
 					gui_error(e.what());
 				}
@@ -131,6 +137,12 @@ void gui_cheats()
 			return true;
 		}, true, "cht");
 
+	if (emu.paused() && !settings.platform.isHikaru() && !settings.network.online
+			&& !settings.raHardcoreMode && !settings.content.path.empty())
+	{
+		drawCheatSearch();
+		drawCommunityCheats();
+	}
 	ImGui::BeginChild(ImGui::GetID("cheats"), ImVec2(0, 0),
 		ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_DragScrolling);
     {

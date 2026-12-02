@@ -12,6 +12,10 @@
 #endif
 
 void os_DoEvents();
+#if defined(TARGET_IPHONE) || (defined(__ANDROID__) && !defined(USE_SDL))
+bool os_OpenWebUrl(const std::string& url);
+bool os_CopyText(const std::string& text);
+#endif
 #if defined(__ANDROID__) && !defined(LIBRETRO)
 void os_DispatchInputAction(void (*action)());
 #else

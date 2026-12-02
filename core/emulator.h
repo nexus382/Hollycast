@@ -79,7 +79,8 @@ enum class Event {
 	DiskChange,
 	LocaleChange,
 	RichPresence,
-	max = RichPresence
+	Reset,
+	max = Reset
 };
 
 class EventManager
@@ -190,6 +191,9 @@ public:
 	 */
 	bool running() const {
 		return state == Running && !partialRestoreFailed;
+	}
+	bool paused() const {
+		return state == Loaded;
 	}
 	/**
 	 * Wait for the next frame and render it. If in single-thread mode, it will run the emulator until a frame is rendered.

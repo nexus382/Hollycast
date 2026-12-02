@@ -25,6 +25,7 @@
 #include "gui_util.h"
 #include "theme.h"
 #include "cfg/cfg.h"
+#include "achievements/achievements.h"
 #include "emulator.h"
 #include "log/LogManager.h"
 #include "imgui.h"
@@ -195,14 +196,18 @@ static bool shouldShowMenuBar()
 	return pointerAtTop;
 }
 
-static bool openUrlInShell(const char* url)
+bool openUrlInShell(const char* url)
 {
 	if (url == nullptr || *url == '\0')
 		return false;
+#if defined(TARGET_IPHONE) || (defined(__ANDROID__) && !defined(USE_SDL))
+	return os_OpenWebUrl(url);
+#else
 	ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
 	if (platformIo.Platform_OpenInShellFn == nullptr)
 		return false;
 	return platformIo.Platform_OpenInShellFn(ImGui::GetCurrentContext(), url);
+#endif
 }
 
 void addRomDirectory(const std::string& path)
@@ -290,8 +295,11 @@ void takeScreenshot()
 
 void openCheats()
 {
-	if (::game_started)
+	if (::game_started && !settings.network.online && !settings.raHardcoreMode)
+	{
+		emu.stop();
 		gui_setState(GuiState::Cheats);
+	}
 }
 
 void openCustomBoxartSettings()
@@ -607,7 +615,7 @@ void renderSystemMenu()
 		ImGui::Separator();
 
 		// Cheats
-		if (ImGui::MenuItem(T("Cheats"), nullptr, false, ::game_started))
+		if (ImGui::MenuItem(T("Cheats"), nullptr, false, ::game_started && !settings.network.online && !settings.raHardcoreMode))
 		{
 			openCheats();
 		}
@@ -632,11 +640,41 @@ void renderToolsMenu()
 					? T("The assembly debugger cannot access Hikaru's CPUs.")
 					: T("Load an offline game with hardcore mode and the GDB server disabled."));
 
+		const bool canInspectMemory = ::game_started && !settings.content.path.empty()
+				&& !settings.platform.isHikaru() && !settings.network.online && !settings.raHardcoreMode
+				&& !config::GGPOEnable && !config::BattleCableEnable && !settings.naomi.multiboard;
+		if (ImGui::MenuItem(T("Memory Inspector"), nullptr, false, canInspectMemory))
+		{
+			openCheats();
+			gui_request_memory_inspector();
+		}
+
 		// Custom Boxart
 		if (ImGui::MenuItem(T("Custom Boxart"), nullptr, false, true))
 		{
 			openCustomBoxartSettings();
 		}
+
+#if defined(_WIN32) && !defined(TARGET_UWP)
+		ImGui::Separator();
+		const bool showDevTools = config::EnableAchievements.get()
+			&& config::AchievementsUseRAIntegration.get()
+			&& achievements::isDevToolsSupported();
+		std::vector<achievements::DevToolsMenuItem> devToolsMenu;
+		if (showDevTools)
+			devToolsMenu = achievements::getDevToolsMenu();
+		if (ImGui::BeginMenu(T("RetroAchievements Dev Tools"), showDevTools && !devToolsMenu.empty()))
+		{
+			for (const achievements::DevToolsMenuItem& item : devToolsMenu)
+			{
+				if (item.id == 0)
+					ImGui::Separator();
+				else if (ImGui::MenuItem(item.label.c_str(), nullptr, item.checked, item.enabled))
+					achievements::activateDevToolsMenuItem(item.id);
+			}
+			ImGui::EndMenu();
+		}
+#endif
 
 		ImGui::EndMenu();
 	}

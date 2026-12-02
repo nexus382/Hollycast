@@ -1,5 +1,6 @@
 /*
 	Copyright 2023 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -29,10 +30,10 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <aclapi.h>
 #include <fcntl.h>
 #include <io.h>
 #ifdef TARGET_UWP
-#include <aclapi.h>
 #include <fileapifromapp.h>
 #endif
 #elif defined(__APPLE__)
@@ -408,8 +409,8 @@ bool recoverUwpTransaction(const std::string& destination, bool writeOperation)
 bool preserveNativeFileAccess(const std::string& destination, const std::string& temporaryPath, int temporaryFd)
 {
 #ifdef _WIN32
-	(void)temporaryFd;
 #ifdef TARGET_UWP
+	(void)temporaryFd;
 	(void)temporaryPath;
 	(void)destination;
 	// createUwpTemporaryFile applies the source security descriptor atomically
@@ -450,7 +451,24 @@ bool preserveNativeFileAccess(const std::string& destination, const std::string&
 	if (SetFileSecurityW(temporaryName.get(), information,
 			reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data())))
 		return true;
-	return windowsAclUnsupported(GetLastError());
+	error = GetLastError();
+	if (error != ERROR_ACCESS_DENIED)
+		return windowsAclUnsupported(error);
+
+	// A normal user can set the DACL but may lack WRITE_OWNER even when
+	// both files already have the same owner. Verify it before retrying.
+	PSID sourceOwner = nullptr, stageOwner = nullptr;
+	BOOL defaulted;
+	if (!GetSecurityDescriptorOwner(descriptor.data(), &sourceOwner, &defaulted) || sourceOwner == nullptr)
+		return false;
+	PSECURITY_DESCRIPTOR stageSecurity = nullptr;
+	const HANDLE stageHandle = reinterpret_cast<HANDLE>(_get_osfhandle(temporaryFd));
+	if (GetSecurityInfo(stageHandle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+			&stageOwner, nullptr, nullptr, nullptr, &stageSecurity) != ERROR_SUCCESS)
+		return false;
+	const bool sameOwner = stageOwner != nullptr && EqualSid(sourceOwner, stageOwner);
+	LocalFree(stageSecurity);
+	return sameOwner && SetFileSecurityW(temporaryName.get(), information & ~OWNER_SECURITY_INFORMATION, descriptor.data());
 #endif // TARGET_UWP
 #else
 #if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
@@ -710,9 +728,24 @@ public:
 					continue;
 				break;
 			}
-#endif
-#ifndef TARGET_UWP
-			file = nowide::fopen(temporaryPath.c_str(), "wbx");
+#else
+			// Legacy Windows CRTs reject fopen's "x" mode. Use exclusive creation
+			// at the descriptor level so another writer's stage is never truncated.
+			nowide::wstackstring stageName;
+			if (!stageName.convert(temporaryPath.c_str()))
+				break;
+			const int fd = _wopen(stageName.get(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY | _O_NOINHERIT,
+					_S_IREAD | _S_IWRITE);
+			if (fd >= 0)
+			{
+				file = _fdopen(fd, "wb");
+				if (file == nullptr)
+				{
+					_close(fd);
+					_wunlink(stageName.get());
+					break;
+				}
+			}
 #endif
 #else
 			int flags = O_CREAT | O_EXCL | O_RDWR;
@@ -794,6 +827,10 @@ public:
 		if (!recoverUwpTransaction(destination, true))
 			WARN_LOG(COMMON, "Save replacement recovery pending for '%s' (error 0x%x)", destination.c_str(), error);
 		return false;
+#elif defined(_WIN32)
+		nowide::wstackstring stageName, destinationName;
+		return stageName.convert(temporaryPath.c_str()) && destinationName.convert(destination.c_str())
+				&& MoveFileExW(stageName.get(), destinationName.get(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
 		return flycast::rename(temporaryPath.c_str(), destination.c_str()) == 0;
 #endif

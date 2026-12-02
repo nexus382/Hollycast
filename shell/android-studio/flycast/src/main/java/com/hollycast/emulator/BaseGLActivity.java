@@ -5,6 +5,7 @@ package com.hollycast.emulator;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
@@ -29,6 +30,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.window.OnBackInvokedDispatcher;
 
+import androidx.annotation.Keep;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
@@ -41,6 +43,7 @@ import com.hollycast.emulator.periph.InputDeviceManager;
 import com.hollycast.emulator.periph.SipEmulator;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -61,7 +64,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
     private boolean audioPermissionRequested = false;
     private boolean storagePermissionGranted = false;
     private boolean paused = true;
-    private boolean resumedCalled = false;
+    private volatile boolean resumedCalled = false;
     private String pendingIntentUrl;
     private boolean hasKeyboard = false;
     private AndroidStorage storage;
@@ -232,6 +235,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
 
     @Override
     protected void onDestroy() {
+        resumedCalled = false;
         super.onDestroy();
         paused = true;
         InputDeviceManager.getInstance().stopListening();
@@ -244,10 +248,10 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
 
     @Override
     protected void onPause() {
+        resumedCalled = false;
         super.onPause();
         AppUpdateInstaller.pause(this);
         PlayAppUpdater.pause(this);
-        resumedCalled = false;
         handleStateChange(true);
     }
 
@@ -490,6 +494,42 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         return dir.getAbsolutePath();
     }
 
+    // These Android service calls complete synchronously without waiting for the UI thread,
+    // which can be waiting for the native renderer to stop during Activity teardown.
+    @Keep
+    final boolean openWebUrl(byte[] utf8) {
+        if (!resumedCalled || isFinishing() || isDestroyed())
+            return false;
+        Uri uri = Uri.parse(new String(utf8, StandardCharsets.UTF_8)).normalizeScheme();
+        String scheme = uri.getScheme();
+        if ((!"https".equals(scheme) && !"http".equals(scheme)) || uri.getHost() == null)
+            return false;
+        Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+        intent.addCategory(Intent.CATEGORY_BROWSABLE);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            getApplicationContext().startActivity(intent);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            return false;
+        }
+    }
+
+    @Keep
+    final boolean copyText(byte[] utf8) {
+        if (!resumedCalled || isFinishing() || isDestroyed())
+            return false;
+        ClipboardManager clipboard = (ClipboardManager) getApplicationContext().getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard == null)
+            return false;
+        try {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Hollycast", new String(utf8, StandardCharsets.UTF_8)));
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     // Called from native code
     public void onGameStateChange(boolean started) {
         runOnUiThread(new Runnable() {
@@ -529,7 +569,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         AppUpdateInstaller.install(this, url, checksum, directory, size);
     }
 
-    private static native void register(BaseGLActivity activity);
+    private native void register(BaseGLActivity activity);
     private static native void appUpdateSnapshotChanged();
 
 	public String getNativeLibDir() {

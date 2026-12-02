@@ -43,6 +43,7 @@ cmrc_add_resources(Hollycast-resources
         fonts/printer_kanji24x24.bin.zip)
 
 if(NOT LIBRETRO)
+    cmrc_add_resources(Hollycast-resources WHENCE resources resources/cheats/catalog.json)
     # Embed the original shader dependency notices in every standalone package.
     cmrc_add_resources(Hollycast-resources
             WHENCE core/deps PREFIX licenses

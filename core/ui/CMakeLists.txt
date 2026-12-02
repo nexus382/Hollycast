@@ -1,5 +1,4 @@
 # Portions Copyright 2026 The Hollycast Authors
-
 option(HOLLYCAST_TEST_HARNESS "Enable native interactive testing and live telemetry" OFF)
 if(HOLLYCAST_TEST_HARNESS)
     if(LIBRETRO OR ANDROID OR APPLE OR WINDOWS_STORE OR ENABLE_CTEST OR BUILD_TESTING OR TEST_AUTOMATION
@@ -73,6 +72,10 @@ if(NOT LIBRETRO)
             vgamepad.h
             gui_chat.h
             gui_cheats.cpp
+            cheat_search.cpp
+            inspector_bookmarks.cpp
+            inspector_notes_view.cpp
+            community_cheats_view.cpp
             gui_debugger.cpp
             gui_debugger.h
             gui_util.cpp

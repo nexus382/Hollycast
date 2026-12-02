@@ -20,6 +20,7 @@
 #pragma once
 #include "oslib/http_client.h"
 #include "jni_util.h"
+#include <algorithm>
 
 namespace http {
 
@@ -28,6 +29,7 @@ namespace http {
     static jmethodID openUrlMid;
     static jmethodID postMid;
     static jmethodID postRawMid;
+    static jmethodID postAnonymousMid;
 
     void init() {
     	jni::String juserAgent(getUserAgent());
@@ -103,6 +105,26 @@ namespace http {
         return httpStatus;
     }
 
+    int postAnonymous(const std::string &url, const char *payload, const char *contentType, std::vector<u8>& reply,
+            int timeoutMs, size_t maxBodyBytes)
+    {
+        reply.clear();
+        jni::String jurl(url);
+        jni::String jpayload(payload);
+        jni::String jcontentType(contentType);
+        jni::ObjectArray<jni::ByteArray> replyOut(1);
+        const int status = jni::env()->CallIntMethod(HttpClient, postAnonymousMid,
+                static_cast<jstring>(jurl), static_cast<jstring>(jpayload), static_cast<jstring>(jcontentType),
+                static_cast<jobjectArray>(replyOut), static_cast<jint>(timeoutMs),
+                static_cast<jlong>(std::min<size_t>(maxBodyBytes, std::numeric_limits<jlong>::max())));
+        if (success(status)) {
+            jni::ByteArray data = replyOut[0];
+            if (!data.isNull())
+                reply = data;
+        }
+        return status;
+    }
+
     int post(const std::string &url, const std::vector<PostField>& fields)
     {
         jni::String jurl(url);
@@ -145,6 +167,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_HttpClient_nat
     																		")I");
     http::postMid = env->GetMethodID(env->GetObjectClass(obj), "post", "(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)I");
     http::postRawMid = env->GetMethodID(env->GetObjectClass(obj), "post", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[[B)I");
+    http::postAnonymousMid = env->GetMethodID(env->GetObjectClass(obj), "postAnonymous", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[[BIJ)I");
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_hollycast_emulator_emu_HttpClient_isCancelled(JNIEnv*, jclass, jlong token) {

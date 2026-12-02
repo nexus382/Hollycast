@@ -95,6 +95,7 @@
 #include "gui_font.h"
 using namespace i18n;
 #include "gui_menu.h"
+#include "inspector_bookmarks.h"
 #include "performance_overlay.h"
 
 #ifdef _WIN32
@@ -355,6 +356,8 @@ void gui_init()
     EventManager::listen(Event::Start, emuEventCallback);
 	EventManager::listen(Event::Terminate, emuEventCallback);
 	EventManager::listen(Event::VBlank, emuEventCallback);
+	initInspectorBookmarks();
+	initInspectorSearch();
     ggpo::receiveChatMessages([](int playerNum, const std::string& msg) { chat.receive(playerNum, msg); });
 
 #ifdef TARGET_UWP
@@ -5273,6 +5276,7 @@ void gui_draw_osd()
 	SettingsNew::renderShaderLiveTuneOverlay();
 	// Render menu bar on top during gameplay
 	GuiMenu::renderMainMenuBar();
+	drawInspectorWatchOverlay(ImGui::GetIO().DisplaySize.x - insetRight, insetTop + GuiMenu::mainMenuBarHeight());
 	app_updates::draw(false);
 	// Use this frame's effective bar height, including fullscreen auto-hide.
 	gui_display_debugger();
@@ -5366,6 +5370,8 @@ void gui_term()
 		ImGui::DestroyContext();
 	    EventManager::unlisten(Event::Resume, emuEventCallback);
 		EventManager::unlisten(Event::Pause, emuEventCallback);
+		termInspectorBookmarks();
+		termInspectorSearch();
 	    EventManager::unlisten(Event::Start, emuEventCallback);
 	    EventManager::unlisten(Event::Terminate, emuEventCallback);
 	    EventManager::unlisten(Event::VBlank, emuEventCallback);
