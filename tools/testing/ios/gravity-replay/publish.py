@@ -30,6 +30,7 @@ def publish(build, evidence, destination, overlay, recorded_head):
     copy_if_present(overlay, destination / "overlay.json")
     copy_if_present(recorded_head, destination / "checkout.txt")
     copy_if_present(evidence / "seed/native.log", destination / "seed-native.log")
+    copy_if_present(evidence / "seed/seed-preferences.cfg", destination / "seed-preferences.cfg")
     for name in SEED_CAPTURES:
         copy_if_present(evidence / "seed" / (name + ".png"), destination / "seed" / (name + ".png"))
     for pair in range(1, 4):

@@ -168,6 +168,23 @@ assert sha(ios_binary) == sha(products["interpreter"])
 runner, = (build/"native-checks/Build/Products").glob("NativeChecks_iphonesimulator*.xctestrun")
 seed = out/"seed"
 seed.mkdir()
+# The cold-start workflow tests the checklist separately. This private
+# benchmark container starts from normal saved preferences, then uses the
+# ordinary library, controller input, and save/load UI to produce its seed.
+seed_config = seed/"seed-preferences.cfg"
+seed_config.write_text("""[config]
+Dynarec.Enabled = no
+Sh4Clock = 200
+aica.DSPEnabled = yes
+UseReios = yes
+
+[hollycast]
+SetupChecklistPending = no
+
+[updates]
+startup = no
+""")
+shutil.copyfile(seed_config, docs/"emu.cfg")
 print("Launching the ordinary iPad app to create the verified flight seed", flush=True)
 pid = launch_ios(timeout=120)
 try:
