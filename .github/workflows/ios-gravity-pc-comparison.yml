@@ -1,4 +1,4 @@
-name: Gravity Wave PC-local comparison
+name: Gravity Wave PC-local comparison (macOS 15 cohort)
 
 on:
   push:
@@ -14,15 +14,15 @@ defaults:
 
 jobs:
   game-fps:
-    name: Gravity Wave canonical and PC-local iPad versus native JIT
-    runs-on: macos-26
+    name: Gravity Wave ABC (macOS 15 / Xcode 26.3 / iOS 26.2)
+    runs-on: macos-15
     timeout-minutes: 140
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
 
       - name: Verify checked-out source and restore pinned dependencies
@@ -31,14 +31,14 @@ jobs:
         run: |
           revision="$(git rev-parse HEAD)"
           test "$revision" = "$PUSH_SHA"
-          test "$(git rev-parse HEAD^)" = ee2b275f99a451334fe38771040aa84d6085d34f
-          test "$(git rev-parse HEAD~2)" = cdb742043754fe96a24828a69cdd467bc9ea08d7
+          test "$(git rev-parse HEAD^)" = 228f9d98114eb73b19b97426466120541a8142ef
+          test "$(git rev-parse HEAD~2)" = ee2b275f99a451334fe38771040aa84d6085d34f
+          test "$(git rev-parse HEAD~3)" = cdb742043754fe96a24828a69cdd467bc9ea08d7
           git diff --name-only HEAD^ HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-retry-files.txt"
           diff -u "$RUNNER_TEMP/gravity-retry-files.txt" - <<'RETRY'
           .github/workflows/ios-gravity-pc-comparison.yml
-          tools/testing/ios/gravity-replay/native_seed.py
           RETRY
-          git diff --name-only HEAD~2 HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-task-files.txt"
+          git diff --name-only HEAD~3 HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-task-files.txt"
           diff -u "$RUNNER_TEMP/gravity-task-files.txt" - <<'EXPECTED'
           .github/workflows/ios-gravity-pc-comparison.yml
           tools/testing/ios/gravity-replay/analyze.py
@@ -56,6 +56,41 @@ jobs:
           git submodule update --init --recursive --depth 1 --jobs 4 -- \
             core/deps/{SDL,Syphon,asio,basis_universal,freetype,glslang,harfbuzz,libchdr,libjuice,rcheevos,tinygettext,websocketpp}
 
+      - name: Verify and record the distinct macOS 15 / iOS 26.2 cohort
+        timeout-minutes: 3
+        run: |
+          host_version="$(sw_vers -productVersion)"
+          host_cpu="$(sysctl -n machdep.cpu.brand_string)"
+          host_arch="$(uname -m)"
+          xcode="$(xcodebuild -version)"
+          ios_sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          mac_sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          {
+            printf 'runner=macos-15\nimage_os=%s\nimage_version=%s\n' "${ImageOS:-unavailable}" "${ImageVersion:-unavailable}"
+            printf 'host_os=%s\nhost_cpu=%s\nhost_arch=%s\n' "$host_version" "$host_cpu" "$host_arch"
+            printf 'developer_dir=%s\nxcode=%s\nios_simulator_sdk=%s\nmacos_sdk=%s\n' "$DEVELOPER_DIR" "$xcode" "$ios_sdk" "$mac_sdk"
+          } | tee "$RUNNER_TEMP/gravity-cohort.txt"
+          host_minor="$(printf '%s' "$host_version" | cut -d. -f2)"
+          [[ "$host_version" == 15.* && "$host_minor" -ge 6 && "$host_arch" == arm64 && "$host_cpu" == "Apple M1" ]] || exit 1
+          test "$xcode" = "$(printf 'Xcode 26.3\nBuild version 17C529')"
+          test "$ios_sdk" = 26.2
+          test "$mac_sdk" = 26.2
+          runtime="$(xcrun simctl list runtimes -j | python3 -c '
+          import json, sys
+          available = [item for item in json.load(sys.stdin)["runtimes"]
+                       if item["isAvailable"] and item["identifier"] == "com.apple.CoreSimulator.SimRuntime.iOS-26-2" and item["version"] == "26.2"]
+          assert len(available) == 1
+          print(available[0]["identifier"])
+          ')"
+          device_type="$(xcrun simctl list devicetypes -j | python3 -c '
+          import json, sys
+          matches = [item for item in json.load(sys.stdin)["devicetypes"] if item["name"] == "iPad (A16)"]
+          assert len(matches) == 1
+          print(matches[0]["identifier"])
+          ')"
+          printf 'runtime=%s\ndevice_type=%s\n' "$runtime" "$device_type" | tee -a "$RUNNER_TEMP/gravity-cohort.txt"
+          printf 'GRAVITY_RUNTIME=%s\nGRAVITY_DEVICE_TYPE=%s\n' "$runtime" "$device_type" >> "$GITHUB_ENV"
+
       - name: Build frozen canonical iPad, PC-local iPad, and native JIT
         timeout-minutes: 95
         run: |
@@ -66,21 +101,8 @@ jobs:
       - name: Boot a fresh iPad from the preinstalled runtime
         timeout-minutes: 7
         run: |
-          runtime="$(xcrun simctl list runtimes -j | python3 -c '
-          import json, sys
-          available = [item for item in json.load(sys.stdin)["runtimes"]
-                       if item["isAvailable"] and item["identifier"].endswith("iOS-26-5")]
-          assert len(available) == 1
-          print(available[0]["identifier"])
-          ')"
-          device_type="$(xcrun simctl list devicetypes -j | python3 -c '
-          import json, sys
-          matches = [item for item in json.load(sys.stdin)["devicetypes"] if item["name"] == "iPad (A16)"]
-          assert len(matches) == 1
-          print(matches[0]["identifier"])
-          ')"
           test "$(xcrun simctl list devices booted -j | python3 -c 'import json,sys; print(sum(map(len,json.load(sys.stdin)["devices"].values())))')" = 0
-          simulator="$(xcrun simctl create "Hollycast Gravity FPS" "$device_type" "$runtime")"
+          simulator="$(xcrun simctl create "Hollycast Gravity FPS" "$GRAVITY_DEVICE_TYPE" "$GRAVITY_RUNTIME")"
           echo "GRAVITY_SIMULATOR=$simulator" >> "$GITHUB_ENV"
           xcrun simctl boot "$simulator"
           xcrun simctl bootstatus "$simulator" -b
@@ -99,6 +121,9 @@ jobs:
           python3 tools/testing/ios/gravity-replay/publish_pc.py publish \
             "$RUNNER_TEMP/gravity-build" "$RUNNER_TEMP/gravity-evidence" "$RUNNER_TEMP/gravity-upload" \
             "$RUNNER_TEMP/gravity-overlay.json" "$RUNNER_TEMP/gravity-checkout.txt"
+          if test -f "$RUNNER_TEMP/gravity-cohort.txt"; then
+            cp "$RUNNER_TEMP/gravity-cohort.txt" "$RUNNER_TEMP/gravity-upload/cohort.txt"
+          fi
           if test -f "$RUNNER_TEMP/gravity-run.log"; then
             cp "$RUNNER_TEMP/gravity-run.log" "$RUNNER_TEMP/gravity-upload/run.log"
           fi
@@ -107,7 +132,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: gravity-wave-pc-local-comparison
+          name: gravity-wave-pc-local-comparison-macos15-xcode263-ios262
           path: ${{ runner.temp }}/gravity-upload/
           if-no-files-found: ignore
 
