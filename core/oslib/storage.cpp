@@ -1,5 +1,6 @@
 /*
 	Copyright 2023 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -29,10 +30,10 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <aclapi.h>
 #include <fcntl.h>
 #include <io.h>
 #ifdef TARGET_UWP
-#include <aclapi.h>
 #include <fileapifromapp.h>
 #endif
 #elif defined(__APPLE__)
@@ -335,7 +336,7 @@ bool createUwpJournal(const std::string& destination, const std::string& stage, 
 	return false;
 }
 
-bool recoverUwpTransaction(const std::string& destination, bool writeOperation)
+bool recoverUwpTransaction(const std::string& destination, bool writeOperation, bool keepStage = false)
 {
 	const std::string journalPath = destination + uwpJournalSuffix;
 	nowide::wstackstring journalName, destinationName;
@@ -395,7 +396,7 @@ bool recoverUwpTransaction(const std::string& destination, bool writeOperation)
 			return !writeOperation;
 		}
 	}
-	if (stageExists && !deleteUwpFile(stagePath))
+	if (stageExists && !keepStage && !deleteUwpFile(stagePath))
 		cleanupComplete = false;
 	if (!deleteUwpFile(journalPath))
 		cleanupComplete = false;
@@ -428,29 +429,43 @@ bool preserveNativeFileAccess(const std::string& destination, const std::string&
 	if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
 		return false;
 
-	DWORD information = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+	const DWORD sourceInformation = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 	DWORD descriptorSize = 0;
-	GetFileSecurityW(sourceName.get(), information, nullptr, 0, &descriptorSize);
+	GetFileSecurityW(sourceName.get(), sourceInformation, nullptr, 0, &descriptorSize);
 	DWORD error = GetLastError();
 	if (error != ERROR_INSUFFICIENT_BUFFER || descriptorSize == 0)
 		return windowsAclUnsupported(error);
 	std::vector<u8> descriptor(descriptorSize);
-	if (!GetFileSecurityW(sourceName.get(), information,
+	if (!GetFileSecurityW(sourceName.get(), sourceInformation,
 			reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()), descriptorSize, &descriptorSize))
 		return windowsAclUnsupported(GetLastError());
 
 	SECURITY_DESCRIPTOR_CONTROL control;
 	DWORD revision;
-	if (!GetSecurityDescriptorControl(reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()), &control, &revision))
+	PSID sourceOwner = nullptr;
+	PACL sourceDacl = nullptr;
+	BOOL defaulted, daclPresent;
+	auto* sourceDescriptor = reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data());
+	if (!GetSecurityDescriptorControl(sourceDescriptor, &control, &revision)
+			|| !GetSecurityDescriptorOwner(sourceDescriptor, &sourceOwner, &defaulted)
+			|| !GetSecurityDescriptorDacl(sourceDescriptor, &daclPresent, &sourceDacl, &defaulted))
 		return false;
-	if (control & SE_DACL_PROTECTED)
-		information |= PROTECTED_DACL_SECURITY_INFORMATION;
-	else
-		information |= UNPROTECTED_DACL_SECURITY_INFORMATION;
-	if (SetFileSecurityW(temporaryName.get(), information,
-			reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data())))
-		return true;
-	return windowsAclUnsupported(GetLastError());
+
+	PSID temporaryOwner = nullptr;
+	PSECURITY_DESCRIPTOR temporaryDescriptor = nullptr;
+	error = GetSecurityInfo(reinterpret_cast<HANDLE>(_get_osfhandle(temporaryFd)), SE_FILE_OBJECT,
+			OWNER_SECURITY_INFORMATION, &temporaryOwner, nullptr, nullptr, nullptr, &temporaryDescriptor);
+	if (error != ERROR_SUCCESS)
+		return windowsAclUnsupported(error);
+	// Avoid requesting WRITE_OWNER when the stage already has the right owner.
+	const bool changeOwner = sourceOwner != nullptr && !EqualSid(sourceOwner, temporaryOwner);
+	LocalFree(temporaryDescriptor);
+	const DWORD information = DACL_SECURITY_INFORMATION
+			| ((control & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION)
+			| (changeOwner ? OWNER_SECURITY_INFORMATION : 0);
+	error = SetNamedSecurityInfoW(temporaryName.get(), SE_FILE_OBJECT, information,
+			changeOwner ? sourceOwner : nullptr, nullptr, sourceDacl, nullptr);
+	return error == ERROR_SUCCESS || windowsAclUnsupported(error);
 #endif // TARGET_UWP
 #else
 #if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
@@ -712,7 +727,22 @@ public:
 			}
 #endif
 #ifndef TARGET_UWP
-			file = nowide::fopen(temporaryPath.c_str(), "wbx");
+			// MinGW's legacy MSVCRT does not support the C11 fopen "x" mode.
+			nowide::wstackstring temporaryName;
+			if (!temporaryName.convert(temporaryPath.c_str()))
+				break;
+			const int fd = _wopen(temporaryName.get(), _O_CREAT | _O_EXCL | _O_RDWR
+					| _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+			if (fd >= 0)
+			{
+				file = _fdopen(fd, "wb");
+				if (file == nullptr)
+				{
+					_close(fd);
+					flycast::unlink(temporaryPath.c_str());
+					break;
+				}
+			}
 #endif
 #else
 			int flags = O_CREAT | O_EXCL | O_RDWR;
@@ -791,7 +821,8 @@ public:
 		journal.close();
 		// State-based recovery handles 1176 (both names retained) and 1177 (the
 		// old target is at the backup path) both now and after a later restart.
-		if (!recoverUwpTransaction(destination, true))
+		// The caller still owns its staged file and can use it to undo a related publication.
+		if (!recoverUwpTransaction(destination, true, true))
 			WARN_LOG(COMMON, "Save replacement recovery pending for '%s' (error 0x%x)", destination.c_str(), error);
 		return false;
 #else

@@ -161,6 +161,7 @@ public:
     void begin(unsigned width, unsigned height);
     bool needsSceneDepth() const { return backend->needsSceneDepth(); }
     void present(unsigned depthTexture = 0);
+    bool readOutput(uint8_t* rgba, unsigned outputWidth, unsigned outputHeight);
     void checkError();
     class Scope {
     public:

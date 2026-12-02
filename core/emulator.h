@@ -38,7 +38,8 @@ void SaveSettings();
 int flycast_init(int argc, char* argv[]);
 void flycast_term();
 void dc_exit();
-void dc_savestate(int index = 0, const u8 *pngData = nullptr, u32 pngSize = 0);
+bool dc_savestate(int index = 0, const u8 *pngData = nullptr, u32 pngSize = 0);
+u64 dc_getSavestateGeneration();
 enum class StateLoadResult
 {
 	Loaded,

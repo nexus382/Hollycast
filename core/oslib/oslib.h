@@ -14,6 +14,7 @@
 void os_DoEvents();
 #if defined(__ANDROID__) && !defined(LIBRETRO)
 void os_DispatchInputAction(void (*action)());
+bool os_IsRenderThread();
 #else
 inline void os_DispatchInputAction(void (*action)())
 {
@@ -103,7 +104,7 @@ namespace hostfs
 	std::string getFlashSavePath(const std::string& prefix, const std::string& name);
 	std::string findNaomiBios(const std::string& name);
 
-	std::string getSavestatePath(int index, bool writable);
+	std::string getSavestatePath(int index, bool writable, bool backup = false);
 	struct SavestateFolders {
 		std::vector<std::string> custom;
 		std::vector<std::string> data;

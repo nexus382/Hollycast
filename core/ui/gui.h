@@ -23,6 +23,7 @@
 #include <string>
 #include <functional>
 #include <chrono>
+#include <vector>
 
 void gui_init();
 void gui_updateStyle();
@@ -64,9 +65,13 @@ void gui_request_initial_auto_load();
 void gui_start_game(const std::string& path);
 void gui_error(const std::string& what);
 void gui_setOnScreenKeyboardCallback(void (*callback)(bool show));
-void gui_loadState(int slot);
+void gui_loadState(int slot, const std::string& statePath = {});
 void gui_loadState(bool inRam = false);
+#ifdef TARGET_MAC
+void gui_open_save_state_popup(bool saving);
+#endif
 void gui_saveState(int slot, bool stopRestart);
+void gui_captureStateThumbnail(std::vector<u8>& pngData);
 void gui_saveState(bool stopRestart = true, bool inRam = false);
 void gui_cycleSaveStateSlot(int step);
 void gui_togglePause();
