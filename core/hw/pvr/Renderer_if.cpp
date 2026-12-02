@@ -2,6 +2,9 @@
 	Portions Copyright 2026 The Hollycast Authors
 */
 #include "Renderer_if.h"
+#ifdef HOLLYCAST_TEST_HARNESS
+#include "ui/test_harness_research_trace.h"
+#endif
 #include "spg.h"
 #include "rend/CustomTexture.h"
 #include "rend/texconv.h"
@@ -662,6 +665,10 @@ void rend_start_render()
 	else
 		INFO_LOG(PVR, "rend_start_render: No context not found");
 
+#ifdef HOLLYCAST_TEST_HARNESS
+	if (test_harness::research::frameArmed.load(std::memory_order_relaxed))
+		test_harness::research::renderStart(ctx != nullptr);
+#endif
 	scheduleRenderDone(ctx);
 
 	if (ctx == nullptr)
@@ -717,6 +724,10 @@ void rend_start_render()
 
 int rend_end_render(int tag, int cycles, int jitter, void *arg)
 {
+#ifdef HOLLYCAST_TEST_HARNESS
+	if (test_harness::research::frameArmed.load(std::memory_order_relaxed))
+		test_harness::research::renderComplete(jitter);
+#endif
 	if (settings.platform.isNaomi2())
 	{
 		asic_RaiseInterruptBothCLX(holly_RENDER_DONE);

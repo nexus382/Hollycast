@@ -7,6 +7,7 @@
 #include "hw/sh4/sh4_fmac.h"
 #include "hw/sh4/sh4_rom.h"
 #include "hw/sh4/sh4_mem.h"
+#include "sh4_store.h"
 
 static u32 GetN(u32 op) {
 	return (op >> 8) & 0xf;
@@ -165,16 +166,16 @@ sh4op(i1111_nnnn_mmmm_0111)
 		u32 n = GetN(op);
 		u32 m = GetM(op);
 
-		WriteMem32(ctx->r[0] + ctx->r[n], ctx->fr_hex(m));
+		SH4_STORE(u32, WriteMem32, ctx->r[0] + ctx->r[n], ctx->fr_hex(m));
 	}
 	else
 	{
 		u32 n = GetN(op);
 		u32 m = GetM(op)>>1;
 		if (((op >> 4) & 0x1) == 0)
-			WriteMem64(ctx->r[n] + ctx->r[0], ctx->dr_hex(m));
+			SH4_STORE(u64, WriteMem64, ctx->r[n] + ctx->r[0], ctx->dr_hex(m));
 		else
-			WriteMem64(ctx->r[n] + ctx->r[0], ctx->xd_hex(m));
+			SH4_STORE(u64, WriteMem64, ctx->r[n] + ctx->r[0], ctx->xd_hex(m));
 	}
 }
 
@@ -231,7 +232,7 @@ sh4op(i1111_nnnn_mmmm_1010)
 	{
 		u32 n = GetN(op);
 		u32 m = GetM(op);
-		WriteMem32(ctx->r[n], ctx->fr_hex(m));
+		SH4_STORE(u32, WriteMem32, ctx->r[n], ctx->fr_hex(m));
 	}
 	else
 	{
@@ -239,9 +240,9 @@ sh4op(i1111_nnnn_mmmm_1010)
 		u32 m = GetM(op)>>1;
 
 		if (((op >> 4) & 0x1) == 0)
-			WriteMem64(ctx->r[n], ctx->dr_hex(m));
+			SH4_STORE(u64, WriteMem64, ctx->r[n], ctx->dr_hex(m));
 		else
-			WriteMem64(ctx->r[n], ctx->xd_hex(m));
+			SH4_STORE(u64, WriteMem64, ctx->r[n], ctx->xd_hex(m));
 	}
 }
 
@@ -255,7 +256,7 @@ sh4op(i1111_nnnn_mmmm_1011)
 
 		u32 addr = ctx->r[n] - 4;
 
-		WriteMem32(addr, ctx->fr_hex(m));
+		SH4_STORE(u32, WriteMem32, addr, ctx->fr_hex(m));
 
 		ctx->r[n] = addr;
 	}
@@ -266,9 +267,9 @@ sh4op(i1111_nnnn_mmmm_1011)
 
 		u32 addr = ctx->r[n] - 8;
 		if (((op >> 4) & 0x1) == 0)
-			WriteMem64(addr, ctx->dr_hex(m));
+			SH4_STORE(u64, WriteMem64, addr, ctx->dr_hex(m));
 		else
-			WriteMem64(addr, ctx->xd_hex(m));
+			SH4_STORE(u64, WriteMem64, addr, ctx->xd_hex(m));
 
 		ctx->r[n] = addr;
 	}

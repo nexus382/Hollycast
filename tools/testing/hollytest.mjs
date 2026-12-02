@@ -37,6 +37,8 @@ const SETTINGS = {
   config: new Set(['UseReios', 'Dynarec.Enabled', 'aica.DSPEnabled', 'rend.ShowFPS', 'rend.Resolution',
     'pvr.rend', 'rend.vsync', 'rend.ThreadedRendering', 'ta.skip', 'pvr.AutoSkipFrame',
     'rend.WideScreen', 'rend.PerStripSorting', 'rend.UseMipmaps', 'pvr.MaxThreads',
+    'rend.WidescreenGameHacks', 'rend.ScreenStretching', 'rend.StretchToFill', 'aica.Volume',
+    'Sh4Clock', 'Dreamcast.Cable', 'Dreamcast.Region', 'Dreamcast.Broadcast',
     'HikaruSorting', 'HikaruMaxLayers', 'HikaruPlanetRegion', 'HikaruPlanetDpadStick', 'HikaruAudioPacing',
     'Dreamcast.RewindEnable', 'Dreamcast.RewindInterval', 'Dreamcast.RewindCompression', 'Dreamcast.RewindDuration']),
   rend: /^(ResourceMonitorMode|Overlay[A-Za-z0-9_.]*|Perf[A-Za-z0-9_.]*)$/,
@@ -344,11 +346,13 @@ export class HollycastHarness {
     return new HollycastHarness(directory, manifest);
   }
 
-  async launch({ timeoutMs = 30000, visible = true } = {}) {
+  async launch({ timeoutMs = 30000, visible = true, research = false, background = false } = {}) {
+    check(!background || research && globalThis.process.platform === 'win32', 'Background research requires Windows and --research true');
     check(!await exists(path.join(this.directory, 'emulator.lock')), 'This session has already been launched');
     check(await sha256(this.manifest.executable) === this.manifest.executable_sha256, 'Executable changed after preparation');
     const env = { ...globalThis.process.env, HOLLYCAST_HARNESS_DIR: this.directory, HOLLYCAST_HARNESS_SESSION: this.manifest.session,
-      HOLLYCAST_HARNESS_MEDIA: this.manifest.game || '', HOLLYCAST_HARNESS_MEDIA_SHA256: this.manifest.game_sha256 || '' };
+      HOLLYCAST_HARNESS_MEDIA: this.manifest.game || '', HOLLYCAST_HARNESS_MEDIA_SHA256: this.manifest.game_sha256 || '',
+      HOLLYCAST_HARNESS_RESEARCH: research ? '1' : '', HOLLYCAST_HARNESS_BACKGROUND: background ? '1' : '' };
     delete env.HOLLYBENCH_REQUEST;
     delete env.HOLLYBENCH_RESULT;
     let child;
@@ -359,7 +363,7 @@ export class HollycastHarness {
       try {
         // The CLI exits after readiness; the emulator owns its own lifetime.
         child = spawn(this.manifest.executable, this.manifest.game ? [this.manifest.game] : [],
-          { cwd: path.join(this.directory, 'home'), env, stdio: ['ignore', log.fd, log.fd], detached: true, windowsHide: !visible });
+          { cwd: path.join(this.directory, 'home'), env, stdio: ['ignore', log.fd, log.fd], detached: true, windowsHide: background || !visible });
         child.on('error', error => { launchError = error; });
       } finally { await log.close(); }
       while (!await exists(path.join(this.directory, 'ready.json'))) {
@@ -371,6 +375,7 @@ export class HollycastHarness {
       }
       const ready = await readJson(path.join(this.directory, 'ready.json'), 65536);
       check(ready.version === 1 && ready.session === this.manifest.session && ready.pid === child.pid, 'Readiness identity mismatch');
+      check(!research || ready.capabilities?.includes('cheat_research'), 'This executable does not support cheat research');
       await publishJson(path.join(this.directory, 'launch.json'), { pid: child.pid, ready_at: new Date().toISOString(), capabilities: ready.capabilities });
       child.unref();
       return ready;
@@ -472,6 +477,12 @@ export class HollycastHarness {
   async release() { return this.request('release'); }
   async menu() { return this.request('menu'); }
   async readMemory(offset, length, region = 'main_ram') { return this.request('memory', { offset, length, region }); }
+  async research(args, scene = null) {
+    check(scene === null || scene.length <= 256 && !/[\r\n\0]/.test(scene), 'Invalid scene label');
+    const result = await this.request('research', args);
+    return { ...result, scene, source_revision: this.manifest.source_revision,
+      executable_sha256: this.manifest.executable_sha256, media_sha256: this.manifest.game_sha256 };
+  }
   async setWatchProfile(profile) { return this.request('watch_profile', profile); }
   async live() { return this.request('live'); }
   async stop() { return this.request('quit'); }
@@ -835,7 +846,7 @@ async function main(argv) {
   const [command, ...args] = argv;
   if (!command || command === '--help') {
     console.log('Hollycast interactive testing harness\n\n'
-      + 'launch --exe PATH --out NEW_DIRECTORY [--game PATH] [--firmware-dir PATH] [--profile JSON] [--revision TEXT]\n'
+      + 'launch --exe PATH --out NEW_DIRECTORY [--game PATH] [--firmware-dir PATH] [--profile JSON] [--revision TEXT] [--research true] [--background true]\n'
       + 'benchmark --exe PATH --game PATH --out NEW_DIRECTORY [--scenario current] [--control external] [--seconds 60] [--warmup 5]\n'
       + 'benchmark --run DIRECTORY [--scenario current] [--control external] [--seconds 60]\n'
       + 'playtest --run DIRECTORY --plan PLAN_JSON\n'
@@ -856,7 +867,8 @@ async function main(argv) {
       + 'controller|hold --run DIRECTORY --state JSON [--milliseconds 500]\n'
       + 'ui --run DIRECTORY --input JSON\n'
       + 'record --run DIRECTORY --milliseconds 30000\n'
-      + 'memory --run DIRECTORY --offset 0 --length 32\n\n'
+      + 'memory --run DIRECTORY --offset 0 --length 32\n'
+      + 'research --run DIRECTORY (--input JSON|--file JSON_FILE) [--scene LABEL]\n\n'
       + 'All control, UI inspection, capture, and telemetry use the native emulator bridge.');
     return;
   }
@@ -918,7 +930,9 @@ async function main(argv) {
     const harness = await HollycastHarness.prepare({ executable: options['--exe'], out: options['--out'], game: options['--game'],
       firmwareDirectory: options['--firmware-dir'], profile: options['--profile'] ? await readJson(options['--profile'], 65536) : {},
       revision: options['--revision'] || 'unrecorded' });
-    const ready = await harness.launch();
+    for (const name of ['--research', '--background'])
+      check(options[name] === undefined || ['true', 'false'].includes(options[name]), name + ' must be true or false');
+    const ready = await harness.launch({ research: options['--research'] === 'true', background: options['--background'] === 'true' });
     console.log(JSON.stringify({ directory: harness.directory, pid: ready.pid, capabilities: ready.capabilities }));
     return;
   }
@@ -1042,6 +1056,12 @@ async function main(argv) {
       break;
     }
     case 'memory': result = await harness.readMemory(Number(options['--offset']), Number(options['--length']), options['--region'] || 'main_ram'); break;
+    case 'research': {
+      check(Boolean(options['--input']) !== Boolean(options['--file']), 'Research requires exactly one of --input or --file');
+      const args = options['--file'] ? await readJson(options['--file'], 4096) : parseJsonArgument(options['--input'], 4096, 'Research');
+      result = await harness.research(args, options['--scene'] || null);
+      break;
+    }
     default: throw new Error(`Unknown command: ${command}`);
   }
   console.log(JSON.stringify(result ?? { ok: true }, null, 2));

@@ -4,6 +4,14 @@
 #include "test_harness_capture.h"
 #include "test_harness_ui.h"
 #include "test_harness_telemetry.h"
+#include "test_harness_research_memory.h"
+#include "test_harness_research_trace.h"
+#include "cheats.h"
+#include "debug/assembly_debugger.h"
+#include "hw/sh4/sh4_mem.h"
+#include "hw/sh4/sh4_opcode_list.h"
+#include "inspector_notes.h"
+#include "oslib/oslib.h"
 #include "cfg/cfg.h"
 #include "cfg/option.h"
 #include "emulator.h"
@@ -38,6 +46,9 @@ using Clock = std::chrono::steady_clock;
 static fs::path root;
 static std::string session;
 static bool announced;
+static bool researchEnabled;
+static bool hiddenWindow;
+static std::atomic<bool> clearResearch{false};
 static std::atomic<bool> ownsControllerInput{false};
 static Clock::time_point nextPoll;
 struct Pending {
@@ -81,6 +92,7 @@ static void reply(const std::string& id, const Json& value, bool ok = true)
 }
 
 bool controllerInputOwned() { return ownsControllerInput.load(std::memory_order_relaxed); }
+bool backgroundWindow() { return hiddenWindow; }
 
 class HarnessGamepad final : public GamepadDevice {
 public:
@@ -543,6 +555,134 @@ static Json state()
 		{"controllers", pads}, {"rewind", rewindStatus()}, {"performance_recording", recording}};
 }
 
+static void researchEvent(Event, void *)
+{
+	research::cancelTraces();
+	clearResearch.store(true, std::memory_order_release);
+}
+
+static Json researchOperation(const Json& args)
+{
+	require(researchEnabled, "Launch this isolated session with --research true");
+	require(settings.platform.isConsole() && !config::GGPOEnable && (emu.running() || emu.paused()),
+		"Research requires a loaded offline Dreamcast game");
+#ifdef GDB_SERVER
+	require(!config::GDB.get(), "Disable external GDB for research commands");
+#endif
+	require(!assembly_debugger::active(), "Close the interactive assembly debugger before running research commands");
+	require(!recording, "Stop performance recording before running research commands");
+	const auto action = args.at("action").get<std::string>();
+	Json result;
+	if (action == "status" || action == "pause" || action == "resume")
+	{
+		fields(args, {"action"});
+		if (action == "pause" && emu.running())
+			emu.stop();
+		if (action == "resume" && emu.paused())
+		{
+			require(!ui::open(), "Close the native menu before resuming");
+			emu.start();
+		}
+		result = {{"running", emu.running()}, {"paused", emu.paused()},
+			{"interpreter", !config::DynarecEnabled.get()}, {"background", backgroundWindow()}};
+	}
+	else if (action == "watch_start" || action == "watch_result" || action == "frame_start"
+			|| action == "frame_result" || action == "trace_cancel")
+	{
+		if (action == "watch_start")
+			require(!config::DynarecEnabled.get(), "Launch with config.Dynarec.Enabled=false for interpreter store tracing");
+		result = research::traceCommand(args);
+	}
+	else
+	{
+		// A stopped CPU provides one consistent RAM view and owns all writes and
+		// cheat-manager changes. Pausing explicitly also makes paired scans repeatable.
+		require(emu.paused(), "Pause with the research command before accessing or editing RAM");
+		if (action == "disassemble")
+		{
+			fields(args, {"action", "address", "count"});
+			const u32 address = static_cast<u32>(integer(args.at("address"), 0x8c000000, 0x8cfffffe));
+			const auto count = integer(args.value("count", Json(8)), 1, 64);
+			require(address % 2 == 0 && u64(address) + count * 2 <= 0x8d000000,
+				"Disassembly needs aligned instructions in Dreamcast main RAM");
+			constexpr u32 ramBase = 0x8c000000;
+			require(u64(address - ramBase) + count * 2 <= mem_b.getSize(), "Main RAM is unavailable");
+			Json instructions = Json::array();
+			for (u32 pc = address; pc < address + count * 2; pc += 2)
+			{
+				const u8* bytes = &mem_b[pc - ramBase];
+				const u16 opcode = u16(bytes[0]) | (u16(bytes[1]) << 8);
+				char instruction[256];
+				OpDesc[opcode]->Disassemble(instruction, pc, opcode);
+				instructions.push_back({{"pc", pc}, {"opcode", opcode}, {"instruction", instruction}});
+			}
+			result = {{"instructions", std::move(instructions)}};
+		}
+		else if (action == "checkpoint_save" || action == "checkpoint_load")
+		{
+			fields(args, {"action", "slot"});
+			const auto slot = static_cast<int>(integer(args.at("slot"), 0, 9));
+			require(dc_savestateAllowed(), "Save states are unavailable in this game");
+			if (action == "checkpoint_save")
+			{
+				const auto path = fs::u8path(hostfs::getSavestatePath(slot, true));
+				require(!fs::exists(path), "Checkpoint slot already contains a save; use another slot");
+				dc_savestate(slot);
+				require(fs::exists(path) && fs::file_size(path) > 0, "Checkpoint was not saved");
+			}
+			else
+				require(dc_loadstateResult(slot) == StateLoadResult::Loaded, "Checkpoint could not be loaded");
+			result = {{"slot", slot}};
+		}
+		else if (action == "cheat_import")
+		{
+			fields(args, {"action", "name", "code"});
+			const auto& name = args.at("name").get_ref<const std::string&>();
+			const auto& code = args.at("code").get_ref<const std::string&>();
+			require(!name.empty() && name.size() <= 80 && name.find_first_of("\r\n") == std::string::npos
+				&& !code.empty() && code.size() <= 1024, "Invalid research cheat name or code size");
+			const auto first = cheatManager.cheatCount();
+			const bool complete = cheatManager.addGameSharkCheat(name, code);
+			const auto end = cheatManager.cheatCount();
+			for (auto i = first; i < end; ++i)
+				cheatManager.enableCheat(i, false);
+			result = {{"first", first}, {"count", end - first}, {"complete", complete}};
+		}
+		else if (action == "cheat_enable")
+		{
+			fields(args, {"action", "first", "count", "enabled"});
+			const auto first = static_cast<size_t>(integer(args.at("first"), 0, INT32_MAX));
+			const auto count = static_cast<size_t>(integer(args.at("count"), 1, 512));
+			const bool enabled = args.at("enabled").get<bool>();
+			require(first + count <= cheatManager.cheatCount()
+				&& cheatManager.cheatAt(first).groupStart && cheatManager.cheatAt(first + count - 1).groupEnd,
+				"Select one complete imported cheat group");
+			for (size_t i = first; i < first + count; ++i)
+			{
+				const auto& cheat = cheatManager.cheatAt(i);
+				require((i == first || !cheat.groupStart) && (i == first + count - 1 || !cheat.groupEnd)
+					&& (!enabled || !cheat.incompleteImport), "Select one supported cheat group");
+			}
+			for (size_t i = first; i < first + count; ++i)
+				cheatManager.enableCheat(i, enabled);
+			result = {{"first", first}, {"count", count}, {"enabled", enabled}};
+		}
+		else
+			result = research::memoryCommand(args);
+	}
+	const auto release = currentInspectorRelease();
+	return {{"action", action}, {"result", std::move(result)}, {"wall_ms", wallMs()},
+		{"release", {{"game_id", release.gameId}, {"title", release.title}, {"region", release.region},
+			{"version", release.version}, {"disc", release.discNumber},
+			{"fingerprint", release.fingerprint}, {"fingerprint_algo", release.fingerprintAlgo}}},
+		{"settings", {{"sh4_clock", config::Sh4Clock.get()}, {"dynarec", config::DynarecEnabled.get()},
+			{"cable", config::Cable.get()}, {"broadcast", config::Broadcast.get()},
+			{"renderer", static_cast<int>(config::RendererType.get())}, {"frame_skip", config::SkipFrame.get()},
+			{"region", config::Region.get()}, {"widescreen", config::Widescreen.get()},
+			{"widescreen_game_hacks", config::WidescreenGameHacks.get()}, {"horizontal_stretch", config::ScreenStretching.get()},
+			{"auto_frame_skip", config::AutoSkipFrame.get()}, {"fast_forward", settings.input.fastForwardMode}}}};
+}
+
 static Json execute(const std::string& op, const Json& args)
 {
 	if (op == "observe")
@@ -567,6 +707,8 @@ static Json execute(const std::string& op, const Json& args)
 		return rewindOperation(args);
 	require(!restricted() || op == "performance_end" || op == "quit",
 		"Interactive control is unavailable during hardcore, netplay or multiboard sessions");
+	if (op == "research")
+		return researchOperation(args);
 	if (op == "live")
 	{
 		fields(args, {});
@@ -678,6 +820,13 @@ void prepareStorage()
 	ownsControllerInput.store(true, std::memory_order_relaxed);
 	set_user_config_dir(utf8(root / "home"));
 	set_user_data_dir(utf8(root / "home" / "data"));
+	const char *research = std::getenv("HOLLYCAST_HARNESS_RESEARCH");
+	researchEnabled = research && std::string_view(research) == "1";
+	const char *background = std::getenv("HOLLYCAST_HARNESS_BACKGROUND");
+	hiddenWindow = researchEnabled && background && std::string_view(background) == "1";
+	if (researchEnabled)
+		for (const auto event : {Event::Start, Event::Terminate, Event::Reset, Event::LoadState, Event::DiskChange, Event::Network})
+			EventManager::listen(event, researchEvent);
 	telemetry::initialize();
 }
 
@@ -692,7 +841,13 @@ void poll()
 		if (pad)
 			pad->expire(now);
 	if (restricted())
+	{
 		releaseInputs();
+		if (researchEnabled)
+			research::cancelTraces();
+	}
+	if (clearResearch.exchange(false, std::memory_order_acq_rel))
+		research::clearMemorySearch();
 	if (recording)
 	{
 		if (restricted())
@@ -728,7 +883,7 @@ void poll()
 #else
 				getpid()
 #endif
-			)}, {"capabilities", {"controller", "exclusive_controller_input", "exclusive_ui_input", "native_ui", "settings_navigation", "mapping_test_device", "native_capture", "live_telemetry", "typed_memory_watches", "osd_metrics", "present_intervals", "benchmark_frame_counts", "rewind"}}});
+			)}, {"capabilities", {"controller", "exclusive_controller_input", "exclusive_ui_input", "native_ui", "settings_navigation", "mapping_test_device", "native_capture", "live_telemetry", "typed_memory_watches", "osd_metrics", "present_intervals", "benchmark_frame_counts", "rewind", researchEnabled ? "cheat_research" : "research_disabled"}}});
 			announced = true;
 		}
 		const auto path = root / "command.json";

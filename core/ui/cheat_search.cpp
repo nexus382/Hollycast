@@ -13,6 +13,10 @@
 #include "hw/sh4/sh4_mem.h"
 #include "oslib/i18n.h"
 
+#ifdef HOLLYCAST_TEST_HARNESS
+#include "test_harness_research_memory.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -949,6 +953,95 @@ void inspectorSearchEvent(Event event, void *)
 }
 
 } // namespace
+
+#ifdef HOLLYCAST_TEST_HARNESS
+namespace test_harness::research {
+namespace {
+
+struct InspectorScan
+{
+	SearchRange range;
+	u32 width;
+	unsigned generation;
+	SearchState state;
+};
+
+std::optional<InspectorScan> inspectorScan;
+
+Comparison inspectorComparison(ScanComparison comparison)
+{
+	switch (comparison)
+	{
+	case ScanComparison::Unknown:   return Comparison::Unknown;
+	case ScanComparison::Equal:     return Comparison::Equal;
+	case ScanComparison::Changed:   return Comparison::Changed;
+	case ScanComparison::Unchanged: return Comparison::Unchanged;
+	case ScanComparison::Increased: return Comparison::Increased;
+	case ScanComparison::Decreased: return Comparison::Decreased;
+	case ScanComparison::IncreasedBy: return Comparison::IncreasedBy;
+	case ScanComparison::DecreasedBy: return Comparison::DecreasedBy;
+	}
+	throw std::runtime_error("Unknown scan comparison");
+}
+
+} // namespace
+
+Json scanInspectorMemory(const InspectorScanRequest& request)
+{
+	const unsigned currentGeneration = generation;
+	const bool refine = request.length == 0;
+	const SearchState *previous = nullptr;
+	SearchRange range;
+	u32 width;
+	if (refine)
+	{
+		require(inspectorScan && inspectorScan->generation == currentGeneration, "Start a scan before refining it");
+		range = inspectorScan->range;
+		width = inspectorScan->width;
+		previous = &inspectorScan->state;
+	}
+	else
+	{
+		width = request.width;
+		range = {request.offset, width, request.length / width};
+	}
+
+	// Share the Inspector's comparison engine while leaving the interactive search and undo history intact.
+	CheatSearch engine;
+	engine.widthIndex = static_cast<int>(std::find(std::begin(widths), std::end(widths), width) - std::begin(widths));
+	require(request.value < engine.valueRange(), "Value outside supported width");
+	const u8 *ram = &mem_b[0];
+	SearchState next;
+	if (!request.resultsOnly)
+		next = engine.buildSearch(ram, inspectorComparison(request.comparison), request.value, range, previous);
+	const SearchState& currentState = request.resultsOnly ? *previous : next;
+
+	Json matches = Json::array();
+	u32 index = 0;
+	currentState.forEachCandidate([&](u32 slot) {
+		if (index++ < request.skip || matches.size() >= request.limit)
+			return;
+		const u32 offset = range.offset(slot);
+		const u32 current = readValue(ram + offset, width);
+		const u32 baseline = refine ? readValue(previous->snapshot->data() + (offset - range.first), width) : current;
+		matches.push_back({{"address", ramBase + offset}, {"previous", baseline}, {"value", current}});
+	});
+	const char *action = request.resultsOnly ? "scan_results" : refine ? "scan_refine" : "scan_start";
+	Json response = {{"action", action}, {"width", width}, {"total", currentState.count}, {"skip", request.skip},
+			{"truncated", currentState.count > request.skip + matches.size()}, {"matches", std::move(matches)}};
+	require(currentGeneration == generation, "Memory Inspector session changed during scan");
+	if (!request.resultsOnly)
+		inspectorScan = InspectorScan{range, width, currentGeneration, std::move(next)};
+	return response;
+}
+
+void clearMemorySearch()
+{
+	inspectorScan.reset();
+}
+
+} // namespace test_harness::research
+#endif
 
 void initInspectorSearch()
 {

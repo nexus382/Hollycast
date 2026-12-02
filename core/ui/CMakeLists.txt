@@ -8,7 +8,9 @@ if(HOLLYCAST_TEST_HARNESS)
     target_compile_definitions(${PROJECT_NAME} PRIVATE HOLLYCAST_TEST_HARNESS IMGUI_ENABLE_TEST_ENGINE)
     target_sources(${PROJECT_NAME} PRIVATE test_harness.cpp test_harness.h test_harness_protocol.h
             test_harness_ui.cpp test_harness_ui.h test_harness_capture.cpp test_harness_capture.h
-            test_harness_telemetry.cpp test_harness_telemetry.h test_harness_watch.h)
+            test_harness_telemetry.cpp test_harness_telemetry.h test_harness_watch.h
+            test_harness_research_memory.cpp test_harness_research_memory.h
+            test_harness_research_trace.cpp test_harness_research_trace.h)
 endif()
 
 if(NOT LIBRETRO)

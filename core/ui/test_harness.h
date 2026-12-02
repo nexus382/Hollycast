@@ -10,6 +10,7 @@ inline constexpr char ControllerApiName[] = "Hollycast Test Harness";
 
 #ifdef HOLLYCAST_TEST_HARNESS
 bool controllerInputOwned();
+bool backgroundWindow();
 void prepareStorage();
 void poll();
 void beforePresent();
@@ -18,6 +19,7 @@ void recordRewind();
 void releaseInputs();
 #else
 inline bool controllerInputOwned() { return false; }
+inline bool backgroundWindow() { return false; }
 inline void prepareStorage()
 {
 	// Refuse a harness launch before an ordinary binary can open user saves.
