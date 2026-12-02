@@ -140,6 +140,12 @@ if __name__ == "__main__":
     copy_if_present(args.evidence/"seed/native-seed.json", args.destination/"seed/native-seed.json")
     copy_if_present(args.evidence/"seed/fps-seed-later-flight.png",
                     args.destination/"seed/fps-seed-later-flight.png")
+    copy_if_present(args.evidence/"seed/native-seed-samples.json", args.destination/"seed/native-seed-samples.json")
+    for phase in range(3):
+        for mark in ("first", "latest"):
+            for suffix in ("png", "json"):
+                name = f"rejected-phase-{phase}-{mark}.{suffix}"
+                copy_if_present(args.evidence/"seed"/name, args.destination/"seed"/name)
     for pair in range(1, 4):
         for lane in LANES:
             name = f"pair-{pair}-{lane}"

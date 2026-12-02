@@ -15,6 +15,9 @@ inline const char *directory()
 }
 
 inline std::atomic<unsigned> ticks{0};
+inline std::atomic<unsigned> aPulses{0};
+inline std::atomic<unsigned> lastAPulse{0};
+inline std::atomic<bool> inputStopped{false};
 inline unsigned lastCaptureTick = 0;
 inline unsigned captureCount = 0;
 inline unsigned phase = 0;
@@ -25,11 +28,19 @@ inline void vblank(unsigned& port, unsigned a, unsigned start)
     if (!directory())
         return;
     const unsigned tick = ticks.fetch_add(1, std::memory_order_relaxed);
-    // Press/release through the regular active-low port. A starts flight on
-    // the public disc. Alternate Start during initial title/menu navigation.
+    // The default Gravity Wave title selection accepts A. Start toggles
+    // pause during play, so the seed port always leaves Start released.
     port |= a | start;
-    if (tick < 720 && tick % 90 >= 15 && tick % 90 < 24)
-        port &= ~(tick / 90 % 2 == 0 ? a : start);
+    if (!inputStopped.load(std::memory_order_relaxed) && tick < 720
+            && tick % 90 >= 15 && tick % 90 < 24)
+    {
+        port &= ~a;
+        if (tick % 90 == 15)
+        {
+            aPulses.fetch_add(1, std::memory_order_relaxed);
+            lastAPulse.store(tick, std::memory_order_relaxed);
+        }
+    }
 }
 
 inline void loaded(const std::string& filename)
@@ -70,6 +81,13 @@ bool command(const std::string& game, bool ready, Save save, Load load)
     if (!directory() || !ready || game != "IND-108505" || captureCount == 0)
         return false;
     const std::string root = directory();
+    if (!inputStopped.load(std::memory_order_relaxed) && fileExists(root + "/input-stop.request"))
+    {
+        inputStopped.store(true, std::memory_order_relaxed);
+        std::fprintf(stderr, "Native seed input stopped vblank=%u a_pulses=%u last_a_vblank=%u\n",
+            ticks.load(std::memory_order_relaxed), aPulses.load(std::memory_order_relaxed),
+            lastAPulse.load(std::memory_order_relaxed));
+    }
     if (phase == 0 && fileExists(root + "/save.request"))
     {
         const char *expected = std::getenv("HOLLYCAST_NATIVE_GRAVITY_SEED_STATE");
@@ -112,7 +130,9 @@ void capture(const char *audio, ReadFrame read)
         + std::to_string(++captureCount) + "-" + std::to_string(tick) + ".png";
     lastCaptureTick = tick;
     const std::string temporary = file + ".partial";
-    if (read(temporary))
-        std::rename(temporary.c_str(), file.c_str());
+    const bool written = read(temporary) && std::rename(temporary.c_str(), file.c_str()) == 0;
+    std::fprintf(stderr, "Native seed capture phase=%u frame=%u vblank=%u written=%d a_pulses=%u last_a_vblank=%u\n",
+        phase, captureCount, tick, written, aPulses.load(std::memory_order_relaxed),
+        lastAPulse.load(std::memory_order_relaxed));
 }
 }
