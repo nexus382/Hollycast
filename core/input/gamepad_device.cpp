@@ -268,7 +268,7 @@ bool GamepadDevice::gamepad_btn_input(u32 code, bool pressed)
 {
 	// Harness runs consume the normal mapping path, but physical devices must
 	// not overwrite their leased inputs or trigger unrelated emulator hotkeys.
-	if (test_harness::controllerInputOwned() && api_name() != test_harness::ControllerApiName)
+	if (!test_harness::acceptsControllerInput(api_name(), unique_id()))
 		return false;
 	const InputMapping::InputDef inputDef = InputMapping::InputDef::from_button(code);
 
@@ -380,7 +380,7 @@ bool GamepadDevice::detectAxis(u32 code, int value)
 //
 bool GamepadDevice::gamepad_axis_input(u32 code, int value)
 {
-	if (test_harness::controllerInputOwned() && api_name() != test_harness::ControllerApiName)
+	if (!test_harness::acceptsControllerInput(api_name(), unique_id()))
 		return false;
 	if (detectAxis(code, value))
 		return true;

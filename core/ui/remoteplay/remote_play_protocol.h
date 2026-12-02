@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -334,12 +335,13 @@ inline u32 remoteControlFromName(const std::string& name)
 
 struct RemoteInputEvent
 {
-	enum class Type { Button, Trigger, Stick, ReleaseAll, Ping };
+	enum class Type { Button, Trigger, Stick, Rod, Cast, ReleaseAll, Ping };
 	Type type = Type::Ping;
 	u32 key = 0;		// DreamcastKey for Button/Trigger
 	bool pressed = false;
-	float value = 0;	// trigger 0..1
+	float value = 0;	// trigger, reel or cast strength, 0..1
 	float x = 0, y = 0;	// stick -1..1
+	float z = 0;		// rod Z, -1..1
 };
 
 namespace detail {
@@ -376,7 +378,7 @@ inline bool jsonNumber(const std::string& s, const char *key, double& out)
 
 // Parse one input message. Returns false on malformed/unknown input;
 // callers must drop such messages without touching gamepad state.
-inline bool parseRemoteInputMessage(const std::string& msg, RemoteInputEvent& out)
+inline bool parseRemoteInputMessage(const std::string& msg, RemoteInputEvent& out, bool rodMode = false)
 {
 	if (msg.empty() || msg.size() > 512)
 		return false;
@@ -398,12 +400,38 @@ inline bool parseRemoteInputMessage(const std::string& msg, RemoteInputEvent& ou
 	if (type == "stick")
 	{
 		double x = 0, y = 0;
-		if (!detail::jsonNumber(msg, "x", x) || !detail::jsonNumber(msg, "y", y))
+		if (!detail::jsonNumber(msg, "x", x) || !detail::jsonNumber(msg, "y", y)
+				|| !std::isfinite(x) || !std::isfinite(y))
 			return false;
 		out = RemoteInputEvent{};
 		out.type = RemoteInputEvent::Type::Stick;
 		out.x = (float)std::max(-1.0, std::min(1.0, x));
 		out.y = (float)std::max(-1.0, std::min(1.0, y));
+		return true;
+	}
+	if (type == "cast" && rodMode)
+	{
+		double power;
+		if (!detail::jsonNumber(msg, "power", power) || !std::isfinite(power) || power < 0 || power > 1)
+			return false;
+		out = RemoteInputEvent{};
+		out.type = RemoteInputEvent::Type::Cast;
+		out.value = (float)power;
+		return true;
+	}
+	if (type == "rod" && rodMode)
+	{
+		double x, y, z, reel;
+		if (!detail::jsonNumber(msg, "x", x) || !detail::jsonNumber(msg, "y", y)
+				|| !detail::jsonNumber(msg, "z", z) || !detail::jsonNumber(msg, "reel", reel)
+				|| !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(reel))
+			return false;
+		out = RemoteInputEvent{};
+		out.type = RemoteInputEvent::Type::Rod;
+		out.x = (float)std::clamp(x, -1.0, 1.0);
+		out.y = (float)std::clamp(y, -1.0, 1.0);
+		out.z = (float)std::clamp(z, -1.0, 1.0);
+		out.value = (float)std::clamp(reel, 0.0, 1.0);
 		return true;
 	}
 	if (type == "btn" || type == "axis")
@@ -412,7 +440,7 @@ inline bool parseRemoteInputMessage(const std::string& msg, RemoteInputEvent& ou
 		if (!detail::jsonString(msg, "k", key))
 			return false;
 		u32 code = remoteControlFromName(key);
-		if (code == 0)
+		if (code == 0 || (rodMode && (code == EMU_BTN_MENU || type == "axis")))
 			return false;
 		out = RemoteInputEvent{};
 		out.key = code;
@@ -421,7 +449,7 @@ inline bool parseRemoteInputMessage(const std::string& msg, RemoteInputEvent& ou
 			if (code == DC_AXIS_LT || code == DC_AXIS_RT)
 				return false;
 			double p = 0;
-			if (!detail::jsonNumber(msg, "p", p))
+			if (!detail::jsonNumber(msg, "p", p) || !std::isfinite(p))
 				return false;
 			out.type = RemoteInputEvent::Type::Button;
 			out.pressed = p != 0;
@@ -430,7 +458,7 @@ inline bool parseRemoteInputMessage(const std::string& msg, RemoteInputEvent& ou
 		if (code != DC_AXIS_LT && code != DC_AXIS_RT)
 			return false;
 		double v = 0;
-		if (!detail::jsonNumber(msg, "v", v))
+		if (!detail::jsonNumber(msg, "v", v) || !std::isfinite(v))
 			return false;
 		out.type = RemoteInputEvent::Type::Trigger;
 		out.value = (float)std::max(0.0, std::min(1.0, v));
