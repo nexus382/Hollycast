@@ -291,7 +291,7 @@ jobs:
     if: github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[run-ios-fps]') && (github.event.action != 'edited' || !contains(github.event.changes.body.from, '[run-ios-fps]'))
     name: Gravity Wave game FPS and stock SH-4
     runs-on: macos-26
-    timeout-minutes: 115
+    timeout-minutes: 120
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
@@ -340,7 +340,7 @@ jobs:
           xcrun simctl bootstatus "$simulator" -b
 
       - name: Capture and validate six alternating game replays
-        timeout-minutes: 18
+        timeout-minutes: 21
         run: |
           set -o pipefail
           python3 tools/testing/ios/gravity-replay/run.py "$GRAVITY_SIMULATOR" \
@@ -352,7 +352,7 @@ jobs:
         timeout-minutes: 4
         run: |
           seed="$RUNNER_TEMP/gravity-evidence/seed"
-          if test -d "$seed/native.xcresult"; then
+          if test -f "$seed/native.xcresult/Info.plist"; then
             python3 tools/testing/ios/gravity-replay/seed_captures.py "$seed"
           fi
 

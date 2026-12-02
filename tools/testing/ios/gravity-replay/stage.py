@@ -27,11 +27,17 @@ def once(text, old, new, name):
 edits = {
  "core/nullDC.cpp": [
   ("\t\temu.loadstate(deser);\n",
-   "\t\temu.loadstate(deser);\n\t\tfps_parity::stateLoaded(filename, Emulator::usesSh4Recompiler(), (int)config::RendererType.get(),\n"
+   "\t\temu.loadstate(deser);\n\t\tfps_parity::stateLoaded(filename, statePath.empty() && index == dc_getAutoSaveSlot(),\n"
+   "\t\t\t\tsettings.content.path, Emulator::usesSh4Recompiler(), (int)config::RendererType.get(),\n"
    "\t\t\t\t(bool)config::ThreadedRendering, (bool)config::DSPEnabled, config::AudioBackend.get(),\n"
    "\t\t\t\t(int)config::RenderResolution, (int)config::SkipFrame, (int)config::AutoSkipFrame,\n"
    "\t\t\t\t(bool)config::VSync, (int)config::TextureFiltering, (int)config::Sh4Clock);\n")],
  "core/emulator.cpp": [
+  ("\trewind_state::invalidate();\n\trewind_state::releaseRequests();\n\tinit();",
+   "\tfps_parity::contentLoadStarted();\n\trewind_state::invalidate();\n\trewind_state::releaseRequests();\n\tinit();"),
+  ("\t\t\t\t\t\t\tnvmem::loadHle();\n\t\t\t\t\t\t\tNOTICE_LOG(BOOT, \"Did not load BIOS, using reios\");",
+   "\t\t\t\t\t\t\tnvmem::loadHle();\n\t\t\t\t\t\t\tfps_parity::reiosDiscOpened(settings.content.path);\n"
+   "\t\t\t\t\t\t\tNOTICE_LOG(BOOT, \"Did not load BIOS, using reios\");"),
   ("\tEventManager::event(Event::VBlank);\n",
    "\tfps_parity::vblank(sh4_sched_now64(), kcode[0], DC_DPAD_RIGHT, DC_BTN_A, DC_BTN_B, DC_BTN_X);\n"
    "\tEventManager::event(Event::VBlank);\n")],

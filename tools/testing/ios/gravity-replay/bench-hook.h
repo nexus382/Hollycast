@@ -57,7 +57,11 @@ inline bool effectiveJit;
 inline int configuredRenderer, guestClockMHz, internalResolution, rawFrameskip, autoFrameskip, textureFilter;
 inline bool threadedRenderer, guestDsp, vSync;
 inline std::string configuredAudio;
+inline std::string reiosContent;
 inline std::string loadedState;
+inline std::string loadedContent;
+inline bool ordinaryAutoslot;
+inline bool loadedReios;
 inline std::string outputDir;
 
 inline std::uint64_t nowNs()
@@ -77,7 +81,22 @@ inline void append(Kind kind, std::uint64_t now, unsigned source = 0, unsigned i
     records[recordCount++] = {kind, now, lastCycles, vblankIndex, source, id, controls};
 }
 
-inline void stateLoaded(const std::string& filename, bool jit, int renderer, bool threaded, bool dsp,
+inline void contentLoadStarted()
+{
+    const std::lock_guard lock(gate);
+    reiosContent.clear();
+    if (armed.load(std::memory_order_relaxed))
+        interrupted = true;
+}
+
+inline void reiosDiscOpened(const std::string& path)
+{
+    const std::lock_guard lock(gate);
+    reiosContent = path;
+}
+
+inline void stateLoaded(const std::string& filename, bool autoslot, const std::string& content,
+                        bool jit, int renderer, bool threaded, bool dsp,
                         const std::string& audio, int resolution, int frameskip, int autoSkip,
                         bool vsync, int filter, int sh4ClockMHz)
 {
@@ -95,6 +114,9 @@ inline void stateLoaded(const std::string& filename, bool jit, int renderer, boo
     if (filename != path || recordCount != 0)
         return;
     loadedState = filename;
+    loadedContent = content;
+    ordinaryAutoslot = autoslot;
+    loadedReios = !content.empty() && content == reiosContent;
     outputDir = out;
     effectiveJit = jit;
     configuredRenderer = renderer;
@@ -273,7 +295,7 @@ inline void finishScreenshot(bool saved, int width, int height, const char *actu
     FILE *file = std::fopen(stage.c_str(), "w");
     if (file == nullptr)
         return;
-    std::fprintf(file, "# loaded_state\t%s\n# effective_backend\t%s\n# graphics\tmetal\n"
+    std::fprintf(file, "# loaded_state\t%s\n# loaded_content\t%s\n# ordinary_autoslot\t%d\n# firmware\t%s\n# effective_backend\t%s\n# graphics\tmetal\n"
         "# host_window_start_ns\t%llu\n# host_window_end_ns\t%llu\n"
         "# warmup_vblanks\t%u\n# window_vblanks\t%u\n# screenshot_pixels\t%dx%d\n"
         "# interpreter_cycle_ratio\t%u\n"
@@ -283,7 +305,7 @@ inline void finishScreenshot(bool saved, int width, int height, const char *actu
         "# resolution\t%d\n# frameskip\t%d\n# auto_frameskip\t%d\n# vsync\t%d\n# texture_filter\t%d\n"
         "# screenshot_saved\t%d\n# interrupted\t%d\n# overflow\t%d\n"
         "event\thost_ns\tcycles\tvblank\tsubmit_vblank\tframe_id\tcontrols\n",
-        loadedState.c_str(), effectiveJit ? "jit" : "interpreter",
+        loadedState.c_str(), loadedContent.c_str(), ordinaryAutoslot, loadedReios ? "reios" : "unverified", effectiveJit ? "jit" : "interpreter",
         (unsigned long long)windowStart, (unsigned long long)windowEnd,
         Warmup, Window, width, height, observedInterpreterRatio.load(std::memory_order_relaxed),
         guestClockMHz, configuredRenderer, threadedRenderer, guestDsp, configuredAudio.c_str(), actualAudioBackend ? actualAudioBackend : "(none)", displayWidth, displayHeight, viewportWidth, viewportHeight, internalResolution,

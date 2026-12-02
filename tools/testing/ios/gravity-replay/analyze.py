@@ -37,10 +37,11 @@ def read_trial(path, manifest=None):
     if manifest is None:
         manifest = json.loads((path/"manifest.json").read_text())
     for key,value in {"interrupted":"0","overflow":"0","screenshot_saved":"1","graphics":"metal",
-                      "loaded_state":manifest["loaded_state"],"effective_backend":manifest["expected_backend"],
+                      "loaded_state":manifest["loaded_state"],"loaded_content":manifest["loaded_content"],
+                      "ordinary_autoslot":"1","firmware":"reios","effective_backend":manifest["expected_backend"],
                       "sh4_clock_mhz":"200","dsp_enabled":"1","threaded_renderer":"1","renderer_type":"7","audio_config":"coreaudio",
                       "audio_runtime":"coreaudio","resolution":"480","frameskip":"0","auto_frameskip":"0","vsync":"1","texture_filter":"0"}.items():
-        require(settings[key] == value, f"{key}={settings[key]} expected {value}")
+        require(settings.get(key) == value, f"{key}={settings.get(key)} expected {value}")
     if settings["effective_backend"] == "interpreter":
         require(settings["interpreter_cycle_ratio"] == "1", "Interpreter did not prove stock cost")
     window = int(settings["window_vblanks"])

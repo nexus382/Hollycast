@@ -46,6 +46,7 @@ def summarize(evidence, destination):
     stock = complete and all(row["stock_execution_pass"] for row in comparison)
     fps = complete and all(row["jit_frame_rate_pass"] for row in comparison)
     result = {
+        "valid_timing_evidence": complete,
         "valid_evidence": complete and captures,
         "native_seed_captures_complete": captures,
         "stock_200mhz_all_pairs": stock,
@@ -62,7 +63,7 @@ def summarize(evidence, destination):
         "- FPS gate requires iOS to meet both native JIT game FPS rates in every pair. Scene schedule and checkpoint equality are reported separately.",
         "",
         f"Scene schedules **{result['same_scene_schedule_all_pairs']}** · Checkpoints **{result['same_checkpoint_all_pairs']}**",
-        f"Native seed captures **{'complete' if captures else 'incomplete'}**",
+        f"Timed replays **{'complete' if complete else 'incomplete'}** · Native seed captures **{'complete' if captures else 'incomplete'}**",
         f"Valid evidence **{'yes' if result['valid_evidence'] else 'no'}** · Stock gate **{'pass' if stock else 'fail'}** · FPS gate **{'pass' if fps else 'fail'}**",
         "",
     ]

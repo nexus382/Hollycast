@@ -36,13 +36,37 @@ def sha(path):
 
 
 def tool(*keys, timeout=45, extra=None, check=True):
-    return subprocess.run(keys, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**clean_env, **(extra or {})},
-                          text=True, check=check, timeout=timeout)
+    try:
+        return subprocess.run(keys, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**clean_env, **(extra or {})},
+                              text=True, check=check, timeout=timeout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        output = error.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        if output:
+            print(output, flush=True)
+        raise
 
 
-def sim(*keys, extra=None, check=True):
-    return tool("xcrun", "simctl", *keys, extra=extra, check=check).stdout.strip()
+def sim(*keys, extra=None, check=True, timeout=45):
+    return tool("xcrun", "simctl", *keys, extra=extra, check=check, timeout=timeout).stdout.strip()
 
+def archive_ios_log(device, pid, started, destination):
+    if pid is None:
+        return
+    command = ("xcrun", "simctl", "spawn", device, "log", "show", "--start", started,
+               "--process", pid, "--info", "--style", "compact")
+    try:
+        with destination.open("w") as log:
+            try:
+                result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
+                                        env=clean_env, timeout=8, check=False)
+                if result.returncode:
+                    print(f"Optional unified log exited with status {result.returncode}.", file=log)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                print(f"Optional unified log unavailable: {error}", file=log)
+    except OSError as error:
+        print(f"Optional unified log could not be saved: {error}", flush=True)
 
 def booted():
     info = json.loads(sim("list", "devices", "booted", "-j"))
@@ -134,7 +158,7 @@ tool("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "2",
      CDI_URL, "--output", str(disc), timeout=110)
 assert sha(disc) == CDI_SHA
 
-sim("install", args.device, str(build/"ios.app"))
+sim("install", args.device, str(build/"ios.app"), timeout=90)
 docs = data()/"Documents"
 docs.mkdir(exist_ok=True)
 assert not list(docs.iterdir()), "Seed test requires a fresh task-owned simulator app container"
@@ -148,11 +172,13 @@ print("Launching the ordinary iPad app to create the verified flight seed", flus
 pid = launch_ios(timeout=120)
 try:
     print(f"Running the native flight seed test on app PID {pid}", flush=True)
-    result = tool("xcodebuild", "test-without-building", "-xctestrun", str(runner), "-destination",
-                  f"platform=iOS Simulator,id={args.device}", "-parallel-testing-enabled", "NO",
-                  "-only-testing:NativeChecks/NativeChecks/testSavePortableGravityFlight",
-                  "-resultBundlePath", str(seed/"native.xcresult"), timeout=190, check=False)
-    (seed/"native.log").write_text(result.stdout)
+    command = ["xcodebuild", "test-without-building", "-xctestrun", str(runner), "-destination",
+               f"platform=iOS Simulator,id={args.device}", "-parallel-testing-enabled", "NO",
+               "-only-testing:NativeChecks/NativeChecks/testSavePortableGravityFlight",
+               "-resultBundlePath", str(seed/"native.xcresult")]
+    with (seed/"native.log").open("w") as log:
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=clean_env,
+                                timeout=320, check=False)
     assert not result.returncode, "The native seed test failed before completing the verified save"
     assert tool("/bin/ps", "-p", pid, "-o", "pid=").stdout.strip() == pid
 finally:
@@ -179,28 +205,27 @@ def trial(pair, order, backend):
     shutil.copyfile(seed/CARD, content/CARD)
     assert sha(state)==sha(seed/"flight.state") and sha(content/CARD)==sha(seed/CARD)
     metadata={"scene":"gravity-flight","pair":pair,"order":order,"expected_backend":backend,
-              "loaded_state": str(state), "source_tree": overlay["source_tree"], "hook_sha256":overlay["hook_sha256"],
+              "loaded_state": str(state), "loaded_content": str(docs/DISC if backend=="interpreter" else disc),
+              "source_tree": overlay["source_tree"], "hook_sha256":overlay["hook_sha256"],
               "executable_sha256":sha(products[backend]),"state_sha256":sha(state),"initial_vmu_a1_sha256":sha(content/CARD),
               "disc_sha256":CDI_SHA,"config_sha256":sha(config_path)}
     (evidence/"manifest.json").write_text(json.dumps(metadata,indent=2)+"\n")
     if backend=="interpreter":
         observed=data()/"tmp"/f"portable-replay-{pair}"
-        observed.mkdir()
+        observed.mkdir(parents=True)
         pid=None
+        started=time.strftime("%Y-%m-%d %H:%M:%S%z")
         try:
-            started=time.strftime("%Y-%m-%d %H:%M:%S%z")
             pid=launch_ios({"SIMCTL_CHILD_HOLLYCAST_PRIVATE_REPLAY_AUTOLOAD":"1",
                             "SIMCTL_CHILD_HOLLYCAST_PRIVATE_REPLAY_GAME":"gravity-wave",
-                            "SIMCTL_CHILD_HOLLYCAST_FPS_PARITY_STATE":str(state),"SIMCTL_CHILD_HOLLYCAST_FPS_PARITY_OUT":str(observed)})
+                            "SIMCTL_CHILD_HOLLYCAST_FPS_PARITY_STATE":str(state),"SIMCTL_CHILD_HOLLYCAST_FPS_PARITY_OUT":str(observed)}, timeout=120)
             wait_result(observed)
             for name in ("trace.tsv","guest-frame-native.png"):
                 shutil.copyfile(observed/name,evidence/name)
-            log=sim("spawn",args.device,"log","show","--start",started,"--process",pid,"--info","--style","compact")
-            (evidence/"app.log").write_text(log+"\n")
-            assert f"ordinary loader request disc={docs/DISC} autosave={state}" in log
             assert sha(docs/DISC)==CDI_SHA
         finally:
             stop_ios(pid)
+            archive_ios_log(args.device, pid, started, evidence/"app.log")
     else:
         env={**clean_env,"HOLLYCAST_FPS_PARITY_ROOT":str(profile),"HOLLYCAST_FPS_PARITY_STATE":str(state),
              "HOLLYCAST_FPS_PARITY_OUT":str(evidence)}
@@ -216,11 +241,10 @@ def trial(pair, order, backend):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
-    assert "Did not load BIOS, using reios" in (evidence/"app.log").read_text(), "Built-in firmware not established"
+    analysis=read_trial(evidence)
     hud_result = tool(str(build / "inspect-flight"), str(evidence / "guest-frame-native.png"))
     hud = json.loads(hud_result.stdout.splitlines()[-1])
     (evidence / "hud.json").write_text(json.dumps(hud, indent=2) + "\n")
-    analysis=read_trial(evidence)
     analysis["active_flight_hud"] = hud
     (evidence/"analysis.json").write_text(json.dumps(analysis,indent=2)+"\n")
     return analysis
