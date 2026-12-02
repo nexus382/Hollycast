@@ -70,9 +70,24 @@ def archive_ios_log(device, pid, started, destination):
     except OSError as error:
         print(f"Optional unified log could not be saved: {error}", flush=True)
 
-def booted():
-    info = json.loads(sim("list", "devices", "booted", "-j"))
-    return [device["udid"] for devices in info["devices"].values() for device in devices if device["state"] == "Booted"]
+def booted_inventory(expected_udid, expected_runtime, expected_type, query):
+    for attempt in range(1, 3):
+        try:
+            raw = query("list", "devices", "booted", "-j", timeout=75)
+            break
+        except subprocess.TimeoutExpired:
+            print(f"Simulator inventory attempt {attempt}/2 exceeded 75 seconds.", flush=True)
+            if attempt == 2:
+                raise
+    info = json.loads(raw)
+    booted = [(runtime, device) for runtime, devices in info["devices"].items()
+              for device in devices if device["state"] == "Booted"]
+    if len(booted) == 1:
+        runtime, device = booted[0]
+        if (runtime == expected_runtime and device["udid"] == expected_udid
+                and device["deviceTypeIdentifier"] == expected_type and device["isAvailable"] is True):
+            return raw
+    raise RuntimeError(f"Expected only booted {expected_udid} ({expected_runtime}, {expected_type}): {raw}")
 
 
 def data():
@@ -145,10 +160,13 @@ def launch_ios(environment=None, *, timeout=45):
 
 
 assert tool("/usr/bin/uname", "-m").stdout.strip() == "arm64"
-assert booted() == [args.device]
-for filename, command in (("host.txt", ("/usr/bin/sw_vers",)), ("xcode.txt", ("xcodebuild", "-version")),
-                          ("simulator.json", ("xcrun", "simctl", "list", "devices", "booted", "-j"))):
+# The workflow already waited for bootstatus on the fresh, explicitly created UDID.
+# Use one validated inventory for both the preflight and the archived evidence.
+(out/"simulator.json").write_text(booted_inventory(
+    args.device, os.environ["GRAVITY_RUNTIME"], os.environ["GRAVITY_DEVICE_TYPE"], sim) + "\n")
+for filename, command in (("host.txt", ("/usr/bin/sw_vers",)), ("xcode.txt", ("xcodebuild", "-version"))):
     (out/filename).write_text(tool(*command).stdout)
+
 products = {"canonical": build/"ios.app/Hollycast", "candidate": build/"ios-candidate.app/Hollycast",
             "jit": build/"mac/Hollycast.app/Contents/MacOS/Hollycast"}
 provenance = json.loads((build/"pc-provenance.json").read_text())
