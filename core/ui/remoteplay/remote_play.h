@@ -35,6 +35,7 @@ struct ServerStatus
 {
 	bool running = false;
 	int port = 0;
+	int rodPort = -1;	// Maple port for a phone fishing rod session
 	std::string pin;		// current session PIN (host display only)
 	std::string error;
 	std::array<PlayerState, 4> players = {};
@@ -45,6 +46,9 @@ bool serverStart(bool bindLan, std::string& error);
 void serverStop();
 bool serverIsRunning();
 ServerStatus serverStatus();
+bool rodServerStart(bool bindLan, int maplePort, std::string& error);
+void rodServerStop();
+ServerStatus rodServerStatus();
 // Publish the saved settings from the host UI to the streaming workers.
 void updateStreamSettings();
 

@@ -64,6 +64,7 @@ private:
 };
 
 float SettingsLayoutScaled(float px);
+void RenderPairingQrCode(const std::string& url);
 ImVec2 SettingsLayoutSize(float width, float height);
 float SettingsPreviewFontSize(ImFont* font);
 float RightColumnX(float itemWidth, float rightPadding = 28.0f);
