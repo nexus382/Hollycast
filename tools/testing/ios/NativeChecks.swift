@@ -22,7 +22,26 @@ final class NativeChecks: XCTestCase {
     func testDismissFirstRunChecklist() throws {
         continueAfterFailure = false
         let app = activateInLandscape()
+        try dismissFirstRunChecklist(in: app)
+    }
+
+    @MainActor
+    private func dismissFirstRunChecklist(in app: XCUIApplication) throws {
+        let window = app.windows.firstMatch
         try tapMenuText("Done", in: app, exact: true)
+        let deadline = Date().addingTimeInterval(10)
+        repeat {
+            let screenshot = window.screenshot()
+            let frame = try recognizeFlightFrame(in: screenshot)
+            if !frame.contains("READY TO PLAY"), !frame.contains("CHOOSE GAME FOLDER"),
+               (frame.contains("ALL GAMES") || frame.contains("CONTINUE PLAYING") || frame.contains("FAVOURITES")) {
+                attach(screenshot, "checklist-dismissed-library")
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.4)
+        } while Date() < deadline
+        attach(window.screenshot(), "failed-checklist-dismissal")
+        throw CheckError.menuTextMissing("library after Done")
     }
 
     @MainActor
@@ -197,7 +216,7 @@ final class NativeChecks: XCTestCase {
             $0.contains("READY TO PLAY") || $0.contains("GRAVITY WAVE")
         }
         if initial.contains("READY TO PLAY") {
-            try tapMenuText("Done", in: app, exact: true)
+            try dismissFirstRunChecklist(in: app)
             _ = try waitForFlightFrame(in: app, artifact: "gravity-wave-checklist-dismissed", timeout: 25) {
                 !$0.contains("READY TO PLAY") && $0.contains("GRAVITY WAVE")
             }
@@ -274,7 +293,7 @@ final class NativeChecks: XCTestCase {
             return HUD(score: points, distance: whole * 10 + tenth)
         }
 
-        private static let scorePattern = try! NSRegularExpression(pattern: #"\bSCORE\s+([0-9]{7})\b"#)
+        private static let scorePattern = try! NSRegularExpression(pattern: #"\bSC[O0]RE\s+([0-9]{7})\b"#)
         // Vision sometimes reads the pixel-font KM as Cyrillic КМ.
         private static let distancePattern = try! NSRegularExpression(
             pattern: #"\b([0-9]{1,3})\s*[.,]\s*([0-9])\s*[KК]\s*[MМ]\b"#)

@@ -42,6 +42,9 @@
 #include "input/mouse.h"
 #include "readiness.h"
 #include "setup_checklist_popup.h"
+#ifdef TARGET_IPHONE
+#include "ios_ui_touch_edges.h"
+#endif
 #include "exit_save_prompt.h"
 #include "library.h"
 #include "library_savestates.h"
@@ -143,6 +146,9 @@ static int mouseX, mouseY;
 static float mouseWheel;
 static bool mouseTouchscreen;
 static std::atomic<bool> settingsTouchInputActive{false};
+#ifdef TARGET_IPHONE
+static IosUiTouchEdges iosUiTouchEdges;
+#endif
 static std::string error_msg;
 static bool error_msg_shown;
 static bool launch_error_help = false;
@@ -537,6 +543,9 @@ void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harne
 {
 	if (test_harness::controllerInputOwned() && !harnessInput)
 		return;
+#ifdef TARGET_IPHONE
+	const bool changed = ((mouseButtons & (1 << button)) != 0) != pressed;
+#endif
 	if (pressed)
 		mouseButtons |= 1 << button;
 	else
@@ -544,6 +553,10 @@ void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harne
 	mouseTouchscreen = touchscreen;
 	if (touchscreen && button == 0 && settingsTouchInputActive.load(std::memory_order_relaxed))
 		queueSettingsTouchSample(ImVec2(mouseX, mouseY), pressed);
+#ifdef TARGET_IPHONE
+	else if (touchscreen && button == 0 && changed)
+		iosUiTouchEdges.record(ImVec2(mouseX, mouseY), pressed);
+#endif
 #ifndef LIBRETRO
 	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons);
 #endif
@@ -579,6 +592,10 @@ static void gui_newFrame()
 	settingsHadPointerInput = inSettings;
 	if (!handled)
 	{
+#ifdef TARGET_IPHONE
+		iosUiTouchEdges.submit(io, io.DisplaySize);
+		io.AddMouseSourceEvent(mouseTouchscreen ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
+#endif
 		io.AddMousePosEvent(pointerPosition.x, pointerPosition.y);
 		io.AddMouseButtonEvent(ImGuiMouseButton_Left, pointerPressed);
 	}
@@ -5560,6 +5577,11 @@ void gui_setState(GuiState newState)
 	}
 	gui_state = newState;
 	settingsTouchInputActive.store(newState == GuiState::Settings, std::memory_order_relaxed);
+#ifdef TARGET_IPHONE
+	// Do not queue fallback touches during gameplay; Settings owns its
+	// own gesture stream and should not receive them twice.
+	iosUiTouchEdges.setActive(newState == GuiState::Main || newState == GuiState::Onboarding);
+#endif
 	if (newState != GuiState::Closed && newState != GuiState::Loading)
 		SettingsNew::closeShaderLiveTune();
 	if (newState == GuiState::Closed)

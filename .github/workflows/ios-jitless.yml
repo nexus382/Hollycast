@@ -234,6 +234,7 @@ jobs:
             cp "$file" "$compact/$file"
           done < <(find . -maxdepth 3 -type f \( \
             -name 'failure.png' -o -name '*-checkpoint.png' -o \
+            -name 'library-after-interaction.png' -o -name 'launch-9s.png' -o \
             -name 'blue-dark.png' -o -name 'blue-light.png' -o \
             -name '*interaction.log' -o -name 'native-checks.log' -o -name 'xctest.log' -o \
             -name 'save-state-files.txt' -o -name 'process.csv' -o -name 'process-failure.txt' \
@@ -256,6 +257,8 @@ jobs:
               --output-path "$destination/screenshots" > "$destination/attachment-export.log" 2>&1; then
               echo "::warning::Could not export screenshots for $bundle"
             fi
+            # Xcode can export the test recording despite an image-only filter.
+            find "$destination/screenshots" -type f ! -name '*.png' ! -name 'manifest.json' -delete
           done
 
       - name: Upload Simulator screenshots and test summaries
