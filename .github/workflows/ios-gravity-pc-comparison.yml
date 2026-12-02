@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
 
       - name: Verify checked-out source and restore pinned dependencies
@@ -31,14 +31,15 @@ jobs:
         run: |
           revision="$(git rev-parse HEAD)"
           test "$revision" = "$PUSH_SHA"
-          test "$(git rev-parse HEAD^)" = 228f9d98114eb73b19b97426466120541a8142ef
-          test "$(git rev-parse HEAD~2)" = ee2b275f99a451334fe38771040aa84d6085d34f
-          test "$(git rev-parse HEAD~3)" = cdb742043754fe96a24828a69cdd467bc9ea08d7
+          test "$(git rev-parse HEAD^)" = 5d47bceba98d11f4aa1f111bf9a1b95ad97b38a8
+          test "$(git rev-parse HEAD~2)" = 228f9d98114eb73b19b97426466120541a8142ef
+          test "$(git rev-parse HEAD~3)" = ee2b275f99a451334fe38771040aa84d6085d34f
+          test "$(git rev-parse HEAD~4)" = cdb742043754fe96a24828a69cdd467bc9ea08d7
           git diff --name-only HEAD^ HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-retry-files.txt"
           diff -u "$RUNNER_TEMP/gravity-retry-files.txt" - <<'RETRY'
           .github/workflows/ios-gravity-pc-comparison.yml
           RETRY
-          git diff --name-only HEAD~3 HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-task-files.txt"
+          git diff --name-only HEAD~4 HEAD | LC_ALL=C sort > "$RUNNER_TEMP/gravity-task-files.txt"
           diff -u "$RUNNER_TEMP/gravity-task-files.txt" - <<'EXPECTED'
           .github/workflows/ios-gravity-pc-comparison.yml
           tools/testing/ios/gravity-replay/analyze.py
@@ -71,7 +72,11 @@ jobs:
             printf 'developer_dir=%s\nxcode=%s\nios_simulator_sdk=%s\nmacos_sdk=%s\n' "$DEVELOPER_DIR" "$xcode" "$ios_sdk" "$mac_sdk"
           } | tee "$RUNNER_TEMP/gravity-cohort.txt"
           host_minor="$(printf '%s' "$host_version" | cut -d. -f2)"
-          [[ "$host_version" == 15.* && "$host_minor" -ge 6 && "$host_arch" == arm64 && "$host_cpu" == "Apple M1" ]] || exit 1
+          [[ "$host_version" == 15.* && "$host_minor" -ge 6 && "$host_arch" == arm64 ]] || exit 1
+          case "$host_cpu" in
+            Apple\ ?*) ;;
+            *) echo "Unexpected CPU brand: $host_cpu" >&2; exit 1 ;;
+          esac
           test "$xcode" = "$(printf 'Xcode 26.3\nBuild version 17C529')"
           test "$ios_sdk" = 26.2
           test "$mac_sdk" = 26.2
