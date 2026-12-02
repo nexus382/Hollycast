@@ -11,6 +11,14 @@
 // Returns false for any other format, or for damaged data.
 bool decodeUiSound(const u8* data, size_t size, std::vector<s16>& stereo);
 
+enum class AchievementSound { Login, Unlock, Leaderboard, GameComplete, LeaderboardCancel, GameSet, Count };
+
+// RA callbacks may run on the emulation or network thread. The UI thread loads
+// the clips and routes them to menu playback or to the game's audio mixer.
+void queueAchievementSound(AchievementSound sound);
+u32 takeAchievementAudio(s16* stereo, u32 maxFrames);
+void clearAchievementAudio();
+
 // Holds sounds still to be played and releases them at the rate they play, because a
 // backend's buffer can be shorter than a sound. Sounds added while others play are mixed in.
 class UiSoundQueue

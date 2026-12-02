@@ -753,6 +753,13 @@ extern Option<std::string, false> LuaFileName;
 
 extern Option<bool> EnableAchievements;
 extern Option<bool> ShowAchievementPopups;
+extern Option<bool> AchievementsSoundEffects;
+extern Option<bool> AchievementsLoginSound;
+extern Option<bool> AchievementsUnlockSound;
+extern Option<bool> AchievementsLeaderboardSound;
+extern Option<bool> AchievementsGameCompleteSound;
+extern Option<bool> AchievementsGameSetSound;
+extern Option<bool> AchievementsLeaderboardCancelSound;
 extern Option<bool> AchievementsHardcoreMode;
 extern OptionString AchievementsUserName;
 extern OptionString AchievementsToken;

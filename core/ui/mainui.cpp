@@ -113,6 +113,7 @@ bool mainui_rend_frame()
 			emu.finishPendingPause();
 #endif
 			gui_display_ui();
+			tickUiSound();
 		} catch (const FlycastException& e) {
 			// Assume this is a graphics API issue
 			forceReinit = true;
@@ -125,6 +126,7 @@ bool mainui_rend_frame()
 	else
 	{
 		try {
+			tickUiSound();
 			const int uiFrame = ImGui::GetFrameCount();
 			const bool frameRendered = emu.render();
 			// Shared-thread execution leaves the guest's rounding mode active,
@@ -206,8 +208,6 @@ void mainui_loop(bool forceStart)
 	while (mainui_enabled)
 	{
 		fc_profiler::startThread("main");
-		tickUiSound();
-
 #ifdef USE_HIKARU
 		static const bool traceHikaru = std::getenv("HIKARU_TRACE_TIMING") != nullptr;
 		const bool measure = traceHikaru && settings.platform.isHikaru() && !gui_is_open();

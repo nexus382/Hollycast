@@ -5063,6 +5063,9 @@ void gui_display_ui()
 	bool gui_open = gui_is_open();
 	auto finishFrame = [&]() {
 		SettingsNew::renderShaderLoadingOverlay();
+#ifdef USE_RACHIEVEMENTS
+		achievements::notifier.draw(true);
+#endif
 		ImGui::Render();
 		gui_endFrame(gui_open);
 		uiThreadRunner.execTasks(std::chrono::steady_clock::now());
