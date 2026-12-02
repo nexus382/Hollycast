@@ -116,6 +116,8 @@ private:
 
 	rc_client_t *rc_client = nullptr;
 	std::atomic_bool loggedOn {};
+	// A filename is available before per-game settings (including Hardcore) are final.
+	std::atomic_bool gameReady {};
 	std::atomic_bool loadingGame {};
 	bool active = false;
 	bool paused = false;
@@ -378,6 +380,7 @@ std::string Achievements::getOrDownloadImage(const char *url)
 
 void Achievements::term()
 {
+	gameReady = false;
 	if (rc_client == nullptr)
 		return;
 	unloadGame();
@@ -402,7 +405,7 @@ void Achievements::authenticationSuccess(const rc_client_user_t *user)
 		});
 	}
 	loggedOn = true;
-	if (!settings.content.fileName.empty()) // TODO better test?
+	if (gameReady)
 		loadGame();
 }
 
@@ -852,7 +855,12 @@ void Achievements::resumeGame()
 	if (config::EnableAchievements && !settings.naomi.slave)
 	{
 		idleThread.stop();
-		loadGame();
+		if (init())
+		{
+			gameReady = true;
+			if (isLoggedOn())
+				loadGame();
+		}
 		if (settings.raHardcoreMode && !config::AchievementsHardcoreMode)
 		{
 			settings.raHardcoreMode = false;
@@ -873,6 +881,7 @@ void Achievements::emuEventCallback(Event event, void *arg)
 		instance->resumeGame();
 		break;
 	case Event::Terminate:
+		instance->gameReady = false;
 		instance->unloadGame();
 		break;
 	case Event::VBlank:
@@ -916,12 +925,6 @@ void Achievements::loadGame()
 	if (active)
 	{
 		// already loaded
-		loadingGame = false;
-		return;
-	}
-	if (!init() || !isLoggedOn()) {
-		if (!isLoggedOn())
-			INFO_LOG(COMMON, "Not logged on. Not loading game yet");
 		loadingGame = false;
 		return;
 	}

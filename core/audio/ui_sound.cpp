@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "ui_sound.h"
 #include "audiostream.h"
@@ -302,6 +303,10 @@ static void tickAchievementSounds()
 
 void tickUiSound()
 {
+	// The menu mixer stops advancing during gameplay. Discard its tail on
+	// resume rather than playing an old popup's cue on the next pause.
+	if (!achievementQueue.empty() && emu.running())
+		achievementQueue = UiSoundQueue();
 	tickAchievementSounds();
 	if (!queue.empty() || !achievementQueue.empty())
 	{
