@@ -1001,11 +1001,12 @@ void Emulator::term()
 	addrspace::release();
 }
 
-void Emulator::stop()
+void Emulator::stop([[maybe_unused]] bool preserveFastForwardHold)
 {
 	rewind_state::releaseRequests();
 #ifndef LIBRETRO
-	GamepadDevice::ClearFastForwardHold();
+	if (!preserveFastForwardHold)
+		GamepadDevice::ClearFastForwardHold();
 #endif
 	if (state != Running)
 		return;

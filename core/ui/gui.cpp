@@ -5444,7 +5444,7 @@ void gui_loadState(int slot)
 				gui_setState(GuiState::Closed);
 			}
 
-			emu.stop();
+			emu.stop(/*preserveFastForwardHold=*/true);
 			const StateLoadResult result = dc_loadstateResult(slot);
 			if (result == StateLoadResult::PartialApplyFailure)
 				gui_stop_game("", false);
@@ -5475,7 +5475,7 @@ void gui_saveState(int slot, bool stopRestart)
 	{
 		try {
 			if (stopRestart)
-				emu.stop();
+				emu.stop(/*preserveFastForwardHold=*/true);
 
 			savestate(slot);
 
@@ -5499,7 +5499,7 @@ void gui_saveState(bool stopRestart, bool inRam)
 		{
 			try {
 				if (stopRestart)
-					emu.stop();
+					emu.stop(/*preserveFastForwardHold=*/true);
 				dc_savestate(-2);
 				if (stopRestart)
 					emu.start();

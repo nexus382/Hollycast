@@ -74,9 +74,20 @@ void Mouse::setButton(Button button, bool pressed)
 		else
 			mo_buttons[maple_port()] |= 1 << (int)button;
 	}
-	// Forward releases even if the UI took mouse capture after the press.
-	if (pressed && (gui_is_open() || gui_mouse_captured()) && !is_detecting_input())
-		return;
+	const u32 buttonBit = 1u << button;
+	if (pressed)
+	{
+		if ((gui_is_open() || gui_mouse_captured()) && !is_detecting_input())
+			return;
+		mappedButtonPresses |= buttonBit;
+	}
+	else
+	{
+		// Release only presses routed to the mapper, even if the UI now owns the mouse.
+		if ((mappedButtonPresses & buttonBit) == 0)
+			return;
+		mappedButtonPresses &= ~buttonBit;
+	}
 	gamepad_btn_input(button, pressed);
 }
 
