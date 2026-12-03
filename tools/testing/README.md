@@ -345,6 +345,56 @@ native inputs, and disassemble the reported writer. For an FPS unlock, capture
 the same gameplay twice and compare both render events and gameplay speed before
 keeping the code.
 
+#### Read back timing and video settings during the hunt
+
+Launch with a JSON `--profile` and verify the loaded settings in `live`. This
+baseline turns on the OSD collectors and holds key rendering controls fixed.
+
+```json
+{
+  "config": {
+    "rend.Resolution": 480,
+    "Sh4Clock": 200,
+    "rend.DupeFrames": false,
+    "ta.skip": 0,
+    "pvr.AutoSkipFrame": 0,
+    "rend.WideScreen": false,
+    "rend.WidescreenGameHacks": false,
+    "rend.ScreenStretching": 100
+  },
+  "rend": {
+    "ResourceMonitorMode": 2,
+    "OverlayShowFPS": true,
+    "OverlayShowOutputFPS": true,
+    "OverlayShowFrameTimes": true,
+    "OverlayShowEmulationSpeed": true,
+    "OverlayShowResolution": true
+  }
+}
+```
+
+- `live` and `watch` report guest render FPS, host output FPS, vblank rate,
+  emulation-speed percentage, and host frame times in milliseconds. With the
+  resolution collector active, `telemetry.osd` also reports `render_size`,
+  `guest_framebuffer_size`, and `viewport_size` as width/height pairs.
+  `state.display` gives the output surface size, and
+  `state.settings.render_resolution` gives the configured vertical target.
+  A null metric means the collector had no valid value. Allow playback time for
+  a fresh OSD sample after changing modes.
+- Use `record` for raw host presentation intervals and percentiles.
+  Use `frame_start`/`frame_result` for guest PowerVR/scanout timing. Duplicate
+  presentation and interlaced fields can make those counts differ from unique
+  game pictures. Measure the same moving scene on both runs.
+- For in-game speed, compare a title-specific timer or movement against equal
+  elapsed wall time with the same input. Add confirmed RAM fields to a
+  content-bound watch profile, or read bookmarked values at each endpoint.
+  The OSD speed percentage measures emulation timing, so it can still read
+  near 100% when a cheat doubles gameplay speed.
+- Use native `screenshot` before and after the quiet timing window to compare
+  the projected view, HUD and clipping. Match output dimensions and camera
+  position. The configured internal resolution alone cannot confirm 16:9
+  geometry or extra visible scene content.
+
 ## Native UI inspection and Windows settings
 
 The native UI inspector is the primary way to inspect settings and widget state.

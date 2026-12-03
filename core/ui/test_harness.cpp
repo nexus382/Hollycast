@@ -549,6 +549,7 @@ static Json state()
 		{"settings", {{"renderer", static_cast<int>(config::RendererType.get())},
 			{"host_renderer", static_cast<int>(config::RendererType.get())},
 			{"render_resolution", config::RenderResolution.get()}, {"vsync", config::VSync.get()},
+			{"duplicate_frames", config::DupeFrames.get()}, {"fast_forward", settings.input.fastForwardMode},
 			{"threaded_rendering", config::ThreadedRendering.get()}, {"frame_skip", config::SkipFrame.get()},
 			{"auto_frame_skip", config::AutoSkipFrame.get()}, {"show_fps", config::ShowFPS.get()},
 			{"dsp", config::DSPEnabled.get()}, {"osd", osd}}},
@@ -680,6 +681,8 @@ static Json researchOperation(const Json& args)
 			{"renderer", static_cast<int>(config::RendererType.get())}, {"frame_skip", config::SkipFrame.get()},
 			{"region", config::Region.get()}, {"widescreen", config::Widescreen.get()},
 			{"widescreen_game_hacks", config::WidescreenGameHacks.get()}, {"horizontal_stretch", config::ScreenStretching.get()},
+			{"render_resolution", config::RenderResolution.get()}, {"vsync", config::VSync.get()},
+			{"duplicate_frames", config::DupeFrames.get()}, {"threaded_rendering", config::ThreadedRendering.get()},
 			{"auto_frame_skip", config::AutoSkipFrame.get()}, {"fast_forward", settings.input.fastForwardMode}}}};
 }
 

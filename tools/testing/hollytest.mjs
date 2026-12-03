@@ -38,7 +38,7 @@ const SETTINGS = {
     'pvr.rend', 'rend.vsync', 'rend.ThreadedRendering', 'ta.skip', 'pvr.AutoSkipFrame',
     'rend.WideScreen', 'rend.PerStripSorting', 'rend.UseMipmaps', 'pvr.MaxThreads',
     'rend.WidescreenGameHacks', 'rend.ScreenStretching', 'rend.StretchToFill', 'aica.Volume',
-    'Sh4Clock', 'Dreamcast.Cable', 'Dreamcast.Region', 'Dreamcast.Broadcast',
+    'Sh4Clock', 'Dreamcast.Cable', 'Dreamcast.Region', 'Dreamcast.Broadcast', 'rend.DupeFrames',
     'HikaruSorting', 'HikaruMaxLayers', 'HikaruPlanetRegion', 'HikaruPlanetDpadStick', 'HikaruAudioPacing',
     'Dreamcast.RewindEnable', 'Dreamcast.RewindInterval', 'Dreamcast.RewindCompression', 'Dreamcast.RewindDuration']),
   rend: /^(ResourceMonitorMode|Overlay[A-Za-z0-9_.]*|Perf[A-Za-z0-9_.]*)$/,

@@ -8,6 +8,7 @@
 #include <cstdint>
 #ifdef HOLLYCAST_TEST_HARNESS
 #include <optional>
+#include <utility>
 #endif
 
 namespace performance_overlay {
@@ -21,6 +22,7 @@ struct HarnessMetrics {
 	std::optional<float> emulationSpeedPercent;
 	std::optional<float> gpuBusyPercent, gpuRenderMs, frameAverageMs, frameMinimumMs, frameMaximumMs;
 	std::optional<std::uint64_t> processResidentBytes;
+	std::optional<std::pair<int, int>> renderSize, framebufferSize, viewportSize;
 };
 // The UI owner reads the same published values and validity gates as the OSD.
 HarnessMetrics harnessMetrics();
