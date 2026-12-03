@@ -74,9 +74,8 @@ void Mouse::setButton(Button button, bool pressed)
 		else
 			mo_buttons[maple_port()] |= 1 << (int)button;
 	}
-	if ((gui_is_open() || gui_mouse_captured()) && !is_detecting_input())
-		// Don't register mouse clicks as gamepad presses when gui is open
-		// This makes the gamepad presses to be handled first and the mouse position to be ignored
+	// Forward releases even if the UI took mouse capture after the press.
+	if (pressed && (gui_is_open() || gui_mouse_captured()) && !is_detecting_input())
 		return;
 	gamepad_btn_input(button, pressed);
 }

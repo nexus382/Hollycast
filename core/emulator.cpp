@@ -52,6 +52,7 @@
 #include "hw/hikaru/roms.h"
 #endif
 #ifndef LIBRETRO
+#include "input/gamepad_device.h"
 #include "ui/gui.h"
 #include "ui/performance_overlay.h"
 #endif
@@ -668,6 +669,15 @@ int getGamePlatform(const std::string& filename, bool *multiboard)
 	return DC_PLATFORM_DREAMCAST;
 }
 
+static void resetFastForward()
+{
+#ifndef LIBRETRO
+	GamepadDevice::ResetFastForward();
+#else
+	settings.input.fastForwardMode = false;
+#endif
+}
+
 void Emulator::loadGame(const char *path, LoadProgress *progress)
 {
 	rewind_state::invalidate();
@@ -712,7 +722,7 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 			settings.input.keyboardGame = false;
 			settings.input.mouseGame = false;
 			settings.input.fourPlayerGames = false;
-			settings.input.fastForwardMode = false;
+			resetFastForward();
 			settings.aica.muteAudio = false;
 			settings.raHardcoreMode = false;
 			setNetworkState(false);
@@ -825,7 +835,7 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 		// reload settings so that all settings can be overridden
 		loadGameSpecificSettings();
 		NetworkHandshake::init();
-		settings.input.fastForwardMode = false;
+		resetFastForward();
 		EventManager::event(Event::Start);
 		if (!settings.content.path.empty())
 		{
@@ -994,6 +1004,9 @@ void Emulator::term()
 void Emulator::stop()
 {
 	rewind_state::releaseRequests();
+#ifndef LIBRETRO
+	GamepadDevice::ClearFastForwardHold();
+#endif
 	if (state != Running)
 		return;
 #ifdef USE_HIKARU
@@ -1197,7 +1210,8 @@ void Emulator::setNetworkState(bool online)
 		}
 		EventManager::event(Event::Network);
 	}
-	settings.input.fastForwardMode &= !online;
+	if (online)
+		resetFastForward();
 }
 
 void EventManager::registerEvent(Event event, Callback callback, void *param)

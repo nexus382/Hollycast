@@ -5551,7 +5551,10 @@ void gui_togglePause()
 void gui_setState(GuiState newState)
 {
 	if (newState != GuiState::Closed)
+	{
 		rewind_state::setButtonInputAllowed(false);
+		GamepadDevice::SetFastForwardHoldAllowed(false);
+	}
 	if (newState != GuiState::Main)
 		pendingRackLaunch.reset();
 	if (gui_state != newState)
@@ -5571,6 +5574,7 @@ void gui_setState(GuiState newState)
 	if (newState == GuiState::Closed)
 	{
 		rewind_state::setButtonInputAllowed(true);
+		GamepadDevice::SetFastForwardHoldAllowed(true);
 		clearThumbnailCache();
 		// If the game isn't rendering any frame, these flags won't be updated and keyboard/mouse input will be ignored.
 		// So we force them false here. They will be set in the next ImGUI::NewFrame() anyway
