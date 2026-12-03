@@ -683,6 +683,7 @@ void input_sdl_handle()
 						}
 					}
 					rewind_state::releaseRequests();
+					GamepadDevice::ClearFastForwardHold();
 					if (window_fullscreen)
 						SDL_ShowCursor(SDL_ENABLE);
 				}

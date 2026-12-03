@@ -212,6 +212,7 @@ void input_x11_handle()
 				// X11 stops delivering key releases when the window loses focus.
 				x11Keyboard->releaseKeys();
 				rewind_state::releaseRequests();
+				GamepadDevice::ClearFastForwardHold();
 				break;
 
 			case ButtonPress:

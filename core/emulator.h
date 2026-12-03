@@ -170,7 +170,7 @@ public:
 	 * Stops the execution thread if in multi-thread mode. The game can be restarted by calling start().
 	 * Does nothing if the game isn't running.
 	 */
-	void stop();
+	void stop(bool preserveFastForwardHold = false);
 	// Soft-reset the loaded title from the frontend between render frames.
 	bool resetGame();
 #ifndef LIBRETRO
