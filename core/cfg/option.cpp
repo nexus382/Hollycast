@@ -287,6 +287,7 @@ Option<bool> VirtualGamepadHapticFeedback("VirtualGamepadHapticFeedback", true, 
 Option<bool> VirtualGamepadVisualFeedback("VirtualGamepadVisualFeedback", true, "input");
 // Preserve the original stick response for existing configurations.
 Option<bool> VirtualGamepadCircularStick("VirtualGamepadCircularStick", false, "input");
+Option<bool> VirtualGamepadFastForwardHold("VirtualGamepadFastForwardHold", false, "input");
 Option<int> VirtualGamepadVibration("VirtualGamepadVibration", 20, "input");
 Option<int> VirtualGamepadTransparency("VirtualGamepadTransparency", 37, "input");
 Option<int> VirtualGamepadIdleTimeout("VirtualGamepadIdleTimeout", 10, "input");
