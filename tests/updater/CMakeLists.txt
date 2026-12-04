@@ -91,6 +91,9 @@ add_test(NAME updater_deferred_popup COMMAND update_startup_ui defer)
 add_test(NAME updater_manual_without_startup COMMAND update_startup_ui disabled)
 add_test(NAME updater_manual_during_game COMMAND update_startup_ui manual-game)
 add_test(NAME updater_shutdown_during_check COMMAND update_startup_ui shutdown)
+add_test(NAME updater_restart_retry_handoff COMMAND update_startup_ui restart-handoff "${CMAKE_CURRENT_BINARY_DIR}/restart-handoff")
+add_test(NAME updater_restart_skipped COMMAND update_startup_ui restart-skipped)
+add_test(NAME updater_restart_next_release COMMAND update_startup_ui restart-next)
 
 # Reuse the real native dialog with a fake Java bridge, without pretending the
 # host is Android or changing any platform SDK headers.
@@ -111,4 +114,5 @@ add_test(NAME updater_play_queued_check COMMAND update_play_ui play-queued)
 
 set_tests_properties(updater_startup_popup updater_deferred_popup updater_manual_without_startup
     updater_manual_during_game updater_shutdown_during_check updater_play_without_notes
-    updater_play_snapshot_changes updater_play_queued_check PROPERTIES TIMEOUT 15)
+    updater_play_snapshot_changes updater_play_queued_check updater_restart_retry_handoff
+    updater_restart_skipped updater_restart_next_release PROPERTIES TIMEOUT 15)
