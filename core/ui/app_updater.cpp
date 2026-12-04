@@ -71,6 +71,23 @@ std::string restartAttempt(const detail::Package& package) {
     if (package.sha256.empty()) return {};
     return std::string(GIT_HASH) + ':' + package.commit + ':' + package.sha256;
 }
+bool recordAttempt(const std::string& attempt, const std::string& channel) {
+    if (attempt.empty()) return false;
+    const auto key = channel + "_restart_attempts";
+    const auto previous = config::loadStr("updates", key);
+    const bool repeated = previous == attempt + ":1" || previous == attempt + ":2";
+    config::saveStr("updates", key, attempt + (repeated ? ":2" : ":1"));
+    return repeated;
+}
+// Recovery can run after a verified restart was already counted in the old process.
+bool reportRecoveredFailure() {
+    const auto attempt = config::loadStr("updates", "pending_attempt");
+    if (attempt.empty() || attempt.rfind(std::string(GIT_HASH) + ':', 0) != 0) return true;
+    const auto channel = config::loadStr("updates", "pending_channel", state.channel);
+    if (config::loadBool("updates", "pending_counted", false))
+        return config::loadStr("updates", channel + "_restart_attempts") != attempt + ":2";
+    return !recordAttempt(attempt, channel);
+}
 std::string helperStatus(const std::string& directory) {
     std::ifstream in(std::filesystem::u8path(directory) / "status", std::ios::binary);
     std::array<char, 4096> buffer{};
@@ -138,8 +155,10 @@ void draw(bool idle) {
             state.staging = pending;
             const auto status = helperStatus(pending);
             if (status.rfind("Error\n", 0) == 0) {
-                state.error = status.substr(6);
-                state.requested = true;
+                if (reportRecoveredFailure()) {
+                    state.error = status.substr(6);
+                    state.requested = true;
+                }
                 clearPending();
             } else if (status.rfind("Done", 0) == 0 || status.rfind("Cancelled", 0) == 0
                     || status.rfind("Installer", 0) == 0) clearPending();
@@ -202,8 +221,8 @@ void draw(bool idle) {
                 state.result = std::move(result);
             const auto attempt = restartAttempt(state.result.package);
             if (!attempt.empty() && config::loadStr("updates", state.channel + "_restart_attempts") == attempt + ":2") {
-                state.result = {};
-                state.status = T("This update was skipped because two restarts left the same build installed.");
+                // Manual checks keep the package and its install action available.
+                state.status = T("Automatic reminders are paused for this update after two attempts. You can retry it here.");
             } else if (state.result.available && !state.dismissed
                     && !ImGui::IsPopupOpen("Hollycast Updates###app-updates")) state.requested = true;
             else if (!state.result.available && !state.play) state.status = T("You already have this build or a newer build on the selected track.");
@@ -218,12 +237,8 @@ void draw(bool idle) {
         const auto status = helperStatus(state.staging);
         const bool expired = now - state.recoveryStarted > std::chrono::minutes(8)
             || (status.empty() && now - state.recoveryStarted > std::chrono::seconds(20));
-        if (status.rfind("Error\n", 0) == 0) {
-            state.error = status.substr(6);
-            state.requested = true;
-        }
-        if (expired) {
-            state.error = T("The previous update did not finish. Check the installed version and retry.");
+        if ((expired || status.rfind("Error\n", 0) == 0) && reportRecoveredFailure()) {
+            state.error = expired ? T("The previous update did not finish. Check the installed version and retry.") : status.substr(6);
             state.requested = true;
         }
         if (expired || status.rfind("Error\n", 0) == 0 || status.rfind("Done", 0) == 0 || status.rfind("Cancelled", 0) == 0) {
@@ -235,19 +250,15 @@ void draw(bool idle) {
         const auto status = helperStatus(state.staging);
         if (!status.empty()) state.helperStarted = true;
         if (status.rfind("Error\n", 0) == 0) {
+            if (!state.quitRequested) recordAttempt(restartAttempt(state.result.package), state.channel);
             state.error = status.substr(6); state.installing = false; state.awaitingInstaller = false;
             state.status.clear();
             clearPending();
         } else if (status.rfind("Ready", 0) == 0 && idle && !state.quitRequested) {
             // The helper has verified and staged the package before the application exits.
             state.quitRequested = true;
-            const auto attempt = restartAttempt(state.result.package);
-            if (!attempt.empty()) {
-                // The saved attempt only matches if the next process is still this build.
-                const auto key = state.channel + "_restart_attempts";
-                const auto previous = config::loadStr("updates", key);
-                config::saveStr("updates", key, attempt + (previous == attempt + ":1" ? ":2" : ":1"));
-            }
+            recordAttempt(restartAttempt(state.result.package), state.channel);
+            config::saveBool("updates", "pending_counted", true);
             SaveSettings();
             dc_exit();
         } else if (status.rfind("Installer", 0) == 0) {
@@ -261,6 +272,7 @@ void draw(bool idle) {
             clearPending();
         } else if (!state.awaitingInstaller && ((!state.helperStarted && std::chrono::steady_clock::now() - state.installStarted > std::chrono::seconds(20))
                 || std::chrono::steady_clock::now() - state.installStarted > std::chrono::minutes(8))) {
+            if (!state.quitRequested) recordAttempt(restartAttempt(state.result.package), state.channel);
             cancelInstall();
             state.error = T("The update helper did not finish. Please retry.");
         }
@@ -342,6 +354,9 @@ void draw(bool idle) {
 #endif
                 state.staging = detail::install(state.result.package);
                 state.recovering = false;
+                config::saveStr("updates", "pending_attempt", restartAttempt(state.result.package));
+                config::saveStr("updates", "pending_channel", state.channel);
+                config::saveBool("updates", "pending_counted", false);
                 config::saveStr("updates", "pending_directory", state.staging);
                 SaveSettings();
                 state.installing = true;
@@ -355,7 +370,10 @@ void draw(bool idle) {
                 state.status = T("Downloading and verifying the update. Hollycast will restart when it is ready.");
 #endif
             }
-        } catch (const std::exception& e) { state.error = e.what(); }
+        } catch (const std::exception& e) {
+            if (!state.play) recordAttempt(restartAttempt(state.result.package), state.channel);
+            state.error = e.what();
+        }
     }
     ImGui::EndDisabled();
     ImGui::SameLine();

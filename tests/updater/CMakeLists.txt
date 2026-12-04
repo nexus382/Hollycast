@@ -93,6 +93,7 @@ add_test(NAME updater_manual_during_game COMMAND update_startup_ui manual-game)
 add_test(NAME updater_shutdown_during_check COMMAND update_startup_ui shutdown)
 add_test(NAME updater_restart_retry_handoff COMMAND update_startup_ui restart-handoff "${CMAKE_CURRENT_BINARY_DIR}/restart-handoff")
 add_test(NAME updater_restart_skipped COMMAND update_startup_ui restart-skipped)
+add_test(NAME updater_failed_download COMMAND update_startup_ui restart-failure "${CMAKE_CURRENT_BINARY_DIR}/restart-failure")
 add_test(NAME updater_restart_next_release COMMAND update_startup_ui restart-next)
 
 # Reuse the real native dialog with a fake Java bridge, without pretending the

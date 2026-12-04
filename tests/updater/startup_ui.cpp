@@ -110,8 +110,8 @@ Check playNotes(int, int, const std::atomic<bool>& cancelled) {
     return check("", "", false, cancelled, {});
 }
 std::string install(const Package&) {
-    if (restartStaging.empty()) throw std::runtime_error("Unexpected install");
     ++installs;
+    if (restartStaging.empty()) throw std::runtime_error("Unexpected install");
     return restartStaging;
 }
 }
@@ -119,14 +119,16 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "startup";
         const std::string attempt = std::string(GIT_HASH) + ":published:checksum";
+        const bool helperAttempt = mode == "restart-handoff" || mode == "restart-failure";
         if (mode.rfind("restart-", 0) == 0) {
-            restartAttempts = attempt + (mode == "restart-handoff" ? ":1" : ":2");
+            restartAttempts = attempt + (helperAttempt ? ":1" : ":2");
             if (mode == "restart-next") publishedCommit = "next";
-            if (mode == "restart-handoff") {
+            if (helperAttempt) {
                 expect(argc == 3, "Missing updater helper directory");
                 restartStaging = argv[2];
                 std::filesystem::create_directories(restartStaging);
-                std::ofstream(std::filesystem::path(restartStaging) / "status", std::ios::trunc) << "Ready";
+                std::ofstream(std::filesystem::path(restartStaging) / "status", std::ios::binary | std::ios::trunc)
+                    << (mode == "restart-failure" ? "Error\nDownload failed" : "Ready");
             }
         }
         deferPlayCheck = mode == "play-queued";
@@ -242,7 +244,12 @@ int main(int argc, char** argv) {
             expect(!frame(), "Update still popped up after two unchanged restarts");
             app_updates::open();
             app_updates::stop();
-            expect(frame() && installSeen && installDisabled, "Skipped update still allowed installation from the manual dialog");
+            expect(frame() && installSeen && !installDisabled, "Manual retry of a skipped update was blocked");
+            frame();
+            io.AddMousePosEvent(installPosition.x, installPosition.y); frame();
+            io.AddMouseButtonEvent(0, true); frame();
+            io.AddMouseButtonEvent(0, false); frame();
+            expect(installs == 1 && restartAttempts == attempt + ":2", "Failed manual retry did not preserve suppression");
             ImGui::DestroyContext();
             return 0;
         }
@@ -267,7 +274,7 @@ int main(int argc, char** argv) {
             opened = frame(true);
         }
         expect(opened, "Available startup update was silently dismissed before it opened");
-        if (mode == "restart-handoff") {
+        if (helperAttempt) {
             frame(); // Let the modal settle before using the button coordinates.
             expect(installSeen && !installDisabled, "Update retry was blocked after only one attempt");
             io.AddMousePosEvent(installPosition.x, installPosition.y);
@@ -277,7 +284,8 @@ int main(int argc, char** argv) {
             frame();
             frame();
             expect(installs == 1, "Install button did not start the updater helper");
-            expect(restartAttempts == attempt + ":2" && exits == 1, "Update handoff did not save exactly one retry before exit");
+            expect(restartAttempts == attempt + ":2" && exits == (mode == "restart-handoff" ? 1 : 0),
+                "Updater did not record the second attempt or requested an unexpected exit");
         }
         if (manualGame) expect(installSeen && installDisabled, "Updater allowed installation during a loaded game");
         app_updates::stop();
