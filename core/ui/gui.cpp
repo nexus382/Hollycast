@@ -5445,7 +5445,7 @@ void gui_loadState(int slot)
 				gui_setState(GuiState::Closed);
 			}
 
-			emu.stop();
+			emu.stop(/*preserveFastForwardHold=*/true);
 			const StateLoadResult result = dc_loadstateResult(slot);
 			if (result == StateLoadResult::PartialApplyFailure)
 				gui_stop_game("", false);
@@ -5476,7 +5476,7 @@ void gui_saveState(int slot, bool stopRestart)
 	{
 		try {
 			if (stopRestart)
-				emu.stop();
+				emu.stop(/*preserveFastForwardHold=*/true);
 
 			savestate(slot);
 
@@ -5500,7 +5500,7 @@ void gui_saveState(bool stopRestart, bool inRam)
 		{
 			try {
 				if (stopRestart)
-					emu.stop();
+					emu.stop(/*preserveFastForwardHold=*/true);
 				dc_savestate(-2);
 				if (stopRestart)
 					emu.start();
@@ -5552,7 +5552,10 @@ void gui_togglePause()
 void gui_setState(GuiState newState)
 {
 	if (newState != GuiState::Closed)
+	{
 		rewind_state::setButtonInputAllowed(false);
+		GamepadDevice::SetFastForwardHoldAllowed(false);
+	}
 	if (newState != GuiState::Main)
 		pendingRackLaunch.reset();
 	if (gui_state != newState)
@@ -5572,6 +5575,7 @@ void gui_setState(GuiState newState)
 	if (newState == GuiState::Closed)
 	{
 		rewind_state::setButtonInputAllowed(true);
+		GamepadDevice::SetFastForwardHoldAllowed(true);
 		clearThumbnailCache();
 		// If the game isn't rendering any frame, these flags won't be updated and keyboard/mouse input will be ignored.
 		// So we force them false here. They will be set in the next ImGUI::NewFrame() anyway
