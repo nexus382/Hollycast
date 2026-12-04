@@ -306,9 +306,9 @@ public:
 			textureDrawer.Init(&samplerManager, &shaderManager, &textureCache);
 			textureDrawer.SetCommandPool(&texCommandPool);
 
-			screenDrawer.Init(&samplerManager, &shaderManager, viewport);
-			screenDrawer.SetCommandPool(&texCommandPool);
-			BaseInit(screenDrawer.GetRenderPass());
+			screenDrawer->Init(&samplerManager, &shaderManager, viewport);
+			screenDrawer->SetCommandPool(&texCommandPool);
+			BaseInit(screenDrawer->GetRenderPass());
 			emulateFramebuffer = config::EmulateFramebuffer;
 
 			return true;
@@ -324,7 +324,13 @@ public:
 			DEBUG_LOG(RENDERER, "VulkanRenderer::Term");
 			GetContext()->WaitIdle();
 			texCommandPool.Term(); // make sure all in-flight buffers are returned
-			screenDrawer.Term();
+			previousScreenDrawer.reset();
+			screenDrawer->Term();
+			stereo = false;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+			stereoAllocationFailed = false;
+			GetContext()->SetStereoAllocationFailed(false);
+#endif
 			textureDrawer.Term();
 			samplerManager.term();
 			BaseVulkanRenderer::Term();
@@ -338,17 +344,22 @@ public:
 		try {
 			if (emulateFramebuffer != config::EmulateFramebuffer)
 			{
+				screenDrawer->EndRenderPass();
+				GetContext()->WaitIdle();
+				if (stereo || previousScreenDrawer)
+					GetContext()->PresentFrame(nullptr, nullptr, {}, 0);
+				previousScreenDrawer.reset();
 				stereo = false;
-				screenDrawer.EndRenderPass();
-				VulkanContext::Instance()->WaitIdle();
-				screenDrawer.Term();
-				screenDrawer.Init(&samplerManager, &shaderManager, viewport);
-				BaseInit(screenDrawer.GetRenderPass());
+				screenDrawer->Term();
+				screenDrawer->Init(&samplerManager, &shaderManager, viewport);
+				BaseInit(screenDrawer->GetRenderPass());
 				emulateFramebuffer = config::EmulateFramebuffer;
 			}
 			else if (ctx->rend.isRTT || resetTextureCache) {
-				screenDrawer.EndRenderPass();
+				screenDrawer->EndRenderPass();
 			}
+			if (!ctx->rend.isRTT)
+				updateScreenDrawer(vk::Extent2D(ctx->rend.framebufferWidth, ctx->rend.framebufferHeight));
 			BaseVulkanRenderer::Process(ctx);
 		} catch (const vk::OutOfDeviceMemoryError& e) {
 			ERROR_LOG(RENDERER, "Vulkan out of device memory: %s", e.what());
@@ -362,26 +373,7 @@ public:
 	bool Render() override
 	{
 		try {
-			Drawer *drawer;
-			if (rendContext->isRTT)
-				drawer = &textureDrawer;
-			else {
-				const int width = rendContext->framebufferWidth;
-				const int height = rendContext->framebufferHeight;
-				resize(width, height);
-#ifdef HOLLYCAST_HAVE_STEREO_SBS
-				GetContext()->SetStereoSceneWidth(width);
-				const bool enableStereo = GetContext()->CanPresentStereoSbs();
-				if (stereo != enableStereo)
-				{
-					screenDrawer.EndRenderPass();
-					GetContext()->WaitIdle();
-					stereo = enableStereo;
-					screenDrawer.Init(&samplerManager, &shaderManager, viewport, stereo);
-				}
-#endif
-				drawer = &screenDrawer;
-			}
+			Drawer *drawer = rendContext->isRTT ? static_cast<Drawer *>(&textureDrawer) : screenDrawer.get();
 			drawer->setRendContext(rendContext);
 			drawer->Draw(fogTexture.get(), paletteTexture.get(), stereo && !rendContext->isRTT);
 			if (config::EmulateFramebuffer || rendContext->isRTT)
@@ -406,8 +398,11 @@ public:
 		try {
 			if (config::EmulateFramebuffer || framebufferRendered)
 				return presentFramebuffer();
-			else
-				return screenDrawer.PresentFrame();
+			if (!screenDrawer->PresentFrame())
+				return false;
+			if (previousScreenDrawer)
+				texCommandPool.addToFlight(new Deleter(std::move(previousScreenDrawer)));
+			return true;
 		} catch (const vk::SystemError& e) {
 			ERROR_LOG(RENDERER, "Vulkan system error %s", e.what());
 			throw RendererException("Vulkan system error");
@@ -415,28 +410,94 @@ public:
 	}
 
 protected:
-	void resize(int w, int h) override
-	{
-		if ((u32)w == viewport.width && (u32)h == viewport.height)
-			return;
-		BaseVulkanRenderer::resize(w, h);
-		GetContext()->WaitIdle();
-		stereo = false;
-		screenDrawer.Init(&samplerManager, &shaderManager, viewport);
-	}
-
-
 	void clearTextureCache() override {
-		screenDrawer.EndRenderPass();
+		screenDrawer->EndRenderPass();
 		BaseVulkanRenderer::clearTextureCache();
 	}
 
 private:
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	bool tryReplaceScreenDrawer(const vk::Extent2D& extent, bool enableStereo)
+	{
+		try {
+			// Allocate all extent-dependent resources before changing the active drawer.
+			auto next = std::make_unique<ScreenDrawer>();
+			next->SetCommandPool(&texCommandPool);
+			next->Init(&samplerManager, &shaderManager, extent, enableStereo);
+			next->PrepareAttachments();
+			next->RetainColorFrom(*screenDrawer);
+			if (previousScreenDrawer)
+				GetContext()->PresentFrame(nullptr, nullptr, {}, 0);
+			previousScreenDrawer = std::move(screenDrawer);
+			screenDrawer = std::move(next);
+			stereo = enableStereo;
+			viewport = extent;
+			return true;
+		} catch (const vk::SystemError& e) {
+			const auto result = static_cast<vk::Result>(e.code().value());
+			if (result != vk::Result::eErrorOutOfDeviceMemory && result != vk::Result::eErrorOutOfHostMemory)
+				throw;
+			if (enableStereo)
+				WARN_LOG(RENDERER, "Vulkan stereo framebuffer allocation failed, using mono: %s", e.what());
+			return false;
+		}
+	}
+#endif
+
+	void updateScreenDrawer(const vk::Extent2D& extent)
+	{
+		bool enableStereo = false;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		GetContext()->SetStereoSceneWidth(extent.width);
+		const bool canRenderStereo = GetContext()->CanRenderStereoSbs();
+		const auto displayExtent = GetContext()->GetViewPort();
+		if (!canRenderStereo || extent != viewport || displayExtent != stereoDisplayExtent)
+		{
+			stereoAllocationFailed = false;
+			GetContext()->SetStereoAllocationFailed(false);
+		}
+		stereoDisplayExtent = displayExtent;
+		enableStereo = canRenderStereo && !stereoAllocationFailed;
+#endif
+		if (extent == viewport && stereo == enableStereo)
+			return;
+		screenDrawer->EndRenderPass();
+		GetContext()->WaitIdle();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		if (enableStereo)
+		{
+			if (tryReplaceScreenDrawer(extent, true))
+				return;
+			stereoAllocationFailed = true;
+			GetContext()->SetStereoAllocationFailed(true);
+			if (!stereo && extent == viewport)
+				return;
+		}
+		if (stereo)
+		{
+			if (tryReplaceScreenDrawer(extent, false))
+				return;
+			// If both modes cannot coexist, release the packed targets before allocating mono.
+			GetContext()->PresentFrame(nullptr, nullptr, {}, 0);
+			previousScreenDrawer.reset();
+			screenDrawer->Term();
+		}
+#endif
+		viewport = extent;
+		stereo = false;
+		screenDrawer->Init(&samplerManager, &shaderManager, viewport);
+	}
+
 	SamplerManager samplerManager;
-	ScreenDrawer screenDrawer;
+	std::unique_ptr<ScreenDrawer> screenDrawer = std::make_unique<ScreenDrawer>();
+	std::unique_ptr<ScreenDrawer> previousScreenDrawer;
 	TextureDrawer textureDrawer;
 	bool stereo = false;
 	bool emulateFramebuffer = false;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	bool stereoAllocationFailed = false;
+	vk::Extent2D stereoDisplayExtent;
+#endif
 };
 
 Renderer* rend_Vulkan()

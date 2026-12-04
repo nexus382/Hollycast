@@ -7,6 +7,30 @@
 
 namespace stereo_sbs
 {
+enum class Layout { Half, VirtualDesktop, Full };
+
+inline Layout layout()
+{
+	if (config::StereoNativeFullSbs)
+		return Layout::Full;
+	return config::StereoFullSbs ? Layout::VirtualDesktop : Layout::Half;
+}
+
+inline float nativeFullEyeAspect(bool stereo, int width, int height, int topInset)
+{
+	if (!stereo || layout() != Layout::Full || width < 2 || height <= topInset)
+		return 0.f;
+	return static_cast<float>(width / 2) / (height - topInset);
+}
+
+inline void getVideoShift(float& x, float& y, float displayAspect, bool scene)
+{
+	::getVideoShift(x, y, displayAspect);
+	// Native Full changes the projected scene width while keeping the allocated target width.
+	if (displayAspect > 0.f && scene && config::Widescreen && config::SuperWidescreen)
+		x *= getWidescreenHorizontalScale() / getWidescreenHorizontalScale(displayAspect);
+}
+
 inline bool supportsRenderer(RenderType type)
 {
 	return type == RenderType::Vulkan || type == RenderType::DirectX11 || type == RenderType::OpenGL;
@@ -38,15 +62,18 @@ inline glm::vec4 vertexParams(unsigned eye)
 // Rectangles are measured from the top left of the captured desktop frame.
 inline Rect eyeRectangle(unsigned eye, int width, int height, int topInset, float gameAspect)
 {
-	const bool full = config::StereoFullSbs;
+	const Layout mode = layout();
 	const int eyeWidth = width / 2;
-	const int packedHeight = full ? height / 2 : height;
-	const int inset = std::clamp(topInset, 0, packedHeight);
+	// Virtual Desktop crops the top and bottom quarters when unpacking its Full SBS mode.
+	const int packedHeight = mode == Layout::VirtualDesktop ? height / 2 : height;
+	// The duplicated menu bar is scaled into the same strip.
+	const int inset = std::clamp(mode == Layout::VirtualDesktop ? topInset / 2 : topInset, 0, packedHeight);
 	const int eyeHeight = packedHeight - inset;
 	int dx = 0;
 	int dy = 0;
 	if (gameAspect > 0.f)
-		getWindowboxDimensions(eyeWidth, eyeHeight, full ? gameAspect : gameAspect * 0.5f, dx, dy, false);
+		getWindowboxDimensions(eyeWidth, eyeHeight, mode == Layout::Half ? gameAspect * 0.5f : gameAspect,
+				dx, dy, false);
 	return {{static_cast<int>(eye) * eyeWidth + dx, (height - packedHeight) / 2 + inset + dy},
 			{eyeWidth - 2 * dx, eyeHeight - 2 * dy}};
 }

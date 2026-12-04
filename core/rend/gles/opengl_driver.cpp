@@ -50,7 +50,8 @@ OpenGLDriver::~OpenGLDriver()
 
 void OpenGLDriver::newFrame()
 {
-	setStereoMenu(gui_is_open() && renderer != nullptr && renderer->CanPresentStereoSbs());
+	setStereoMenu(renderer != nullptr && renderer->CanPresentStereoSbs()
+			&& (gui_is_open() || renderer->HasStereoSbsFrame()));
 	ImGui_ImplOpenGL3_NewFrame();
 }
 
@@ -66,11 +67,9 @@ void OpenGLDriver::renderDrawData(ImDrawData* drawData, bool gui_open)
 		glClear(GL_COLOR_BUFFER_BIT);
 		if (renderer != nullptr && (!isStereoMenu() || renderer->HasStereoSbsFrame()))
 			renderer->RenderLastFrame();
-		renderMenuDrawData(drawData, ImGui_ImplOpenGL3_RenderDrawData);
 		frameRendered = true;
 	}
-	else
-		ImGui_ImplOpenGL3_RenderDrawData(drawData);
+	renderMenuDrawData(drawData, ImGui_ImplOpenGL3_RenderDrawData);
 }
 
 void OpenGLDriver::present()

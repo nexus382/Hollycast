@@ -629,6 +629,7 @@ extern Option<bool> NativeDepthInterpolation;
 extern Option<bool> EmulateFramebuffer;
 extern Option<bool> StereoSbs;
 extern Option<bool> StereoFullSbs;
+extern Option<bool> StereoNativeFullSbs;
 inline constexpr float DefaultStereoSeparation = 0.15f;
 extern Option<float> StereoSeparation;
 inline constexpr float DefaultStereoConvergence = 0.01f;

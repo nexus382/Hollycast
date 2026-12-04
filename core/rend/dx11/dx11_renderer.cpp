@@ -33,6 +33,9 @@
 #include "rend/osd.h"
 #include "rend/sample_filter.h"
 #include "rend/stereo_sbs.h"
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+#include "input/mouse.h"
+#endif
 
 #include <memory>
 
@@ -413,9 +416,9 @@ void DX11Renderer::resetContextState()
 	deviceContext->SOSetTargets(0, nullptr, nullptr);
 }
 
-void DX11Renderer::configVertexShader(const glm::vec4& stereoParams)
+void DX11Renderer::configVertexShader(const glm::vec4& stereoParams, float displayAspect)
 {
-	matrices.CalcMatrices(rendContext, rendContext->framebufferWidth, rendContext->framebufferHeight);
+	matrices.CalcMatrices(rendContext, rendContext->framebufferWidth, rendContext->framebufferHeight, displayAspect);
 	setBaseScissor();
 
 	if (rendContext->isRTT)
@@ -639,7 +642,8 @@ bool DX11Renderer::Render()
 #endif
 		bindSceneTarget(rendContext->clearFramebuffer);
 	}
-	configVertexShader(stereo ? stereo_sbs::vertexParams(0) : glm::vec4(0.f));
+	const float displayAspect = stereo_sbs::nativeFullEyeAspect(stereo, settings.display.width, settings.display.height, getScaledTopInset());
+	configVertexShader(stereo ? stereo_sbs::vertexParams(0) : glm::vec4(0.f), displayAspect);
 
 	deviceContext->IASetInputLayout(mainInputLayout);
 
@@ -728,16 +732,22 @@ void DX11Renderer::displayStereoFramebuffer()
 
 	const auto sampler = samplers->getSampler(config::LinearInterpolation);
 	const int topInset = getScaledTopInset();
+	const bool scene = frameSource == FrameSource::Scene;
+	const float displayAspect = stereo_sbs::nativeFullEyeAspect(true, outWidth, outHeight, topInset);
 	const bool useUpload = frameSource == FrameSource::DirectUpload;
 	const u32 sourceWidth = useUpload ? directFramebufferWidth : width;
 	const u32 sourceHeight = useUpload ? directFramebufferHeight : height;
 	float shiftX, shiftY;
-	getVideoShift(shiftX, shiftY);
+	stereo_sbs::getVideoShift(shiftX, shiftY, displayAspect, scene);
 	shiftX /= sourceWidth;
 	shiftY /= sourceHeight;
+	const float gameAspect = displayAspect <= 0.f ? aspectRatio
+			: scene ? getOutputFramebufferAspectRatio(displayAspect) : getDCFramebufferAspectRatio(displayAspect);
+	const Rect leftEye = stereo_sbs::eyeRectangle(0, outWidth, outHeight, topInset, gameAspect);
+	const Rect eyeRects[] { leftEye, {leftEye.origin + glm::ivec2(outWidth / 2, 0), leftEye.size} };
 	for (unsigned eye = 0; eye < 2; ++eye)
 	{
-		const Rect rect = stereo_sbs::eyeRectangle(eye, outWidth, outHeight, topInset, aspectRatio);
+		const Rect& rect = eyeRects[eye];
 		if (rect.size.x <= 0 || rect.size.y <= 0)
 			continue;
 		if (eye == 0)
@@ -758,6 +768,9 @@ void DX11Renderer::displayStereoFramebuffer()
 	ID3D11ShaderResourceView* nullView = nullptr;
 	deviceContext->PSSetShaderResources(0, 1, &nullView);
 	deviceContext->VSSetShaderResources(0, 1, &nullView);
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	SetMouseStereoViewport(outWidth, outHeight, eyeRects[0], eyeRects[1], shiftX, shiftY, scene, displayAspect);
+#endif
 }
 #endif
 
@@ -769,6 +782,9 @@ void DX11Renderer::displayFramebuffer()
 		displayStereoFramebuffer();
 		return;
 	}
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	ClearMouseStereoViewport();
+#endif
 	const bool useUpload = frameSource == FrameSource::DirectUpload;
 	auto& source = useUpload ? dcfbTextureView : fbTextureView;
 	const u32 sourceWidth = useUpload ? directFramebufferWidth : width;
@@ -1602,7 +1618,8 @@ void DX11Renderer::updateFogTexture()
 void DX11Renderer::drawOSD()
 {
 #ifndef LIBRETRO
-	DX11Context::Instance()->setOverlay(true);
+	const bool stereo = CanPresentStereoSbs() && (stereoSceneValid || frameSource != FrameSource::Scene);
+	DX11Context::Instance()->setOverlay(true, stereo);
 	gui_display_osd();
 	DX11Context::Instance()->setOverlay(false);
 #endif

@@ -42,6 +42,9 @@
 #include "vulkan_driver.h"
 #include "rend/transform_matrix.h"
 #include "rend/stereo_sbs.h"
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+#include "input/mouse.h"
+#endif
 #include "rend/osd.h"
 #include "swappyvk.h"
 #if defined(__ANDROID__) && HOST_CPU == CPU_ARM64
@@ -1305,6 +1308,9 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 		DrawStereoFrame(imageView, extent, aspectRatio, packed);
 		return;
 	}
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	ClearMouseStereoViewport();
+#endif
 	const vk::Rect2D contentRect = getPresentRect(width, height, aspectRatio);
 	const vk::Rect2D presentRect = fullPresentation ? getPresentRect(width, height, aspectRatio, true) : contentRect;
 	const u32 sourceWidth = packed ? extent.width / 2 : extent.width;
@@ -1365,6 +1371,11 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 bool VulkanContext::CanPresentStereoSbs() const
 {
+	return !stereoAllocationFailed && CanRenderStereoSbs();
+}
+
+bool VulkanContext::CanRenderStereoSbs() const
+{
 	if (config::RendererType.get() != RenderType::Vulkan
 			|| !stereo_sbs::requested(RenderType::Vulkan) || postprocess::hasConfiguredShaderSelection()
 			|| SettingsNew::shaderLiveTuneActive())
@@ -1385,24 +1396,21 @@ bool VulkanContext::LastFrameIsStereoSbs() const
 
 void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio, bool packed)
 {
-	const u32 halfWidth = width / 2;
 	const u32 sourceWidth = packed ? extent.width / 2 : extent.width;
-	if (halfWidth == 0 || sourceWidth == 0 || extent.height == 0)
+	if (sourceWidth == 0 || extent.height == 0)
 		return;
-	const bool fullSbs = config::StereoFullSbs;
-	// Virtual Desktop crops top and bottom in Full SBS. Fit each uncompressed
-	// eye in the middle half of the captured display so the crop removes padding.
-	const u32 contentHeight = fullSbs ? height / 2 : height;
-	if (contentHeight == 0)
+	const int topInset = getScaledTopInset();
+	const float displayAspect = stereo_sbs::nativeFullEyeAspect(true, width, height, topInset);
+	const float gameAspect = displayAspect <= 0.f ? aspectRatio
+			: packed ? getOutputFramebufferAspectRatio(displayAspect) : getDCFramebufferAspectRatio(displayAspect);
+	const Rect eyeRect = stereo_sbs::eyeRectangle(0, width, height, topInset, gameAspect);
+	if (eyeRect.size.x <= 0 || eyeRect.size.y <= 0)
 		return;
-	const float packedEyeAspect = fullSbs ? aspectRatio : aspectRatio * 0.5f;
-	vk::Rect2D rect = getPresentRect(halfWidth, contentHeight, packedEyeAspect);
-	if (rect.extent.width == 0 || rect.extent.height == 0)
-		return;
-	rect.offset.y += (height - contentHeight) / 2;
+	vk::Rect2D rect(vk::Offset2D(eyeRect.origin.x, eyeRect.origin.y),
+			vk::Extent2D(eyeRect.size.x, eyeRect.size.y));
 
 	float shiftX, shiftY;
-	getVideoShift(shiftX, shiftY);
+	stereo_sbs::getVideoShift(shiftX, shiftY, displayAspect, packed);
 	shiftX *= 2.f / sourceWidth;
 	shiftY *= 2.f / extent.height;
 	const bool nearest = !config::LinearInterpolation;
@@ -1417,7 +1425,7 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 	vk::CommandBuffer commandBuffer = GetCurrentCommandBuffer();
 	quadPipeline->BindPipeline(commandBuffer);
 #ifndef LIBRETRO
-	performance_overlay::recordOutputViewport(halfWidth * 2, rect.extent.height);
+	performance_overlay::recordOutputViewport(width / 2 * 2, rect.extent.height);
 #endif
 	const bool swapEyes = config::StereoSwapEyes;
 	for (unsigned eye = 0; eye < 2; ++eye)
@@ -1436,8 +1444,12 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 				static_cast<float>(rect.extent.width), static_cast<float>(rect.extent.height)));
 		commandBuffer.setScissor(0, rect);
 		(eye == 0 ? *quadDrawer : *stereoRightDrawer).Draw(commandBuffer, imageView, vertices, nearest, nullptr, uClamp);
-		rect.offset.x += halfWidth;
+		rect.offset.x += width / 2;
 	}
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const Rect rightEyeRect {eyeRect.origin + glm::ivec2(width / 2, 0), eyeRect.size};
+	SetMouseStereoViewport(width, height, eyeRect, rightEyeRect, shiftX * 0.5f, shiftY * 0.5f, packed, displayAspect);
+#endif
 }
 
 void VulkanContext::WaitIdle() const
@@ -1454,10 +1466,23 @@ vk::CommandBuffer VulkanContext::PrepareOverlay(bool vmu, bool crosshair)
 	return overlay->Prepare(*commandPools[GetCurrentImageIndex()], vmu, crosshair);
 }
 
- void VulkanContext::DrawOverlay(float scaling, bool vmu, bool crosshair)
+void VulkanContext::DrawOverlay(float scaling, bool vmu, bool crosshair)
 {
-	 if (IsValid())
-		 overlay->Draw(GetCurrentCommandBuffer(), vk::Extent2D(width, height), scaling, vmu, crosshair);
+	if (!IsValid())
+		return;
+
+	const vk::Extent2D extent(width, height);
+	const vk::CommandBuffer commandBuffer = GetCurrentCommandBuffer();
+	if (LastFrameIsStereoSbs())
+	{
+		// Both eyes use the same overlay textures and quad vertices. Update each
+		// Vulkan descriptor only once before either draw is submitted.
+		for (unsigned eye = 0; eye < 2; ++eye)
+			if (const auto layout = getStereoOverlayLayout(eye, width, height))
+				overlay->Draw(commandBuffer, extent, scaling, vmu, crosshair, &*layout, eye == 0);
+	}
+	else
+		overlay->Draw(commandBuffer, extent, scaling, vmu, crosshair);
 }
 
 extern Renderer *renderer;

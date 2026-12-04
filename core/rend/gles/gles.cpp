@@ -6,6 +6,7 @@
 #ifndef LIBRETRO
 #include "gl_shader_chain.h"
 #include "rend/stereo_sbs.h"
+#include "rend/osd.h"
 #include "ui/gui.h"
 #include "ui/settings_new.h"
 #else
@@ -1658,7 +1659,7 @@ static void updatePaletteTexture(GLenum texture_slot)
 
 void OpenGLRenderer::drawOSD()
 {
-	drawVmusAndCrosshairs(width, height);
+	drawVmusAndCrosshairs(width, height, CanPresentStereoSbs() && HasStereoSbsFrame());
 #ifndef LIBRETRO
 	gui_display_osd();
 #endif
@@ -1770,6 +1771,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	if (outputFB == nullptr)
 		return false;
 
+	float displayAspect = 0.f;
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	const bool stereoRequested = !is_rtt && CanPresentStereoSbs();
 	if (!is_rtt)
@@ -1817,6 +1819,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	}
 
 	const bool stereo = stereoRequested && stereoRightFramebuffer != nullptr;
+	displayAspect = stereo_sbs::nativeFullEyeAspect(stereo, settings.display.width, settings.display.height, getScaledTopInset());
 	ShaderUniforms.stereoParams = stereo ? stereo_sbs::vertexParams(0) : glm::vec4(0.f);
 	const std::size_t vertexCount = gl.rendContext->verts.size();
 	if (ShaderUniforms.stereoParams.x != 0.f && vertexCount > gl.vbo.backgroundVertexCapacity)
@@ -1845,7 +1848,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	//add some extra range to avoid clipping border cases
 	vtx_max_fZ *= 1.001f;
 
-	gl.matrices.CalcMatrices(gl.rendContext, width, height);
+	gl.matrices.CalcMatrices(gl.rendContext, width, height, displayAspect);
 	ShaderUniforms.ndcMat = gl.matrices.GetNormalMatrix();
 
 	ShaderUniforms.depth_coefs[0] = 2.f / vtx_max_fZ;

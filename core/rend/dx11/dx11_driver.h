@@ -37,7 +37,8 @@ public:
 	}
 
 	void newFrame() override {
-		setStereoMenu(gui_is_open() && renderer != nullptr && renderer->CanPresentStereoSbs());
+		setStereoMenu(gui_is_open() ? renderer != nullptr && renderer->CanPresentStereoSbs()
+				: DX11Context::Instance()->isStereoOverlay());
 		ImGui_ImplDX11_NewFrame();
 	}
 

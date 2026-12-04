@@ -10,6 +10,9 @@
 #ifndef LIBRETRO
 #include "gl_shader_chain.h"
 #include "rend/stereo_sbs.h"
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+#include "input/mouse.h"
+#endif
 #include "ui/settings_new.h"
 #include "ui/shader_preview_layout.h"
 #include "hw/pvr/Renderer_if.h"
@@ -761,9 +764,9 @@ void OpenGLRenderer::RenderFramebuffer(const FramebufferInfo& info)
 	renderLastFrame();
 #endif
 
-	drawOSD();
 	frameRendered = true;
 	clearLastFrame = false;
+	drawOSD();
 	renderVideoRouting();
 	restoreCurrentFramebuffer();
 #ifndef LIBRETRO
@@ -846,8 +849,16 @@ bool OpenGLRenderer::presentStereoFrame(const GlFramebuffer& left, const GlFrame
 	glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
 	glClear(GL_COLOR_BUFFER_BIT);
 
-	const float x = gl.ofbo.shiftX * 2.f / left.getWidth();
-	const float y = -gl.ofbo.shiftY * 2.f / left.getHeight();
+	const int width = settings.display.width;
+	const int height = settings.display.height;
+	const bool scene = !gl.ofbo2.ready;
+	const float displayAspect = stereo_sbs::nativeFullEyeAspect(true, width, height, topInset);
+	float shiftX = gl.ofbo.shiftX;
+	float shiftY = gl.ofbo.shiftY;
+	if (displayAspect > 0.f)
+		stereo_sbs::getVideoShift(shiftX, shiftY, displayAspect, scene);
+	const float x = shiftX * 2.f / left.getWidth();
+	const float y = -shiftY * 2.f / left.getHeight();
 	const float vertices[] {
 		-1.f + x, -1.f + y, 1.f, 0.f, 1.f,
 		-1.f + x,  1.f + y, 1.f, 0.f, 0.f,
@@ -856,22 +867,26 @@ bool OpenGLRenderer::presentStereoFrame(const GlFramebuffer& left, const GlFrame
 	};
 	const GLuint textures[] { left.getTexture(), right.getTexture() };
 	const GLint filter = config::LinearInterpolation ? GL_LINEAR : GL_NEAREST;
+	const float gameAspect = displayAspect <= 0.f ? gl.ofbo.aspectRatio
+			: scene ? getOutputFramebufferAspectRatio(displayAspect) : getDCFramebufferAspectRatio(displayAspect);
+	const Rect leftEye = stereo_sbs::eyeRectangle(0, width, height, topInset, gameAspect);
+	const Rect eyeRects[] { leftEye, {leftEye.origin + glm::ivec2(width / 2, 0), leftEye.size} };
 	glActiveTexture(GL_TEXTURE0);
 	for (unsigned int eye = 0; eye < 2; ++eye)
 	{
-		const Rect rect = stereo_sbs::eyeRectangle(eye, settings.display.width,
-				settings.display.height, topInset, gl.ofbo.aspectRatio);
+		const Rect& rect = eyeRects[eye];
 		if (rect.size.x <= 0 || rect.size.y <= 0)
 			continue;
 		const GLuint texture = textures[eye ^ static_cast<unsigned int>(config::StereoSwapEyes.get())];
 		glcache.BindTexture(GL_TEXTURE_2D, texture);
 		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
 		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-		glViewport(rect.origin.x, settings.display.height - rect.origin.y - rect.size.y, rect.size.x, rect.size.y);
+		glViewport(rect.origin.x, height - rect.origin.y - rect.size.y, rect.size.x, rect.size.y);
 		gl.quadDrawer->draw(texture, false, true, vertices);
 		if (eye == 0)
 			performance_overlay::recordOutputViewport(rect.size.x, rect.size.y);
 	}
+	SetMouseStereoViewport(width, height, eyeRects[0], eyeRects[1], x * 0.5f, -y * 0.5f, scene, displayAspect);
 	return true;
 }
 #endif
@@ -893,6 +908,7 @@ bool OpenGLRenderer::renderLastFrame()
 		if (stereoFrameReady && stereoRightFramebuffer != nullptr)
 			return presentStereoFrame(*framebuffer, *stereoRightFramebuffer, topInset);
 	}
+	ClearMouseStereoViewport();
 #endif
 	int outwidth = settings.display.width;
 	int outheight = settings.display.height - topInset;
@@ -1251,9 +1267,12 @@ static void updateLightGunTexture()
 	}
 }
 
-static void drawGunCrosshair(u8 port, int width, int height)
+static void drawGunCrosshair(u8 port, int width, int height, const StereoOverlayLayout* stereo)
 {
-	auto [x, y] = getCrosshairPosition(port);
+	const auto position = stereo ? stereo->crosshairPosition(port) : getCrosshairPosition(port);
+	if (!position)
+		return;
+	auto [x, y] = *position;
 #ifdef LIBRETRO
 	float halfWidth = lightgun_crosshair_size / 2.f / config::ScreenStretching * 100.f * config::RenderResolution / 480.f;
 	float halfHeight = lightgun_crosshair_size / 2.f * config::RenderResolution / 480.f;
@@ -1286,7 +1305,7 @@ static void drawGunCrosshair(u8 port, int width, int height)
 	gl.quadDrawer->draw(lightgunTextureId, false, false, vertices, color);
 }
 
-void drawVmusAndCrosshairs(int width, int height)
+void drawVmusAndCrosshairs(int width, int height, bool stereo)
 {
 #ifndef LIBRETRO
 	width = settings.display.width;
@@ -1298,16 +1317,37 @@ void drawVmusAndCrosshairs(int width, int height)
 	const bool showVmus = true;
 #endif
 
-	if (settings.platform.isConsole() && showVmus)
-	{
-		for (int i = 0; i < 8 ; i++)
-			if (vmu_lcd_status[i] && !vmu_window::ownsScreen(i))
-				drawVmuTexture(i, width, height);
-	}
+	const auto draw = [showVmus](int width, int height, const StereoOverlayLayout* stereo) {
+		if (settings.platform.isConsole() && showVmus)
+		{
+			for (int i = 0; i < 8; ++i)
+				if (vmu_lcd_status[i] && !vmu_window::ownsScreen(i))
+					drawVmuTexture(i, width, height);
+		}
 
-	for (int i = 0 ; i < 4 ; i++)
-		if (crosshairNeeded(i))
-			drawGunCrosshair(i, width, height);
+		for (int i = 0; i < 4; ++i)
+			if (crosshairNeeded(i))
+				drawGunCrosshair(i, width, height, stereo);
+	};
+	if (stereo)
+	{
+		for (unsigned eye = 0; eye < 2; ++eye)
+		{
+			const auto layout = getStereoOverlayLayout(eye, width, height);
+			if (!layout)
+				continue;
+			const Rect& rect = layout->eye;
+			const int y = height - rect.origin.y - rect.size.y;
+			glViewport(rect.origin.x, y, rect.size.x, rect.size.y);
+			glScissor(rect.origin.x, y, rect.size.x, rect.size.y);
+			glcache.Enable(GL_SCISSOR_TEST);
+			draw(layout->width, layout->height, &*layout);
+		}
+		glcache.Disable(GL_SCISSOR_TEST);
+		glViewport(0, 0, width, height);
+	}
+	else
+		draw(width, height, nullptr);
 	glCheck();
 }
 

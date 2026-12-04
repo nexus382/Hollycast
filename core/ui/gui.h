@@ -48,6 +48,9 @@ void gui_keyboard_inputUTF8(const std::string& s);
 void gui_keyboard_key(u8 keyCode, bool pressed);
 bool gui_keyboard_captured();
 bool gui_mouse_captured();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+bool gui_uses_stereo_pointer();
+#endif
 void gui_set_mouse_position(int x, int y, bool touchscreen, bool harnessInput = false);
 bool gui_is_menu_touch_target(float x, float y);
 // 0: left, 1: right, 2: middle/wheel, 3: button 4

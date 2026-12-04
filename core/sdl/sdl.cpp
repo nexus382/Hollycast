@@ -122,7 +122,11 @@ static void updateFullscreenCursorVisibility(int mouseY)
 
 	const ImGuiContext* context = ImGui::GetCurrentContext();
 	const float revealHeight = (context != nullptr ? ImGui::GetFrameHeight() : 20.0f) * 1.75f;
-	SDL_ShowCursor(mouseY <= revealHeight || gui_mouse_captured() ? SDL_ENABLE : SDL_DISABLE);
+	bool show = mouseY <= revealHeight || gui_mouse_captured();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	show = show && !gui_uses_stereo_pointer();
+#endif
+	SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
 }
 
 bool sdl_is_fullscreen()
@@ -872,6 +876,25 @@ void input_sdl_handle()
 				break;
 		}
 	}
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	static bool stereoCursorHidden = false;
+	const bool hideCursor = gameRunning && !mouseCaptured && !keepVmuCursorVisible()
+			&& SDL_GetMouseFocus() == window && gui_uses_stereo_pointer();
+	if (hideCursor)
+		SDL_ShowCursor(SDL_DISABLE);
+	else if (stereoCursorHidden && !mouseCaptured)
+	{
+		if (!gameRunning || SDL_GetMouseFocus() != window || !isWindowFullscreen() || keepVmuCursorVisible())
+			SDL_ShowCursor(SDL_ENABLE);
+		else
+		{
+			int mouseY;
+			SDL_GetMouseState(nullptr, &mouseY);
+			updateFullscreenCursorVisibility(mouseY);
+		}
+	}
+	stereoCursorHidden = hideCursor;
+#endif
 }
 
 void sdlReceiveSlaveKeyboardEvent(u16 scancode, bool pressed)

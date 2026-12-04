@@ -182,7 +182,9 @@ Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", false);
 Option<bool> EmulateFramebuffer("rend.EmulateFramebuffer", false);
 // Keep the configuration keys used by the first Vulkan prototype.
 Option<bool> StereoSbs("rend.VulkanStereoSbs", false);
+// This legacy key selects the center-strip layout used by Virtual Desktop.
 Option<bool> StereoFullSbs("rend.VulkanStereoFullSbs", false);
+Option<bool> StereoNativeFullSbs("rend.StereoNativeFullSbs", false);
 Option<float> StereoSeparation("rend.StereoSeparation", DefaultStereoSeparation);
 Option<float> StereoConvergence("rend.StereoConvergence", DefaultStereoConvergence);
 Option<bool> StereoNearCutoffEnabled("rend.StereoNearCutoffEnabled", false);

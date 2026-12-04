@@ -748,7 +748,7 @@ public:
 	}
 };
 
-void drawVmusAndCrosshairs(int width, int height);
+void drawVmusAndCrosshairs(int width, int height, bool stereo);
 void termVmuLightgun();
 
 #ifdef LIBRETRO

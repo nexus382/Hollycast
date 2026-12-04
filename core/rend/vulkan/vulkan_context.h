@@ -126,7 +126,9 @@ public:
 	bool LastFrameIsStereoSbs() const;
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	bool CanPresentStereoSbs() const;
+	bool CanRenderStereoSbs() const;
 	void SetStereoSceneWidth(u32 width) { stereoSceneWidth = width; }
+	void SetStereoAllocationFailed(bool failed) { stereoAllocationFailed = failed; }
 #endif
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
 
@@ -335,6 +337,7 @@ private:
 	StereoSource lastFrameStereoSource = StereoSource::None;
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	u32 stereoSceneWidth = 0;
+	bool stereoAllocationFailed = false;
 #endif
 
 	std::unique_ptr<VulkanOverlay> overlay;

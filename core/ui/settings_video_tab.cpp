@@ -782,13 +782,21 @@ void renderVideoTab()
 
 			if (config::StereoSbs)
 			{
-				ImGui::BeginDisabled(!available || config::StereoFullSbs.isReadOnly());
-				const char *layouts[] = { T("High Quality (Half SBS)"), T("Compatibility (Full SBS)") };
-				int layout = config::StereoFullSbs ? 1 : 0;
+				ImGui::BeginDisabled(!available || config::StereoFullSbs.isReadOnly()
+						|| config::StereoNativeFullSbs.isReadOnly());
+				const char *layouts[] = { T("High Quality (Half SBS)"), T("Virtual Desktop Compatibility"), T("Full SBS (Native)") };
+				int layout = static_cast<int>(stereo_sbs::layout());
 				ImGui::SetNextItemWidth(uiScaled(240.f));
 				if (ImGui::Combo(T("SBS Layout"), &layout, layouts, IM_ARRAYSIZE(layouts)))
-					config::StereoFullSbs.set(layout == 1);
+				{
+					const auto mode = static_cast<stereo_sbs::Layout>(layout);
+					config::StereoNativeFullSbs.set(mode == stereo_sbs::Layout::Full);
+					if (mode != stereo_sbs::Layout::Full)
+						config::StereoFullSbs.set(mode == stereo_sbs::Layout::VirtualDesktop);
+				}
 				ImGui::EndDisabled();
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+					ImGui::SetTooltip("%s", T("Half SBS compresses each eye horizontally. Native Full SBS fits uncompressed eye views within the entire output. Virtual Desktop Compatibility fits both eyes in the center half of the output for Virtual Desktop's Full SBS crop."));
 
 				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly());
 				// 100% matches the prototype's original separation.

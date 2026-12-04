@@ -23,10 +23,28 @@
 #include "vmu_xhair.h"
 #endif
 
-void DX11Overlay::draw(u32 width, u32 height, bool vmu, bool crosshair)
+void DX11Overlay::draw(u32 width, u32 height, bool vmu, bool crosshair, const StereoOverlayLayout* stereo)
 {
-	RECT rect { 0, 0, (LONG)width, (LONG)height };
+	RECT rect{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+	float scaleX = 1.f;
+	float scaleY = 1.f;
+	if (stereo != nullptr)
+	{
+		width = stereo->width;
+		height = stereo->height;
+		const Rect& eye = stereo->eye;
+		rect = {eye.origin.x, eye.origin.y, eye.origin.x + eye.size.x, eye.origin.y + eye.size.y};
+		scaleX = static_cast<float>(eye.size.x) / width;
+		scaleY = static_cast<float>(eye.size.y) / height;
+	}
 	deviceContext->RSSetScissorRects(1, &rect);
+	const auto setViewport = [&](float x, float y, float w, float h) {
+		const D3D11_VIEWPORT vp {
+			rect.left + x * scaleX, rect.top + y * scaleY, w * scaleX, h * scaleY, 0.f, 1.f
+		};
+		deviceContext->RSSetViewports(1, &vp);
+	};
+	const RECT* clip = stereo != nullptr ? &rect : nullptr;
 	if (vmu)
 	{
 #ifndef LIBRETRO
@@ -134,15 +152,8 @@ void DX11Overlay::draw(u32 width, u32 height, bool vmu, bool crosshair)
 					y += vmu_padding + vmu_height;
 			}
 #endif
-			D3D11_VIEWPORT vp{};
-			vp.TopLeftX = x;
-			vp.TopLeftY = y;
-			vp.Width = w;
-			vp.Height = h;
-			vp.MinDepth = 0.f;
-			vp.MaxDepth = 1.f;
-			deviceContext->RSSetViewports(1, &vp);
-			quad.draw(vmuTextureViews[i], samplers->getSampler(false));
+			setViewport(x, y, w, h);
+			quad.draw(vmuTextureViews[i], samplers->getSampler(false), nullptr, -1.f, -1.f, 2.f, 2.f, false, clip);
 		}
 	}
 	if (crosshair)
@@ -176,7 +187,10 @@ void DX11Overlay::draw(u32 width, u32 height, bool vmu, bool crosshair)
 				}
 			}
 
-			auto [x, y] = getCrosshairPosition(i);
+			const auto position = stereo ? stereo->crosshairPosition(i) : getCrosshairPosition(i);
+			if (!position)
+				continue;
+			auto [x, y] = *position;
 #ifdef LIBRETRO
 			float halfWidth = lightgun_crosshair_size / 2.f / config::ScreenStretching * 100.f * config::RenderResolution / 480.f;
 			float halfHeight = lightgun_crosshair_size / 2.f * config::RenderResolution / 480.f;
@@ -185,14 +199,7 @@ void DX11Overlay::draw(u32 width, u32 height, bool vmu, bool crosshair)
 			float halfWidth = config::CrosshairSize * settings.display.uiScale / 2.f;
 			float halfHeight = halfWidth;
 #endif
-			D3D11_VIEWPORT vp{};
-			vp.TopLeftX = x - halfWidth;
-			vp.TopLeftY = y - halfHeight;
-			vp.Width = halfWidth * 2;
-			vp.Height = halfHeight * 2;
-			vp.MinDepth = 0.f;
-			vp.MaxDepth = 1.f;
-			deviceContext->RSSetViewports(1, &vp);
+			setViewport(x - halfWidth, y - halfHeight, halfWidth * 2, halfHeight * 2);
 
 			const float colors[4] = {
 					(config::CrosshairColor[i] & 0xff) / 255.f,
@@ -202,7 +209,7 @@ void DX11Overlay::draw(u32 width, u32 height, bool vmu, bool crosshair)
 			};
 			// Colour only: video routing sends the back buffer, whose alpha must stay opaque
 			deviceContext->OMSetBlendState(blendStates.getState(true, 4, 5, false, false), nullptr, 0xffffffff);
-			quad.draw(xhairTextureView, samplers->getSampler(false), colors);
+			quad.draw(xhairTextureView, samplers->getSampler(false), colors, -1.f, -1.f, 2.f, 2.f, false, clip);
 		}
 	}
 }

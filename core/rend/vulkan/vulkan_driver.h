@@ -22,8 +22,8 @@
 #include "imgui_impl_vulkan.h"
 #include "vulkan_context.h"
 #include "texture.h"
+#include "rend/stereo_sbs.h"
 #include <array>
-#include <cfloat>
 #include <unordered_map>
 
 class VulkanDriver final : public ImGuiDriver
@@ -45,36 +45,21 @@ public:
 
 	void newFrame() override {
 		ImGui_ImplVulkan_NewFrame();
-		stereoMenuRects = {};
+		stereoUiRects = {};
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
-		if (gui_is_open() && getContext()->CanPresentStereoSbs())
+		const VulkanContext *context = getContext();
+		if (gui_is_open() ? context->CanPresentStereoSbs() : context->LastFrameIsStereoSbs())
 		{
-			const u32 eyeWidth = settings.display.width / 2;
-			const u32 height = settings.display.height;
-			// Full SBS uses the same center strip as the stereo game picture.
-			const u32 eyeHeight = config::StereoFullSbs ? height / 2 : height;
-			const int top = (height - eyeHeight) / 2;
-			if (eyeWidth != 0 && eyeHeight != 0)
-				stereoMenuRects = { VkRect2D{{0, top}, {eyeWidth, eyeHeight}},
-						VkRect2D{{static_cast<int>(eyeWidth), top}, {eyeWidth, eyeHeight}} };
+			for (unsigned eye = 0; eye < stereoUiRects.size(); ++eye)
+			{
+				const Rect rect = stereo_sbs::eyeRectangle(eye, settings.display.width, settings.display.height, 0, 0.f);
+				if (rect.size.x > 0 && rect.size.y > 0)
+					stereoUiRects[eye] = {{rect.origin.x, rect.origin.y},
+							{static_cast<u32>(rect.size.x), static_cast<u32>(rect.size.y)}};
+			}
 		}
 #endif
-	}
-
-	ImVec2 mapPointerPosition(ImVec2 position) const override
-	{
-		if (stereoMenuRects[0].extent.width == 0)
-			return position;
-		// Either eye is a view of the same menu. Map desktop pixels back to
-		// ImGui's original coordinates before it handles hover, drag or click.
-		for (const VkRect2D& rect : stereoMenuRects)
-		{
-			const float x = position.x - rect.offset.x;
-			const float y = position.y - rect.offset.y;
-			if (x >= 0.f && x < rect.extent.width && y >= 0.f && y < rect.extent.height)
-				return {x * settings.display.width / rect.extent.width, y * settings.display.height / rect.extent.height};
-		}
-		return {-FLT_MAX, -FLT_MAX};
+		setStereoMenu(stereoUiRects[0].extent.width != 0);
 	}
 
 	void renderDrawData(ImDrawData *drawData, bool gui_open) override
@@ -82,7 +67,7 @@ public:
 		VulkanContext *context = getContext();
 		if (!context->IsValid())
 			return;
-		const bool stereoMenu = gui_open && stereoMenuRects[0].extent.width != 0;
+		const bool stereoUi = stereoUiRects[0].extent.width != 0;
 		try {
 			bool rendering = context->IsRendering();
 			if (!rendering)
@@ -90,7 +75,7 @@ public:
 			if (!rendering || newFrameStarted)
 			{
 				context->BeginRenderPass();
-				if (renderer->RenderLastFrame() && (!gui_open || context->LastFrameIsStereoSbs() == stereoMenu))
+				if (renderer->RenderLastFrame() && (!gui_open || context->LastFrameIsStereoSbs() == stereoUi))
 					context->PresentLastFrame();
 			}
 			if (!justStarted)
@@ -99,9 +84,9 @@ public:
 				static const float scopeColor[4] = {0.26f, 0.59f, 0.98f, 0.31f};
 				CommandBufferDebugScope _(targetCommandBuffer, "ImGui", scopeColor);
 				// Record Imgui Draw Data and draw funcs into command buffer
-				if (stereoMenu)
+				if (stereoUi)
 					ImGui_ImplVulkan_RenderDrawData(drawData, (VkCommandBuffer)targetCommandBuffer, VK_NULL_HANDLE,
-							stereoMenuRects.data(), stereoMenuRects.size());
+							stereoUiRects.data(), stereoUiRects.size());
 				else
 					ImGui_ImplVulkan_RenderDrawData(drawData, (VkCommandBuffer)targetCommandBuffer);
 			}
@@ -240,7 +225,7 @@ private:
 		return context->GetCurrentCommandBuffer();
 	}
 
-	std::array<VkRect2D, 2> stereoMenuRects{};
+	std::array<VkRect2D, 2> stereoUiRects{};
 	std::unordered_map<std::string, VkTexture> textures;
 	vk::UniqueSampler linearSampler;
 	vk::UniqueSampler pointSampler;

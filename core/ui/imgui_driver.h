@@ -34,6 +34,7 @@ public:
 	}
 
 	virtual void newFrame() = 0;
+	ImVec2 getDisplaySize() const;
 	virtual ImVec2 mapPointerPosition(ImVec2 position) const;
 	virtual void renderDrawData(ImDrawData* drawData, bool gui_open) = 0;
 

@@ -121,18 +121,26 @@ bool game_started;
 int insetLeft, insetRight, insetTop, insetBottom;
 std::unique_ptr<ImGuiDriver> imguiDriver;
 
+ImVec2 ImGuiDriver::getDisplaySize() const
+{
+	const int width = stereoMenu && stereo_sbs::layout() == stereo_sbs::Layout::Full
+			? settings.display.width / 2 : settings.display.width;
+	return {static_cast<float>(width), static_cast<float>(settings.display.height)};
+}
+
 ImVec2 ImGuiDriver::mapPointerPosition(ImVec2 position) const
 {
 	if (!stereoMenu)
 		return position;
 
+	const ImVec2 size = getDisplaySize();
 	for (unsigned eye = 0; eye < 2; ++eye)
 	{
 		const Rect rect = stereo_sbs::eyeRectangle(eye, settings.display.width, settings.display.height, 0, 0.f);
 		const float x = position.x - rect.origin.x;
 		const float y = position.y - rect.origin.y;
 		if (x >= 0.f && x < rect.size.x && y >= 0.f && y < rect.size.y)
-			return {x * settings.display.width / rect.size.x, y * settings.display.height / rect.size.y};
+			return {x * size.x / rect.size.x, y * size.y / rect.size.y};
 	}
 	return {-FLT_MAX, -FLT_MAX};
 }
@@ -146,15 +154,14 @@ void ImGuiDriver::renderMenuDrawData(ImDrawData* drawData, void (*draw)(ImDrawDa
 	}
 
 	const ImVec2 size = drawData->DisplaySize;
-	if (size.x < 2.f || size.y < 1.f)
+	if (size.x < 1.f || size.y < 1.f)
 		return;
 
-	// Keep one logical ImGui frame and one backend upload. Only the paused UI
-	// is copied into both eye regions. Gameplay OSD uses the normal draw path.
+	// Keep one logical ImGui frame and one backend upload for both eyes.
 	ImDrawData stereoData;
 	stereoData.Valid = drawData->Valid;
 	stereoData.DisplayPos = drawData->DisplayPos;
-	stereoData.DisplaySize = size;
+	stereoData.DisplaySize = {static_cast<float>(settings.display.width), static_cast<float>(settings.display.height)};
 	stereoData.FramebufferScale = drawData->FramebufferScale;
 	stereoData.OwnerViewport = drawData->OwnerViewport;
 	stereoData.Textures = drawData->Textures;
@@ -165,7 +172,7 @@ void ImGuiDriver::renderMenuDrawData(ImDrawData* drawData, void (*draw)(ImDrawDa
 	const ImVec2 origin = drawData->DisplayPos;
 	for (unsigned eye = 0; eye < 2; ++eye)
 	{
-		const Rect rect = stereo_sbs::eyeRectangle(eye, static_cast<int>(size.x), static_cast<int>(size.y), 0, 0.f);
+		const Rect rect = stereo_sbs::eyeRectangle(eye, settings.display.width, settings.display.height, 0, 0.f);
 		const ImVec2 scale(rect.size.x / size.x, rect.size.y / size.y);
 		const ImVec2 offset(origin.x + rect.origin.x, origin.y + rect.origin.y);
 		for (const ImDrawList* source : drawData->CmdLists)
@@ -233,6 +240,14 @@ static bool discardMouseEdges;
 static bool cancelMouseInput;
 static std::vector<MouseButtonEdge> mouseButtonEdges;
 static bool mouseTouchscreen;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+static std::atomic<bool> stereoGameplayPointer;
+
+bool gui_uses_stereo_pointer()
+{
+	return stereoGameplayPointer.load(std::memory_order_relaxed);
+}
+#endif
 static std::atomic<bool> settingsTouchInputActive{false};
 static std::string error_msg;
 static bool error_msg_shown;
@@ -688,8 +703,7 @@ void gui_cancel_mouse_input()
 static void gui_newFrame()
 {
 	imguiDriver->newFrame();
-	ImGui::GetIO().DisplaySize.x = settings.display.width;
-	ImGui::GetIO().DisplaySize.y = settings.display.height;
+	ImGui::GetIO().DisplaySize = imguiDriver->getDisplaySize();
 
 	ImGuiIO& io = ImGui::GetIO();
 
@@ -743,7 +757,7 @@ static void gui_newFrame()
 	}
 
 	const auto mapPosition = [&](const ImVec2& point) {
-		return point.x >= 0 && point.x < io.DisplaySize.x && point.y >= 0 && point.y < io.DisplaySize.y
+		return point.x >= 0 && point.x < settings.display.width && point.y >= 0 && point.y < settings.display.height
 				? imguiDriver->mapPointerPosition(point) : ImVec2(-FLT_MAX, -FLT_MAX);
 	};
 	// Submit each button with its event position so ImGui can trickle fast clicks.
@@ -2487,8 +2501,9 @@ static void gui_display_game_info()
 	const GameInfoMedia media = load_game_info_media(game);
 
 	ImVec2 windowPos(static_cast<float>(insetLeft), static_cast<float>(insetTop));
-	ImVec2 windowSize(std::max(0, settings.display.width - insetLeft - insetRight),
-			std::max(0, settings.display.height - insetTop - insetBottom));
+	const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+	ImVec2 windowSize(std::max(0.f, displaySize.x - insetLeft - insetRight),
+			std::max(0.f, displaySize.y - insetTop - insetBottom));
 	ImGui::SetNextWindowPos(windowPos);
 	ImGui::SetNextWindowSize(windowSize);
 	ImguiStyleVar _1(ImGuiStyleVar_WindowRounding, 0);
@@ -4788,7 +4803,7 @@ static void drawBoxartBackground()
 	GameBoxart art = boxart.getBoxart(game);
 	ImguiFileTexture tex(art.boxartPath);
 	ImDrawList *dl = ImGui::GetBackgroundDrawList();
-	tex.draw(dl, ImVec2(0, 0), ImVec2(settings.display.width, settings.display.height), 1.f);
+	tex.draw(dl, ImVec2(0, 0), ImGui::GetIO().DisplaySize, 1.f);
 }
 
 static void gui_network_start()
@@ -5200,6 +5215,9 @@ static void gui_display_loadscreen()
 
 void gui_display_ui()
 {
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	stereoGameplayPointer.store(false, std::memory_order_relaxed);
+#endif
 	FC_PROFILE_SCOPE;
 	const LockGuard lock(guiMutex);
 
@@ -5475,6 +5493,17 @@ void gui_draw_osd()
 		gui_setState(GuiState::Main);
 	}
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const ImGuiIO& io = ImGui::GetIO();
+	const float menuHeight = GuiMenu::mainMenuBarHeight();
+	const ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
+	const bool drawPointer = imguiDriver->isStereoMenu() && !mouseTouchscreen && ImGui::IsMousePosValid()
+			&& cursor != ImGuiMouseCursor_None && (io.WantCaptureMouse || (menuHeight > 0.f && io.MousePos.y <= menuHeight));
+	if (drawPointer)
+		ImGui::RenderMouseCursor(io.MousePos, ImGui::GetStyle().MouseCursorScale,
+				cursor, IM_COL32_WHITE, IM_COL32_BLACK, IM_COL32(0, 0, 0, 48));
+	stereoGameplayPointer.store(drawPointer, std::memory_order_relaxed);
+#endif
 	ImGui::Render();
 	uiThreadRunner.execTasks(std::chrono::steady_clock::now());
 }
