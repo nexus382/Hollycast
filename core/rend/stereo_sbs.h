@@ -14,7 +14,7 @@ inline bool supportsRenderer(RenderType type)
 
 inline bool requested([[maybe_unused]] RenderType type)
 {
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	return supportsRenderer(type) && settings.platform.isConsole() && config::StereoSbs
 			&& !config::EmulateFramebuffer && !config::Rotate90;
 #else

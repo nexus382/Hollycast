@@ -532,7 +532,7 @@ void MainVertexArray::defineVtxAttribs()
 static void bindMainVBO()
 {
 	gl.vbo.mainVAO.bind(gl.vbo.geometry.get(), gl.vbo.idxs.get());
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	if (ShaderUniforms.stereoParams.x != 0.f)
 	{
 		gl.vbo.backgroundVertices->bind();
@@ -562,7 +562,7 @@ void OpenGLRenderer::drawModVols(int first, int count)
 		return;
 
 	gl.vbo.modvolVAO.bind(gl.vbo.modvols.get());
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	if (ShaderUniforms.stereoParams.x != 0.f)
 	{
 		// Modifier volumes use a separate vertex stream with no reserved vertices.
@@ -837,7 +837,7 @@ void writeFramebufferToVRAM()
 	glCheck();
 }
 
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 bool OpenGLRenderer::presentStereoFrame(const GlFramebuffer& left, const GlFramebuffer& right, int topInset)
 {
 	glBindFramebuffer(GL_FRAMEBUFFER, gl.ofbo.origFbo);
@@ -885,7 +885,7 @@ bool OpenGLRenderer::renderLastFrame()
 	// Adjust 'glViewport(.., height)' and 'glBlitFramebuffer(.., dstY0, ..)' arguments
 	// to avoid framebuffer overlapping with the menu bar
 	int topInset = getScaledTopInset();
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	if (CanPresentStereoSbs())
 	{
 		if (gl.ofbo2.ready)

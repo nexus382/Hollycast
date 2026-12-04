@@ -1362,7 +1362,7 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 	(rotateAtPresentation ? *quadRotateDrawer : *quadDrawer).Draw(commandBuffer, imageView, vtx, nearest, nullptr, uClamp);
 }
 
-#ifdef _WIN32
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 bool VulkanContext::CanPresentStereoSbs() const
 {
 	if (config::RendererType.get() != RenderType::Vulkan
@@ -1376,7 +1376,7 @@ bool VulkanContext::CanPresentStereoSbs() const
 
 bool VulkanContext::LastFrameIsStereoSbs() const
 {
-#ifdef _WIN32
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	return lastFrameStereoSource != StereoSource::None && CanPresentStereoSbs();
 #else
 	return false;

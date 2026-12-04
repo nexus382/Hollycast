@@ -124,7 +124,7 @@ public:
 	bool HikaruShaderNeedsSceneDepth() const;
 	void PresentLastFrame();
 	bool LastFrameIsStereoSbs() const;
-#ifdef _WIN32
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	bool CanPresentStereoSbs() const;
 	void SetStereoSceneWidth(u32 width) { stereoSceneWidth = width; }
 #endif
@@ -333,7 +333,7 @@ private:
 	bool lastFramePrecomposed = false;
 	bool lastFramePrecomposedRotation = false;
 	StereoSource lastFrameStereoSource = StereoSource::None;
-#ifdef _WIN32
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	u32 stereoSceneWidth = 0;
 #endif
 

@@ -46,7 +46,7 @@ public:
 	void newFrame() override {
 		ImGui_ImplVulkan_NewFrame();
 		stereoMenuRects = {};
-#ifdef _WIN32
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 		if (gui_is_open() && getContext()->CanPresentStereoSbs())
 		{
 			const u32 eyeWidth = settings.display.width / 2;

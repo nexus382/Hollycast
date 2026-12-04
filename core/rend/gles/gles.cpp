@@ -1029,7 +1029,7 @@ static void gles_term()
 	gl.vbo.geometry.reset();
 	gl.vbo.modvols.reset();
 	gl.vbo.idxs.reset();
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	gl.vbo.backgroundVertices.reset();
 	gl.vbo.backgroundVertexCapacity = 0;
 #endif
@@ -1237,7 +1237,7 @@ GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader, s
 	glBindAttribLocation(program, VERTEX_UV1_ARRAY,       "in_uv1");
 	// Naomi 2
 	glBindAttribLocation(program, VERTEX_NORM_ARRAY,     "in_normal");
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	glBindAttribLocation(program, VERTEX_BACKGROUND_ARRAY, "in_background");
 #endif
 
@@ -1348,7 +1348,7 @@ public:
 	VertexSource(bool gouraud, bool divPosZ) : OpenGlSource() {
 		addConstant("pp_Gouraud", gouraud);
 		addConstant("DIV_POS_Z", divPosZ);
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 		addConstant("STEREO_SBS", true);
 #endif
 
@@ -1449,7 +1449,7 @@ bool CompilePipelineShader(PipelineShader* s)
 		s->fog_clamp_max = -1;
 	}
 	s->ndcMat = glGetUniformLocation(s->program, "ndcMat");
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	s->stereoParams = glGetUniformLocation(s->program, "stereoParams");
 #endif
 	s->ditherDivisor = glGetUniformLocation(s->program, "ditherDivisor");
@@ -1484,7 +1484,7 @@ static void create_modvol_shader()
 
 	gl.modvol_shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
 	gl.modvol_shader.ndcMat = glGetUniformLocation(gl.modvol_shader.program, "ndcMat");
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	gl.modvol_shader.stereoParams = glGetUniformLocation(gl.modvol_shader.program, "stereoParams");
 #endif
 	gl.modvol_shader.sp_ShaderColor = glGetUniformLocation(gl.modvol_shader.program, "sp_ShaderColor");
@@ -1718,7 +1718,7 @@ static void upload_vertex_indices()
 
 bool OpenGLRenderer::CanPresentStereoSbs() const
 {
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	return config::RendererType.get() == RenderType::OpenGL && stereo_sbs::requested(RenderType::OpenGL)
 			&& !postprocess::hasConfiguredShaderSelection() && !SettingsNew::shaderLiveTuneActive();
 #else
@@ -1728,7 +1728,7 @@ bool OpenGLRenderer::CanPresentStereoSbs() const
 
 bool OpenGLRenderer::HasStereoSbsFrame() const
 {
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	return !clearLastFrame && (gl.ofbo2.ready ? gl.ofbo2.framebuffer != nullptr
 			: stereoFrameReady && gl.ofbo.framebuffer != nullptr && stereoRightFramebuffer != nullptr);
 #else
@@ -1770,7 +1770,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	if (outputFB == nullptr)
 		return false;
 
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	const bool stereoRequested = !is_rtt && CanPresentStereoSbs();
 	if (!is_rtt)
 	{
@@ -1871,7 +1871,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 			glUniform4fv(gl.modvol_shader.depth_scale, 1, ShaderUniforms.depth_coefs);
 		glUniformMatrix4fv(gl.modvol_shader.ndcMat, 1, GL_FALSE, &ShaderUniforms.ndcMat[0][0]);
 		glUniform1f(gl.modvol_shader.sp_ShaderColor, 1 - FPU_SHAD_SCALE.scale_factor / 256.f);
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 		glUniform4fv(gl.modvol_shader.stereoParams, 1, &ShaderUniforms.stereoParams[0]);
 #endif
 
@@ -1976,7 +1976,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 			ShaderUniforms.base_clipping.enabled = false;
 	}
 	auto drawEye = [&] {
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 		if (stereo)
 		{
 			const auto& secondary = outputFB == stereoRightFramebuffer.get() ? stereoRightSecondary : gl.secondaryBuffer;
@@ -1997,7 +1997,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		drawStrips();
 	};
 	drawEye();
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	if (stereo)
 	{
 		GlFramebuffer *leftFramebuffer = outputFB;
@@ -2077,7 +2077,7 @@ void OpenGLRenderer::initVideoRoutingFrameBuffer()
 
 void OpenGLRenderer::Term()
 {
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 	stereoRightSecondary.reset();
 	stereoRightFramebuffer.reset();
 	failedStereoTargetSize = { 0, 0 };

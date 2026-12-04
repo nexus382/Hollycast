@@ -764,7 +764,7 @@ void renderVideoTab()
 				"Only enable if a game needs it, and be prepared to lower Internal Resolution."
 			));
 
-#if defined(_WIN32) && !defined(LIBRETRO)
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 		if (stereo_sbs::supportsRenderer(config::RendererType.get()) && settings.platform.isConsole())
 		{
 			const bool available = !config::EmulateFramebuffer && !config::Rotate90;

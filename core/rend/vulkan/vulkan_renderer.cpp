@@ -369,8 +369,7 @@ public:
 				const int width = rendContext->framebufferWidth;
 				const int height = rendContext->framebufferHeight;
 				resize(width, height);
-#ifdef _WIN32
-#ifndef LIBRETRO
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
 				GetContext()->SetStereoSceneWidth(width);
 				const bool enableStereo = GetContext()->CanPresentStereoSbs();
 				if (stereo != enableStereo)
@@ -380,7 +379,6 @@ public:
 					stereo = enableStereo;
 					screenDrawer.Init(&samplerManager, &shaderManager, viewport, stereo);
 				}
-#endif
 #endif
 				drawer = &screenDrawer;
 			}
