@@ -1720,12 +1720,21 @@ static void upload_vertex_indices()
 bool OpenGLRenderer::CanPresentStereoSbs() const
 {
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
-	return config::RendererType.get() == RenderType::OpenGL && stereo_sbs::requested(RenderType::OpenGL)
-			&& !postprocess::hasConfiguredShaderSelection() && !SettingsNew::shaderLiveTuneActive();
+	const bool sceneAllocationFailed = failedStereoTargetSize.x != 0
+			&& failedStereoTargetSize == glm::ivec2(width, height);
+	return stereoSbsRequested() && (gl.ofbo2.ready || !sceneAllocationFailed);
 #else
 	return false;
 #endif
 }
+
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+bool OpenGLRenderer::stereoSbsRequested() const
+{
+	return config::RendererType.get() == RenderType::OpenGL && stereo_sbs::requested(RenderType::OpenGL)
+			&& !postprocess::hasConfiguredShaderSelection() && !SettingsNew::shaderLiveTuneActive();
+}
+#endif
 
 bool OpenGLRenderer::HasStereoSbsFrame() const
 {
@@ -1773,7 +1782,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 
 	float displayAspect = 0.f;
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
-	const bool stereoRequested = !is_rtt && CanPresentStereoSbs();
+	const bool stereoRequested = !is_rtt && stereoSbsRequested();
 	if (!is_rtt)
 	{
 		stereoFrameReady = false;

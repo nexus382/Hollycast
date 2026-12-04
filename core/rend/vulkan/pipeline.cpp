@@ -74,10 +74,12 @@ void DescriptorSets::init(SamplerManager* samplerManager, vk::PipelineLayout pip
 }
 
 void DescriptorSets::updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, u32 fragmentUniformOffset,
-		vk::ImageView fogImageView, vk::ImageView paletteImageView, vk::ImageView secAccum)
+		vk::ImageView fogImageView, vk::ImageView paletteImageView, vk::ImageView secAccum, bool newScene)
 {
 	perFrameDescSet = perFrameAlloc.alloc();
-	perPolyDescSets.clear();
+	// Both eyes draw the same polygons from the same uploaded buffers.
+	if (newScene)
+		perPolyDescSets.clear();
 
 	std::vector<vk::DescriptorBufferInfo> bufferInfos;
 	bufferInfos.emplace_back(buffer, vertexUniformOffset, sizeof(VertexShaderUniforms));

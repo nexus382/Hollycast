@@ -94,6 +94,9 @@ void event_x11_handle()
 
 static bool capturing_mouse;
 static Cursor empty_cursor = None;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+static bool stereoCursorHidden;
+#endif
 
 static Cursor create_empty_cursor()
 {
@@ -140,6 +143,9 @@ static void x11_uncapture_mouse()
 	x11_window_set_text("Hollycast");
 	capturing_mouse = false;
 	XUndefineCursor(x11_disp, x11_win);
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	stereoCursorHidden = false;
+#endif
 	XUngrabPointer(x11_disp, CurrentTime);
 }
 
@@ -252,6 +258,17 @@ void input_x11_handle()
 		x11_uncapture_mouse();
 		capturing_mouse = false;
 	}
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const bool hideStereoCursor = gui_uses_stereo_pointer();
+	if (!capturing_mouse && stereoCursorHidden != hideStereoCursor)
+	{
+		stereoCursorHidden = hideStereoCursor;
+		if (stereoCursorHidden)
+			XDefineCursor(x11_disp, x11_win, create_empty_cursor());
+		else
+			XUndefineCursor(x11_disp, x11_win);
+	}
+#endif
 	if (capturing_mouse && mouse_moved)
 	{
 		mo_x_prev[0] = x11_width / 2;

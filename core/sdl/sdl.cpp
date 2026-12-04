@@ -878,11 +878,12 @@ void input_sdl_handle()
 	}
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	static bool stereoCursorHidden = false;
-	const bool hideCursor = gameRunning && !mouseCaptured && !keepVmuCursorVisible()
+	const bool captureActive = gameRunning && mouseCaptured;
+	const bool hideCursor = !captureActive && !keepVmuCursorVisible()
 			&& SDL_GetMouseFocus() == window && gui_uses_stereo_pointer();
 	if (hideCursor)
 		SDL_ShowCursor(SDL_DISABLE);
-	else if (stereoCursorHidden && !mouseCaptured)
+	else if (stereoCursorHidden && !captureActive)
 	{
 		if (!gameRunning || SDL_GetMouseFocus() != window || !isWindowFullscreen() || keepVmuCursorVisible())
 			SDL_ShowCursor(SDL_ENABLE);

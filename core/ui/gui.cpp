@@ -246,11 +246,11 @@ static bool cancelMouseInput;
 static std::vector<MouseButtonEdge> mouseButtonEdges;
 static bool mouseTouchscreen;
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
-static std::atomic<bool> stereoGameplayPointer;
+static std::atomic<bool> stereoPointerVisible;
 
 bool gui_uses_stereo_pointer()
 {
-	return stereoGameplayPointer.load(std::memory_order_relaxed);
+	return stereoPointerVisible.load(std::memory_order_relaxed);
 }
 #endif
 static std::atomic<bool> settingsTouchInputActive{false};
@@ -5218,16 +5218,30 @@ static void gui_display_loadscreen()
     ImGui::End();
 }
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+static void drawStereoPointer(bool active)
+{
+	const ImGuiIO& io = ImGui::GetIO();
+	const ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
+	const bool visible = active && imguiDriver->isStereoMenu() && !mouseTouchscreen
+			&& ImGui::IsMousePosValid() && cursor != ImGuiMouseCursor_None;
+	if (visible)
+		ImGui::RenderMouseCursor(io.MousePos, ImGui::GetStyle().MouseCursorScale,
+				cursor, IM_COL32_WHITE, IM_COL32_BLACK, IM_COL32(0, 0, 0, 48));
+	stereoPointerVisible.store(visible, std::memory_order_relaxed);
+}
+#endif
+
 void gui_display_ui()
 {
-#ifdef HOLLYCAST_HAVE_STEREO_SBS
-	stereoGameplayPointer.store(false, std::memory_order_relaxed);
-#endif
 	FC_PROFILE_SCOPE;
 	const LockGuard lock(guiMutex);
 
 	if (gui_state == GuiState::Closed)
 	{
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		stereoPointerVisible.store(false, std::memory_order_relaxed);
+#endif
 		boxart.setMediaBatchPending(false);
 		return;
 	}
@@ -5270,6 +5284,9 @@ void gui_display_ui()
 		SettingsNew::renderShaderLoadingOverlay();
 #ifdef USE_RACHIEVEMENTS
 		achievements::notifier.draw(true);
+#endif
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		drawStereoPointer(gui_open);
 #endif
 		ImGui::Render();
 		gui_endFrame(gui_open);
@@ -5501,13 +5518,7 @@ void gui_draw_osd()
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	const ImGuiIO& io = ImGui::GetIO();
 	const float menuHeight = GuiMenu::mainMenuBarHeight();
-	const ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
-	const bool drawPointer = imguiDriver->isStereoMenu() && !mouseTouchscreen && ImGui::IsMousePosValid()
-			&& cursor != ImGuiMouseCursor_None && (io.WantCaptureMouse || (menuHeight > 0.f && io.MousePos.y <= menuHeight));
-	if (drawPointer)
-		ImGui::RenderMouseCursor(io.MousePos, ImGui::GetStyle().MouseCursorScale,
-				cursor, IM_COL32_WHITE, IM_COL32_BLACK, IM_COL32(0, 0, 0, 48));
-	stereoGameplayPointer.store(drawPointer, std::memory_order_relaxed);
+	drawStereoPointer(io.WantCaptureMouse || (menuHeight > 0.f && io.MousePos.y <= menuHeight));
 #endif
 	ImGui::Render();
 	uiThreadRunner.execTasks(std::chrono::steady_clock::now());

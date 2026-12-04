@@ -691,6 +691,7 @@ private:
 	std::unique_ptr<GlFramebuffer> stereoRightSecondary;
 	glm::ivec2 failedStereoTargetSize { 0 };
 	bool stereoFrameReady = false;
+	bool stereoSbsRequested() const;
 	bool presentStereoFrame(const GlFramebuffer& left, const GlFramebuffer& right, int topInset);
 #endif
 	bool renderFrame(int width, int height);

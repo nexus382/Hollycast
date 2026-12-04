@@ -181,20 +181,25 @@ void QuadPipeline::Init(ShaderManager *shaderManager, vk::RenderPass renderPass,
 	}
 }
 
-void QuadDrawer::Init(QuadPipeline *pipeline)
+void QuadDrawer::Init(QuadPipeline *pipeline, bool perImageVertices)
 {
 	this->pipeline = pipeline;
-	buffer = std::make_unique<QuadBuffer>();
+	this->perImageVertices = perImageVertices;
+	buffers.clear();
+	buffers.push_back(std::make_unique<QuadBuffer>());
+	descriptorSets.clear();
 	descriptorSets.resize(VulkanContext::Instance()->GetSwapChainSize());
-	for (auto& descSet : descriptorSets)
-		descSet.reset();
 }
 
-void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4],
-		bool nearestFilter, const float *color, std::array<float, 2> uClamp)
+void QuadDrawer::PrepareFrame(unsigned imageIndex)
 {
 	VulkanContext *context = GetContext();
-	const unsigned imageIndex = context->GetCurrentImageIndex();
+	// Presentation can update UVs while other swapchain images are still in flight.
+	const unsigned bufferIndex = perImageVertices ? imageIndex : 0;
+	if (bufferIndex >= buffers.size())
+		buffers.resize(bufferIndex + 1);
+	if (!buffers[bufferIndex])
+		buffers[bufferIndex] = std::make_unique<QuadBuffer>();
 	if (imageIndex >= descriptorSets.size())
 		descriptorSets.resize(imageIndex + 1);
 	auto &descSet = descriptorSets[imageIndex];
@@ -204,6 +209,15 @@ void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, 
 		descSet = std::move(context->GetDevice().allocateDescriptorSetsUnique(
 				vk::DescriptorSetAllocateInfo(context->GetDescriptorPool(), layout)).front());
 	}
+}
+
+void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4],
+		bool nearestFilter, const float *color, std::array<float, 2> uClamp)
+{
+	VulkanContext *context = GetContext();
+	const unsigned imageIndex = context->GetCurrentImageIndex();
+	PrepareFrame(imageIndex);
+	const auto& descSet = descriptorSets[imageIndex];
 	if (imageView)
 	{
 		vk::DescriptorImageInfo imageInfo(nearestFilter ? pipeline->GetNearestSampler() : pipeline->GetLinearSampler(), imageView, vk::ImageLayout::eShaderReadOnlyOptimal);
@@ -212,6 +226,7 @@ void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, 
 	}
 	commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline->GetPipelineLayout(), 0, descSet.get(), nullptr);
 
+	auto& buffer = buffers[perImageVertices ? imageIndex : 0];
 	buffer->Update(vertices);
 	buffer->Bind(commandBuffer);
 

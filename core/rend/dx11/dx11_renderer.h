@@ -118,6 +118,7 @@ protected:
 	void drawOSD();
 	TileClipping setTileClip(u32 val, Rect& rect);
 	void makeSecondAccumFB();
+	void discardMismatchedSecondAccum(u32 width, u32 height);
 
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> deviceContext;
@@ -162,6 +163,7 @@ private:
 	void uploadVertexConstants(const glm::vec4& stereoParams);
 	void bindSceneTarget(bool clearColor);
 #ifndef LIBRETRO
+	bool stereoSbsRequested() const;
 	bool updateStereoSbs();
 	bool prepareRightEye();
 	void swapEyeTargets();

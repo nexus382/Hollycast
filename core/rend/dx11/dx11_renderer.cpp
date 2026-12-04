@@ -545,8 +545,7 @@ void DX11Renderer::setupPixelShaderConstants()
 bool DX11Renderer::CanPresentStereoSbs() const
 {
 #ifndef LIBRETRO
-	return config::RendererType.get() == RenderType::DirectX11 && stereo_sbs::requested(RenderType::DirectX11)
-			&& !postprocess::hasConfiguredShaderSelection() && !SettingsNew::shaderLiveTuneActive();
+	return stereoSbsRequested() && (!rightEye.allocationFailed || frameSource != FrameSource::Scene);
 #else
 	return false;
 #endif
@@ -563,9 +562,15 @@ bool DX11Renderer::HasStereoSbsFrame() const
 }
 
 #ifndef LIBRETRO
+bool DX11Renderer::stereoSbsRequested() const
+{
+	return config::RendererType.get() == RenderType::DirectX11 && stereo_sbs::requested(RenderType::DirectX11)
+			&& !postprocess::hasConfiguredShaderSelection() && !SettingsNew::shaderLiveTuneActive();
+}
+
 bool DX11Renderer::updateStereoSbs()
 {
-	const bool enabled = CanPresentStereoSbs();
+	const bool enabled = stereoSbsRequested();
 	if (!enabled)
 	{
 		rightEye = {};
@@ -656,9 +661,13 @@ bool DX11Renderer::Render()
 	setupPixelShaderConstants();
 
 #ifndef LIBRETRO
-	// A polygon can select secondary accumulation before this eye writes to it.
+	// A polygon can read secondary accumulation before writing to it. The
+	// last RTT or scene may have left a buffer with different dimensions.
 	if (stereo)
+	{
+		discardMismatchedSecondAccum(width, height);
 		deviceContext->PSSetShaderResources(6, 1, &fbSecondAccumView.get());
+	}
 #endif
 	drawStrips(stereo);
 
@@ -1908,6 +1917,20 @@ void DX11Renderer::renderVideoRouting()
 #endif
 }
 
+void DX11Renderer::discardMismatchedSecondAccum(u32 width, u32 height)
+{
+	if (!fbSecondAccumTex)
+		return;
+	D3D11_TEXTURE2D_DESC desc;
+	fbSecondAccumTex->GetDesc(&desc);
+	if (desc.Width != width || desc.Height != height)
+	{
+		fbSecondAccumTex.reset();
+		fbSecondAccum.reset();
+		fbSecondAccumView.reset();
+	}
+}
+
 void DX11Renderer::makeSecondAccumFB()
 {
 	u32 width, height;
@@ -1919,17 +1942,7 @@ void DX11Renderer::makeSecondAccumFB()
 		width = this->width;
 		height = this->height;
 	}
-	if (fbSecondAccumTex != nullptr)
-	{
-		D3D11_TEXTURE2D_DESC desc;
-		fbSecondAccumTex->GetDesc(&desc);
-		if (desc.Width != width || desc.Height != height)
-		{
-			fbSecondAccumTex.reset();
-			fbSecondAccum.reset();
-			fbSecondAccumView.reset();
-		}
-	}
+	discardMismatchedSecondAccum(width, height);
 	if (fbSecondAccumTex == nullptr)
 	{
 		createTexAndRenderTarget(fbSecondAccumTex, fbSecondAccum, width, height);

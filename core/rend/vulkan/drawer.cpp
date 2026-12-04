@@ -421,7 +421,7 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture, bool
 	for (unsigned eye = 0; eye < (stereo ? 2u : 1u); ++eye)
 	{
 		descriptorSets.updateUniforms(curMainBuffer, (u32)offsets.vertexUniformOffsets[eye], (u32)offsets.fragmentUniformOffset,
-				fogTexture->GetImageView(), paletteTexture->GetImageView(), secAccumView);
+				fogTexture->GetImageView(), paletteTexture->GetImageView(), secAccumView, eye == 0);
 		descriptorSets.bindPerFrameDescriptorSets(cmdBuffer);
 		cmdBuffer.pushConstants<float>(pipelineManager->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, pushConstants);
 		if (eye == 1)
@@ -799,6 +799,7 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 	const float displayAspect = stereo_sbs::nativeFullEyeAspect(stereo, settings.display.width,
 			settings.display.height, getScaledTopInset());
 	matrices.CalcMatrices(rendContext, eyeWidth, viewport.height, displayAspect);
+	aspectRatio = getOutputFramebufferAspectRatio(displayAspect);
 
 	SetBaseScissor(vk::Extent2D(eyeWidth, viewport.height));
 	currentCommandBuffer.setScissor(0, baseScissor);
@@ -825,7 +826,6 @@ void ScreenDrawer::EndRenderPass()
 		{
 			currentCommandBuffer.end();
 			commandPool->EndFrame();
-			aspectRatio = getOutputFramebufferAspectRatio();
 		}
 		frameRendered = true;
 		hasColor = true;

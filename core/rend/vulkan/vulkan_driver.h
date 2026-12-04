@@ -47,7 +47,9 @@ public:
 		ImGui_ImplVulkan_NewFrame();
 		stereoUiRects = {};
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
-		const VulkanContext *context = getContext();
+		VulkanContext *context = getContext();
+		if (gui_is_open())
+			context->PrepareStereoPresentation();
 		if (gui_is_open() ? context->CanPresentStereoSbs() : context->LastFrameIsStereoSbs())
 		{
 			for (unsigned eye = 0; eye < stereoUiRects.size(); ++eye)

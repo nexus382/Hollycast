@@ -954,8 +954,13 @@ void VulkanContext::CreateSwapChain()
 	    currentSemaphore = 0;
 	    quadPipeline->Init(shaderManager.get(), *renderPass, 0);
 	    quadPipelineWithAlpha->Init(shaderManager.get(), *renderPass, 0);
-	    quadDrawer->Init(quadPipeline.get());
 	    stereoRightDrawer.reset();
+	    quadDrawer->Init(quadPipeline.get(), true);
+	    for (unsigned image = 0; image < GetSwapChainSize(); ++image)
+	        quadDrawer->PrepareFrame(image);
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	    stereoPresentationFailed = false;
+#endif
 	    quadRotatePipeline->Init(shaderManager.get(), *renderPass, 0);
 	    quadRotateDrawer->Init(quadRotatePipeline.get());
 	    overlay->Init(quadPipelineWithAlpha.get());
@@ -1303,11 +1308,14 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 		bool presentationTransformApplied, bool fullPresentation, bool precomposed)
 {
 	const bool packed = lastFrameStereoSource == StereoSource::Packed;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	PrepareStereoPresentation();
 	if (LastFrameIsStereoSbs())
 	{
 		DrawStereoFrame(imageView, extent, aspectRatio, packed);
 		return;
 	}
+#endif
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	ClearMouseStereoViewport();
 #endif
@@ -1374,9 +1382,45 @@ bool VulkanContext::CanPresentStereoSbs() const
 	return !stereoAllocationFailed && CanRenderStereoSbs();
 }
 
+void VulkanContext::PrepareStereoPresentation()
+{
+	if (!config::StereoSbs)
+	{
+		stereoPresentationFailed = false;
+		return;
+	}
+	if (stereoRightDrawer || !IsValid() || !LastFrameIsStereoSbs())
+		return;
+
+	try
+	{
+		// Finish all optional allocations before recording either eye. Keep the
+		// always-available left drawer intact so the current image can fall back.
+		auto right = std::make_unique<QuadDrawer>();
+		right->Init(quadPipeline.get(), true);
+		for (unsigned image = 0; image < GetSwapChainSize(); ++image)
+			right->PrepareFrame(image);
+		stereoRightDrawer = std::move(right);
+	}
+	catch (const vk::SystemError& e)
+	{
+		const auto result = static_cast<vk::Result>(e.code().value());
+		if (result != vk::Result::eErrorOutOfDeviceMemory && result != vk::Result::eErrorOutOfHostMemory
+				&& result != vk::Result::eErrorOutOfPoolMemory && result != vk::Result::eErrorFragmentedPool)
+			throw;
+		stereoPresentationFailed = true;
+		WARN_LOG(RENDERER, "Vulkan stereo presentation allocation failed, using mono: %s", e.what());
+	}
+	catch (const std::bad_alloc&)
+	{
+		stereoPresentationFailed = true;
+		WARN_LOG(RENDERER, "Vulkan stereo presentation allocation failed, using mono");
+	}
+}
+
 bool VulkanContext::CanRenderStereoSbs() const
 {
-	if (config::RendererType.get() != RenderType::Vulkan
+	if (stereoPresentationFailed || config::RendererType.get() != RenderType::Vulkan
 			|| !stereo_sbs::requested(RenderType::Vulkan) || postprocess::hasConfiguredShaderSelection()
 			|| SettingsNew::shaderLiveTuneActive())
 		return false;
@@ -1415,13 +1459,6 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 	shiftY *= 2.f / extent.height;
 	const bool nearest = !config::LinearInterpolation;
 
-	// QuadDrawer owns its vertex buffer and descriptor set. Each eye needs
-	// separate storage because both draws are recorded before submission.
-	if (!stereoRightDrawer)
-	{
-		stereoRightDrawer = std::make_unique<QuadDrawer>();
-		stereoRightDrawer->Init(quadPipeline.get());
-	}
 	vk::CommandBuffer commandBuffer = GetCurrentCommandBuffer();
 	quadPipeline->BindPipeline(commandBuffer);
 #ifndef LIBRETRO
@@ -1519,6 +1556,9 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 	{
 		try {
 			NewFrame();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+			PrepareStereoPresentation();
+#endif
 			bool processed = false;
 			vk::Extent2D drawExtent = image ? extent : lastFrameExtent;
 			if (image && shaderChain && stereoSource != StereoSource::Packed && !LastFrameIsStereoSbs()) {

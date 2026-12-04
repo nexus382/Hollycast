@@ -127,6 +127,7 @@ public:
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	bool CanPresentStereoSbs() const;
 	bool CanRenderStereoSbs() const;
+	void PrepareStereoPresentation();
 	void SetStereoSceneWidth(u32 width) { stereoSceneWidth = width; }
 	void SetStereoAllocationFailed(bool failed) { stereoAllocationFailed = failed; }
 #endif
@@ -338,6 +339,7 @@ private:
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	u32 stereoSceneWidth = 0;
 	bool stereoAllocationFailed = false;
+	bool stereoPresentationFailed = false;
 #endif
 
 	std::unique_ptr<VulkanOverlay> overlay;
