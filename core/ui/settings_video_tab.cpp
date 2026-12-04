@@ -812,7 +812,7 @@ void renderVideoTab()
 					"StereoNearCutoffEnabled",
 					ICON_FA_DISPLAY,
 					T("Near Depth Cutoff"),
-					T("Fade nearby geometry to screen depth, which can flatten the game HUD."),
+					T("If the HUD pops out too much, use this setting to make it sit flat on the screen."),
 					static_cast<bool>(config::StereoNearCutoffEnabled),
 					[](bool enabled) { config::StereoNearCutoffEnabled.set(enabled); },
 					nullptr,
