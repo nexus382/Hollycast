@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -52,6 +53,8 @@ public:
 
 class Mouse : public GamepadDevice
 {
+	u32 mappedButtonPresses = 0;
+
 protected:
 	Mouse(const char *apiName, int maplePort = 0) : GamepadDevice(maplePort, apiName) {
 		refreshName();

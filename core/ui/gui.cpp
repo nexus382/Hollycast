@@ -291,6 +291,14 @@ static void emuEventCallback(Event event, void *)
 		vgamepad::startGame();
 		break;
 	case Event::Start:
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+		// Loading a title can replace the global controller with a per-game device.
+		gui_runOnUiThread([] {
+			const int port = remoteplay::rodServerStatus().rodPort;
+			if (port >= 0 && (!settings.platform.isConsole() || config::MapleMainDevices[port] != MDT_FishingController))
+				remoteplay::rodServerStop();
+		});
+#endif
 		SettingsNew::stopTextureFilterLiveTune();
 		SettingsNew::closeShaderLiveTune();
 		// Renderer contexts can outlive a title, even when the shader paths match.
@@ -5383,6 +5391,7 @@ void gui_cancel_load() {
 void gui_term()
 {
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	remoteplay::rodServerStop();
 	remoteplay::serverStop();
 #endif
 	app_updates::stop();
@@ -5468,7 +5477,7 @@ void gui_loadState(int slot, const std::string& statePath)
 				gui_setState(GuiState::Closed);
 			}
 
-			emu.stop();
+			emu.stop(/*preserveFastForwardHold=*/true);
 #ifdef __ANDROID__
 			if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
 				emu.finishPendingPause();
@@ -5505,7 +5514,7 @@ void gui_saveState(int slot, bool stopRestart)
 		try {
 			if (stopRestart)
 			{
-				emu.stop();
+				emu.stop(/*preserveFastForwardHold=*/true);
 #ifdef __ANDROID__
 				if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
 					emu.finishPendingPause();
@@ -5534,7 +5543,7 @@ void gui_saveState(bool stopRestart, bool inRam)
 		{
 			try {
 				if (stopRestart)
-					emu.stop();
+					emu.stop(/*preserveFastForwardHold=*/true);
 				dc_savestate(-2);
 				if (stopRestart)
 					emu.start();
@@ -5586,7 +5595,10 @@ void gui_togglePause()
 void gui_setState(GuiState newState)
 {
 	if (newState != GuiState::Closed)
+	{
 		rewind_state::setButtonInputAllowed(false);
+		GamepadDevice::SetFastForwardHoldAllowed(false);
+	}
 	if (newState != GuiState::Main)
 		pendingRackLaunch.reset();
 	if (gui_state != newState)
@@ -5606,6 +5618,7 @@ void gui_setState(GuiState newState)
 	if (newState == GuiState::Closed)
 	{
 		rewind_state::setButtonInputAllowed(true);
+		GamepadDevice::SetFastForwardHoldAllowed(true);
 		clearThumbnailCache();
 		// If the game isn't rendering any frame, these flags won't be updated and keyboard/mouse input will be ignored.
 		// So we force them false here. They will be set in the next ImGUI::NewFrame() anyway
