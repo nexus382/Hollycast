@@ -798,6 +798,34 @@ void renderVideoTab()
 						ImGuiSliderFlags_AlwaysClamp))
 					config::StereoSeparation.set(strength * separationPerPercent);
 				ImGui::EndDisabled();
+
+				ImGui::BeginDisabled(!available || config::StereoConvergence.isReadOnly());
+				ImGui::SetNextItemWidth(uiScaled(240.f));
+				ImGui::SliderFloat(T("Convergence"), &config::StereoConvergence.get(), 0.f, 1.f, "%.4f",
+						ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+				ImGui::EndDisabled();
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+					ImGui::SetTooltip("%s", T("Higher values bring the screen plane closer. Objects at that depth line up in both eyes."));
+
+				RenderGeneralToggleSettingRow(
+					"StereoSwapEyes",
+					ICON_FA_RIGHT_LEFT,
+					T("Swap Eyes"),
+					T("Reverse the left and right eye views."),
+					static_cast<bool>(config::StereoSwapEyes),
+					[](bool enabled) { config::StereoSwapEyes.set(enabled); },
+					nullptr,
+					!available || config::StereoSwapEyes.isReadOnly());
+
+				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly()
+						|| config::StereoConvergence.isReadOnly() || config::StereoSwapEyes.isReadOnly());
+				if (ImGui::Button(T("Reset 3D Tuning")))
+				{
+					config::StereoSeparation.set(config::DefaultStereoSeparation);
+					config::StereoConvergence.set(config::DefaultStereoConvergence);
+					config::StereoSwapEyes.set(false);
+				}
+				ImGui::EndDisabled();
 			}
 		}
 #endif

@@ -1388,10 +1388,12 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 #ifndef LIBRETRO
 	performance_overlay::recordOutputViewport(halfWidth * 2, rect.extent.height);
 #endif
+	const bool swapEyes = config::StereoSwapEyes;
 	for (unsigned eye = 0; eye < 2; ++eye)
 	{
-		const float u0 = eye * 0.5f + edge;
-		const float u1 = (eye + 1) * 0.5f - edge;
+		const unsigned sourceEye = swapEyes ? 1 - eye : eye;
+		const float u0 = sourceEye * 0.5f + edge;
+		const float u1 = (sourceEye + 1) * 0.5f - edge;
 		QuadVertex vertices[4] {
 			{ -1.f + shiftX, -1.f + shiftY, 0.f, u0, 0.f },
 			{  1.f + shiftX, -1.f + shiftY, 0.f, u1, 0.f },
