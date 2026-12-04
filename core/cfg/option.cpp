@@ -185,6 +185,8 @@ Option<bool> StereoSbs("rend.VulkanStereoSbs", false);
 Option<bool> StereoFullSbs("rend.VulkanStereoFullSbs", false);
 Option<float> StereoSeparation("rend.StereoSeparation", DefaultStereoSeparation);
 Option<float> StereoConvergence("rend.StereoConvergence", DefaultStereoConvergence);
+Option<bool> StereoNearCutoffEnabled("rend.StereoNearCutoffEnabled", false);
+Option<float> StereoNearCutoff("rend.StereoNearCutoff", DefaultStereoNearCutoff);
 Option<bool> StereoSwapEyes("rend.StereoSwapEyes", false);
 Option<bool> FixUpscaleBleedingEdge("rend.FixUpscaleBleedingEdge", true);
 Option<bool> CustomGpuDriver("rend.CustomGpuDriver", false);

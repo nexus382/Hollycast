@@ -44,8 +44,14 @@ void main()
 {
 	vec4 vpos = uniformBuffer.ndcMat * in_pos;
 	// Dreamcast vertices carry reciprocal depth before the host perspective divide.
-	if (uniformBuffer.stereoParams.x != 0.0 && in_pos.z > 0.0 && !isinf(in_pos.z))
-		vpos.x += clamp(uniformBuffer.stereoParams.x * (in_pos.z - uniformBuffer.stereoParams.y), -uniformBuffer.stereoParams.z, uniformBuffer.stereoParams.z);
+	vec4 stereo = uniformBuffer.stereoParams;
+	if (stereo.x != 0.0 && in_pos.z > 0.0 && !isinf(in_pos.z))
+	{
+		float disparity = clamp(stereo.x * (in_pos.z - stereo.y), -stereo.z, stereo.z);
+		if (stereo.w > 0.0)
+			disparity *= 1.0 - smoothstep(stereo.w * 0.75, stereo.w, in_pos.z);
+		vpos.x += disparity;
+	}
 #if DIV_POS_Z == 1
 	vpos /= vpos.z;
 	vpos.z = vpos.w;
@@ -751,8 +757,14 @@ void main()
 	vec4 vpos = uniformBuffer.ndcMat * in_pos;
 #if CLASSIC_STEREO
 	// Dreamcast vertices carry reciprocal depth before the host perspective divide.
-	if (uniformBuffer.stereoParams.x != 0.0 && in_pos.z > 0.0 && !isinf(in_pos.z))
-		vpos.x += clamp(uniformBuffer.stereoParams.x * (in_pos.z - uniformBuffer.stereoParams.y), -uniformBuffer.stereoParams.z, uniformBuffer.stereoParams.z);
+	vec4 stereo = uniformBuffer.stereoParams;
+	if (stereo.x != 0.0 && in_pos.z > 0.0 && !isinf(in_pos.z))
+	{
+		float disparity = clamp(stereo.x * (in_pos.z - stereo.y), -stereo.z, stereo.z);
+		if (stereo.w > 0.0)
+			disparity *= 1.0 - smoothstep(stereo.w * 0.75, stereo.w, in_pos.z);
+		vpos.x += disparity;
+	}
 #endif
 #if DIV_POS_Z == 1
 	vpos /= vpos.z;

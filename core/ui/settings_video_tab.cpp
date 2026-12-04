@@ -809,6 +809,30 @@ void renderVideoTab()
 					ImGui::SetTooltip("%s", T("Higher values bring the screen plane closer. Objects at that depth line up in both eyes."));
 
 				RenderGeneralToggleSettingRow(
+					"StereoNearCutoffEnabled",
+					ICON_FA_DISPLAY,
+					T("Near Depth Cutoff"),
+					T("Fade nearby geometry to screen depth, which can flatten the game HUD."),
+					static_cast<bool>(config::StereoNearCutoffEnabled),
+					[](bool enabled) { config::StereoNearCutoffEnabled.set(enabled); },
+					nullptr,
+					!available || config::StereoNearCutoffEnabled.isReadOnly());
+
+				if (config::StereoNearCutoffEnabled)
+				{
+					ImGui::BeginDisabled(!available || config::StereoNearCutoff.isReadOnly());
+					ImGui::SetNextItemWidth(uiScaled(240.f));
+					float cutoff = config::StereoNearCutoff.get();
+					if (allowSettingsTouchDrag(ImGui::SliderFloat(T("Cutoff Depth"), &cutoff,
+							stereo_sbs::MinNearCutoff, stereo_sbs::MaxNearCutoff, "%.4f",
+							ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)))
+						config::StereoNearCutoff.set(cutoff);
+					ImGui::EndDisabled();
+					if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+						ImGui::SetTooltip("%s", T("Lower values flatten more of the scene, including nearby gameplay objects."));
+				}
+
+				RenderGeneralToggleSettingRow(
 					"StereoSwapEyes",
 					ICON_FA_RIGHT_LEFT,
 					T("Swap Eyes"),
@@ -819,12 +843,15 @@ void renderVideoTab()
 					!available || config::StereoSwapEyes.isReadOnly());
 
 				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly()
-						|| config::StereoConvergence.isReadOnly() || config::StereoSwapEyes.isReadOnly());
+						|| config::StereoConvergence.isReadOnly() || config::StereoSwapEyes.isReadOnly()
+						|| config::StereoNearCutoffEnabled.isReadOnly() || config::StereoNearCutoff.isReadOnly());
 				if (ImGui::Button(T("Reset 3D Tuning")))
 				{
 					config::StereoSeparation.set(config::DefaultStereoSeparation);
 					config::StereoConvergence.set(config::DefaultStereoConvergence);
 					config::StereoSwapEyes.set(false);
+					config::StereoNearCutoffEnabled.set(false);
+					config::StereoNearCutoff.set(config::DefaultStereoNearCutoff);
 				}
 				ImGui::EndDisabled();
 			}

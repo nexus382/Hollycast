@@ -22,12 +22,17 @@ inline bool requested([[maybe_unused]] RenderType type)
 #endif
 }
 
-// X shift in normalized device coordinates, based on the guest reciprocal depth.
+inline constexpr float MinNearCutoff = 0.0001f;
+inline constexpr float MaxNearCutoff = 1024.f;
+
+// Signed separation, convergence, maximum NDC shift, and near cutoff (zero when disabled).
 inline glm::vec4 vertexParams(unsigned eye)
 {
 	const float strength = config::StereoSeparation;
 	const float maxShift = 0.025f * std::min(std::abs(strength) / config::DefaultStereoSeparation, 1.f);
-	return {eye == 0 ? strength : -strength, config::StereoConvergence.get(), maxShift, 0.f};
+	const float nearCutoff = config::StereoNearCutoffEnabled
+			? std::clamp(config::StereoNearCutoff.get(), MinNearCutoff, MaxNearCutoff) : 0.f;
+	return {eye == 0 ? strength : -strength, config::StereoConvergence.get(), maxShift, nearCutoff};
 }
 
 // Rectangles are measured from the top left of the captured desktop frame.

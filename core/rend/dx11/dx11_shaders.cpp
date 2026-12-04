@@ -67,7 +67,12 @@ VertexOut main(in VertexIn vin)
 	vo.pos = mul(transMatrix, float4(vin.pos.xyz, 1.f));
 	// TA reserves the first four vertices for its full-screen background.
 	if (stereoParams.x != 0.f && vin.vertexId >= 4 && vin.pos.z > 0.f && isfinite(vin.pos.z))
-		vo.pos.x += clamp(stereoParams.x * (vin.pos.z - stereoParams.y), -stereoParams.z, stereoParams.z);
+	{
+		float disparity = clamp(stereoParams.x * (vin.pos.z - stereoParams.y), -stereoParams.z, stereoParams.z);
+		if (stereoParams.w > 0.f)
+			disparity *= 1.f - smoothstep(stereoParams.w * 0.75f, stereoParams.w, vin.pos.z);
+		vo.pos.x += disparity;
+	}
 #if DIV_POS_Z == 1
 	vo.pos /= vo.pos.z;
 	vo.pos.z = vo.pos.w;
@@ -122,7 +127,12 @@ VertexOut main(in VertexIn vin)
 	vo.pos = mul(transMatrix, float4(vin.pos.xyz, 1.f));
 #if STEREO_RESOLVE == 0
 	if (stereoParams.x != 0.f && vin.pos.z > 0.f && isfinite(vin.pos.z))
-		vo.pos.x += clamp(stereoParams.x * (vin.pos.z - stereoParams.y), -stereoParams.z, stereoParams.z);
+	{
+		float disparity = clamp(stereoParams.x * (vin.pos.z - stereoParams.y), -stereoParams.z, stereoParams.z);
+		if (stereoParams.w > 0.f)
+			disparity *= 1.f - smoothstep(stereoParams.w * 0.75f, stereoParams.w, vin.pos.z);
+		vo.pos.x += disparity;
+	}
 #endif
 #if DIV_POS_Z == 1
 	vo.pos /= vo.pos.z;

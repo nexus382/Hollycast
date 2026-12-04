@@ -224,7 +224,12 @@ void main()
 	// interpolation path applies its own homogeneous-coordinate convention.
 	// A finite-positive comparison also works with legacy GLSL, which lacks isinf.
 	if (stereoParams.x != 0.0 && in_pos.z > 0.0 && in_pos.z <= 3.402823e38)
-		vpos.x += clamp((in_pos.z - stereoParams.y) * stereoParams.x, -stereoParams.z, stereoParams.z);
+	{
+		highp float disparity = clamp((in_pos.z - stereoParams.y) * stereoParams.x, -stereoParams.z, stereoParams.z);
+		if (stereoParams.w > 0.0)
+			disparity *= 1.0 - smoothstep(stereoParams.w * 0.75, stereoParams.w, in_pos.z);
+		vpos.x += disparity;
+	}
 #endif
 	vtx_base = in_base;
 	vtx_offs = in_offs;
