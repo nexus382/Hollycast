@@ -40,7 +40,9 @@ void setAndroidCloudflaredDirectory(const std::string& directory);
 // Extract an https://*.trycloudflare.com URL from cloudflared output, or "".
 std::string parseQuickTunnelUrl(const std::string& text);
 
-bool tunnelStart(int localPort, std::string& error);
+// Startup and HTTPS readiness checks run in the background. Starting is shown
+// until readinessPath responds with the controller page.
+bool tunnelStart(int localPort, std::string& error, const std::string& readinessPath = "/");
 void tunnelStop();
 TunnelStatus tunnelStatus();
 

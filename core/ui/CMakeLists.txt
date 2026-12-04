@@ -156,7 +156,7 @@ if(HOLLYCAST_HAVE_REMOTE_PLAY)
     # Android uses MediaCodec, macOS uses VideoToolbox and Windows uses Media Foundation.
     option(HOLLYCAST_REMOTEPLAY_WEBRTC "Enable WebRTC for Remote Play" ON)
     option(HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC "Enable the Windows Remote Play encoder and its OpenSSL dependency" OFF)
-    if(((APPLE AND NOT IOS) OR (MSVC AND NOT WINDOWS_STORE AND HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC)
+    if((MINGW OR (APPLE AND NOT IOS) OR (MSVC AND NOT WINDOWS_STORE AND HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC)
             OR (ANDROID AND HOLLYCAST_ANDROID_WEBRTC_OPENSSL))
             AND HOLLYCAST_REMOTEPLAY_WEBRTC
             AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/libdatachannel/CMakeLists.txt")
@@ -190,6 +190,10 @@ if(HOLLYCAST_HAVE_REMOTE_PLAY)
             set(OPENSSL_SSL_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libssl.a")
             set(OPENSSL_CRYPTO_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libcrypto.a")
             find_package(OpenSSL 3 REQUIRED)
+        elseif(MINGW)
+            # MinGW supports direct controller data channels without a media encoder.
+            target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_stub.cpp)
+            set(OPENSSL_USE_STATIC_LIBS TRUE)
         elseif(APPLE)
             target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_vt.mm)
             target_link_libraries(${PROJECT_NAME} PRIVATE
@@ -224,8 +228,9 @@ if(HOLLYCAST_HAVE_REMOTE_PLAY)
                 set(ENABLE_OPENSSL ON)
             endif()
         endif()
-        if(APPLE)
-            # Keep warnings visible for the pinned libSRTP in universal builds.
+        if(APPLE OR MINGW)
+            # Keep warnings visible for the pinned libSRTP, whose diagnostics
+            # also trigger MinGW printf format warnings.
             set(ENABLE_WARNINGS_AS_ERRORS OFF)
         endif()
         add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/libdatachannel"

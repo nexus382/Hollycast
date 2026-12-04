@@ -259,6 +259,8 @@ keyboard, and pointer events cannot overwrite native commands or open a menu.
 For a phone fishing rod test, set `HOLLYCAST_HARNESS_ALLOW_PHONE_ROD=1` before
 launching the disposable session. A paired phone rod can then send input through
 the normal controller path. Use one input source at a time on the rod's port.
+For a phone steering wheel test, set `HOLLYCAST_HARNESS_ALLOW_PHONE_WHEEL=1`
+before launch and use one input source at a time on the paired port.
 Use native `ui` commands for interaction; the operating-system window Close
 button still works. Game controls do not also navigate the menu bar during
 gameplay. `press` accepts an optional `--port` (default 0). Ports are 0..3, stick axes

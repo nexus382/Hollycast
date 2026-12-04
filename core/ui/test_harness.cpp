@@ -40,6 +40,7 @@ static std::string session;
 static bool announced;
 static std::atomic<bool> ownsControllerInput{false};
 static std::atomic<bool> allowPhoneRodInput{false};
+static std::atomic<bool> allowPhoneWheelInput{false};
 static Clock::time_point nextPoll;
 struct Pending {
 	std::string id, op;
@@ -86,9 +87,13 @@ bool controllerInputOwned() { return ownsControllerInput.load(std::memory_order_
 bool acceptsControllerInput(std::string_view api, std::string_view id)
 {
 	constexpr std::string_view phoneRodPrefix = "phone_fishing_rod_uid";
+	constexpr std::string_view phoneWheelPrefix = "phone_steering_wheel_uid";
 	return !controllerInputOwned() || api == ControllerApiName
-			|| (allowPhoneRodInput.load(std::memory_order_relaxed)
-				&& api == "remoteplay" && id.substr(0, phoneRodPrefix.size()) == phoneRodPrefix);
+			|| (api == "remoteplay"
+				&& ((allowPhoneRodInput.load(std::memory_order_relaxed)
+					&& id.substr(0, phoneRodPrefix.size()) == phoneRodPrefix)
+					|| (allowPhoneWheelInput.load(std::memory_order_relaxed)
+						&& id.substr(0, phoneWheelPrefix.size()) == phoneWheelPrefix)));
 }
 
 class HarnessGamepad final : public GamepadDevice {
@@ -686,6 +691,8 @@ void prepareStorage()
 	// published atomically before they can affect this disposable session.
 	const char *phoneRod = std::getenv("HOLLYCAST_HARNESS_ALLOW_PHONE_ROD");
 	allowPhoneRodInput.store(phoneRod && std::string_view(phoneRod) == "1", std::memory_order_relaxed);
+	const char *phoneWheel = std::getenv("HOLLYCAST_HARNESS_ALLOW_PHONE_WHEEL");
+	allowPhoneWheelInput.store(phoneWheel && std::string_view(phoneWheel) == "1", std::memory_order_relaxed);
 	ownsControllerInput.store(true, std::memory_order_relaxed);
 	set_user_config_dir(utf8(root / "home"));
 	set_user_data_dir(utf8(root / "home" / "data"));

@@ -29,13 +29,15 @@ inline constexpr int maxVideoBitrateKbps = 16000;
 inline constexpr int minJpegQuality = 30;
 inline constexpr int maxJpegQuality = 95;
 
+enum class PhoneController { None, FishingRod, SteeringWheel };
 enum class PlayerState { Available, Joining, Connected };
 
 struct ServerStatus
 {
 	bool running = false;
 	int port = 0;
-	int rodPort = -1;	// Maple port for a phone fishing rod session
+	PhoneController phoneController = PhoneController::None;
+	int phonePort = -1;	// Fixed Maple port for a dedicated phone controller
 	std::string pin;		// current session PIN (host display only)
 	std::string error;
 	std::array<PlayerState, 4> players = {};
@@ -46,9 +48,10 @@ bool serverStart(bool bindLan, std::string& error);
 void serverStop();
 bool serverIsRunning();
 ServerStatus serverStatus();
-bool rodServerStart(bool bindLan, int maplePort, std::string& error);
-void rodServerStop();
-ServerStatus rodServerStatus();
+PhoneController phoneControllerForPort(int maplePort);
+bool phoneServerStart(bool bindLan, int maplePort, PhoneController controller, std::string& error);
+void phoneServerStop();
+ServerStatus phoneServerStatus();
 // Publish the saved settings from the host UI to the streaming workers.
 void updateStreamSettings();
 
