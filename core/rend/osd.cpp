@@ -120,8 +120,8 @@ std::optional<StereoOverlayLayout> getStereoOverlayLayout([[maybe_unused]] unsig
 	float shiftX, shiftY, scaleX;
 	if (canvas.size.x > 0 && canvas.size.y > 0 && GetMouseStereoViewport(eye, width, height, game, shiftX, shiftY, scaleX))
 	{
-		const int logicalWidth = stereo_sbs::layout() == stereo_sbs::Layout::Full ? canvas.size.x : width;
-		return StereoOverlayLayout{canvas, game, logicalWidth, height, shiftX, shiftY, scaleX};
+		const auto logicalSize = stereo_sbs::overlaySize(canvas, width, height);
+		return StereoOverlayLayout{canvas, game, logicalSize.x, logicalSize.y, shiftX, shiftY, scaleX};
 	}
 #endif
 	return std::nullopt;

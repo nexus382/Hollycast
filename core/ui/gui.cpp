@@ -123,9 +123,14 @@ std::unique_ptr<ImGuiDriver> imguiDriver;
 
 ImVec2 ImGuiDriver::getDisplaySize() const
 {
-	const int width = stereoMenu && stereo_sbs::layout() == stereo_sbs::Layout::Full
-			? settings.display.width / 2 : settings.display.width;
-	return {static_cast<float>(width), static_cast<float>(settings.display.height)};
+	const int width = settings.display.width;
+	const int height = settings.display.height;
+	if (!stereoMenu)
+		return {static_cast<float>(width), static_cast<float>(height)};
+
+	const Rect canvas = stereo_sbs::eyeRectangle(0, width, height, 0, 0.f);
+	const auto logicalSize = stereo_sbs::overlaySize(canvas, width, height);
+	return {static_cast<float>(logicalSize.x), static_cast<float>(logicalSize.y)};
 }
 
 ImVec2 ImGuiDriver::mapPointerPosition(ImVec2 position) const
