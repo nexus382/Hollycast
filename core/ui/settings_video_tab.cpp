@@ -20,6 +20,7 @@
 #include "settings_new.h"
 #include "settings_new_internal.h"
 #include "shader_preview_layout.h"
+#include "rend/stereo_sbs.h"
 #include "gui_menu.h"
 #include "app_update_package.h"
 #ifdef USE_METAL
@@ -762,6 +763,106 @@ void renderVideoTab()
 				"Very slow, and generally incompatible with upscaling and widescreen.\n\n"
 				"Only enable if a game needs it, and be prepared to lower Internal Resolution."
 			));
+
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		if (stereo_sbs::supportsRenderer(config::RendererType.get()) && settings.platform.isConsole())
+		{
+			const bool available = !config::EmulateFramebuffer && !config::Rotate90;
+			ImGui::BeginDisabled(!available || config::StereoSbs.isReadOnly());
+			RenderGeneralToggleSettingRow(
+				"StereoSbs",
+				ICON_FA_DISPLAY,
+				T("Side-by-Side 3D"),
+				T("Show two eye views for side-by-side 3D."),
+				static_cast<bool>(config::StereoSbs),
+				[](bool enabled) { config::StereoSbs.set(enabled); },
+				T("Requires standard Vulkan, Direct3D 11, or OpenGL with per-pixel sorting, rotation, full framebuffer emulation, and display shaders off.")
+			);
+			ImGui::EndDisabled();
+
+			if (config::StereoSbs)
+			{
+				ImGui::BeginDisabled(!available || config::StereoFullSbs.isReadOnly()
+						|| config::StereoNativeFullSbs.isReadOnly());
+				const char *layouts[] = { T("Half SBS"), T("Full SBS") };
+				int layout = static_cast<int>(stereo_sbs::layout());
+				ImGui::SetNextItemWidth(uiScaled(240.f));
+				if (ImGui::Combo(T("SBS Layout"), &layout, layouts, IM_ARRAYSIZE(layouts)))
+				{
+					config::StereoFullSbs.set(static_cast<stereo_sbs::Layout>(layout) == stereo_sbs::Layout::Full);
+					config::StereoNativeFullSbs.set(false);
+				}
+				ImGui::EndDisabled();
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+					ImGui::SetTooltip("%s", T("Half SBS compresses each eye horizontally. Full SBS preserves the image proportions and fits each eye into its half of the output."));
+
+				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly());
+				// 100% matches the prototype's original separation.
+				constexpr float separationPerPercent = config::DefaultStereoSeparation / 100.f;
+				float strength = config::StereoSeparation.get() / separationPerPercent;
+				ImGui::SetNextItemWidth(uiScaled(240.f));
+				if (allowSettingsTouchDrag(ImGui::SliderFloat(T("3D Strength"), &strength, 0.f, 200.f, "%.0f%%",
+						ImGuiSliderFlags_AlwaysClamp)))
+					config::StereoSeparation.set(strength * separationPerPercent);
+				ImGui::EndDisabled();
+
+				ImGui::BeginDisabled(!available || config::StereoConvergence.isReadOnly());
+				ImGui::SetNextItemWidth(uiScaled(240.f));
+				allowSettingsTouchDrag(ImGui::SliderFloat(T("Convergence"), &config::StereoConvergence.get(), 0.f, 1.f, "%.4f",
+						ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp));
+				ImGui::EndDisabled();
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+					ImGui::SetTooltip("%s", T("Higher values bring the screen plane closer. Objects at that depth line up in both eyes."));
+
+				RenderGeneralToggleSettingRow(
+					"StereoNearCutoffEnabled",
+					ICON_FA_DISPLAY,
+					T("Near Depth Cutoff"),
+					T("If the HUD pops out too much, use this setting to make it sit flat on the screen."),
+					static_cast<bool>(config::StereoNearCutoffEnabled),
+					[](bool enabled) { config::StereoNearCutoffEnabled.set(enabled); },
+					nullptr,
+					!available || config::StereoNearCutoffEnabled.isReadOnly());
+
+				if (config::StereoNearCutoffEnabled)
+				{
+					ImGui::BeginDisabled(!available || config::StereoNearCutoff.isReadOnly());
+					ImGui::SetNextItemWidth(uiScaled(240.f));
+					float cutoff = config::StereoNearCutoff.get();
+					if (allowSettingsTouchDrag(ImGui::SliderFloat(T("Cutoff Depth"), &cutoff,
+							stereo_sbs::MinNearCutoff, stereo_sbs::MaxNearCutoff, "%.4f",
+							ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)))
+						config::StereoNearCutoff.set(cutoff);
+					ImGui::EndDisabled();
+					if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+						ImGui::SetTooltip("%s", T("Lower values flatten more of the scene, including nearby gameplay objects."));
+				}
+
+				RenderGeneralToggleSettingRow(
+					"StereoSwapEyes",
+					ICON_FA_RIGHT_LEFT,
+					T("Swap Eyes"),
+					T("Reverse the left and right eye views."),
+					static_cast<bool>(config::StereoSwapEyes),
+					[](bool enabled) { config::StereoSwapEyes.set(enabled); },
+					nullptr,
+					!available || config::StereoSwapEyes.isReadOnly());
+
+				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly()
+						|| config::StereoConvergence.isReadOnly() || config::StereoSwapEyes.isReadOnly()
+						|| config::StereoNearCutoffEnabled.isReadOnly() || config::StereoNearCutoff.isReadOnly());
+				if (ImGui::Button(T("Reset 3D Tuning")))
+				{
+					config::StereoSeparation.set(config::DefaultStereoSeparation);
+					config::StereoConvergence.set(config::DefaultStereoConvergence);
+					config::StereoSwapEyes.set(false);
+					config::StereoNearCutoffEnabled.set(false);
+					config::StereoNearCutoff.set(config::DefaultStereoNearCutoff);
+				}
+				ImGui::EndDisabled();
+			}
+		}
+#endif
 
 		RenderGeneralToggleSettingRow(
 			"CustomTextures",

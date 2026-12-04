@@ -77,6 +77,8 @@ struct Renderer
 	virtual bool Render() = 0;
 	virtual void RenderFramebuffer(const FramebufferInfo& info) = 0;
 	virtual bool RenderLastFrame() { return false; }
+	virtual bool CanPresentStereoSbs() const { return false; }
+	virtual bool HasStereoSbsFrame() const { return false; }
 	// Get the last rendered frame pixel data in RGB format
 	// The returned image is rotated and scaled (upward orientation and square pixels)
 	// If both width and height are zero, the internal render resolution will be used.

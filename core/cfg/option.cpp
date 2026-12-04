@@ -180,6 +180,16 @@ Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", true);
 Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", false);
 #endif
 Option<bool> EmulateFramebuffer("rend.EmulateFramebuffer", false);
+// Keep the configuration keys used by the first Vulkan prototype.
+Option<bool> StereoSbs("rend.VulkanStereoSbs", false);
+Option<bool> StereoFullSbs("rend.VulkanStereoFullSbs", false);
+// Keep reading the old native-only selection as Full SBS.
+Option<bool> StereoNativeFullSbs("rend.StereoNativeFullSbs", false);
+Option<float> StereoSeparation("rend.StereoSeparation", DefaultStereoSeparation);
+Option<float> StereoConvergence("rend.StereoConvergence", DefaultStereoConvergence);
+Option<bool> StereoNearCutoffEnabled("rend.StereoNearCutoffEnabled", false);
+Option<float> StereoNearCutoff("rend.StereoNearCutoff", DefaultStereoNearCutoff);
+Option<bool> StereoSwapEyes("rend.StereoSwapEyes", false);
 Option<bool> FixUpscaleBleedingEdge("rend.FixUpscaleBleedingEdge", true);
 Option<bool> CustomGpuDriver("rend.CustomGpuDriver", false);
 Option<bool> FramePacing("rend.FramePacing", true);

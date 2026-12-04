@@ -58,6 +58,8 @@ public:
 			desc.ScissorEnable = false;
 			desc.DepthClipEnable = true;
 			device->CreateRasterizerState(&desc, &rasterizerState.get());
+			desc.ScissorEnable = true;
+			device->CreateRasterizerState(&desc, &scissorRasterizerState.get());
 		}
 		// Depth-stencil state
 		{
@@ -94,10 +96,11 @@ public:
 	}
 
 	void draw(ComPtr<ID3D11ShaderResourceView>& texView, ComPtr<ID3D11SamplerState> sampler, const float *color = nullptr,
-			float x = -1.f, float y = -1.f, float w = 2.f, float h = 2.f, bool rotate = false)
+			float x = -1.f, float y = -1.f, float w = 2.f, float h = 2.f, bool rotate = false,
+			const D3D11_RECT *scissor = nullptr)
 	{
 		static const float white[] = { 1.f, 1.f, 1.f, 1.f };
-		drawInternal(texView, sampler, pixelShader, color == nullptr ? white : color, sizeof(white), x, y, w, h, rotate);
+		drawInternal(texView, sampler, pixelShader, color == nullptr ? white : color, sizeof(white), x, y, w, h, rotate, scissor);
 	}
 
 	void drawWithPixelShader(ComPtr<ID3D11ShaderResourceView>& texView, ComPtr<ID3D11SamplerState> sampler,
@@ -136,17 +139,19 @@ public:
 private:
 	void drawInternal(ComPtr<ID3D11ShaderResourceView>& texView, ComPtr<ID3D11SamplerState> sampler,
 			ID3D11PixelShader *customPixelShader, const void *constants, size_t constantsSize,
-			float x, float y, float w, float h, bool rotate)
+			float x, float y, float w, float h, bool rotate, const D3D11_RECT *scissor = nullptr)
 	{
 		ID3D11ShaderResourceView *view = texView;
 		ID3D11SamplerState *state = sampler;
-		drawInternal(&view, &state, 1, nullptr, customPixelShader, constants, constantsSize, x, y, w, h, rotate);
+		drawInternal(&view, &state, 1, nullptr, customPixelShader, constants, constantsSize, x, y, w, h, rotate,
+				4, nullptr, 0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, false, scissor);
 	}
 
 	void drawInternal(ID3D11ShaderResourceView *const *textureViews,
 			ID3D11SamplerState *const *samplers, UINT inputCount, ID3D11VertexShader *customVertexShader, ID3D11PixelShader *customPixelShader,
 			const void *constants, size_t constantsSize, float x, float y, float w, float h, bool rotate, UINT vertexCount = 4, ID3D11DepthStencilState *stencil = nullptr, UINT stencilReference = 0,
-			D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, bool generatedVertices = false)
+			D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, bool generatedVertices = false,
+			const D3D11_RECT *scissor = nullptr)
 	{
 		if (constantsSize > ConstantBufferBytes) {
 			WARN_LOG(RENDERER, "Quad constant data exceeds the allocated constant buffer");
@@ -174,7 +179,9 @@ private:
 
 		// Render states
 		deviceContext->OMSetDepthStencilState(stencil != nullptr ? stencil : static_cast<ID3D11DepthStencilState *>(depthStencilState), stencilReference);
-		deviceContext->RSSetState(rasterizerState);
+		deviceContext->RSSetState(scissor != nullptr ? scissorRasterizerState : rasterizerState);
+		if (scissor != nullptr)
+			deviceContext->RSSetScissorRects(1, scissor);
 		deviceContext->IASetPrimitiveTopology(topology);
 		deviceContext->VSSetShader(customVertexShader != nullptr ? customVertexShader : (rotate ? rotateVertexShader : vertexShader), nullptr, 0);
 		deviceContext->PSSetShader(customPixelShader, nullptr, 0);
@@ -214,6 +221,7 @@ private:
 	ComPtr<ID3D11Buffer> vertexBuffer;
 	ComPtr<ID3D11Buffer> constantBuffer;
 	ComPtr<ID3D11RasterizerState> rasterizerState;
+	ComPtr<ID3D11RasterizerState> scissorRasterizerState;
 	ComPtr<ID3D11DepthStencilState> depthStencilState;
 	ComPtr<ID3D11VertexShader> vertexShader;
 	ComPtr<ID3D11VertexShader> rotateVertexShader;

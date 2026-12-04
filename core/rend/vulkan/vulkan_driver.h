@@ -22,6 +22,8 @@
 #include "imgui_impl_vulkan.h"
 #include "vulkan_context.h"
 #include "texture.h"
+#include "rend/stereo_sbs.h"
+#include <array>
 #include <unordered_map>
 
 class VulkanDriver final : public ImGuiDriver
@@ -43,6 +45,23 @@ public:
 
 	void newFrame() override {
 		ImGui_ImplVulkan_NewFrame();
+		stereoUiRects = {};
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		VulkanContext *context = getContext();
+		if (gui_is_open())
+			context->PrepareStereoPresentation();
+		if (gui_is_open() ? context->CanPresentStereoSbs() : context->LastFrameIsStereoSbs())
+		{
+			for (unsigned eye = 0; eye < stereoUiRects.size(); ++eye)
+			{
+				const Rect rect = stereo_sbs::menuRectangle(eye, settings.display.width, settings.display.height);
+				if (rect.size.x > 0 && rect.size.y > 0)
+					stereoUiRects[eye] = {{rect.origin.x, rect.origin.y},
+							{static_cast<u32>(rect.size.x), static_cast<u32>(rect.size.y)}};
+			}
+		}
+#endif
+		setStereoMenu(stereoUiRects[0].extent.width != 0);
 	}
 
 	void renderDrawData(ImDrawData *drawData, bool gui_open) override
@@ -50,6 +69,7 @@ public:
 		VulkanContext *context = getContext();
 		if (!context->IsValid())
 			return;
+		const bool stereoUi = stereoUiRects[0].extent.width != 0;
 		try {
 			bool rendering = context->IsRendering();
 			if (!rendering)
@@ -57,7 +77,7 @@ public:
 			if (!rendering || newFrameStarted)
 			{
 				context->BeginRenderPass();
-				if (renderer->RenderLastFrame())
+				if (renderer->RenderLastFrame() && (!gui_open || context->LastFrameIsStereoSbs() == stereoUi))
 					context->PresentLastFrame();
 			}
 			if (!justStarted)
@@ -66,7 +86,11 @@ public:
 				static const float scopeColor[4] = {0.26f, 0.59f, 0.98f, 0.31f};
 				CommandBufferDebugScope _(targetCommandBuffer, "ImGui", scopeColor);
 				// Record Imgui Draw Data and draw funcs into command buffer
-				ImGui_ImplVulkan_RenderDrawData(drawData, (VkCommandBuffer)getCommandBuffer());
+				if (stereoUi)
+					ImGui_ImplVulkan_RenderDrawData(drawData, (VkCommandBuffer)targetCommandBuffer, VK_NULL_HANDLE,
+							stereoUiRects.data(), stereoUiRects.size());
+				else
+					ImGui_ImplVulkan_RenderDrawData(drawData, (VkCommandBuffer)targetCommandBuffer);
 			}
 			justStarted = false;
 			if (!rendering || newFrameStarted)
@@ -203,6 +227,7 @@ private:
 		return context->GetCurrentCommandBuffer();
 	}
 
+	std::array<VkRect2D, 2> stereoUiRects{};
 	std::unordered_map<std::string, VkTexture> textures;
 	vk::UniqueSampler linearSampler;
 	vk::UniqueSampler pointSampler;

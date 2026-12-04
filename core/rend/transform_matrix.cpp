@@ -84,7 +84,19 @@ bool TransformMatrix::isClipped() const
 			|| clip.bottomRight().x < width - 1;
 }
 
-void TransformMatrix::CalcMatrices(const rend_context *renderingContext, int width, int height)
+static float getDisplayAspectRatio(float displayAspect)
+{
+	return displayAspect > 0.f ? displayAspect : (float)settings.display.width / settings.display.height;
+}
+
+float getWidescreenHorizontalScale(float displayAspect)
+{
+	if (config::SuperWidescreen)
+		return getDisplayAspectRatio(displayAspect) / 4.f * 3.f;
+	return 4.f / 3.f;
+}
+
+void TransformMatrix::CalcMatrices(const rend_context *renderingContext, int width, int height, float displayAspect)
 {
 	const int flipY = directx ? -1 : 1;
 
@@ -106,11 +118,12 @@ void TransformMatrix::CalcMatrices(const rend_context *renderingContext, int wid
 		float widescreenShift;
 		if (config::Widescreen && !config::Rotate90 && !config::EmulateFramebuffer)
 		{
-			widescreenShift = 1.f - dcViewport.x / dcViewport.y * renderViewport.y / renderViewport.x;
-			if (config::SuperWidescreen)
-				dcViewport.x *= (float)settings.display.width / settings.display.height / 4.f * 3.f;
-			else
-				dcViewport.x *= 4.f / 3.f;
+			const float sceneScale = getWidescreenHorizontalScale(displayAspect);
+			// The Native Full eye still uses the shared source target dimensions.
+			// Center by its projection scale when the display and source aspects differ.
+			widescreenShift = 1.f - (displayAspect > 0.f && config::SuperWidescreen
+					? 1.f / sceneScale : dcViewport.x / dcViewport.y * renderViewport.y / renderViewport.x);
+			dcViewport.x *= sceneScale;
 		}
 		else {
 			widescreenShift = 0;
@@ -266,12 +279,7 @@ void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& heig
 			float w = width * upscaling;
 			float h = height * upscaling;
 			if (config::Widescreen && !config::Rotate90)
-			{
-				if (config::SuperWidescreen)
-					w *= (float)settings.display.width / settings.display.height / 4.f * 3.f;
-				else
-					w *= 4.f / 3.f;
-			}
+				w *= getWidescreenHorizontalScale();
 			if (!config::Rotate90)
 				w = std::round(w / 2.f) * 2.f;
 			h = std::round(h);
@@ -304,7 +312,7 @@ void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& heig
 	}
 }
 
-float getOutputFramebufferAspectRatio()
+float getOutputFramebufferAspectRatio(float displayAspect)
 {
 	float aspectRatio;
 	if (config::Rotate90)
@@ -316,7 +324,7 @@ float getOutputFramebufferAspectRatio()
 		if (config::Widescreen && !config::EmulateFramebuffer)
 		{
 			if (config::SuperWidescreen)
-				aspectRatio = (float)settings.display.width / settings.display.height;
+				aspectRatio = getDisplayAspectRatio(displayAspect);
 			else
 				aspectRatio = 16.f / 9.f;
 		}
@@ -327,7 +335,7 @@ float getOutputFramebufferAspectRatio()
 	}
 
 	if (config::StretchToFill)
-		return (float)settings.display.width / settings.display.height;
+		return getDisplayAspectRatio(displayAspect);
 
 	return aspectRatio * config::ScreenStretching / 100.f;
 }
@@ -403,7 +411,7 @@ void getWindowboxDimensions(int outwidth, int outheight, float renderAR, int& dx
 	}
 }
 
-void getVideoShift(float& x, float& y)
+void getVideoShift(float& x, float& y, float displayAspect)
 {
 	const bool vga = FB_R_CTRL.vclk_div == 1;
 	switch (SPG_LOAD.hcount)
@@ -457,14 +465,15 @@ void getVideoShift(float& x, float& y)
 	}
 	if (config::StretchToFill)
 	{
+		displayAspect = getDisplayAspectRatio(displayAspect);
 		float aspectRatio = config::Rotate90 ? 3.f / 4.f : 4.f / 3.f;
 
 		if (!config::Rotate90 && config::Widescreen && !config::EmulateFramebuffer)
 			aspectRatio = config::SuperWidescreen
-					? (float)settings.display.width / settings.display.height
+					? displayAspect
 					: 16.f / 9.f;
 
-		x *= ((float)settings.display.width / settings.display.height) / aspectRatio;
+		x *= displayAspect / aspectRatio;
 	}
 	else
 	{

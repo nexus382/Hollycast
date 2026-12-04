@@ -37,6 +37,16 @@ extern s32 mo_y_prev[4];
 void SetMousePosition(int x, int y, int width, int height, u32 mouseId = 0);
 void SetRelativeMousePosition(float xrel, float yrel, u32 mouseId = 0);
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+struct Rect;
+// Eye rectangles use drawable pixels. Video shift is a fraction of the eye size.
+void SetMouseStereoViewport(int width, int height, const Rect& leftEye, const Rect& rightEye,
+		float shiftX, float shiftY, bool scene, float displayAspect);
+// Guest coordinates normalized to 0..1 project into the eye with x * scaleX + shiftX and y + shiftY.
+bool GetMouseStereoViewport(unsigned eye, int width, int height, Rect& rect, float& shiftX, float& shiftY, float& scaleX);
+void ClearMouseStereoViewport();
+#endif
+
 class MouseInputMapping : public InputMapping
 {
 public:

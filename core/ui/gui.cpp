@@ -29,6 +29,7 @@
 #include "audio/ui_sound.h"
 #include "custom_theme.h"
 #include "rend/osd.h"
+#include "rend/stereo_sbs.h"
 #include "cfg/cfg.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -113,11 +114,99 @@ using namespace i18n;
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 bool game_started;
 
 int insetLeft, insetRight, insetTop, insetBottom;
 std::unique_ptr<ImGuiDriver> imguiDriver;
+
+ImVec2 ImGuiDriver::getDisplaySize() const
+{
+	const int width = settings.display.width;
+	const int height = settings.display.height;
+	if (!stereoMenu)
+		return {static_cast<float>(width), static_cast<float>(height)};
+
+	const Rect canvas = stereo_sbs::menuRectangle(0, width, height);
+	const auto logicalSize = stereo_sbs::overlaySize(canvas, width, height);
+	return {static_cast<float>(logicalSize.x), static_cast<float>(logicalSize.y)};
+}
+
+ImVec2 ImGuiDriver::mapPointerPosition(ImVec2 position) const
+{
+	if (!stereoMenu)
+		return position;
+
+	const ImVec2 size = getDisplaySize();
+	for (unsigned eye = 0; eye < 2; ++eye)
+	{
+		const Rect rect = stereo_sbs::menuRectangle(eye, settings.display.width, settings.display.height);
+		const float x = position.x - rect.origin.x;
+		const float y = position.y - rect.origin.y;
+		if (x >= 0.f && x < rect.size.x && y >= 0.f && y < rect.size.y)
+			return {x * size.x / rect.size.x, y * size.y / rect.size.y};
+	}
+	return {-FLT_MAX, -FLT_MAX};
+}
+
+void ImGuiDriver::renderMenuDrawData(ImDrawData* drawData, void (*draw)(ImDrawData*))
+{
+	if (!stereoMenu)
+	{
+		draw(drawData);
+		return;
+	}
+
+	const ImVec2 size = drawData->DisplaySize;
+	if (size.x < 1.f || size.y < 1.f)
+		return;
+
+	// Keep one logical ImGui frame and one backend upload for both eyes.
+	ImDrawData stereoData;
+	stereoData.Valid = drawData->Valid;
+	stereoData.DisplayPos = drawData->DisplayPos;
+	stereoData.DisplaySize = {static_cast<float>(settings.display.width), static_cast<float>(settings.display.height)};
+	stereoData.FramebufferScale = drawData->FramebufferScale;
+	stereoData.OwnerViewport = drawData->OwnerViewport;
+	stereoData.Textures = drawData->Textures;
+
+	auto deleteList = [](ImDrawList* list) { IM_DELETE(list); };
+	std::vector<std::unique_ptr<ImDrawList, decltype(deleteList)>> lists;
+	lists.reserve(drawData->CmdLists.Size * 2);
+	const ImVec2 origin = drawData->DisplayPos;
+	for (unsigned eye = 0; eye < 2; ++eye)
+	{
+		const Rect rect = stereo_sbs::menuRectangle(eye, settings.display.width, settings.display.height);
+		const ImVec2 scale(rect.size.x / size.x, rect.size.y / size.y);
+		const ImVec2 offset(origin.x + rect.origin.x, origin.y + rect.origin.y);
+		for (const ImDrawList* source : drawData->CmdLists)
+		{
+			std::unique_ptr<ImDrawList, decltype(deleteList)> list(source->CloneOutput(), deleteList);
+			for (ImDrawVert& vertex : list->VtxBuffer)
+			{
+				vertex.pos.x = offset.x + (vertex.pos.x - origin.x) * scale.x;
+				vertex.pos.y = offset.y + (vertex.pos.y - origin.y) * scale.y;
+			}
+			for (ImDrawCmd& command : list->CmdBuffer)
+			{
+				ImVec4& clip = command.ClipRect;
+				clip.x = offset.x + std::clamp(clip.x - origin.x, 0.f, size.x) * scale.x;
+				clip.y = offset.y + std::clamp(clip.y - origin.y, 0.f, size.y) * scale.y;
+				clip.z = offset.x + std::clamp(clip.z - origin.x, 0.f, size.x) * scale.x;
+				clip.w = offset.y + std::clamp(clip.w - origin.y, 0.f, size.y) * scale.y;
+			}
+			// CloneOutput copies completed draw buffers without the builder state
+			// that AddDrawList expects. The source was validated by ImGui::Render.
+			stereoData.CmdLists.push_back(list.get());
+			stereoData.CmdListsCount++;
+			stereoData.TotalVtxCount += list->VtxBuffer.Size;
+			stereoData.TotalIdxCount += list->IdxBuffer.Size;
+			lists.push_back(std::move(list));
+		}
+	}
+	draw(&stereoData);
+}
 static bool styleReloadRequested;
 
 static bool inited = false;
@@ -138,10 +227,32 @@ static std::optional<PendingRackLaunch> pendingRackLaunch;
 // Android storage callbacks can invalidate this cache off the render thread.
 static std::atomic<bool> librarySavestateCacheInvalidated{false};
 std::string launchOnExitUri;
+struct MouseButtonEdge
+{
+	ImVec2 position;
+	int button;
+	bool pressed;
+};
+
+static std::mutex mouseInputMutex;
+static ImVec2 mousePosition;
 static u32 mouseButtons;
-static int mouseX, mouseY;
+static u32 suppressedMouseButtons;
 static float mouseWheel;
+static bool mouseInputTouchscreen;
+static bool mouseInputMenuOpen = true;
+static bool discardMouseEdges;
+static bool cancelMouseInput;
+static std::vector<MouseButtonEdge> mouseButtonEdges;
 static bool mouseTouchscreen;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+static std::atomic<bool> stereoPointerVisible;
+
+bool gui_uses_stereo_pointer()
+{
+	return stereoPointerVisible.load(std::memory_order_relaxed);
+}
+#endif
 static std::atomic<bool> settingsTouchInputActive{false};
 static std::string error_msg;
 static bool error_msg_shown;
@@ -526,13 +637,13 @@ void gui_set_mouse_position(int x, int y, bool touchscreen, bool harnessInput)
 		return;
 	// Native UI observations already use the framebuffer coordinates ImGui consumes.
 	const float scale = harnessInput ? 1.f : settings.display.pointScale;
-	mouseX = std::round(x * scale);
-	mouseY = std::round(y * scale);
-	mouseTouchscreen = touchscreen;
+	std::lock_guard lock(mouseInputMutex);
+	mousePosition = {std::round(x * scale), std::round(y * scale)};
+	mouseInputTouchscreen = touchscreen;
 	if (touchscreen && settingsTouchInputActive.load(std::memory_order_relaxed) && (mouseButtons & 1) != 0)
-		queueSettingsTouchSample(ImVec2(mouseX, mouseY), true);
+		queueSettingsTouchSample(mousePosition, true);
 #ifndef LIBRETRO
-	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons);
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
 #endif
 }
 
@@ -550,41 +661,127 @@ void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harne
 {
 	if (test_harness::controllerInputOwned() && !harnessInput)
 		return;
+	if (button < 0 || button >= 32)
+		return;
+	std::lock_guard lock(mouseInputMutex);
+	const u32 mask = 1u << button;
+	if (mouseInputMenuOpen && !touchscreen && button <= 3 && (suppressedMouseButtons & mask) == 0
+			&& ((mouseButtons & mask) != 0) != pressed)
+		mouseButtonEdges.push_back({mousePosition, button, pressed});
 	if (pressed)
-		mouseButtons |= 1 << button;
+		mouseButtons |= mask;
 	else
-		mouseButtons &= ~(1 << button);
-	mouseTouchscreen = touchscreen;
+	{
+		mouseButtons &= ~mask;
+		suppressedMouseButtons &= ~mask;
+	}
+	mouseInputTouchscreen = touchscreen;
 	if (touchscreen && button == 0 && settingsTouchInputActive.load(std::memory_order_relaxed))
-		queueSettingsTouchSample(ImVec2(mouseX, mouseY), pressed);
+		queueSettingsTouchSample(mousePosition, pressed);
 #ifndef LIBRETRO
-	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons);
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
 #endif
 }
 
 void gui_set_mouse_wheel(float delta) {
 	if (test_harness::controllerInputOwned())
 		return;
+	std::lock_guard lock(mouseInputMutex);
 	mouseWheel += delta;
 #ifndef LIBRETRO
-	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons, delta);
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons, delta);
 #endif
-	mouseTouchscreen = false;
+	mouseInputTouchscreen = false;
+}
+
+void gui_cancel_mouse_input()
+{
+	if (test_harness::controllerInputOwned())
+		return;
+	std::lock_guard lock(mouseInputMutex);
+	mouseButtonEdges.clear();
+	mousePosition = {-1.f, -1.f};
+	mouseButtons = suppressedMouseButtons = 0;
+	mouseWheel = 0.f;
+	mouseInputTouchscreen = false;
+	cancelMouseInput = true;
+#ifndef LIBRETRO
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
+#endif
 }
 
 static void gui_newFrame()
 {
 	imguiDriver->newFrame();
-	ImGui::GetIO().DisplaySize.x = settings.display.width;
-	ImGui::GetIO().DisplaySize.y = settings.display.height;
+	ImGui::GetIO().DisplaySize = imguiDriver->getDisplaySize();
 
 	ImGuiIO& io = ImGui::GetIO();
 
+	ImVec2 position;
+	u32 buttons;
+	float wheel = 0.f;
+	bool discardEdges, cancelInput;
+	std::vector<MouseButtonEdge> edges;
+	{
+		std::lock_guard lock(mouseInputMutex);
+		position = mousePosition;
+		mouseTouchscreen = mouseInputTouchscreen;
+		buttons = mouseButtons & ~(mouseTouchscreen ? 0u : suppressedMouseButtons);
+		if (io.WantCaptureMouse)
+			wheel = std::exchange(mouseWheel, 0.f);
+		discardEdges = std::exchange(discardMouseEdges, false);
+		cancelInput = std::exchange(cancelMouseInput, false);
+		edges.swap(mouseButtonEdges);
+	}
+
+	if (discardEdges || cancelInput)
+	{
+		// ImGui can still hold button events trickled from the previous frame.
+		// Cancel held buttons without sending a release that could activate a widget.
+		auto& queue = GImGui->InputEventsQueue;
+		if (!queue.empty())
+		{
+			const auto end = std::remove_if(queue.begin(), queue.end(), [cancelInput](const ImGuiInputEvent& event) {
+				switch (event.Type)
+				{
+				case ImGuiInputEventType_MouseButton:
+					return cancelInput || event.MouseButton.MouseSource == ImGuiMouseSource_Mouse;
+				case ImGuiInputEventType_MousePos:
+					return cancelInput || event.MousePos.MouseSource == ImGuiMouseSource_Mouse;
+				case ImGuiInputEventType_MouseWheel:
+					return cancelInput || event.MouseWheel.MouseSource == ImGuiMouseSource_Mouse;
+				default:
+					return false;
+				}
+			});
+			if (end != queue.end())
+				queue.erase(end, queue.end());
+		}
+		if (cancelInput || io.MouseSource == ImGuiMouseSource_Mouse)
+		{
+			if (GImGui->ActiveIdSource == ImGuiInputSource_Mouse && ImGui::IsAnyMouseDown())
+				ImGui::ClearActiveID();
+			io.ClearInputMouse();
+			io.MouseCtrlLeftAsRightClick = false;
+		}
+	}
+
+	const auto mapPosition = [&](const ImVec2& point) {
+		return point.x >= 0 && point.x < settings.display.width && point.y >= 0 && point.y < settings.display.height
+				? imguiDriver->mapPointerPosition(point) : ImVec2(-FLT_MAX, -FLT_MAX);
+	};
+	// Submit each button with its event position so ImGui can trickle fast clicks.
+	io.AddMouseSourceEvent(ImGuiMouseSource_Mouse);
+	for (const MouseButtonEdge& edge : edges)
+	{
+		const ImVec2 point = mapPosition(edge.position);
+		io.AddMousePosEvent(point.x, point.y);
+		io.AddMouseButtonEvent(edge.button, edge.pressed);
+	}
+
 	io.AddMouseSourceEvent(mouseTouchscreen ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
-	const bool pointerInDisplay = mouseX >= 0 && mouseX < settings.display.width
-			&& mouseY >= 0 && mouseY < settings.display.height;
-	const ImVec2 pointerPosition = pointerInDisplay ? ImVec2(mouseX, mouseY) : ImVec2(-FLT_MAX, -FLT_MAX);
-	const bool pointerPressed = (mouseButtons & 1) != 0;
+	const ImVec2 pointerPosition = mapPosition(position);
+	const bool pointerPressed = (buttons & 1) != 0;
 	static bool settingsHadPointerInput = false;
 	const bool inSettings = gui_state == GuiState::Settings;
 	const bool handled = (inSettings || settingsHadPointerInput)
@@ -596,13 +793,10 @@ static void gui_newFrame()
 		io.AddMouseButtonEvent(ImGuiMouseButton_Left, pointerPressed);
 	}
 	if (io.WantCaptureMouse)
-	{
-		io.AddMouseWheelEvent(0, -mouseWheel / 16);
-		mouseWheel = 0;
-	}
-	io.AddMouseButtonEvent(ImGuiMouseButton_Right, (mouseButtons & (1 << 1)) != 0);
-	io.AddMouseButtonEvent(ImGuiMouseButton_Middle, (mouseButtons & (1 << 2)) != 0);
-	io.AddMouseButtonEvent(3, (mouseButtons & (1 << 3)) != 0);
+		io.AddMouseWheelEvent(0, -wheel / 16);
+	io.AddMouseButtonEvent(ImGuiMouseButton_Right, (buttons & (1 << 1)) != 0);
+	io.AddMouseButtonEvent(ImGuiMouseButton_Middle, (buttons & (1 << 2)) != 0);
+	io.AddMouseButtonEvent(3, (buttons & (1 << 3)) != 0);
 
 	// shows a popup navigation window even in game because of the OSD
 	//io.AddKeyEvent(ImGuiKey_GamepadFaceLeft, ((kcode[0] & DC_BTN_X) == 0));
@@ -678,7 +872,6 @@ void gui_set_insets(int left, int right, int top, int bottom)
 
 #if 0
 #include "oslib/timeseries.h"
-#include <vector>
 TimeSeries renderTimes;
 TimeSeries vblankTimes;
 
@@ -2341,8 +2534,9 @@ static void gui_display_game_info()
 	const GameInfoMedia media = load_game_info_media(game);
 
 	ImVec2 windowPos(static_cast<float>(insetLeft), static_cast<float>(insetTop));
-	ImVec2 windowSize(std::max(0, settings.display.width - insetLeft - insetRight),
-			std::max(0, settings.display.height - insetTop - insetBottom));
+	const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+	ImVec2 windowSize(std::max(0.f, displaySize.x - insetLeft - insetRight),
+			std::max(0.f, displaySize.y - insetTop - insetBottom));
 	ImGui::SetNextWindowPos(windowPos);
 	ImGui::SetNextWindowSize(windowSize);
 	ImguiStyleVar _1(ImGuiStyleVar_WindowRounding, 0);
@@ -4642,7 +4836,7 @@ static void drawBoxartBackground()
 	GameBoxart art = boxart.getBoxart(game);
 	ImguiFileTexture tex(art.boxartPath);
 	ImDrawList *dl = ImGui::GetBackgroundDrawList();
-	tex.draw(dl, ImVec2(0, 0), ImVec2(settings.display.width, settings.display.height), 1.f);
+	tex.draw(dl, ImVec2(0, 0), ImGui::GetIO().DisplaySize, 1.f);
 }
 
 static void gui_network_start()
@@ -5052,6 +5246,20 @@ static void gui_display_loadscreen()
     ImGui::End();
 }
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+static void drawStereoPointer(bool active)
+{
+	const ImGuiIO& io = ImGui::GetIO();
+	const ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
+	const bool visible = active && imguiDriver->isStereoMenu() && !mouseTouchscreen
+			&& ImGui::IsMousePosValid() && cursor != ImGuiMouseCursor_None;
+	if (visible)
+		ImGui::RenderMouseCursor(io.MousePos, ImGui::GetStyle().MouseCursorScale,
+				cursor, IM_COL32_WHITE, IM_COL32_BLACK, IM_COL32(0, 0, 0, 48));
+	stereoPointerVisible.store(visible, std::memory_order_relaxed);
+}
+#endif
+
 void gui_display_ui()
 {
 	FC_PROFILE_SCOPE;
@@ -5059,6 +5267,9 @@ void gui_display_ui()
 
 	if (gui_state == GuiState::Closed)
 	{
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		stereoPointerVisible.store(false, std::memory_order_relaxed);
+#endif
 		boxart.setMediaBatchPending(false);
 		return;
 	}
@@ -5101,6 +5312,9 @@ void gui_display_ui()
 		SettingsNew::renderShaderLoadingOverlay();
 #ifdef USE_RACHIEVEMENTS
 		achievements::notifier.draw(true);
+#endif
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		drawStereoPointer(gui_open);
 #endif
 		ImGui::Render();
 		gui_endFrame(gui_open);
@@ -5335,6 +5549,11 @@ void gui_draw_osd()
 		gui_setState(GuiState::Main);
 	}
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const ImGuiIO& io = ImGui::GetIO();
+	const float menuHeight = GuiMenu::mainMenuBarHeight();
+	drawStereoPointer(io.WantCaptureMouse || (menuHeight > 0.f && io.MousePos.y <= menuHeight));
+#endif
 	ImGui::Render();
 	uiThreadRunner.execTasks(std::chrono::steady_clock::now());
 }
@@ -5612,8 +5831,21 @@ void gui_setState(GuiState newState)
 		resetLibraryLongPress();
 		resetLibraryGameInfoHover();
 	}
-	gui_state = newState;
-	settingsTouchInputActive.store(newState == GuiState::Settings, std::memory_order_relaxed);
+	{
+		std::lock_guard lock(mouseInputMutex);
+		const bool menuOpen = newState != GuiState::Closed;
+		if (mouseInputMenuOpen != menuOpen)
+		{
+			mouseInputMenuOpen = menuOpen;
+			mouseButtonEdges.clear();
+			discardMouseEdges = true;
+			// A button held across the gameplay boundary belongs to the old UI.
+			if (!mouseInputTouchscreen)
+				suppressedMouseButtons = mouseButtons;
+		}
+		gui_state = newState;
+		settingsTouchInputActive.store(newState == GuiState::Settings, std::memory_order_relaxed);
+	}
 	if (newState != GuiState::Closed && newState != GuiState::Loading)
 		SettingsNew::closeShaderLiveTune();
 	if (newState == GuiState::Closed)
