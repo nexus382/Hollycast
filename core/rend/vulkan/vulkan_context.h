@@ -118,7 +118,8 @@ public:
 	void Present() noexcept;
 	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 			vk::Image depthImage = {}, vk::ImageView depthView = {}, bool hikaru = false,
-			vk::ImageAspectFlags depthAspects = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil) noexcept;
+			vk::ImageAspectFlags depthAspects = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+			bool stereoSbs = false) noexcept;
 	bool HikaruShaderNeedsSceneDepth() const;
 	void PresentLastFrame();
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
@@ -225,7 +226,8 @@ private:
 	void InitImgui();
 	void DoSwapAutomation();
 	void DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
-			bool presentationTransformApplied, bool fullPresentation, bool precomposed);
+			bool presentationTransformApplied, bool fullPresentation, bool precomposed, bool stereoSbs);
+	void DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio);
 	void pollGpuTiming();
 	vk::SurfaceKHR GetSurface() const { return *surface; }
 
@@ -310,6 +312,7 @@ private:
 	std::unique_ptr<QuadPipeline> quadPipeline;
 	std::unique_ptr<QuadPipeline> quadRotatePipeline;
 	std::unique_ptr<QuadDrawer> quadDrawer;
+	std::unique_ptr<QuadDrawer> stereoRightDrawer;
 	std::unique_ptr<QuadDrawer> quadRotateDrawer;
 	std::unique_ptr<ShaderManager> shaderManager;
 	std::unique_ptr<VulkanShaderChain> shaderChain;
@@ -323,6 +326,7 @@ private:
 	bool lastFrameFullPresentation = false;
 	bool lastFramePrecomposed = false;
 	bool lastFramePrecomposedRotation = false;
+	bool lastFrameStereoSbs = false;
 
 	std::unique_ptr<VulkanOverlay> overlay;
 	std::vector<std::vector<std::unique_ptr<Deletable>>> inFlightObjects;

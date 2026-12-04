@@ -770,7 +770,8 @@ bool ScreenDrawer::PresentFrame()
 			colorAttachments[GetCurrentImage()]->GetImageView(), viewport, aspectRatio
 #ifndef LIBRETRO
 			, preserveSceneDepth ? depthAttachment->GetImage() : vk::Image {},
-			preserveSceneDepth ? depthAttachment->GetImageView() : vk::ImageView {}
+			preserveSceneDepth ? depthAttachment->GetImageView() : vk::ImageView {}, false,
+			vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, stereo
 #endif
 	);
 
