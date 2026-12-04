@@ -29,6 +29,7 @@
 #include "audio/ui_sound.h"
 #include "custom_theme.h"
 #include "rend/osd.h"
+#include "rend/stereo_sbs.h"
 #include "cfg/cfg.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -113,11 +114,87 @@ using namespace i18n;
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 bool game_started;
 
 int insetLeft, insetRight, insetTop, insetBottom;
 std::unique_ptr<ImGuiDriver> imguiDriver;
+
+ImVec2 ImGuiDriver::mapPointerPosition(ImVec2 position) const
+{
+	if (!stereoMenu)
+		return position;
+
+	for (unsigned eye = 0; eye < 2; ++eye)
+	{
+		const Rect rect = stereo_sbs::eyeRectangle(eye, settings.display.width, settings.display.height, 0, 0.f);
+		const float x = position.x - rect.origin.x;
+		const float y = position.y - rect.origin.y;
+		if (x >= 0.f && x < rect.size.x && y >= 0.f && y < rect.size.y)
+			return {x * settings.display.width / rect.size.x, y * settings.display.height / rect.size.y};
+	}
+	return {-FLT_MAX, -FLT_MAX};
+}
+
+void ImGuiDriver::renderMenuDrawData(ImDrawData* drawData, void (*draw)(ImDrawData*))
+{
+	if (!stereoMenu)
+	{
+		draw(drawData);
+		return;
+	}
+
+	const ImVec2 size = drawData->DisplaySize;
+	if (size.x < 2.f || size.y < 1.f)
+		return;
+
+	// Keep one logical ImGui frame and one backend upload. Only the paused UI
+	// is copied into both eye regions. Gameplay OSD uses the normal draw path.
+	ImDrawData stereoData;
+	stereoData.Valid = drawData->Valid;
+	stereoData.DisplayPos = drawData->DisplayPos;
+	stereoData.DisplaySize = size;
+	stereoData.FramebufferScale = drawData->FramebufferScale;
+	stereoData.OwnerViewport = drawData->OwnerViewport;
+	stereoData.Textures = drawData->Textures;
+
+	auto deleteList = [](ImDrawList* list) { IM_DELETE(list); };
+	std::vector<std::unique_ptr<ImDrawList, decltype(deleteList)>> lists;
+	lists.reserve(drawData->CmdLists.Size * 2);
+	const ImVec2 origin = drawData->DisplayPos;
+	for (unsigned eye = 0; eye < 2; ++eye)
+	{
+		const Rect rect = stereo_sbs::eyeRectangle(eye, static_cast<int>(size.x), static_cast<int>(size.y), 0, 0.f);
+		const ImVec2 scale(rect.size.x / size.x, rect.size.y / size.y);
+		const ImVec2 offset(origin.x + rect.origin.x, origin.y + rect.origin.y);
+		for (const ImDrawList* source : drawData->CmdLists)
+		{
+			std::unique_ptr<ImDrawList, decltype(deleteList)> list(source->CloneOutput(), deleteList);
+			for (ImDrawVert& vertex : list->VtxBuffer)
+			{
+				vertex.pos.x = offset.x + (vertex.pos.x - origin.x) * scale.x;
+				vertex.pos.y = offset.y + (vertex.pos.y - origin.y) * scale.y;
+			}
+			for (ImDrawCmd& command : list->CmdBuffer)
+			{
+				ImVec4& clip = command.ClipRect;
+				clip.x = offset.x + std::clamp(clip.x - origin.x, 0.f, size.x) * scale.x;
+				clip.y = offset.y + std::clamp(clip.y - origin.y, 0.f, size.y) * scale.y;
+				clip.z = offset.x + std::clamp(clip.z - origin.x, 0.f, size.x) * scale.x;
+				clip.w = offset.y + std::clamp(clip.w - origin.y, 0.f, size.y) * scale.y;
+			}
+			// CloneOutput copies completed draw buffers without the builder state
+			// that AddDrawList expects. The source was validated by ImGui::Render.
+			stereoData.CmdLists.push_back(list.get());
+			stereoData.CmdListsCount++;
+			stereoData.TotalVtxCount += list->VtxBuffer.Size;
+			stereoData.TotalIdxCount += list->IdxBuffer.Size;
+			lists.push_back(std::move(list));
+		}
+	}
+	draw(&stereoData);
+}
 static bool styleReloadRequested;
 
 static bool inited = false;
@@ -674,7 +751,6 @@ void gui_set_insets(int left, int right, int top, int bottom)
 
 #if 0
 #include "oslib/timeseries.h"
-#include <vector>
 TimeSeries renderTimes;
 TimeSeries vblankTimes;
 

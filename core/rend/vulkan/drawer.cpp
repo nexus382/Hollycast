@@ -22,9 +22,7 @@
 #include "drawer.h"
 #include "hw/pvr/pvr_mem.h"
 #include "rend/sorter.h"
-
-#include <algorithm>
-#include <cmath>
+#include "rend/stereo_sbs.h"
 
 TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::Rect2D& clipRect)
 {
@@ -407,13 +405,9 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture, bool
 	vtxUniforms[0].ndcMat = matrices.GetNormalMatrix();
 	if (stereo)
 	{
-		const float strength = config::StereoSeparation;
-		const float convergence = config::StereoConvergence;
-		// Lower strength also tightens the disparity limit for near geometry.
-		const float maxShift = 0.025f * std::min(std::abs(strength) / config::DefaultStereoSeparation, 1.f);
-		vtxUniforms[0].stereoParams = {strength, convergence, maxShift, 0.f};
-		vtxUniforms[1] = vtxUniforms[0];
-		vtxUniforms[1].stereoParams.x = -strength;
+		vtxUniforms[0].stereoParams = stereo_sbs::vertexParams(0);
+		vtxUniforms[1].ndcMat = vtxUniforms[0].ndcMat;
+		vtxUniforms[1].stereoParams = stereo_sbs::vertexParams(1);
 	}
 	UploadMainBuffer(vtxUniforms, fragUniforms, stereo);
 

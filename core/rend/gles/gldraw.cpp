@@ -9,6 +9,7 @@
 #include "naomi2.h"
 #ifndef LIBRETRO
 #include "gl_shader_chain.h"
+#include "rend/stereo_sbs.h"
 #include "ui/settings_new.h"
 #include "ui/shader_preview_layout.h"
 #include "hw/pvr/Renderer_if.h"
@@ -180,10 +181,6 @@ void OpenGLRenderer::setGPState(const PolyParam *gp, u32 cflip)
 		const GlFramebuffer *sec = getSecondaryAccum();
 		glActiveTexture(GL_TEXTURE3);
 		glBindTexture(GL_TEXTURE_2D, sec->getTexture());
-		if (CurrentShader->secAccumSize != -1) {
-			float texSize[] { (float)sec->getWidth(), (float)sec->getHeight() };
-			glUniform2fv(CurrentShader->secAccumSize, 1, texSize);
-		}
 		glActiveTexture(GL_TEXTURE0);
 	}
 
@@ -223,6 +220,8 @@ void OpenGLRenderer::setGPState(const PolyParam *gp, u32 cflip)
 								  gp->tsp.SrcSelect == 1);
 	
 	glcache.UseProgram(CurrentShader->program);
+	if (CurrentShader->secAccumSize != -1)
+		glUniform2f(CurrentShader->secAccumSize, outputFB->getWidth(), outputFB->getHeight());
 	if (CurrentShader->trilinear_alpha != -1)
 		glUniform1f(CurrentShader->trilinear_alpha, trilinear_alpha);
 	if (gpuPalette != 0)
@@ -819,6 +818,45 @@ void writeFramebufferToVRAM()
 	glCheck();
 }
 
+#if defined(_WIN32) && !defined(LIBRETRO)
+bool OpenGLRenderer::presentStereoFrame(GLuint leftTexture, int sourceWidth, int sourceHeight, int topInset)
+{
+	glBindFramebuffer(GL_FRAMEBUFFER, gl.ofbo.origFbo);
+	glcache.Disable(GL_SCISSOR_TEST);
+	glcache.Disable(GL_BLEND);
+	glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
+	glClear(GL_COLOR_BUFFER_BIT);
+
+	const float x = gl.ofbo.shiftX * 2.f / sourceWidth;
+	const float y = -gl.ofbo.shiftY * 2.f / sourceHeight;
+	const float vertices[] {
+		-1.f + x, -1.f + y, 1.f, 0.f, 1.f,
+		-1.f + x,  1.f + y, 1.f, 0.f, 0.f,
+		 1.f + x, -1.f + y, 1.f, 1.f, 1.f,
+		 1.f + x,  1.f + y, 1.f, 1.f, 0.f,
+	};
+	const GLuint textures[] { leftTexture, stereoRightFramebuffer->getTexture() };
+	const GLint filter = config::LinearInterpolation ? GL_LINEAR : GL_NEAREST;
+	glActiveTexture(GL_TEXTURE0);
+	for (unsigned int eye = 0; eye < 2; ++eye)
+	{
+		const Rect rect = stereo_sbs::eyeRectangle(eye, settings.display.width,
+				settings.display.height, topInset, gl.ofbo.aspectRatio);
+		if (rect.size.x <= 0 || rect.size.y <= 0)
+			continue;
+		const GLuint texture = textures[eye ^ static_cast<unsigned int>(config::StereoSwapEyes.get())];
+		glcache.BindTexture(GL_TEXTURE_2D, texture);
+		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+		glViewport(rect.origin.x, settings.display.height - rect.origin.y - rect.size.y, rect.size.x, rect.size.y);
+		gl.quadDrawer->draw(texture, false, true, vertices);
+		if (eye == 0)
+			performance_overlay::recordOutputViewport(rect.size.x, rect.size.y);
+	}
+	return true;
+}
+#endif
+
 bool OpenGLRenderer::renderLastFrame()
 {
 	GlFramebuffer *framebuffer = gl.ofbo2.ready ? gl.ofbo2.framebuffer.get() : gl.ofbo.framebuffer.get();
@@ -828,6 +866,10 @@ bool OpenGLRenderer::renderLastFrame()
 	// Adjust 'glViewport(.., height)' and 'glBlitFramebuffer(.., dstY0, ..)' arguments
 	// to avoid framebuffer overlapping with the menu bar
 	int topInset = getScaledTopInset();
+#if defined(_WIN32) && !defined(LIBRETRO)
+	if (stereoFrameReady && !gl.ofbo2.ready && CanPresentStereoSbs())
+		return presentStereoFrame(framebuffer->getTexture(), framebuffer->getWidth(), framebuffer->getHeight(), topInset);
+#endif
 	int outwidth = settings.display.width;
 	int outheight = settings.display.height - topInset;
 #ifndef LIBRETRO

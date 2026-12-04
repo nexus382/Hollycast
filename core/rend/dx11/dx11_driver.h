@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -21,6 +22,7 @@
 #include "imgui_impl_dx11.h"
 #include "dx11context.h"
 #include "ui/gui.h"
+#include "hw/pvr/Renderer_if.h"
 #include <unordered_map>
 
 class DX11Driver final : public ImGuiDriver
@@ -34,8 +36,9 @@ public:
 		ImGui_ImplDX11_Shutdown();
 	}
 
-    void newFrame() override {
-    	ImGui_ImplDX11_NewFrame();
+	void newFrame() override {
+		setStereoMenu(gui_is_open() && renderer != nullptr && renderer->CanPresentStereoSbs());
+		ImGui_ImplDX11_NewFrame();
 	}
 
 	void renderDrawData(ImDrawData *drawData, bool gui_open) override {

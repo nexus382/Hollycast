@@ -507,10 +507,13 @@ void DX11Context::EndImGuiFrame()
 				drawExternalFrame();
 			else
 #endif
-			if (renderer != nullptr)
+			if (renderer != nullptr && (!imguiDriver->isStereoMenu() || renderer->HasStereoSbsFrame()))
 				renderer->RenderLastFrame();
 		}
-		ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+		if (!overlayOnly && gui_is_open())
+			imguiDriver->renderMenuDrawData(ImGui::GetDrawData(), ImGui_ImplDX11_RenderDrawData);
+		else
+			ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 	}
 	frameRendered = true;
 }

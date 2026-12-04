@@ -41,6 +41,7 @@
 #include "oslib/directory.h"
 #include "vulkan_driver.h"
 #include "rend/transform_matrix.h"
+#include "rend/stereo_sbs.h"
 #include "rend/osd.h"
 #include "swappyvk.h"
 #if defined(__ANDROID__) && HOST_CPU == CPU_ARM64
@@ -1355,8 +1356,8 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 #ifdef _WIN32
 bool VulkanContext::CanPresentStereoSbs() const
 {
-	if (config::RendererType.get() != RenderType::Vulkan || !settings.platform.isConsole()
-			|| !config::VulkanStereoSbs || config::EmulateFramebuffer || config::Rotate90 || ShouldPreserveSceneDepth())
+	if (config::RendererType.get() != RenderType::Vulkan
+			|| !stereo_sbs::requested(RenderType::Vulkan) || ShouldPreserveSceneDepth())
 		return false;
 	const auto limits = physicalDevice.getProperties().limits;
 	return stereoSceneWidth <= std::min(limits.maxFramebufferWidth, limits.maxImageDimension2D) / 2;
@@ -1368,7 +1369,7 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 	const u32 halfWidth = width / 2;
 	if (halfWidth == 0 || extent.width < 2 || extent.height == 0)
 		return;
-	const bool fullSbs = config::VulkanStereoFullSbs;
+	const bool fullSbs = config::StereoFullSbs;
 	// Virtual Desktop crops top and bottom in Full SBS. Fit each uncompressed
 	// eye in the middle half of the captured display so the crop removes padding.
 	const u32 contentHeight = fullSbs ? height / 2 : height;

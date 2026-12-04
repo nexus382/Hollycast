@@ -20,6 +20,7 @@
 #include "settings_new.h"
 #include "settings_new_internal.h"
 #include "shader_preview_layout.h"
+#include "rend/stereo_sbs.h"
 #include "gui_menu.h"
 #include "app_update_package.h"
 #ifdef USE_METAL
@@ -763,30 +764,30 @@ void renderVideoTab()
 				"Only enable if a game needs it, and be prepared to lower Internal Resolution."
 			));
 
-#if defined(_WIN32) && defined(USE_VULKAN) && !defined(LIBRETRO)
-		if (config::RendererType.get() == RenderType::Vulkan && settings.platform.isConsole())
+#if defined(_WIN32) && !defined(LIBRETRO)
+		if (stereo_sbs::supportsRenderer(config::RendererType.get()) && settings.platform.isConsole())
 		{
 			const bool available = !config::EmulateFramebuffer && !config::Rotate90;
-			ImGui::BeginDisabled(!available || config::VulkanStereoSbs.isReadOnly());
+			ImGui::BeginDisabled(!available || config::StereoSbs.isReadOnly());
 			RenderGeneralToggleSettingRow(
-				"VulkanStereoSbs",
+				"StereoSbs",
 				ICON_FA_DISPLAY,
 				T("Side-by-Side 3D"),
 				T("Show two eye views for side-by-side 3D."),
-				static_cast<bool>(config::VulkanStereoSbs),
-				[](bool enabled) { config::VulkanStereoSbs.set(enabled); },
-				T("Requires standard Vulkan with screen rotation and full framebuffer emulation off. Disable display shaders for stereo.")
+				static_cast<bool>(config::StereoSbs),
+				[](bool enabled) { config::StereoSbs.set(enabled); },
+				T("Requires standard Vulkan, Direct3D 11, or OpenGL with per-pixel sorting, rotation, full framebuffer emulation, and display shaders off.")
 			);
 			ImGui::EndDisabled();
 
-			if (config::VulkanStereoSbs)
+			if (config::StereoSbs)
 			{
-				ImGui::BeginDisabled(!available || config::VulkanStereoFullSbs.isReadOnly());
+				ImGui::BeginDisabled(!available || config::StereoFullSbs.isReadOnly());
 				const char *layouts[] = { T("Half SBS"), T("Full SBS (Virtual Desktop)") };
-				int layout = config::VulkanStereoFullSbs ? 1 : 0;
+				int layout = config::StereoFullSbs ? 1 : 0;
 				ImGui::SetNextItemWidth(uiScaled(240.f));
 				if (ImGui::Combo(T("SBS Layout"), &layout, layouts, IM_ARRAYSIZE(layouts)))
-					config::VulkanStereoFullSbs.set(layout == 1);
+					config::StereoFullSbs.set(layout == 1);
 				ImGui::EndDisabled();
 
 				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly());

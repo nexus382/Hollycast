@@ -52,7 +52,7 @@ public:
 			const u32 eyeWidth = settings.display.width / 2;
 			const u32 height = settings.display.height;
 			// Full SBS uses the same center strip as the stereo game picture.
-			const u32 eyeHeight = config::VulkanStereoFullSbs ? height / 2 : height;
+			const u32 eyeHeight = config::StereoFullSbs ? height / 2 : height;
 			const int top = (height - eyeHeight) / 2;
 			if (eyeWidth != 0 && eyeHeight != 0)
 				stereoMenuRects = { VkRect2D{{0, top}, {eyeWidth, eyeHeight}},

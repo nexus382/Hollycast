@@ -1,0 +1,48 @@
+// Portions Copyright 2026 The Hollycast Authors
+#pragma once
+
+#include "rend/transform_matrix.h"
+#include <algorithm>
+#include <cmath>
+
+namespace stereo_sbs
+{
+inline bool supportsRenderer(RenderType type)
+{
+	return type == RenderType::Vulkan || type == RenderType::DirectX11 || type == RenderType::OpenGL;
+}
+
+inline bool requested([[maybe_unused]] RenderType type)
+{
+#if defined(_WIN32) && !defined(LIBRETRO)
+	return supportsRenderer(type) && settings.platform.isConsole() && config::StereoSbs
+			&& !config::EmulateFramebuffer && !config::Rotate90;
+#else
+	return false;
+#endif
+}
+
+// X shift in normalized device coordinates, based on the guest reciprocal depth.
+inline glm::vec4 vertexParams(unsigned eye)
+{
+	const float strength = config::StereoSeparation;
+	const float maxShift = 0.025f * std::min(std::abs(strength) / config::DefaultStereoSeparation, 1.f);
+	return {eye == 0 ? strength : -strength, config::StereoConvergence.get(), maxShift, 0.f};
+}
+
+// Rectangles are measured from the top left of the captured desktop frame.
+inline Rect eyeRectangle(unsigned eye, int width, int height, int topInset, float gameAspect)
+{
+	const bool full = config::StereoFullSbs;
+	const int eyeWidth = width / 2;
+	const int packedHeight = full ? height / 2 : height;
+	const int inset = std::clamp(topInset, 0, packedHeight);
+	const int eyeHeight = packedHeight - inset;
+	int dx = 0;
+	int dy = 0;
+	if (gameAspect > 0.f)
+		getWindowboxDimensions(eyeWidth, eyeHeight, full ? gameAspect : gameAspect * 0.5f, dx, dy, false);
+	return {{static_cast<int>(eye) * eyeWidth + dx, (height - packedHeight) / 2 + inset + dy},
+			{eyeWidth - 2 * dx, eyeHeight - 2 * dy}};
+}
+}

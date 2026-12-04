@@ -39,6 +39,7 @@ struct VertexIn
 	float4 col : COLOR0;
 	float4 spec : COLOR1;
 	float2 uv : TEXCOORD0;
+	uint vertexId : SV_VertexID;
 };
 
 struct VertexOut
@@ -56,6 +57,7 @@ cbuffer constantBuffer : register(b0)
 	float4 topPlane;
 	float4 rightPlane;
 	float4 bottomPlane;
+	float4 stereoParams;
 };
 
 [clipplanes(leftPlane, topPlane, rightPlane, bottomPlane)]
@@ -63,6 +65,9 @@ VertexOut main(in VertexIn vin)
 {
 	VertexOut vo;
 	vo.pos = mul(transMatrix, float4(vin.pos.xyz, 1.f));
+	// TA reserves the first four vertices for its full-screen background.
+	if (stereoParams.x != 0.f && vin.vertexId >= 4 && vin.pos.z > 0.f && isfinite(vin.pos.z))
+		vo.pos.x += clamp(stereoParams.x * (vin.pos.z - stereoParams.y), -stereoParams.z, stereoParams.z);
 #if DIV_POS_Z == 1
 	vo.pos /= vo.pos.z;
 	vo.pos.z = vo.pos.w;
@@ -108,12 +113,17 @@ cbuffer constantBuffer : register(b0)
 	float4 topPlane;
 	float4 rightPlane;
 	float4 bottomPlane;
+	float4 stereoParams;
 };
 
 VertexOut main(in VertexIn vin)
 {
 	VertexOut vo;
 	vo.pos = mul(transMatrix, float4(vin.pos.xyz, 1.f));
+#if STEREO_RESOLVE == 0
+	if (stereoParams.x != 0.f && vin.pos.z > 0.f && isfinite(vin.pos.z))
+		vo.pos.x += clamp(stereoParams.x * (vin.pos.z - stereoParams.y), -stereoParams.z, stereoParams.z);
+#endif
 #if DIV_POS_Z == 1
 	vo.pos /= vo.pos.z;
 	vo.pos.z = vo.pos.w;
@@ -918,6 +928,7 @@ enum VertexMacroEnum {
 	MacroTwoVolumes,
 	MacroLightOn,
 	MacroModifierVolume,
+	MacroStereoResolve,
 };
 
 static D3D_SHADER_MACRO VertexMacros[]
@@ -928,6 +939,7 @@ static D3D_SHADER_MACRO VertexMacros[]
 	{ "pp_TwoVolumes", "0" },
 	{ "LIGHT_ON", "1" },
 	{ "MODIFIER_VOLUME", "0" },
+	{ "STEREO_RESOLVE", "0" },
 	{ nullptr, nullptr }
 };
 
@@ -1060,15 +1072,16 @@ const ComPtr<ID3D11VertexShader>& DX11Shaders::getVertexShader(bool gouraud, boo
 	return vertexShader;
 }
 
-const ComPtr<ID3D11VertexShader>& DX11Shaders::getMVVertexShader(bool naomi2)
+const ComPtr<ID3D11VertexShader>& DX11Shaders::getMVVertexShader(bool naomi2, bool stereoResolve)
 {
 	bool divPosZ = !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
-	int index = (int)naomi2 | ((int)divPosZ << 1);
+	int index = stereoResolve ? 4 + (int)divPosZ : ((int)naomi2 | ((int)divPosZ << 1));
 	if (!modVolVertexShaders[index])
 	{
 		if (!naomi2)
 		{
 			VertexMacros[MacroDivPosZ].Definition = MacroValues[divPosZ];
+			VertexMacros[MacroStereoResolve].Definition = MacroValues[stereoResolve];
 			modVolVertexShaders[index] = compileVS(ModVolVertexShader, "main", VertexMacros);
 		}
 		else
