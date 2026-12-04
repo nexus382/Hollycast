@@ -1357,12 +1357,17 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 	const u32 halfWidth = width / 2;
 	if (halfWidth == 0 || extent.width < 2 || extent.height == 0)
 		return;
-	// Half SBS squeezes each eye horizontally. Full SBS keeps the original
-	// eye aspect ratio. Center both layouts independently in each half.
-	const float packedEyeAspect = config::VulkanStereoFullSbs ? aspectRatio : aspectRatio * 0.5f;
-	vk::Rect2D rect = getPresentRect(halfWidth, height, packedEyeAspect);
+	const bool fullSbs = config::VulkanStereoFullSbs;
+	// Virtual Desktop crops top and bottom in Full SBS. Fit each uncompressed
+	// eye in the middle half of the captured display so the crop removes padding.
+	const u32 contentHeight = fullSbs ? height / 2 : height;
+	if (contentHeight == 0)
+		return;
+	const float packedEyeAspect = fullSbs ? aspectRatio : aspectRatio * 0.5f;
+	vk::Rect2D rect = getPresentRect(halfWidth, contentHeight, packedEyeAspect);
 	if (rect.extent.width == 0 || rect.extent.height == 0)
 		return;
+	rect.offset.y += (height - contentHeight) / 2;
 
 	float shiftX, shiftY;
 	getVideoShift(shiftX, shiftY);

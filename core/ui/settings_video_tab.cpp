@@ -782,7 +782,7 @@ void renderVideoTab()
 			if (config::VulkanStereoSbs)
 			{
 				ImGui::BeginDisabled(!available || config::VulkanStereoFullSbs.isReadOnly());
-				const char *layouts[] = { T("Half SBS"), T("Full SBS") };
+				const char *layouts[] = { T("Half SBS"), T("Full SBS (Virtual Desktop)") };
 				int layout = config::VulkanStereoFullSbs ? 1 : 0;
 				ImGui::SetNextItemWidth(uiScaled(240.f));
 				if (ImGui::Combo(T("SBS Layout"), &layout, layouts, IM_ARRAYSIZE(layouts)))
