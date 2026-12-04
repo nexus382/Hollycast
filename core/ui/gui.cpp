@@ -294,9 +294,10 @@ static void emuEventCallback(Event event, void *)
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 		// Loading a title can replace the global controller with a per-game device.
 		gui_runOnUiThread([] {
-			const int port = remoteplay::rodServerStatus().rodPort;
-			if (port >= 0 && (!settings.platform.isConsole() || config::MapleMainDevices[port] != MDT_FishingController))
-				remoteplay::rodServerStop();
+			const auto phone = remoteplay::phoneServerStatus();
+			if (phone.running && (!settings.platform.isConsole()
+					|| remoteplay::phoneControllerForPort(phone.phonePort) != phone.phoneController))
+				remoteplay::phoneServerStop();
 		});
 #endif
 		SettingsNew::stopTextureFilterLiveTune();
@@ -5391,7 +5392,7 @@ void gui_cancel_load() {
 void gui_term()
 {
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
-	remoteplay::rodServerStop();
+	remoteplay::phoneServerStop();
 	remoteplay::serverStop();
 #endif
 	app_updates::stop();

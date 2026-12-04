@@ -37,31 +37,45 @@ struct FishingCast
 std::array<FishingCast, 4> fishingCasts;
 }
 
-RemoteGamepad::RemoteGamepad(int maple_port, bool fishingRod)
-	: GamepadDevice(maple_port, "remoteplay", false), fishingRod(fishingRod)
+using remoteplay::PhoneController;
+
+RemoteGamepad::RemoteGamepad(int maple_port, PhoneController controller)
+	: GamepadDevice(maple_port, "remoteplay", false), controller(controller)
 {
 	refreshName();
-	_unique_id = (fishingRod ? "phone_fishing_rod_uid" : "remote_gamepad_uid") + std::to_string(maple_port);
+	_unique_id = (controller == PhoneController::FishingRod ? "phone_fishing_rod_uid"
+			: controller == PhoneController::SteeringWheel ? "phone_steering_wheel_uid"
+			: "remote_gamepad_uid") + std::to_string(maple_port);
 	input_mapper = std::make_shared<IdentityInputMapping>();
 	input_mapper->addTrigger(DC_AXIS_LT, false);
 	input_mapper->addTrigger(DC_AXIS_RT, false);
-	if (fishingRod)
-	{
+	// The dedicated phone pages process sensor input before sending axes.
+	if (controller != PhoneController::None)
 		input_mapper->dead_zone = 0;
+	if (controller == PhoneController::FishingRod)
 		rumbleEnabled = true;
+}
+
+void RemoteGamepad::refreshName()
+{
+	switch (controller)
+	{
+	case PhoneController::FishingRod: _name = "Phone Fishing Rod"; break;
+	case PhoneController::SteeringWheel: _name = "Phone Steering Wheel"; break;
+	default: _name = "Remote Play Phone"; break;
 	}
 }
 
 void RemoteGamepad::rumble(float power, float, u32 durationMs)
 {
-	if (fishingRod)
+	if (controller == PhoneController::FishingRod)
 		rumbleDuration = power > 0 ? (int)std::min(durationMs, 500u) : 0;
 }
 
 void RemoteGamepad::set_maple_port(int port)
 {
-	// A paired rod is authorized only for its original Maple port.
-	if (!fishingRod)
+	// A dedicated phone controller is authorized only for its paired Maple port.
+	if (controller == PhoneController::None)
 		GamepadDevice::set_maple_port(port);
 }
 
@@ -175,7 +189,7 @@ void RemoteGamepad::releaseAll()
 	buttonState = 0;
 	joystickInput(0, 0);
 	gamepad_axis_input(DC_AXIS_LT, -32768);
-	if (fishingRod)
+	if (controller == PhoneController::FishingRod)
 	{
 		fishingCasts[maple_port()].request.store(FishingCast::cancel, std::memory_order_relaxed);
 		rodInput(0, 0, 0, 0);
@@ -196,10 +210,11 @@ void RemoteGamepad::applyEvent(const remoteplay::RemoteInputEvent& event)
 	case Type::Rod:
 		// A resting rod can report a few counts off center. SBF2 checks an
 		// older X/Y sample to distinguish the accelerometer from button input.
-		if (fishingRod) rodInput(event.x == 0 ? 512.f / 32767.f : event.x, event.y, event.z, event.value);
+		if (controller == PhoneController::FishingRod)
+			rodInput(event.x == 0 ? 512.f / 32767.f : event.x, event.y, event.z, event.value);
 		break;
 	case Type::Cast:
-		if (fishingRod && test_harness::acceptsControllerInput(api_name(), unique_id()))
+		if (controller == PhoneController::FishingRod && test_harness::acceptsControllerInput(api_name(), unique_id()))
 		{
 			fishingCasts[maple_port()].request.store((int)std::round(event.value * 32767.f), std::memory_order_relaxed);
 		}
