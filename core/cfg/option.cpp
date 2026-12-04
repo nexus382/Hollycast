@@ -181,6 +181,7 @@ Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", false);
 #endif
 Option<bool> EmulateFramebuffer("rend.EmulateFramebuffer", false);
 Option<bool> VulkanStereoSbs("rend.VulkanStereoSbs", false);
+Option<bool> VulkanStereoFullSbs("rend.VulkanStereoFullSbs", false);
 Option<float> StereoSeparation("rend.StereoSeparation", DefaultStereoSeparation);
 Option<float> StereoConvergence("rend.StereoConvergence", 0.01f);
 Option<bool> FixUpscaleBleedingEdge("rend.FixUpscaleBleedingEdge", true);

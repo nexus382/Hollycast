@@ -1357,9 +1357,10 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 	const u32 halfWidth = width / 2;
 	if (halfWidth == 0 || extent.width < 2 || extent.height == 0)
 		return;
-	// Half-SBS expands each half horizontally on the viewer. Fit and center
-	// each compressed eye independently to keep the desktop midpoint fixed.
-	vk::Rect2D rect = getPresentRect(halfWidth, height, aspectRatio * 0.5f);
+	// Half SBS squeezes each eye horizontally. Full SBS keeps the original
+	// eye aspect ratio. Center both layouts independently in each half.
+	const float packedEyeAspect = config::VulkanStereoFullSbs ? aspectRatio : aspectRatio * 0.5f;
+	vk::Rect2D rect = getPresentRect(halfWidth, height, packedEyeAspect);
 	if (rect.extent.width == 0 || rect.extent.height == 0)
 		return;
 

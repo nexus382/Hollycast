@@ -772,7 +772,7 @@ void renderVideoTab()
 				"VulkanStereoSbs",
 				ICON_FA_DISPLAY,
 				T("Side-by-Side 3D"),
-				T("Show two eye views for Half SBS mode in Virtual Desktop."),
+				T("Show two eye views for side-by-side 3D."),
 				static_cast<bool>(config::VulkanStereoSbs),
 				[](bool enabled) { config::VulkanStereoSbs.set(enabled); },
 				T("Requires standard Vulkan with screen rotation and full framebuffer emulation off. Disable display shaders for stereo.")
@@ -781,6 +781,14 @@ void renderVideoTab()
 
 			if (config::VulkanStereoSbs)
 			{
+				ImGui::BeginDisabled(!available || config::VulkanStereoFullSbs.isReadOnly());
+				const char *layouts[] = { T("Half SBS"), T("Full SBS") };
+				int layout = config::VulkanStereoFullSbs ? 1 : 0;
+				ImGui::SetNextItemWidth(uiScaled(240.f));
+				if (ImGui::Combo(T("SBS Layout"), &layout, layouts, IM_ARRAYSIZE(layouts)))
+					config::VulkanStereoFullSbs.set(layout == 1);
+				ImGui::EndDisabled();
+
 				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly());
 				// 100% matches the prototype's original separation.
 				constexpr float separationPerPercent = config::DefaultStereoSeparation / 100.f;
