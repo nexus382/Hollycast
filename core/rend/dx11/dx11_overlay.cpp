@@ -147,7 +147,7 @@ void DX11Overlay::draw(u32 width, u32 height, bool vmu, bool crosshair, const St
 			}
 			else
 			{
-				y = vmu_padding + getScaledTopInset();
+				y = vmu_padding + (stereo ? stereo->topInset : getScaledTopInset());
 				if (i & 1)
 					y += vmu_padding + vmu_height;
 			}

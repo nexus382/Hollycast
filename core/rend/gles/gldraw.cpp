@@ -1174,7 +1174,7 @@ static void updateVmuTexture(int vmuIndex)
 	vmuLastUpdated[vmuIndex] = vmuLastChanged[vmuIndex];
 }
 
-static void drawVmuTexture(u8 vmuIndex, int width, int height)
+static void drawVmuTexture(u8 vmuIndex, int width, int height, [[maybe_unused]] int topInset)
 {
 	const float *color = nullptr;
 #ifndef LIBRETRO
@@ -1196,7 +1196,7 @@ static void drawVmuTexture(u8 vmuIndex, int width, int height)
 	}
 	else
 	{
-		y = vmu_padding + getScaledTopInset();
+		y = vmu_padding + topInset;
 		if (vmuIndex & 1)
 			y += vmu_padding + h;
 	}
@@ -1322,7 +1322,7 @@ void drawVmusAndCrosshairs(int width, int height, bool stereo)
 		{
 			for (int i = 0; i < 8; ++i)
 				if (vmu_lcd_status[i] && !vmu_window::ownsScreen(i))
-					drawVmuTexture(i, width, height);
+					drawVmuTexture(i, width, height, stereo ? stereo->topInset : getScaledTopInset());
 		}
 
 		for (int i = 0; i < 4; ++i)

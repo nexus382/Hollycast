@@ -794,7 +794,7 @@ void renderVideoTab()
 				}
 				ImGui::EndDisabled();
 				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-					ImGui::SetTooltip("%s", T("Half SBS compresses each eye horizontally. Full SBS keeps each eye's proportions and fits the pair in the center half of the frame for Virtual Desktop. Double-wide outputs use the full height."));
+					ImGui::SetTooltip("%s", T("Half SBS compresses each eye horizontally. Full SBS preserves the image proportions and fits each eye into its half of the output."));
 
 				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly());
 				// 100% matches the prototype's original separation.

@@ -128,7 +128,7 @@ ImVec2 ImGuiDriver::getDisplaySize() const
 	if (!stereoMenu)
 		return {static_cast<float>(width), static_cast<float>(height)};
 
-	const Rect canvas = stereo_sbs::eyeRectangle(0, width, height, 0, 0.f);
+	const Rect canvas = stereo_sbs::menuRectangle(0, width, height);
 	const auto logicalSize = stereo_sbs::overlaySize(canvas, width, height);
 	return {static_cast<float>(logicalSize.x), static_cast<float>(logicalSize.y)};
 }
@@ -141,7 +141,7 @@ ImVec2 ImGuiDriver::mapPointerPosition(ImVec2 position) const
 	const ImVec2 size = getDisplaySize();
 	for (unsigned eye = 0; eye < 2; ++eye)
 	{
-		const Rect rect = stereo_sbs::eyeRectangle(eye, settings.display.width, settings.display.height, 0, 0.f);
+		const Rect rect = stereo_sbs::menuRectangle(eye, settings.display.width, settings.display.height);
 		const float x = position.x - rect.origin.x;
 		const float y = position.y - rect.origin.y;
 		if (x >= 0.f && x < rect.size.x && y >= 0.f && y < rect.size.y)
@@ -177,7 +177,7 @@ void ImGuiDriver::renderMenuDrawData(ImDrawData* drawData, void (*draw)(ImDrawDa
 	const ImVec2 origin = drawData->DisplayPos;
 	for (unsigned eye = 0; eye < 2; ++eye)
 	{
-		const Rect rect = stereo_sbs::eyeRectangle(eye, settings.display.width, settings.display.height, 0, 0.f);
+		const Rect rect = stereo_sbs::menuRectangle(eye, settings.display.width, settings.display.height);
 		const ImVec2 scale(rect.size.x / size.x, rect.size.y / size.y);
 		const ImVec2 offset(origin.x + rect.origin.x, origin.y + rect.origin.y);
 		for (const ImDrawList* source : drawData->CmdLists)

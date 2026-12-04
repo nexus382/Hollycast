@@ -221,7 +221,7 @@ void VulkanOverlay::Draw(vk::CommandBuffer commandBuffer, vk::Extent2D viewport,
 			}
 			else
 			{
-				y = vmu_padding + getScaledTopInset();
+				y = vmu_padding + (stereo ? stereo->topInset : getScaledTopInset());
 				if (i & 1)
 					y += vmu_padding + h;
 			}

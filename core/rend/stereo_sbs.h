@@ -52,28 +52,60 @@ inline glm::vec4 vertexParams(unsigned eye)
 }
 
 // Rectangles are measured from the top left of the captured desktop frame.
+inline Rect menuRectangle(unsigned eye, int width, int height)
+{
+	if (width < 2 || height <= 0)
+		return {};
+	const int eyeWidth = width / 2;
+	const int x = static_cast<int>(eye) * eyeWidth;
+	if (layout() == Layout::Half)
+		return {{x, 0}, {eyeWidth, height}};
+
+	// Fit the logical 16:9 menu independently of the game's aspect ratio.
+	const int menuWidth = std::max(1, static_cast<int>(
+			std::min<int64_t>(eyeWidth, static_cast<int64_t>(height) * 16 / 9)));
+	const int menuHeight = std::max(1, static_cast<int>(
+			std::min<int64_t>(height, static_cast<int64_t>(eyeWidth) * 9 / 16)));
+	return {{x + (eyeWidth - menuWidth) / 2, (height - menuHeight) / 2}, {menuWidth, menuHeight}};
+}
+
 inline Rect eyeRectangle(unsigned eye, int width, int height, int topInset, float gameAspect)
 {
 	if (width < 2 || height <= 0)
 		return {};
 	const Layout mode = layout();
 	const int eyeWidth = width / 2;
-	// When each half can hold a full-height 16:9 eye, treat the frame as native double-wide.
-	// On narrower captures, Virtual Desktop's Full SBS view uses the middle half of the frame.
-	const bool centerCrop = mode == Layout::Full && static_cast<int64_t>(eyeWidth) * 9 < static_cast<int64_t>(height) * 16;
-	const int packedHeight = centerCrop ? height / 2 : height;
-	// The duplicated menu bar fits the same vertical area as gameplay.
-	const int inset = centerCrop
-			? static_cast<int>(static_cast<int64_t>(std::clamp(topInset, 0, height)) * packedHeight / height)
-			: std::clamp(topInset, 0, height);
-	const int eyeHeight = packedHeight - inset;
-	int dx = 0;
-	int dy = 0;
-	if (gameAspect > 0.f)
-		getWindowboxDimensions(eyeWidth, eyeHeight, mode == Layout::Half ? gameAspect * 0.5f : gameAspect,
-				dx, dy, false);
-	return {{static_cast<int>(eye) * eyeWidth + dx, (height - packedHeight) / 2 + inset + dy},
-			{eyeWidth - 2 * dx, eyeHeight - 2 * dy}};
+	int inset = std::clamp(topInset, 0, height);
+	if (mode == Layout::Full && inset > 0)
+	{
+		const Rect menu = menuRectangle(eye, width, height);
+		// Reserve through the bottom of the actual bar, including its offset in the eye.
+		inset = menu.origin.y + static_cast<int>((static_cast<int64_t>(inset) * menu.size.y + height - 1) / height);
+	}
+
+	const int x = static_cast<int>(eye) * eyeWidth;
+	if (gameAspect <= 0.f)
+		return {{x, inset}, {eyeWidth, height - inset}};
+
+	const auto fit = [&](int top, float aspect) {
+		const int availableHeight = height - top;
+		int dx = 0;
+		int dy = 0;
+		getWindowboxDimensions(eyeWidth, availableHeight, aspect, dx, dy, false);
+		return Rect{{x + dx, top + dy}, {eyeWidth - 2 * dx, availableHeight - 2 * dy}};
+	};
+	if (mode == Layout::Half)
+		return fit(inset, gameAspect * 0.5f);
+
+	// Keep the largest centered fit unless the bar overlaps it. Move it down
+	// without resizing if it still fits between the bar and the bottom edge.
+	Rect game = fit(0, gameAspect);
+	if (game.origin.y >= inset)
+		return game;
+	if (game.size.y > height - inset)
+		return fit(inset, gameAspect);
+	game.origin.y = inset;
+	return game;
 }
 
 inline float nativeFullEyeAspect(bool stereo, int width, int height, int topInset)
@@ -81,7 +113,13 @@ inline float nativeFullEyeAspect(bool stereo, int width, int height, int topInse
 	if (!stereo || layout() != Layout::Full)
 		return 0.f;
 	const Rect rect = eyeRectangle(0, width, height, topInset, 0.f);
-	return rect.size.y > 0 ? static_cast<float>(rect.size.x) / rect.size.y : 0.f;
+	if (rect.size.y <= 0)
+		return 0.f;
+	const float aspect = static_cast<float>(rect.size.x) / rect.size.y;
+	// Super Widescreen extends the standard widescreen projection on wider eyes.
+	if (config::Widescreen && config::SuperWidescreen && !config::StretchToFill)
+		return std::max(aspect, 16.f / 9.f);
+	return aspect;
 }
 
 inline glm::ivec2 overlaySize(const Rect& canvas, int width, int height)

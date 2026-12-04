@@ -52,7 +52,7 @@ public:
 		{
 			for (unsigned eye = 0; eye < stereoUiRects.size(); ++eye)
 			{
-				const Rect rect = stereo_sbs::eyeRectangle(eye, settings.display.width, settings.display.height, 0, 0.f);
+				const Rect rect = stereo_sbs::menuRectangle(eye, settings.display.width, settings.display.height);
 				if (rect.size.x > 0 && rect.size.y > 0)
 					stereoUiRects[eye] = {{rect.origin.x, rect.origin.y},
 							{static_cast<u32>(rect.size.x), static_cast<u32>(rect.size.y)}};

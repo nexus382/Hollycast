@@ -121,7 +121,8 @@ std::optional<StereoOverlayLayout> getStereoOverlayLayout([[maybe_unused]] unsig
 	if (canvas.size.x > 0 && canvas.size.y > 0 && GetMouseStereoViewport(eye, width, height, game, shiftX, shiftY, scaleX))
 	{
 		const auto logicalSize = stereo_sbs::overlaySize(canvas, width, height);
-		return StereoOverlayLayout{canvas, game, logicalSize.x, logicalSize.y, shiftX, shiftY, scaleX};
+		const int topInset = stereo_sbs::eyeRectangle(eye, width, height, getScaledTopInset(), 0.f).origin.y;
+		return StereoOverlayLayout{canvas, game, logicalSize.x, logicalSize.y, topInset, shiftX, shiftY, scaleX};
 	}
 #endif
 	return std::nullopt;

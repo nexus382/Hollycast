@@ -40,6 +40,7 @@ struct StereoOverlayLayout
 	Rect game;
 	int width;
 	int height;
+	int topInset;
 	float shiftX;
 	float shiftY;
 	float scaleX;
