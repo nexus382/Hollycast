@@ -49,6 +49,11 @@ else()
 	project(Hollycast)
 endif()
 
+if(MINGW)
+	# Keep the standalone Windows controller transport free of OpenSSL DLL dependencies.
+	set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
+
 option(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS "Pre-seed stable macOS feature checks for faster Xcode generation" ON)
 if(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS)
 	include(DarwinXcodeProbeCache)

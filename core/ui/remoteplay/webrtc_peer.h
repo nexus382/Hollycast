@@ -31,11 +31,13 @@ namespace remoteplay {
 // H.264 encoder; otherwise every call is a safe no-op and the phone
 // falls back to the MJPEG stream.
 bool webrtcAvailable();
+// A controller-only peer needs no video encoder and uses LAN candidates only.
+bool webrtcInputAvailable();
 
 using RtcSendCallback = std::function<void(const std::string& json)>;
 using RtcInputCallback = std::function<void(const std::string& json)>;
 
-void rtcSessionStart(int player, RtcSendCallback send, RtcInputCallback input = {});
+void rtcSessionStart(int player, RtcSendCallback send, RtcInputCallback input = {}, bool inputOnly = false);
 void rtcSessionStop(int player);
 void rtcSessionHandleMessage(int player, const std::string& json);
 bool rtcSessionConnected(int player);

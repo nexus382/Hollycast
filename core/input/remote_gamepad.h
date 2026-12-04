@@ -18,18 +18,19 @@
 */
 #pragma once
 #include "gamepad_device.h"
+#include "ui/remoteplay/remote_play.h"
 #include "ui/remoteplay/remote_play_protocol.h"
 #include <atomic>
 
 struct MapleInputState;
 
-// Input from a Remote Play phone or phone fishing rod on one Maple port (0-3).
+// Input from Remote Play or a dedicated phone controller on one Maple port (0-3).
 class RemoteGamepad : public GamepadDevice
 {
 public:
-	explicit RemoteGamepad(int maple_port, bool fishingRod = false);
+	explicit RemoteGamepad(int maple_port, remoteplay::PhoneController controller = remoteplay::PhoneController::None);
 
-	void refreshName() override { _name = fishingRod ? "Phone Fishing Rod" : "Remote Play Phone"; }
+	void refreshName() override;
 	bool is_virtual_gamepad() override { return true; }
 	void set_maple_port(int port) override;
 	void rumble(float power, float inclination, u32 durationMs) override;
@@ -44,7 +45,7 @@ public:
 
 private:
 	void rodInput(float x, float y, float z, float reel);
-	const bool fishingRod;
+	const remoteplay::PhoneController controller;
 	std::atomic<int> rumbleDuration { -1 };
 	u32 buttonState = 0;
 };

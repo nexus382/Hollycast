@@ -1657,12 +1657,14 @@ static void renderVmuCardManager()
 }
 
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
-static void renderPhoneFishingRodSettings(int port)
+static void renderPhoneControllerSettings(int port, remoteplay::PhoneController controller)
 {
 	struct PortSettings
 	{
 		bool motion = true;
 		std::string error;
+		int tunnelRetries = 0;
+		double retryTunnelAt = 0;
 	};
 	static std::array<PortSettings, MAPLE_PORTS> portSettings;
 	static bool cloudAvailable = false;
@@ -1675,16 +1677,17 @@ static void renderPhoneFishingRodSettings(int port)
 	}
 
 	auto& options = portSettings[port];
-	auto session = remoteplay::rodServerStatus();
-	bool enabled = session.running && session.rodPort == port;
+	const bool rodMode = controller == remoteplay::PhoneController::FishingRod;
+	auto session = remoteplay::phoneServerStatus();
+	bool enabled = session.running && session.phonePort == port && session.phoneController == controller;
 	const bool remotePlayActive = remoteplay::serverIsRunning();
-	const bool anotherRodActive = session.running && !enabled;
+	const bool anotherPhoneActive = session.running && !enabled;
 	ImguiID id(std::to_string(port));
 
 	ImGui::Spacing();
 	ImGui::Text(T("Port %c"), port + 'A');
 	{
-		DisabledScope disabled(enabled || remotePlayActive || anotherRodActive);
+		DisabledScope disabled(enabled || remotePlayActive || anotherPhoneActive);
 		if (ImGui::RadioButton(T("Motion via Cloudflare"), options.motion))
 		{
 			options.motion = true;
@@ -1706,29 +1709,36 @@ static void renderPhoneFishingRodSettings(int port)
 		ImGui::TextWrapped("%s", T("Connect your phone to the same Wi-Fi. Browser motion controls need HTTPS, so this local link uses touch controls."));
 
 	if (remotePlayActive)
-		ImGui::TextWrapped("%s", T("Stop Remote Play before connecting a phone fishing rod."));
-	else if (anotherRodActive)
-		ImGui::TextWrapped(T("Turn off the phone fishing rod on Port %c to switch ports."), session.rodPort + 'A');
+		ImGui::TextWrapped("%s", rodMode ? T("Stop Remote Play before connecting a phone fishing rod.")
+				: T("Stop Remote Play before connecting a phone steering wheel."));
+	else if (anotherPhoneActive)
+		ImGui::TextWrapped(session.phoneController == remoteplay::PhoneController::FishingRod
+				? T("Turn off the phone fishing rod on Port %c before connecting another phone controller.")
+				: T("Turn off the phone steering wheel on Port %c before connecting another phone controller."),
+				session.phonePort + 'A');
 
 	{
-		DisabledScope disabled(remotePlayActive || anotherRodActive || (!enabled && options.motion && !cloudAvailable));
-		if (ImGui::Checkbox(T("Use Phone As Fishing Rod Controller"), &enabled))
+		DisabledScope disabled(remotePlayActive || anotherPhoneActive || (!enabled && options.motion && !cloudAvailable));
+		if (ImGui::Checkbox(rodMode ? T("Use Phone As Fishing Rod Controller")
+				: T("Use Phone as Steering Wheel"), &enabled))
 		{
 			options.error.clear();
+			options.tunnelRetries = 3;
+			options.retryTunnelAt = 0;
 			if (!enabled)
-				remoteplay::rodServerStop();
-			else if (remoteplay::rodServerStart(!options.motion, port, options.error))
+				remoteplay::phoneServerStop();
+			else if (remoteplay::phoneServerStart(!options.motion, port, controller, options.error))
 			{
-				session = remoteplay::rodServerStatus();
-				if (options.motion && !remoteplay::tunnelStart(session.port, options.error))
-					remoteplay::rodServerStop();
+				session = remoteplay::phoneServerStatus();
+				if (options.motion && !remoteplay::tunnelStart(session.port, options.error, rodMode ? "/rod" : "/wheel"))
+					remoteplay::phoneServerStop();
 			}
-			session = remoteplay::rodServerStatus();
+			session = remoteplay::phoneServerStatus();
 		}
 	}
 	if (!options.error.empty())
 		ImGui::TextWrapped("%s", options.error.c_str());
-	if (!session.running || session.rodPort != port)
+	if (!session.running || session.phonePort != port || session.phoneController != controller)
 		return;
 
 	std::string origin;
@@ -1736,14 +1746,32 @@ static void renderPhoneFishingRodSettings(int port)
 	{
 		const auto tunnel = remoteplay::tunnelStatus();
 		if (tunnel.state == remoteplay::TunnelState::Starting)
-			ImGui::TextWrapped("%s", T("Opening Cloudflare tunnel..."));
+			ImGui::TextWrapped("%s", T("Please wait... Preparing the phone connection."));
 		else if (tunnel.state == remoteplay::TunnelState::Running && !tunnel.publicUrl.empty())
+		{
 			origin = tunnel.publicUrl;
+			// Keep an advertised QR stable. Retry only before the first URL.
+			options.tunnelRetries = 0;
+		}
+		else if (tunnel.state == remoteplay::TunnelState::Failed && options.tunnelRetries > 0)
+		{
+			// Quick Tunnel can exit before startup if Cloudflare returns an empty tunnel ID.
+			if (options.retryTunnelAt == 0)
+				options.retryTunnelAt = now + 1;
+			else if (now >= options.retryTunnelAt)
+			{
+				--options.tunnelRetries;
+				options.retryTunnelAt = 0;
+				remoteplay::tunnelStart(session.port, options.error, rodMode ? "/rod" : "/wheel");
+			}
+			ImGui::TextWrapped("%s", T("Please wait... Preparing the phone connection."));
+		}
 		else
 		{
 			if (!tunnel.error.empty())
 				ImGui::TextWrapped("%s", tunnel.error.c_str());
-			ImGui::TextWrapped("%s", T("Turn off the phone fishing rod to retry or choose Local Wi-Fi touch controls."));
+			ImGui::TextWrapped("%s", rodMode ? T("Turn off the phone fishing rod to retry or choose Local Wi-Fi touch controls.")
+					: T("Turn off the phone steering wheel to retry or choose Local Wi-Fi touch controls."));
 		}
 	}
 	else
@@ -1778,7 +1806,7 @@ static void renderPhoneFishingRodSettings(int port)
 	}
 	if (!origin.empty())
 	{
-		const std::string url = origin + "/rod?player=" + std::to_string(port) + "#pin=" + session.pin;
+		const std::string url = origin + (rodMode ? "/rod" : "/wheel") + "?player=" + std::to_string(port) + "#pin=" + session.pin;
 		ImGui::TextWrapped("%s", T("Scan this QR code with your phone to connect."));
 		RenderPairingQrCode(url);
 		ImGui::Text("%s: %s", T("PIN"), session.pin.c_str());
@@ -2221,8 +2249,8 @@ void renderControlsTab()
 		};
 
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
-		std::array<bool, MAPLE_PORTS> phoneRodAvailable {};
-		const int activeRodPort = remoteplay::rodServerStatus().rodPort;
+		std::array<remoteplay::PhoneController, MAPLE_PORTS> phoneControllers {};
+		const auto phoneSession = remoteplay::phoneServerStatus();
 #endif
 		bool is_there_any_xhair = false;
 
@@ -2356,10 +2384,10 @@ void renderControlsTab()
 				}
 
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
-				phoneRodAvailable[bus] = !has_dream_link && (!game_started || settings.platform.isConsole())
-					&& config::MapleMainDevices[bus] == MDT_FishingController;
-				if (!phoneRodAvailable[bus] && activeRodPort == bus)
-					remoteplay::rodServerStop();
+				if (!has_dream_link)
+					phoneControllers[bus] = remoteplay::phoneControllerForPort(bus);
+				if (phoneSession.phonePort == bus && phoneSession.phoneController != phoneControllers[bus])
+					remoteplay::phoneServerStop();
 #endif
 
 				std::list<MapleExpansionDeviceDesc> maple_expansion_device_types = static_maple_expansion_device_types;
@@ -2544,8 +2572,8 @@ void renderControlsTab()
 
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 		for (int bus = 0; bus < MAPLE_PORTS; ++bus)
-			if (phoneRodAvailable[bus])
-				renderPhoneFishingRodSettings(bus);
+			if (phoneControllers[bus] != remoteplay::PhoneController::None)
+				renderPhoneControllerSettings(bus, phoneControllers[bus]);
 #endif
 
 		// Setting 23: Crosshair Size (10-100)

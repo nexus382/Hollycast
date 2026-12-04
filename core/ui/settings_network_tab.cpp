@@ -214,9 +214,12 @@ static void renderGgpoInternetAddress()
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 static void renderRemotePlaySettings()
 {
-	if (remoteplay::rodServerStatus().running)
+	const auto phone = remoteplay::phoneServerStatus();
+	if (phone.running)
 	{
-		ImGui::TextWrapped("%s", T("The phone fishing rod is using the Remote Play port. Turn it off in Controls before starting Remote Play."));
+		ImGui::TextWrapped("%s", phone.phoneController == remoteplay::PhoneController::FishingRod
+				? T("The phone fishing rod is using the Remote Play port. Turn it off in Controls before starting Remote Play.")
+				: T("The phone steering wheel is using the Remote Play port. Turn it off in Controls before starting Remote Play."));
 		return;
 	}
 
@@ -295,7 +298,7 @@ static void renderRemotePlaySettings()
 			ImGui::TextUnformatted(T("Internet join link"));
 			const auto tunnel = remoteplay::tunnelStatus();
 			if (tunnel.state == remoteplay::TunnelState::Starting)
-				ImGui::TextWrapped("%s", T("Opening Cloudflare tunnel..."));
+				ImGui::TextWrapped("%s", T("Please wait... Preparing the phone connection."));
 			else if (tunnel.state == remoteplay::TunnelState::Failed)
 				ImGui::TextWrapped("%s", tunnel.error.c_str());
 			else if (tunnel.state == remoteplay::TunnelState::Running && !tunnel.publicUrl.empty())
