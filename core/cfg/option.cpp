@@ -180,6 +180,9 @@ Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", true);
 Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", false);
 #endif
 Option<bool> EmulateFramebuffer("rend.EmulateFramebuffer", false);
+Option<bool> VulkanStereoSbs("rend.VulkanStereoSbs", false);
+Option<float> StereoSeparation("rend.StereoSeparation", 0.15f);
+Option<float> StereoConvergence("rend.StereoConvergence", 0.01f);
 Option<bool> FixUpscaleBleedingEdge("rend.FixUpscaleBleedingEdge", true);
 Option<bool> CustomGpuDriver("rend.CustomGpuDriver", false);
 Option<bool> FramePacing("rend.FramePacing", true);

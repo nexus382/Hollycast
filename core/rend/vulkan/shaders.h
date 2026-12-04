@@ -82,6 +82,7 @@ struct ModVolShaderParams
 struct VertexShaderUniforms
 {
 	glm::mat4 ndcMat;
+	glm::vec4 stereoParams{0.f};
 };
 
 // std140 alignment required

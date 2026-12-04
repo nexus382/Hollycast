@@ -29,7 +29,7 @@ TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::R
 	TileClipping clipmode = matrices.getTileClip(val, rect);
 	if (clipmode != TileClipping::Off)
 	{
-		clipRect.offset.x = rect.origin.x;
+		clipRect.offset.x = rect.origin.x + eyeOffsetX;
 		clipRect.offset.y = rect.origin.y;
 		clipRect.extent.width = rect.size.x;
 		clipRect.extent.height = rect.size.y;
@@ -329,7 +329,8 @@ void Drawer::DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int coun
 	cmdBuffer.drawIndexed(4, 1, 0, 0, 0);
 }
 
-void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const FragmentShaderUniforms& fragmentUniforms)
+void Drawer::UploadMainBuffer(const std::array<VertexShaderUniforms, 2>& vertexUniforms,
+		const FragmentShaderUniforms& fragmentUniforms, bool stereo)
 {
 	BufferPacker packer;
 
@@ -340,7 +341,9 @@ void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const 
 	// Index
 	offsets.indexOffset = packer.add(rendContext->idx.data(), rendContext->idx.size() * sizeof(decltype(*rendContext->idx.data())));
 	// Uniform buffers
-	offsets.vertexUniformOffset = packer.addUniform(&vertexUniforms, sizeof(vertexUniforms));
+	offsets.vertexUniformOffsets[0] = packer.addUniform(&vertexUniforms[0], sizeof(vertexUniforms[0]));
+	if (stereo)
+		offsets.vertexUniformOffsets[1] = packer.addUniform(&vertexUniforms[1], sizeof(vertexUniforms[1]));
 	offsets.fragmentUniformOffset = packer.addUniform(&fragmentUniforms, sizeof(fragmentUniforms));
 
 	std::vector<u8> n2uniforms;
@@ -355,7 +358,7 @@ void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const 
 	curMainBuffer = buffer->buffer.get();
 }
 
-bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
+bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture, bool stereo)
 {
 	FragmentShaderUniforms fragUniforms = MakeFragmentUniforms<FragmentShaderUniforms>();
 	dithering = config::EmulateFramebuffer && rendContext->fb_W_CTRL.fb_dither && rendContext->fb_W_CTRL.fb_packmode <= 3;
@@ -397,16 +400,17 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 		setFirstProvokingVertex(*rendContext);
 	}
 
-	// Upload vertex and index buffers
-	VertexShaderUniforms vtxUniforms;
-	vtxUniforms.ndcMat = matrices.GetNormalMatrix();
-
-	UploadMainBuffer(vtxUniforms, fragUniforms);
-
-	// Update per-frame descriptor set and bind it
-	descriptorSets.updateUniforms(curMainBuffer, (u32)offsets.vertexUniformOffset, (u32)offsets.fragmentUniformOffset,
-			fogTexture->GetImageView(), paletteTexture->GetImageView(), secAccumView);
-	descriptorSets.bindPerFrameDescriptorSets(cmdBuffer);
+	std::array<VertexShaderUniforms, 2> vtxUniforms{};
+	vtxUniforms[0].ndcMat = matrices.GetNormalMatrix();
+	if (stereo)
+	{
+		const float strength = config::StereoSeparation;
+		const float convergence = config::StereoConvergence;
+		vtxUniforms[0].stereoParams = {strength, convergence, 0.f, 0.f};
+		vtxUniforms[1] = vtxUniforms[0];
+		vtxUniforms[1].stereoParams.x = -strength;
+	}
+	UploadMainBuffer(vtxUniforms, fragUniforms, stereo);
 
 	// Bind vertex and index buffers
 	cmdBuffer.bindVertexBuffers(0, curMainBuffer, {0});
@@ -414,8 +418,31 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 
 	// Make sure to push constants even if not used
 	const std::array<float, 6> pushConstants = { 0, 0, 0, 0, 0, 0 };
-	cmdBuffer.pushConstants<float>(pipelineManager->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, pushConstants);
+	for (unsigned eye = 0; eye < (stereo ? 2u : 1u); ++eye)
+	{
+		descriptorSets.updateUniforms(curMainBuffer, (u32)offsets.vertexUniformOffsets[eye], (u32)offsets.fragmentUniformOffset,
+				fogTexture->GetImageView(), paletteTexture->GetImageView(), secAccumView);
+		descriptorSets.bindPerFrameDescriptorSets(cmdBuffer);
+		cmdBuffer.pushConstants<float>(pipelineManager->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, pushConstants);
+		if (eye == 1)
+		{
+			// Clip each eye to its own half of the packed render target.
+			eyeOffsetX = viewport.width / 2;
+			baseScissor.offset.x += eyeOffsetX;
+			cmdBuffer.setViewport(0, vk::Viewport((float)eyeOffsetX, 0.f, (float)eyeOffsetX, (float)viewport.height, 1.f, 0.f));
+			SetScissor(cmdBuffer, baseScissor);
+		}
+		DrawLists(cmdBuffer);
+	}
+	if (stereo)
+		baseScissor.offset.x -= eyeOffsetX;
+	eyeOffsetX = 0;
+	curMainBuffer = nullptr;
+	return !rendContext->isRTT;
+}
 
+void Drawer::DrawLists(vk::CommandBuffer cmdBuffer)
+{
 	RenderPass previous_pass{};
     for (int render_pass = 0; render_pass < (int)rendContext->render_passes.size(); render_pass++)
     {
@@ -440,9 +467,6 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 			DrawList(cmdBuffer, ListType_Translucent, false, rendContext->global_param_tr, previous_pass.tr_count, current_pass.tr_count);
 		previous_pass = current_pass;
     }
-    curMainBuffer = nullptr;
-
-	return !rendContext->isRTT;
 }
 
 TextureDrawer::TextureDrawer()
@@ -617,8 +641,10 @@ ScreenDrawer::ScreenDrawer()
 		renderDelegate = std::make_unique<ScreenClassicRender>();
 }
 
-void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderManager, const vk::Extent2D& viewport)
+void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderManager, const vk::Extent2D& extent, bool stereo)
 {
+	this->stereo = stereo;
+	const vk::Extent2D viewport(stereo ? extent.width * 2 : extent.width, extent.height);
 	emulateFramebuffer = config::EmulateFramebuffer;
 	if (this->viewport != viewport)
 	{
@@ -692,11 +718,12 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 		currentCommandBuffer = commandBuffer;
 		renderPassStarted = true;
 	}
-	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)viewport.width, (float)viewport.height, 1.0f, 0.0f));
+	const u32 eyeWidth = stereo ? viewport.width / 2 : viewport.width;
+	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)eyeWidth, (float)viewport.height, 1.0f, 0.0f));
 
-	matrices.CalcMatrices(rendContext, viewport.width, viewport.height);
+	matrices.CalcMatrices(rendContext, eyeWidth, viewport.height);
 
-	SetBaseScissor(viewport);
+	SetBaseScissor(vk::Extent2D(eyeWidth, viewport.height));
 	currentCommandBuffer.setScissor(0, baseScissor);
 
 	return currentCommandBuffer;

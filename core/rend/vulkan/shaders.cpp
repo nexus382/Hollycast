@@ -28,6 +28,7 @@ static const char VertexShaderSource[] = R"(
 layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms
 {
 	mat4 ndcMat;
+	vec4 stereoParams;
 } uniformBuffer;
 
 layout (location = 0) in vec4         in_pos;
@@ -42,6 +43,9 @@ layout (location = 2) out highp vec3 vtx_uv;
 void main()
 {
 	vec4 vpos = uniformBuffer.ndcMat * in_pos;
+	// Dreamcast vertices carry reciprocal depth before the host perspective divide.
+	if (uniformBuffer.stereoParams.x != 0.0 && in_pos.z > 0.0 && !isinf(in_pos.z))
+		vpos.x += clamp(uniformBuffer.stereoParams.x * (in_pos.z - uniformBuffer.stereoParams.y), -0.025, 0.025);
 #if DIV_POS_Z == 1
 	vpos /= vpos.z;
 	vpos.z = vpos.w;
@@ -734,6 +738,9 @@ extern const char ModVolVertexShaderSource[] = R"(
 layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms
 {
 	mat4 ndcMat;
+#if CLASSIC_STEREO
+	vec4 stereoParams;
+#endif
 } uniformBuffer;
 
 layout (location = 0) in vec4 in_pos;
@@ -742,6 +749,11 @@ layout (location = 0) out highp float depth;
 void main()
 {
 	vec4 vpos = uniformBuffer.ndcMat * in_pos;
+#if CLASSIC_STEREO
+	// Dreamcast vertices carry reciprocal depth before the host perspective divide.
+	if (uniformBuffer.stereoParams.x != 0.0 && in_pos.z > 0.0 && !isinf(in_pos.z))
+		vpos.x += clamp(uniformBuffer.stereoParams.x * (in_pos.z - uniformBuffer.stereoParams.y), -0.025, 0.025);
+#endif
 #if DIV_POS_Z == 1
 	vpos /= vpos.z;
 	vpos.z = vpos.w;
@@ -1198,6 +1210,7 @@ vk::UniqueShaderModule ShaderManager::compileShader(const ModVolShaderParams& pa
 {
 	return ShaderCompiler::Compile(vk::ShaderStageFlagBits::eVertex,
 			VulkanSource().addConstant("DIV_POS_Z", (int)params.divPosZ)
+				.addConstant("CLASSIC_STEREO", 1)
 				.addSource(params.naomi2 ? N2ModVolVertexShaderSource : ModVolVertexShaderSource).generate());
 }
 

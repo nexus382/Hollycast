@@ -333,6 +333,7 @@ public:
 		try {
 			if (emulateFramebuffer != config::EmulateFramebuffer)
 			{
+				stereo = false;
 				screenDrawer.EndRenderPass();
 				VulkanContext::Instance()->WaitIdle();
 				screenDrawer.Term();
@@ -360,11 +361,32 @@ public:
 			if (rendContext->isRTT)
 				drawer = &textureDrawer;
 			else {
-				resize(rendContext->framebufferWidth, rendContext->framebufferHeight);
+				const int width = rendContext->framebufferWidth;
+				const int height = rendContext->framebufferHeight;
+				resize(width, height);
+#ifdef _WIN32
+#ifndef LIBRETRO
+				bool enableStereo = config::VulkanStereoSbs && settings.platform.isConsole()
+						&& !config::EmulateFramebuffer && !config::Rotate90
+						&& !GetContext()->ShouldPreserveSceneDepth();
+				if (enableStereo)
+				{
+					const auto limits = GetContext()->GetPhysicalDevice().getProperties().limits;
+					enableStereo = (u32)width <= std::min(limits.maxFramebufferWidth, limits.maxImageDimension2D) / 2;
+				}
+				if (stereo != enableStereo)
+				{
+					screenDrawer.EndRenderPass();
+					GetContext()->WaitIdle();
+					stereo = enableStereo;
+					screenDrawer.Init(&samplerManager, &shaderManager, viewport, stereo);
+				}
+#endif
+#endif
 				drawer = &screenDrawer;
 			}
 			drawer->setRendContext(rendContext);
-			drawer->Draw(fogTexture.get(), paletteTexture.get());
+			drawer->Draw(fogTexture.get(), paletteTexture.get(), stereo && !rendContext->isRTT);
 			if (config::EmulateFramebuffer || rendContext->isRTT)
 				// delay ending the render pass in case of multi render
 				drawer->EndRenderPass();
@@ -402,6 +424,7 @@ protected:
 			return;
 		BaseVulkanRenderer::resize(w, h);
 		GetContext()->WaitIdle();
+		stereo = false;
 		screenDrawer.Init(&samplerManager, &shaderManager, viewport);
 	}
 
@@ -415,6 +438,7 @@ private:
 	SamplerManager samplerManager;
 	ScreenDrawer screenDrawer;
 	TextureDrawer textureDrawer;
+	bool stereo = false;
 	bool emulateFramebuffer = false;
 };
 

@@ -28,6 +28,7 @@
 #include "shaders.h"
 #include "texture.h"
 
+#include <array>
 #include <memory>
 #include <vector>
 #include <glm/gtc/type_ptr.hpp>
@@ -209,6 +210,7 @@ protected:
 	}
 
 	vk::Rect2D baseScissor;
+	int eyeOffsetX = 0;
 	vk::Rect2D currentScissor;
 	TransformMatrix matrices;
 	CommandPool *commandPool = nullptr;
@@ -248,7 +250,7 @@ public:
 	virtual ~Drawer() = default;
 	void Term();
 
-	bool Draw(const Texture *fogTexture, const Texture *paletteTexture);
+	bool Draw(const Texture *fogTexture, const Texture *paletteTexture, bool stereo = false);
 	virtual void EndRenderPass() {
 		renderPassStarted = false;
 	}
@@ -279,13 +281,15 @@ private:
 	void DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<SortedTriangle>& polys, u32 first, u32 last, bool multipass);
 	void DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const std::vector<PolyParam>& polys, u32 first, u32 last);
 	void DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int count);
-	void UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const FragmentShaderUniforms& fragmentUniforms);
+	void UploadMainBuffer(const std::array<VertexShaderUniforms, 2>& vertexUniforms,
+			const FragmentShaderUniforms& fragmentUniforms, bool stereo);
+	void DrawLists(vk::CommandBuffer cmdBuffer);
 
 	int imageIndex = 0;
 	struct {
 		vk::DeviceSize indexOffset = 0;
 		vk::DeviceSize modVolOffset = 0;
-		vk::DeviceSize vertexUniformOffset = 0;
+		std::array<vk::DeviceSize, 2> vertexUniformOffsets{};
 		vk::DeviceSize fragmentUniformOffset = 0;
 		vk::DeviceSize naomi2OpaqueOffset = 0;
 		vk::DeviceSize naomi2PunchThroughOffset = 0;
@@ -311,7 +315,7 @@ class ScreenDrawer : public Drawer
 {
 public:
 	ScreenDrawer();
-	void Init(SamplerManager *samplerManager, ShaderManager *shaderManager, const vk::Extent2D& viewport);
+	void Init(SamplerManager *samplerManager, ShaderManager *shaderManager, const vk::Extent2D& viewport, bool stereo = false);
 
 	void EndRenderPass() override;
 	bool PresentFrame();
@@ -323,6 +327,7 @@ protected:
 private:
 	void createAttachments(vk::CommandBuffer cmdBuffer);
 
+	bool stereo = false;
 	bool frameRendered = false;
 	float aspectRatio = 0.f;
 	bool emulateFramebuffer = false;
