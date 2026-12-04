@@ -770,7 +770,8 @@ bool ScreenDrawer::PresentFrame()
 #ifndef LIBRETRO
 			, preserveSceneDepth ? depthAttachment->GetImage() : vk::Image {},
 			preserveSceneDepth ? depthAttachment->GetImageView() : vk::ImageView {}, false,
-			vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, stereo
+			vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+			stereo ? VulkanContext::StereoSource::Packed : VulkanContext::StereoSource::None
 #endif
 	);
 

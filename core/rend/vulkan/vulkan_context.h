@@ -116,13 +116,14 @@ public:
 	// Call only after the graphics queue is idle, before discarding renderer work.
 	void ResetGpuTiming();
 	void Present() noexcept;
+	enum class StereoSource { None, Packed, Framebuffer };
 	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 			vk::Image depthImage = {}, vk::ImageView depthView = {}, bool hikaru = false,
 			vk::ImageAspectFlags depthAspects = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
-			bool stereoSbs = false) noexcept;
+			StereoSource stereoSource = StereoSource::None) noexcept;
 	bool HikaruShaderNeedsSceneDepth() const;
 	void PresentLastFrame();
-	bool LastFrameIsStereoSbs() const { return lastFrameStereoSbs; }
+	bool LastFrameIsStereoSbs() const;
 #ifdef _WIN32
 	bool CanPresentStereoSbs() const;
 	void SetStereoSceneWidth(u32 width) { stereoSceneWidth = width; }
@@ -231,8 +232,8 @@ private:
 	void InitImgui();
 	void DoSwapAutomation();
 	void DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
-			bool presentationTransformApplied, bool fullPresentation, bool precomposed, bool stereoSbs);
-	void DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio);
+			bool presentationTransformApplied, bool fullPresentation, bool precomposed);
+	void DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio, bool packed);
 	void pollGpuTiming();
 	vk::SurfaceKHR GetSurface() const { return *surface; }
 
@@ -331,7 +332,7 @@ private:
 	bool lastFrameFullPresentation = false;
 	bool lastFramePrecomposed = false;
 	bool lastFramePrecomposedRotation = false;
-	bool lastFrameStereoSbs = false;
+	StereoSource lastFrameStereoSource = StereoSource::None;
 #ifdef _WIN32
 	u32 stereoSceneWidth = 0;
 #endif

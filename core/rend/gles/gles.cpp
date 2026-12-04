@@ -204,6 +204,7 @@ uniform highp mat4 ndcMat;
 uniform highp float sp_FOG_DENSITY;
 #ifdef STEREO_SBS
 uniform highp vec4 stereoParams;
+in lowp float in_background;
 #endif
 
 /* Vertex input */
@@ -223,7 +224,7 @@ void main()
 	// Shift guest reciprocal depth in normalized screen coordinates before either
 	// interpolation path applies its own homogeneous-coordinate convention.
 	// A finite-positive comparison also works with legacy GLSL, which lacks isinf.
-	if (stereoParams.x != 0.0 && in_pos.z > 0.0 && in_pos.z <= 3.402823e38)
+	if (stereoParams.x != 0.0 && in_background == 0.0 && in_pos.z > 0.0 && in_pos.z <= 3.402823e38)
 	{
 		highp float disparity = clamp((in_pos.z - stereoParams.y) * stereoParams.x, -stereoParams.z, stereoParams.z);
 		if (stereoParams.w > 0.0)
@@ -1028,6 +1029,10 @@ static void gles_term()
 	gl.vbo.geometry.reset();
 	gl.vbo.modvols.reset();
 	gl.vbo.idxs.reset();
+#if defined(_WIN32) && !defined(LIBRETRO)
+	gl.vbo.backgroundVertices.reset();
+	gl.vbo.backgroundVertexCapacity = 0;
+#endif
 	termGLCommon();
 
 	gl_delete_shaders();
@@ -1232,6 +1237,9 @@ GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader, s
 	glBindAttribLocation(program, VERTEX_UV1_ARRAY,       "in_uv1");
 	// Naomi 2
 	glBindAttribLocation(program, VERTEX_NORM_ARRAY,     "in_normal");
+#if defined(_WIN32) && !defined(LIBRETRO)
+	glBindAttribLocation(program, VERTEX_BACKGROUND_ARRAY, "in_background");
+#endif
 
 #ifndef GLES
 	if (!gl.is_gles && gl.gl_major >= 3)
@@ -1721,8 +1729,8 @@ bool OpenGLRenderer::CanPresentStereoSbs() const
 bool OpenGLRenderer::HasStereoSbsFrame() const
 {
 #if defined(_WIN32) && !defined(LIBRETRO)
-	return !clearLastFrame && stereoFrameReady && !gl.ofbo2.ready
-			&& gl.ofbo.framebuffer != nullptr && stereoRightFramebuffer != nullptr;
+	return !clearLastFrame && (gl.ofbo2.ready ? gl.ofbo2.framebuffer != nullptr
+			: stereoFrameReady && gl.ofbo.framebuffer != nullptr && stereoRightFramebuffer != nullptr);
 #else
 	return false;
 #endif
@@ -1780,6 +1788,8 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	const glm::ivec2 targetSize(width, height);
 	if (stereoRequested && stereoRightFramebuffer == nullptr && failedStereoTargetSize != targetSize)
 	{
+		// Clear unrelated errors before validating this optional allocation.
+		while (glGetError() != GL_NO_ERROR) {}
 		GLint previousTexture = 0;
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
 		auto candidate = std::make_unique<GlFramebuffer>(width, height, true, true);
@@ -1808,6 +1818,18 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 
 	const bool stereo = stereoRequested && stereoRightFramebuffer != nullptr;
 	ShaderUniforms.stereoParams = stereo ? stereo_sbs::vertexParams(0) : glm::vec4(0.f);
+	const std::size_t vertexCount = gl.rendContext->verts.size();
+	if (ShaderUniforms.stereoParams.x != 0.f && vertexCount > gl.vbo.backgroundVertexCapacity)
+	{
+		if (gl.vbo.backgroundVertices == nullptr)
+			gl.vbo.backgroundVertices = std::make_unique<GlBuffer>(GL_ARRAY_BUFFER, GL_STATIC_DRAW);
+		const std::size_t capacity = std::max(vertexCount, gl.vbo.backgroundVertexCapacity * 2);
+		std::vector<u8> backgroundVertices(capacity);
+		// TA reserves the first four vertices for the background and reuses them for the shadow quad.
+		std::fill_n(backgroundVertices.begin(), std::min<std::size_t>(capacity, 4), 1);
+		gl.vbo.backgroundVertices->update(backgroundVertices.data(), backgroundVertices.size());
+		gl.vbo.backgroundVertexCapacity = capacity;
+	}
 	const bool needsModifierShader = config::ModifierVolumes || (stereo && config::TranslucentPolygonDepthMask);
 #else
 	const bool needsModifierShader = config::ModifierVolumes;

@@ -532,6 +532,17 @@ void MainVertexArray::defineVtxAttribs()
 static void bindMainVBO()
 {
 	gl.vbo.mainVAO.bind(gl.vbo.geometry.get(), gl.vbo.idxs.get());
+#if defined(_WIN32) && !defined(LIBRETRO)
+	if (ShaderUniforms.stereoParams.x != 0.f)
+	{
+		gl.vbo.backgroundVertices->bind();
+		glEnableVertexAttribArray(VERTEX_BACKGROUND_ARRAY);
+		glVertexAttribPointer(VERTEX_BACKGROUND_ARRAY, 1, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(u8), nullptr);
+		gl.vbo.geometry->bind();
+	}
+	else if (gl.vbo.backgroundVertices != nullptr)
+		glDisableVertexAttribArray(VERTEX_BACKGROUND_ARRAY);
+#endif
 	glCheck();
 }
 
@@ -551,6 +562,14 @@ void OpenGLRenderer::drawModVols(int first, int count)
 		return;
 
 	gl.vbo.modvolVAO.bind(gl.vbo.modvols.get());
+#if defined(_WIN32) && !defined(LIBRETRO)
+	if (ShaderUniforms.stereoParams.x != 0.f)
+	{
+		// Modifier volumes use a separate vertex stream with no reserved vertices.
+		glDisableVertexAttribArray(VERTEX_BACKGROUND_ARRAY);
+		glVertexAttrib1f(VERTEX_BACKGROUND_ARRAY, 0.f);
+	}
+#endif
 
 	glcache.Disable(GL_BLEND);
 	setBaseClipping();
@@ -819,7 +838,7 @@ void writeFramebufferToVRAM()
 }
 
 #if defined(_WIN32) && !defined(LIBRETRO)
-bool OpenGLRenderer::presentStereoFrame(GLuint leftTexture, int sourceWidth, int sourceHeight, int topInset)
+bool OpenGLRenderer::presentStereoFrame(const GlFramebuffer& left, const GlFramebuffer& right, int topInset)
 {
 	glBindFramebuffer(GL_FRAMEBUFFER, gl.ofbo.origFbo);
 	glcache.Disable(GL_SCISSOR_TEST);
@@ -827,15 +846,15 @@ bool OpenGLRenderer::presentStereoFrame(GLuint leftTexture, int sourceWidth, int
 	glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
 	glClear(GL_COLOR_BUFFER_BIT);
 
-	const float x = gl.ofbo.shiftX * 2.f / sourceWidth;
-	const float y = -gl.ofbo.shiftY * 2.f / sourceHeight;
+	const float x = gl.ofbo.shiftX * 2.f / left.getWidth();
+	const float y = -gl.ofbo.shiftY * 2.f / left.getHeight();
 	const float vertices[] {
 		-1.f + x, -1.f + y, 1.f, 0.f, 1.f,
 		-1.f + x,  1.f + y, 1.f, 0.f, 0.f,
 		 1.f + x, -1.f + y, 1.f, 1.f, 1.f,
 		 1.f + x,  1.f + y, 1.f, 1.f, 0.f,
 	};
-	const GLuint textures[] { leftTexture, stereoRightFramebuffer->getTexture() };
+	const GLuint textures[] { left.getTexture(), right.getTexture() };
 	const GLint filter = config::LinearInterpolation ? GL_LINEAR : GL_NEAREST;
 	glActiveTexture(GL_TEXTURE0);
 	for (unsigned int eye = 0; eye < 2; ++eye)
@@ -867,8 +886,13 @@ bool OpenGLRenderer::renderLastFrame()
 	// to avoid framebuffer overlapping with the menu bar
 	int topInset = getScaledTopInset();
 #if defined(_WIN32) && !defined(LIBRETRO)
-	if (stereoFrameReady && !gl.ofbo2.ready && CanPresentStereoSbs())
-		return presentStereoFrame(framebuffer->getTexture(), framebuffer->getWidth(), framebuffer->getHeight(), topInset);
+	if (CanPresentStereoSbs())
+	{
+		if (gl.ofbo2.ready)
+			return presentStereoFrame(*framebuffer, *framebuffer, topInset);
+		if (stereoFrameReady && stereoRightFramebuffer != nullptr)
+			return presentStereoFrame(*framebuffer, *stereoRightFramebuffer, topInset);
+	}
 #endif
 	int outwidth = settings.display.width;
 	int outheight = settings.display.height - topInset;

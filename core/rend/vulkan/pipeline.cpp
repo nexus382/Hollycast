@@ -337,7 +337,9 @@ void PipelineManager::CreateModVolPipeline(ModVolMode mode, int cullMode, bool n
 	std::array<vk::DynamicState, 2> dynamicStates = { vk::DynamicState::eViewport, vk::DynamicState::eScissor };
 	vk::PipelineDynamicStateCreateInfo pipelineDynamicStateCreateInfo(vk::PipelineDynamicStateCreateFlags(), dynamicStates);
 
-	ModVolShaderParams shaderParams { naomi2, !settings.platform.isNaomi2() && config::NativeDepthInterpolation };
+	// The resolve quad uses the shared background vertices. Volume geometry has its own indices.
+	ModVolShaderParams shaderParams { naomi2, !settings.platform.isNaomi2() && config::NativeDepthInterpolation,
+			mode != ModVolMode::Final };
 	vk::ShaderModule vertex_module = shaderManager->GetModVolVertexShader(shaderParams);
 	vk::ShaderModule fragment_module = shaderManager->GetModVolShader(!settings.platform.isNaomi2() && config::NativeDepthInterpolation);
 

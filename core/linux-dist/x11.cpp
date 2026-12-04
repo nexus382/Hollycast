@@ -209,6 +209,7 @@ void input_x11_handle()
 				if (capturing_mouse)
 					x11_uncapture_mouse();
 				capturing_mouse = false;
+				gui_cancel_mouse_input();
 				// X11 stops delivering key releases when the window loses focus.
 				x11Keyboard->releaseKeys();
 				rewind_state::releaseRequests();
@@ -216,6 +217,8 @@ void input_x11_handle()
 
 			case ButtonPress:
 			case ButtonRelease:
+				x11Mouse->setAbsPos(e.xbutton.x, e.xbutton.y, x11_width, x11_height);
+				mouse_moved = true;
 				switch (e.xbutton.button)
 				{
 				case Button1:		// Left button
@@ -236,7 +239,7 @@ void input_x11_handle()
 				default:
 					break;
 				}
-				/* no break */
+				break;
 
 			case MotionNotify:
 				x11Mouse->setAbsPos(e.xmotion.x, e.xmotion.y, x11_width, x11_height);

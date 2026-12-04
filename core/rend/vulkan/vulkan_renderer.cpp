@@ -286,7 +286,12 @@ bool BaseVulkanRenderer::presentFramebuffer()
 	if (fbTexture == nullptr)
 		return false;
 	GetContext()->PresentFrame(fbTexture->GetImage(), fbTexture->GetImageView(), fbTexture->getSize(),
-			getDCFramebufferAspectRatio());
+			getDCFramebufferAspectRatio()
+#ifndef LIBRETRO
+			, {}, {}, false, vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+			VulkanContext::StereoSource::Framebuffer
+#endif
+	);
 	framebufferRendered = false;
 	return true;
 }

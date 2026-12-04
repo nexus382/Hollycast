@@ -53,6 +53,7 @@ bool gui_is_menu_touch_target(float x, float y);
 // 0: left, 1: right, 2: middle/wheel, 3: button 4
 void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harnessInput = false);
 void gui_set_mouse_wheel(float delta);
+void gui_cancel_mouse_input();
 void gui_set_insets(int left, int right, int top, int bottom);
 void gui_stop_game(const std::string& message = "", bool allowAutoSave = true);
 void gui_request_exit_to_library();

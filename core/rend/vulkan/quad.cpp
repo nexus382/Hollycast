@@ -22,9 +22,16 @@
 #include "quad.h"
 #include "vulkan_context.h"
 
+#include <algorithm>
 #include <memory>
 
 namespace {
+	struct QuadPushConstants
+	{
+		float color[4];
+		std::array<float, 2> uClamp;
+	};
+
 	size_t hashQuadVertex(const QuadVertex& vertex)
 	{
 		size_t seed = 0;
@@ -138,7 +145,7 @@ void QuadPipeline::Init(ShaderManager *shaderManager, vk::RenderPass renderPass,
 		vk::DescriptorSetLayoutBinding binding(0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment); // texture
 		descSetLayout = GetContext()->GetDevice().createDescriptorSetLayoutUnique(
 				vk::DescriptorSetLayoutCreateInfo(vk::DescriptorSetLayoutCreateFlags(), binding));
-		vk::PushConstantRange pushConstant(vk::ShaderStageFlagBits::eFragment, 0, 4 * sizeof(float));
+		vk::PushConstantRange pushConstant(vk::ShaderStageFlagBits::eFragment, 0, sizeof(QuadPushConstants));
 		pipelineLayout = GetContext()->GetDevice().createPipelineLayoutUnique(
 				vk::PipelineLayoutCreateInfo(vk::PipelineLayoutCreateFlags(), descSetLayout.get(), pushConstant));
 	}
@@ -183,7 +190,8 @@ void QuadDrawer::Init(QuadPipeline *pipeline)
 		descSet.reset();
 }
 
-void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4], bool nearestFilter, const float *color)
+void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4],
+		bool nearestFilter, const float *color, std::array<float, 2> uClamp)
 {
 	VulkanContext *context = GetContext();
 	const unsigned imageIndex = context->GetCurrentImageIndex();
@@ -207,12 +215,10 @@ void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, 
 	buffer->Update(vertices);
 	buffer->Bind(commandBuffer);
 
-	if (color == nullptr)
-	{
-		static float fullWhite[] { 1.f, 1.f, 1.f, 1.f };
-		color = fullWhite;
-	}
-	commandBuffer.pushConstants(pipeline->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, sizeof(float) * 4, color);
+	QuadPushConstants constants { { 1.f, 1.f, 1.f, 1.f }, uClamp };
+	if (color != nullptr)
+		std::copy_n(color, 4, constants.color);
+	commandBuffer.pushConstants(pipeline->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants), &constants);
 	buffer->Draw(commandBuffer);
 }
 

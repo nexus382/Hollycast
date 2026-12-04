@@ -46,6 +46,10 @@
 #define VERTEX_UV1_ARRAY 6
 // Naomi2
 #define VERTEX_NORM_ARRAY 7
+#if defined(_WIN32) && !defined(LIBRETRO)
+// These inputs belong to different shader programs. Reuse the slot on legacy GL.
+#define VERTEX_BACKGROUND_ARRAY VERTEX_COL_BASE1_ARRAY
+#endif
 
 struct PipelineShader
 {
@@ -279,6 +283,10 @@ struct gl_ctx
 		std::unique_ptr<GlBuffer> geometry;
 		std::unique_ptr<GlBuffer> modvols;
 		std::unique_ptr<GlBuffer> idxs;
+#if defined(_WIN32) && !defined(LIBRETRO)
+		std::unique_ptr<GlBuffer> backgroundVertices;
+		std::size_t backgroundVertexCapacity = 0;
+#endif
 	} vbo;
 
 	struct
@@ -683,7 +691,7 @@ private:
 	std::unique_ptr<GlFramebuffer> stereoRightSecondary;
 	glm::ivec2 failedStereoTargetSize { 0 };
 	bool stereoFrameReady = false;
-	bool presentStereoFrame(GLuint leftTexture, int sourceWidth, int sourceHeight, int topInset);
+	bool presentStereoFrame(const GlFramebuffer& left, const GlFramebuffer& right, int topInset);
 #endif
 	bool renderFrame(int width, int height);
 	void drawStrips();

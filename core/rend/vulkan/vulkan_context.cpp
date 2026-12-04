@@ -1289,29 +1289,39 @@ static vk::Rect2D getPresentRect(int outputWidth, int outputHeight, float aspect
 			vk::Extent2D(drawableWidth - dx * 2, drawableHeight - dy * 2));
 }
 
-void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
-		bool presentationTransformApplied, bool fullPresentation, bool precomposed, bool stereoSbs)
+static std::array<float, 2> stereoEyeClamp(u32 packedWidth, unsigned eye)
 {
-	if (stereoSbs)
+	// Clamp only samples that would reach the other eye. Keep the quad's UVs unchanged.
+	const float halfTexel = 0.5f / packedWidth;
+	return { eye * 0.5f + halfTexel, (eye + 1) * 0.5f - halfTexel };
+}
+
+void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
+		bool presentationTransformApplied, bool fullPresentation, bool precomposed)
+{
+	const bool packed = lastFrameStereoSource == StereoSource::Packed;
+	if (LastFrameIsStereoSbs())
 	{
-		DrawStereoFrame(imageView, extent, aspectRatio);
+		DrawStereoFrame(imageView, extent, aspectRatio, packed);
 		return;
 	}
 	const vk::Rect2D contentRect = getPresentRect(width, height, aspectRatio);
 	const vk::Rect2D presentRect = fullPresentation ? getPresentRect(width, height, aspectRatio, true) : contentRect;
-	if (extent.width == 0 || extent.height == 0 || presentRect.extent.width == 0 || presentRect.extent.height == 0)
+	const u32 sourceWidth = packed ? extent.width / 2 : extent.width;
+	if (sourceWidth == 0 || extent.height == 0 || presentRect.extent.width == 0 || presentRect.extent.height == 0)
 		return;
+	const float u1 = packed ? 0.5f : 1.f;
 	QuadVertex vtx[4] {
 		{ -1, -1, 0, 0, 0 },
-		{  1, -1, 0, 1, 0 },
+		{  1, -1, 0, u1, 0 },
 		{ -1,  1, 0, 0, 1 },
-		{  1,  1, 0, 1, 1 },
+		{  1,  1, 0, u1, 1 },
 	};
 	if (!precomposed) {
 		float shiftX, shiftY;
 		getVideoShift(shiftX, shiftY);
 		// The guest shift is relative to the source image and follows its rotation.
-		shiftX /= extent.width;
+		shiftX /= sourceWidth;
 		shiftY /= extent.height;
 		if (presentationTransformApplied && config::Rotate90) {
 			const float sourceShiftX = shiftX;
@@ -1347,27 +1357,37 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 			static_cast<float>(presentRect.extent.width), static_cast<float>(presentRect.extent.height));
 	commandBuffer.setViewport(0, viewport);
 	commandBuffer.setScissor(0, presentRect);
-	if (rotateAtPresentation)
-		quadRotateDrawer->Draw(commandBuffer, imageView, vtx, !config::LinearInterpolation);
-	else
-		quadDrawer->Draw(commandBuffer, imageView, vtx, !config::LinearInterpolation);
+	const bool nearest = !config::LinearInterpolation;
+	const auto uClamp = packed && !nearest ? stereoEyeClamp(extent.width, 0) : QuadDrawer::UnclampedU;
+	(rotateAtPresentation ? *quadRotateDrawer : *quadDrawer).Draw(commandBuffer, imageView, vtx, nearest, nullptr, uClamp);
 }
 
 #ifdef _WIN32
 bool VulkanContext::CanPresentStereoSbs() const
 {
 	if (config::RendererType.get() != RenderType::Vulkan
-			|| !stereo_sbs::requested(RenderType::Vulkan) || ShouldPreserveSceneDepth())
+			|| !stereo_sbs::requested(RenderType::Vulkan) || postprocess::hasConfiguredShaderSelection()
+			|| SettingsNew::shaderLiveTuneActive())
 		return false;
 	const auto limits = physicalDevice.getProperties().limits;
 	return stereoSceneWidth <= std::min(limits.maxFramebufferWidth, limits.maxImageDimension2D) / 2;
 }
 #endif
 
-void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio)
+bool VulkanContext::LastFrameIsStereoSbs() const
+{
+#ifdef _WIN32
+	return lastFrameStereoSource != StereoSource::None && CanPresentStereoSbs();
+#else
+	return false;
+#endif
+}
+
+void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio, bool packed)
 {
 	const u32 halfWidth = width / 2;
-	if (halfWidth == 0 || extent.width < 2 || extent.height == 0)
+	const u32 sourceWidth = packed ? extent.width / 2 : extent.width;
+	if (halfWidth == 0 || sourceWidth == 0 || extent.height == 0)
 		return;
 	const bool fullSbs = config::StereoFullSbs;
 	// Virtual Desktop crops top and bottom in Full SBS. Fit each uncompressed
@@ -1383,10 +1403,9 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 
 	float shiftX, shiftY;
 	getVideoShift(shiftX, shiftY);
-	shiftX *= 4.f / extent.width;
+	shiftX *= 2.f / sourceWidth;
 	shiftY *= 2.f / extent.height;
 	const bool nearest = !config::LinearInterpolation;
-	const float edge = nearest ? 0.f : 0.5f / extent.width;
 
 	// QuadDrawer owns its vertex buffer and descriptor set. Each eye needs
 	// separate storage because both draws are recorded before submission.
@@ -1404,8 +1423,9 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 	for (unsigned eye = 0; eye < 2; ++eye)
 	{
 		const unsigned sourceEye = swapEyes ? 1 - eye : eye;
-		const float u0 = sourceEye * 0.5f + edge;
-		const float u1 = (sourceEye + 1) * 0.5f - edge;
+		const float u0 = packed ? sourceEye * 0.5f : 0.f;
+		const float u1 = packed ? (sourceEye + 1) * 0.5f : 1.f;
+		const auto uClamp = packed && !nearest ? stereoEyeClamp(extent.width, sourceEye) : QuadDrawer::UnclampedU;
 		QuadVertex vertices[4] {
 			{ -1.f + shiftX, -1.f + shiftY, 0.f, u0, 0.f },
 			{  1.f + shiftX, -1.f + shiftY, 0.f, u1, 0.f },
@@ -1415,7 +1435,7 @@ void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D&
 		commandBuffer.setViewport(0, vk::Viewport(static_cast<float>(rect.offset.x), static_cast<float>(rect.offset.y),
 				static_cast<float>(rect.extent.width), static_cast<float>(rect.extent.height)));
 		commandBuffer.setScissor(0, rect);
-		(eye == 0 ? *quadDrawer : *stereoRightDrawer).Draw(commandBuffer, imageView, vertices, nearest);
+		(eye == 0 ? *quadDrawer : *stereoRightDrawer).Draw(commandBuffer, imageView, vertices, nearest, nullptr, uClamp);
 		rect.offset.x += halfWidth;
 	}
 }
@@ -1454,13 +1474,13 @@ bool VulkanContext::HikaruShaderNeedsSceneDepth() const
 }
 
 void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
-		vk::Image depthImage, vk::ImageView depthView, bool hikaru, vk::ImageAspectFlags depthAspects, bool stereoSbs) noexcept
+		vk::Image depthImage, vk::ImageView depthView, bool hikaru, vk::ImageAspectFlags depthAspects, StereoSource stereoSource) noexcept
 {
 	lastFrameView = imageView;
 	lastFrameSourceExtent = extent;
 	lastFrameSourceAR = aspectRatio;
-	stereoSbs = image ? stereoSbs : lastFrameStereoSbs;
-	lastFrameStereoSbs = stereoSbs;
+	if (image || !imageView)
+		lastFrameStereoSource = stereoSource;
 	bool presentationTransformApplied = image ? false : lastFramePresentationTransformApplied;
 	bool fullPresentation = image ? false : lastFrameFullPresentation;
 	// With shaders or preview active, Hikaru has already composed the display canvas.
@@ -1476,7 +1496,7 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 			NewFrame();
 			bool processed = false;
 			vk::Extent2D drawExtent = image ? extent : lastFrameExtent;
-			if (image && shaderChain && !stereoSbs) {
+			if (image && shaderChain && stereoSource != StereoSource::Packed && !LastFrameIsStereoSbs()) {
 				vk::ImageView processedView;
 				const vk::Rect2D presentRect = getPresentRect(width, height, aspectRatio);
 				const vk::Rect2D fullRect = getPresentRect(width, height, aspectRatio, true);
@@ -1492,7 +1512,10 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 						presentationTransformApplied, depthImage, depthView, depthAspects);
 				fullPresentation = processed && shaderChain->startsInDisplaySpace() && shaderFrame.presentation.hasBorders();
 				if (processed)
+				{
 					imageView = processedView;
+					lastFrameStereoSource = StereoSource::None;
+				}
 				if (processed && presentationTransformApplied)
 					drawExtent = fullPresentation ? fullRect.extent : presentRect.extent;
 			}
@@ -1529,7 +1552,7 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 			BeginRenderPass();
 
 			if (lastFrameView) // Might have been nullified if swap chain recreated
-				DrawFrame(imageView, extent, aspectRatio, presentationTransformApplied, fullPresentation, precomposed, stereoSbs);
+				DrawFrame(imageView, extent, aspectRatio, presentationTransformApplied, fullPresentation, precomposed);
 
 			DrawOverlay(settings.display.uiScale, config::FloatVMUs, true);
 			imguiDriver->renderDrawData(ImGui::GetDrawData(), false);
@@ -1547,7 +1570,7 @@ void VulkanContext::PresentLastFrame()
 {
 	if (lastFrameView && IsValid())
 		DrawFrame(lastFrameView, lastFrameSourceExtent, lastFrameSourceAR,
-				lastFramePresentationTransformApplied, lastFrameFullPresentation, lastFramePrecomposed, lastFrameStereoSbs);
+				lastFramePresentationTransformApplied, lastFrameFullPresentation, lastFramePrecomposed);
 }
 
 void VulkanContext::term()
@@ -1809,6 +1832,8 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 {
 	if (!lastFrameView)
 		return false;
+	// Both screenshots and save-state thumbnails use the uncompressed left eye.
+	const bool packed = lastFrameStereoSource == StereoSource::Packed;
 	// The retained shader output may already include the display rotation.
 	const bool rotate = lastFramePrecomposed ? lastFramePrecomposedRotation : config::Rotate90.get();
 	const bool rotateAtCapture = rotate && !lastFramePresentationTransformApplied;
@@ -1821,7 +1846,7 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	}
 	else
 	{
-		width = lastFrameExtent.width;
+		width = packed ? lastFrameExtent.width / 2 : lastFrameExtent.width;
 		height = lastFrameExtent.height;
 		if (rotateAtCapture)
 			std::swap(width, height);
@@ -1879,11 +1904,12 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	pipeline.BindPipeline(*commandBuffer);
 
 	// Draw
+	const float u1 = packed ? 0.5f : 1.f;
 	QuadVertex vtx[4] {
 		{ -1, -1, 0, 0, 0 },
-		{  1, -1, 0, 1, 0 },
+		{  1, -1, 0, u1, 0 },
 		{ -1,  1, 0, 0, 1 },
-		{  1,  1, 0, 1, 1 },
+		{  1,  1, 0, u1, 1 },
 	};
 
 	vk::Viewport viewport(0, 0, width, height);
@@ -1891,7 +1917,8 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	commandBuffer->setScissor(0, vk::Rect2D(vk::Offset2D(0, 0), vk::Extent2D(width, height)));
 	QuadDrawer drawer;
 	drawer.Init(&pipeline);
-	drawer.Draw(*commandBuffer, lastFrameView, vtx, false);
+	const auto uClamp = packed ? stereoEyeClamp(lastFrameExtent.width, 0) : QuadDrawer::UnclampedU;
+	drawer.Draw(*commandBuffer, lastFrameView, vtx, false, nullptr, uClamp);
 	commandBuffer->endRenderPass();
 
 	if (vendorID == VENDOR_ARM)

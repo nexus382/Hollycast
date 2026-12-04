@@ -525,8 +525,7 @@ void input_sdl_handle()
 		if ((event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEBUTTONDOWN
 				|| event.type == SDL_MOUSEBUTTONUP || event.type == SDL_MOUSEWHEEL) && vmu_window::blocksMouseInput())
 		{
-			for (int button = 0; button < 3; ++button)
-				gui_set_mouse_button(button, false, false);
+			gui_cancel_mouse_input();
 			if (!config::UseRawInput)
 			{
 				auto mouse = getMouse(event.button.which);
@@ -674,6 +673,7 @@ void input_sdl_handle()
 				{
 					if (event.window.windowID == SDL_GetWindowID(window))
 					{
+						gui_cancel_mouse_input();
 						// Raw Input does not receive releases made in another window.
 						for (int i = 0; i < GamepadDevice::GetGamepadCount(); ++i)
 						{

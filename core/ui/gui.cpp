@@ -215,9 +215,23 @@ static std::optional<PendingRackLaunch> pendingRackLaunch;
 // Android storage callbacks can invalidate this cache off the render thread.
 static std::atomic<bool> librarySavestateCacheInvalidated{false};
 std::string launchOnExitUri;
+struct MouseButtonEdge
+{
+	ImVec2 position;
+	int button;
+	bool pressed;
+};
+
+static std::mutex mouseInputMutex;
+static ImVec2 mousePosition;
 static u32 mouseButtons;
-static int mouseX, mouseY;
+static u32 suppressedMouseButtons;
 static float mouseWheel;
+static bool mouseInputTouchscreen;
+static bool mouseInputMenuOpen = true;
+static bool discardMouseEdges;
+static bool cancelMouseInput;
+static std::vector<MouseButtonEdge> mouseButtonEdges;
 static bool mouseTouchscreen;
 static std::atomic<bool> settingsTouchInputActive{false};
 static std::string error_msg;
@@ -598,13 +612,13 @@ void gui_set_mouse_position(int x, int y, bool touchscreen, bool harnessInput)
 		return;
 	// Native UI observations already use the framebuffer coordinates ImGui consumes.
 	const float scale = harnessInput ? 1.f : settings.display.pointScale;
-	mouseX = std::round(x * scale);
-	mouseY = std::round(y * scale);
-	mouseTouchscreen = touchscreen;
+	std::lock_guard lock(mouseInputMutex);
+	mousePosition = {std::round(x * scale), std::round(y * scale)};
+	mouseInputTouchscreen = touchscreen;
 	if (touchscreen && settingsTouchInputActive.load(std::memory_order_relaxed) && (mouseButtons & 1) != 0)
-		queueSettingsTouchSample(ImVec2(mouseX, mouseY), true);
+		queueSettingsTouchSample(mousePosition, true);
 #ifndef LIBRETRO
-	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons);
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
 #endif
 }
 
@@ -622,26 +636,53 @@ void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harne
 {
 	if (test_harness::controllerInputOwned() && !harnessInput)
 		return;
+	if (button < 0 || button >= 32)
+		return;
+	std::lock_guard lock(mouseInputMutex);
+	const u32 mask = 1u << button;
+	if (mouseInputMenuOpen && !touchscreen && button <= 3 && (suppressedMouseButtons & mask) == 0
+			&& ((mouseButtons & mask) != 0) != pressed)
+		mouseButtonEdges.push_back({mousePosition, button, pressed});
 	if (pressed)
-		mouseButtons |= 1 << button;
+		mouseButtons |= mask;
 	else
-		mouseButtons &= ~(1 << button);
-	mouseTouchscreen = touchscreen;
+	{
+		mouseButtons &= ~mask;
+		suppressedMouseButtons &= ~mask;
+	}
+	mouseInputTouchscreen = touchscreen;
 	if (touchscreen && button == 0 && settingsTouchInputActive.load(std::memory_order_relaxed))
-		queueSettingsTouchSample(ImVec2(mouseX, mouseY), pressed);
+		queueSettingsTouchSample(mousePosition, pressed);
 #ifndef LIBRETRO
-	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons);
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
 #endif
 }
 
 void gui_set_mouse_wheel(float delta) {
 	if (test_harness::controllerInputOwned())
 		return;
+	std::lock_guard lock(mouseInputMutex);
 	mouseWheel += delta;
 #ifndef LIBRETRO
-	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons, delta);
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons, delta);
 #endif
-	mouseTouchscreen = false;
+	mouseInputTouchscreen = false;
+}
+
+void gui_cancel_mouse_input()
+{
+	if (test_harness::controllerInputOwned())
+		return;
+	std::lock_guard lock(mouseInputMutex);
+	mouseButtonEdges.clear();
+	mousePosition = {-1.f, -1.f};
+	mouseButtons = suppressedMouseButtons = 0;
+	mouseWheel = 0.f;
+	mouseInputTouchscreen = false;
+	cancelMouseInput = true;
+#ifndef LIBRETRO
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
+#endif
 }
 
 static void gui_newFrame()
@@ -652,12 +693,71 @@ static void gui_newFrame()
 
 	ImGuiIO& io = ImGui::GetIO();
 
+	ImVec2 position;
+	u32 buttons;
+	float wheel = 0.f;
+	bool discardEdges, cancelInput;
+	std::vector<MouseButtonEdge> edges;
+	{
+		std::lock_guard lock(mouseInputMutex);
+		position = mousePosition;
+		mouseTouchscreen = mouseInputTouchscreen;
+		buttons = mouseButtons & ~(mouseTouchscreen ? 0u : suppressedMouseButtons);
+		if (io.WantCaptureMouse)
+			wheel = std::exchange(mouseWheel, 0.f);
+		discardEdges = std::exchange(discardMouseEdges, false);
+		cancelInput = std::exchange(cancelMouseInput, false);
+		edges.swap(mouseButtonEdges);
+	}
+
+	if (discardEdges || cancelInput)
+	{
+		// ImGui can still hold button events trickled from the previous frame.
+		// Cancel held buttons without sending a release that could activate a widget.
+		auto& queue = GImGui->InputEventsQueue;
+		if (!queue.empty())
+		{
+			const auto end = std::remove_if(queue.begin(), queue.end(), [cancelInput](const ImGuiInputEvent& event) {
+				switch (event.Type)
+				{
+				case ImGuiInputEventType_MouseButton:
+					return cancelInput || event.MouseButton.MouseSource == ImGuiMouseSource_Mouse;
+				case ImGuiInputEventType_MousePos:
+					return cancelInput || event.MousePos.MouseSource == ImGuiMouseSource_Mouse;
+				case ImGuiInputEventType_MouseWheel:
+					return cancelInput || event.MouseWheel.MouseSource == ImGuiMouseSource_Mouse;
+				default:
+					return false;
+				}
+			});
+			if (end != queue.end())
+				queue.erase(end, queue.end());
+		}
+		if (cancelInput || io.MouseSource == ImGuiMouseSource_Mouse)
+		{
+			if (GImGui->ActiveIdSource == ImGuiInputSource_Mouse && ImGui::IsAnyMouseDown())
+				ImGui::ClearActiveID();
+			io.ClearInputMouse();
+			io.MouseCtrlLeftAsRightClick = false;
+		}
+	}
+
+	const auto mapPosition = [&](const ImVec2& point) {
+		return point.x >= 0 && point.x < io.DisplaySize.x && point.y >= 0 && point.y < io.DisplaySize.y
+				? imguiDriver->mapPointerPosition(point) : ImVec2(-FLT_MAX, -FLT_MAX);
+	};
+	// Submit each button with its event position so ImGui can trickle fast clicks.
+	io.AddMouseSourceEvent(ImGuiMouseSource_Mouse);
+	for (const MouseButtonEdge& edge : edges)
+	{
+		const ImVec2 point = mapPosition(edge.position);
+		io.AddMousePosEvent(point.x, point.y);
+		io.AddMouseButtonEvent(edge.button, edge.pressed);
+	}
+
 	io.AddMouseSourceEvent(mouseTouchscreen ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
-	const bool pointerInDisplay = mouseX >= 0 && mouseX < settings.display.width
-			&& mouseY >= 0 && mouseY < settings.display.height;
-	const ImVec2 pointerPosition = pointerInDisplay ? imguiDriver->mapPointerPosition(ImVec2(mouseX, mouseY))
-			: ImVec2(-FLT_MAX, -FLT_MAX);
-	const bool pointerPressed = (mouseButtons & 1) != 0;
+	const ImVec2 pointerPosition = mapPosition(position);
+	const bool pointerPressed = (buttons & 1) != 0;
 	static bool settingsHadPointerInput = false;
 	const bool inSettings = gui_state == GuiState::Settings;
 	const bool handled = (inSettings || settingsHadPointerInput)
@@ -669,13 +769,10 @@ static void gui_newFrame()
 		io.AddMouseButtonEvent(ImGuiMouseButton_Left, pointerPressed);
 	}
 	if (io.WantCaptureMouse)
-	{
-		io.AddMouseWheelEvent(0, -mouseWheel / 16);
-		mouseWheel = 0;
-	}
-	io.AddMouseButtonEvent(ImGuiMouseButton_Right, (mouseButtons & (1 << 1)) != 0);
-	io.AddMouseButtonEvent(ImGuiMouseButton_Middle, (mouseButtons & (1 << 2)) != 0);
-	io.AddMouseButtonEvent(3, (mouseButtons & (1 << 3)) != 0);
+		io.AddMouseWheelEvent(0, -wheel / 16);
+	io.AddMouseButtonEvent(ImGuiMouseButton_Right, (buttons & (1 << 1)) != 0);
+	io.AddMouseButtonEvent(ImGuiMouseButton_Middle, (buttons & (1 << 2)) != 0);
+	io.AddMouseButtonEvent(3, (buttons & (1 << 3)) != 0);
 
 	// shows a popup navigation window even in game because of the OSD
 	//io.AddKeyEvent(ImGuiKey_GamepadFaceLeft, ((kcode[0] & DC_BTN_X) == 0));
@@ -5641,8 +5738,21 @@ void gui_setState(GuiState newState)
 		resetLibraryLongPress();
 		resetLibraryGameInfoHover();
 	}
-	gui_state = newState;
-	settingsTouchInputActive.store(newState == GuiState::Settings, std::memory_order_relaxed);
+	{
+		std::lock_guard lock(mouseInputMutex);
+		const bool menuOpen = newState != GuiState::Closed;
+		if (mouseInputMenuOpen != menuOpen)
+		{
+			mouseInputMenuOpen = menuOpen;
+			mouseButtonEdges.clear();
+			discardMouseEdges = true;
+			// A button held across the gameplay boundary belongs to the old UI.
+			if (!mouseInputTouchscreen)
+				suppressedMouseButtons = mouseButtons;
+		}
+		gui_state = newState;
+		settingsTouchInputActive.store(newState == GuiState::Settings, std::memory_order_relaxed);
+	}
 	if (newState != GuiState::Closed && newState != GuiState::Loading)
 		SettingsNew::closeShaderLiveTune();
 	if (newState == GuiState::Closed)

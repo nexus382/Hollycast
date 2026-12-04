@@ -162,10 +162,15 @@ private:
 	void uploadVertexConstants(const glm::vec4& stereoParams);
 	void bindSceneTarget(bool clearColor);
 #ifndef LIBRETRO
+	bool updateStereoSbs();
 	bool prepareRightEye();
 	void swapEyeTargets();
 	void displayStereoFramebuffer();
-	bool stereoFrame = false;
+	bool stereoSceneValid = false;
+	enum class FrameSource { Scene, Direct, DirectUpload };
+	FrameSource frameSource = FrameSource::Scene;
+	u32 directFramebufferWidth = 0;
+	u32 directFramebufferHeight = 0;
 	struct
 	{
 		ComPtr<ID3D11Texture2D> texture;
@@ -174,6 +179,7 @@ private:
 		ComPtr<ID3D11Texture2D> secondAccumTex;
 		ComPtr<ID3D11RenderTargetView> secondAccum;
 		ComPtr<ID3D11ShaderResourceView> secondAccumView;
+		bool allocationFailed = false;
 	} rightEye;
 #endif
 	void prepareRttRenderTarget(u32 texAddress);
