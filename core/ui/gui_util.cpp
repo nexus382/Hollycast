@@ -1287,7 +1287,7 @@ bool handleSettingsTouchInput(const ImVec2& position, bool touchscreen)
 	while (consumed < samples.size())
 	{
 		const SettingsTouchSample& sample = samples[consumed++];
-		const ImVec2& point = sample.position;
+		const ImVec2 point = imguiDriver->mapPointerPosition(sample.position);
 		const bool valid = point.x >= 0.f && point.y >= 0.f && point.x < io.DisplaySize.x && point.y < io.DisplaySize.y;
 		if (sample.pressed && gesture == Gesture::None)
 		{

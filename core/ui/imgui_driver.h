@@ -34,6 +34,7 @@ public:
 	}
 
 	virtual void newFrame() = 0;
+	virtual ImVec2 mapPointerPosition(ImVec2 position) const { return position; }
 	virtual void renderDrawData(ImDrawData* drawData, bool gui_open) = 0;
 
 	virtual void present() = 0;

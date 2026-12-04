@@ -578,7 +578,8 @@ static void gui_newFrame()
 	io.AddMouseSourceEvent(mouseTouchscreen ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
 	const bool pointerInDisplay = mouseX >= 0 && mouseX < settings.display.width
 			&& mouseY >= 0 && mouseY < settings.display.height;
-	const ImVec2 pointerPosition = pointerInDisplay ? ImVec2(mouseX, mouseY) : ImVec2(-FLT_MAX, -FLT_MAX);
+	const ImVec2 pointerPosition = pointerInDisplay ? imguiDriver->mapPointerPosition(ImVec2(mouseX, mouseY))
+			: ImVec2(-FLT_MAX, -FLT_MAX);
 	const bool pointerPressed = (mouseButtons & 1) != 0;
 	static bool settingsHadPointerInput = false;
 	const bool inSettings = gui_state == GuiState::Settings;

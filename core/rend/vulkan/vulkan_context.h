@@ -122,6 +122,11 @@ public:
 			bool stereoSbs = false) noexcept;
 	bool HikaruShaderNeedsSceneDepth() const;
 	void PresentLastFrame();
+	bool LastFrameIsStereoSbs() const { return lastFrameStereoSbs; }
+#ifdef _WIN32
+	bool CanPresentStereoSbs() const;
+	void SetStereoSceneWidth(u32 width) { stereoSceneWidth = width; }
+#endif
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
 
 	vk::PhysicalDevice GetPhysicalDevice() const { return physicalDevice; }
@@ -327,6 +332,9 @@ private:
 	bool lastFramePrecomposed = false;
 	bool lastFramePrecomposedRotation = false;
 	bool lastFrameStereoSbs = false;
+#ifdef _WIN32
+	u32 stereoSceneWidth = 0;
+#endif
 
 	std::unique_ptr<VulkanOverlay> overlay;
 	std::vector<std::vector<std::unique_ptr<Deletable>>> inFlightObjects;

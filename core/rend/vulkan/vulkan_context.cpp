@@ -1352,6 +1352,17 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 		quadDrawer->Draw(commandBuffer, imageView, vtx, !config::LinearInterpolation);
 }
 
+#ifdef _WIN32
+bool VulkanContext::CanPresentStereoSbs() const
+{
+	if (config::RendererType.get() != RenderType::Vulkan || !settings.platform.isConsole()
+			|| !config::VulkanStereoSbs || config::EmulateFramebuffer || config::Rotate90 || ShouldPreserveSceneDepth())
+		return false;
+	const auto limits = physicalDevice.getProperties().limits;
+	return stereoSceneWidth <= std::min(limits.maxFramebufferWidth, limits.maxImageDimension2D) / 2;
+}
+#endif
+
 void VulkanContext::DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio)
 {
 	const u32 halfWidth = width / 2;

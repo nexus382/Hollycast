@@ -366,14 +366,8 @@ public:
 				resize(width, height);
 #ifdef _WIN32
 #ifndef LIBRETRO
-				bool enableStereo = config::VulkanStereoSbs && settings.platform.isConsole()
-						&& !config::EmulateFramebuffer && !config::Rotate90
-						&& !GetContext()->ShouldPreserveSceneDepth();
-				if (enableStereo)
-				{
-					const auto limits = GetContext()->GetPhysicalDevice().getProperties().limits;
-					enableStereo = (u32)width <= std::min(limits.maxFramebufferWidth, limits.maxImageDimension2D) / 2;
-				}
+				GetContext()->SetStereoSceneWidth(width);
+				const bool enableStereo = GetContext()->CanPresentStereoSbs();
 				if (stereo != enableStereo)
 				{
 					screenDrawer.EndRenderPass();

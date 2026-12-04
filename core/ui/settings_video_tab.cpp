@@ -794,15 +794,15 @@ void renderVideoTab()
 				constexpr float separationPerPercent = config::DefaultStereoSeparation / 100.f;
 				float strength = config::StereoSeparation.get() / separationPerPercent;
 				ImGui::SetNextItemWidth(uiScaled(240.f));
-				if (ImGui::SliderFloat(T("3D Strength"), &strength, 0.f, 200.f, "%.0f%%",
-						ImGuiSliderFlags_AlwaysClamp))
+				if (allowSettingsTouchDrag(ImGui::SliderFloat(T("3D Strength"), &strength, 0.f, 200.f, "%.0f%%",
+						ImGuiSliderFlags_AlwaysClamp)))
 					config::StereoSeparation.set(strength * separationPerPercent);
 				ImGui::EndDisabled();
 
 				ImGui::BeginDisabled(!available || config::StereoConvergence.isReadOnly());
 				ImGui::SetNextItemWidth(uiScaled(240.f));
-				ImGui::SliderFloat(T("Convergence"), &config::StereoConvergence.get(), 0.f, 1.f, "%.4f",
-						ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+				allowSettingsTouchDrag(ImGui::SliderFloat(T("Convergence"), &config::StereoConvergence.get(), 0.f, 1.f, "%.4f",
+						ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp));
 				ImGui::EndDisabled();
 				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 					ImGui::SetTooltip("%s", T("Higher values bring the screen plane closer. Objects at that depth line up in both eyes."));
