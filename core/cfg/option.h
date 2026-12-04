@@ -628,6 +628,7 @@ extern Option<bool> DupeFrames;
 extern Option<bool> NativeDepthInterpolation;
 extern Option<bool> EmulateFramebuffer;
 extern Option<bool> VulkanStereoSbs;
+inline constexpr float DefaultStereoSeparation = 0.15f;
 extern Option<float> StereoSeparation;
 extern Option<float> StereoConvergence;
 extern Option<bool> FixUpscaleBleedingEdge;

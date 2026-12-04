@@ -763,6 +763,37 @@ void renderVideoTab()
 				"Only enable if a game needs it, and be prepared to lower Internal Resolution."
 			));
 
+#if defined(_WIN32) && defined(USE_VULKAN) && !defined(LIBRETRO)
+		if (config::RendererType.get() == RenderType::Vulkan && settings.platform.isConsole())
+		{
+			const bool available = !config::EmulateFramebuffer && !config::Rotate90;
+			ImGui::BeginDisabled(!available || config::VulkanStereoSbs.isReadOnly());
+			RenderGeneralToggleSettingRow(
+				"VulkanStereoSbs",
+				ICON_FA_DISPLAY,
+				T("Side-by-Side 3D"),
+				T("Show two eye views for Half SBS mode in Virtual Desktop."),
+				static_cast<bool>(config::VulkanStereoSbs),
+				[](bool enabled) { config::VulkanStereoSbs.set(enabled); },
+				T("Requires standard Vulkan with screen rotation and full framebuffer emulation off. Disable display shaders for stereo.")
+			);
+			ImGui::EndDisabled();
+
+			if (config::VulkanStereoSbs)
+			{
+				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly());
+				// 100% matches the prototype's original separation.
+				constexpr float separationPerPercent = config::DefaultStereoSeparation / 100.f;
+				float strength = config::StereoSeparation.get() / separationPerPercent;
+				ImGui::SetNextItemWidth(uiScaled(240.f));
+				if (ImGui::SliderFloat(T("3D Strength"), &strength, 0.f, 200.f, "%.0f%%",
+						ImGuiSliderFlags_AlwaysClamp))
+					config::StereoSeparation.set(strength * separationPerPercent);
+				ImGui::EndDisabled();
+			}
+		}
+#endif
+
 		RenderGeneralToggleSettingRow(
 			"CustomTextures",
 			ICON_FA_IMAGE,
