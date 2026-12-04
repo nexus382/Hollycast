@@ -67,6 +67,10 @@ struct State {
     }
 };
 State state;
+std::string restartAttempt(const detail::Package& package) {
+    if (package.sha256.empty()) return {};
+    return std::string(GIT_HASH) + ':' + package.commit + ':' + package.sha256;
+}
 std::string helperStatus(const std::string& directory) {
     std::ifstream in(std::filesystem::u8path(directory) / "status", std::ios::binary);
     std::array<char, 4096> buffer{};
@@ -196,7 +200,11 @@ void draw(bool idle) {
             auto result = state.work.get();
             if (!state.play || (state.playNotesCode > 0 && state.playNotesCode == state.playAvailableCode))
                 state.result = std::move(result);
-            if (state.result.available && !state.dismissed
+            const auto attempt = restartAttempt(state.result.package);
+            if (!attempt.empty() && config::loadStr("updates", state.channel + "_restart_attempts") == attempt + ":2") {
+                state.result = {};
+                state.status = T("This update was skipped because two restarts left the same build installed.");
+            } else if (state.result.available && !state.dismissed
                     && !ImGui::IsPopupOpen("Hollycast Updates###app-updates")) state.requested = true;
             else if (!state.result.available && !state.play) state.status = T("You already have this build or a newer build on the selected track.");
         } catch (const std::exception& e) {
@@ -233,6 +241,13 @@ void draw(bool idle) {
         } else if (status.rfind("Ready", 0) == 0 && idle && !state.quitRequested) {
             // The helper has verified and staged the package before the application exits.
             state.quitRequested = true;
+            const auto attempt = restartAttempt(state.result.package);
+            if (!attempt.empty()) {
+                // The saved attempt only matches if the next process is still this build.
+                const auto key = state.channel + "_restart_attempts";
+                const auto previous = config::loadStr("updates", key);
+                config::saveStr("updates", key, attempt + (previous == attempt + ":1" ? ":2" : ":1"));
+            }
             SaveSettings();
             dc_exit();
         } else if (status.rfind("Installer", 0) == 0) {
