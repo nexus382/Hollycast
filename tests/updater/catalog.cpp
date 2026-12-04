@@ -92,9 +92,15 @@ int main() {
         expect(!run().available, "Automatic downgrade offered"); expect(run(true).available, "Explicit track switch blocked");
         reset(); relation = "diverged"; total = 101; targetTree = oldSha;
         expect(!run().available, "Promoted build with the same source offered again");
-        expect(run(true).available, "Explicit switch to equivalent source blocked");
         targetTree = newSha;
         expect(run().available, "New source after a promoted build was hidden");
+        reset(); relation = "diverged"; targetTree = oldSha;
+        catalogue["builds"][0]["branch"] = "master";
+        expect(!check("master", oldSha.substr(0, 9), true, cancelled, fetch).available,
+            "Dev-to-Master switch offered the same promoted build again");
+        targetTree = newSha;
+        expect(check("master", oldSha.substr(0, 9), true, cancelled, fetch).available,
+            "Dev-to-Master switch hid a build with different source");
         reset(); catalogue["builds"][0]["files"].erase(5); fails([&] { run(); }, "Incomplete platform set accepted");
         reset(); release["assets"][0]["digest"] = nullptr; fails([&] { run(); }, "Missing checksum accepted");
         reset(); release["assets"][0]["browser_download_url"] = "https://example.com/file.zip"; fails([&] { run(); }, "Foreign asset accepted");
