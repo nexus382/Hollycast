@@ -336,6 +336,10 @@ static void emuEventCallback(Event event, void *)
 }
 
 static void clearThumbnailCache();
+#ifdef TARGET_MAC
+static std::optional<bool> saveStatePopup;
+static void renderSaveStatePopup();
+#endif
 
 void gui_init()
 {
@@ -1057,23 +1061,46 @@ static void appendVectorData(void *context, void *data, int size)
 static void getScreenshot(std::vector<u8>& data, int width = 0)
 {
 	data.clear();
-	// Hikaru has its own presenter; the Dreamcast renderer retains unrelated
-	// pixels. Leave the optional thumbnail empty until that presenter supplies it.
-	if (settings.platform.isHikaru()) return;
 	std::vector<u8> rawData;
 	int height = 0;
-	if (renderer == nullptr || !renderer->GetLastFrame(rawData, width, height))
+	if (settings.platform.isHikaru())
+	{
+#ifdef USE_HIKARU
+		if (!hikaru::frontend::getLastFrame(rawData, width, height))
+			return;
+#else
+		return;
+#endif
+	}
+	else if (renderer == nullptr || !renderer->GetLastFrame(rawData, width, height))
 		return;
 	stbi_flip_vertically_on_write(0);
 	stbi_write_png_to_func(appendVectorData, &data, width, height, 3, &rawData[0], 0);
+}
+
+void gui_captureStateThumbnail(std::vector<u8>& pngData)
+{
+#ifdef __ANDROID__
+	if (!os_IsRenderThread())
+	{
+		pngData.clear();
+		return;
+	}
+#endif
+	getScreenshot(pngData, 640);
 }
 
 static void savestate(int slot)
 {
 	// Potential optimization: move screenshot/state compression/write off the UI thread.
 	std::vector<u8> pngData;
-	getScreenshot(pngData, 640);
-	dc_savestate(slot, pngData.empty() ? nullptr : &pngData[0], pngData.size());
+	gui_captureStateThumbnail(pngData);
+	if (!dc_savestate(slot, pngData.data(), pngData.size()))
+		return;
+#ifdef __ANDROID__
+	if (!os_IsRenderThread())
+		return;
+#endif
 	ImguiStateTexture savestatePic(slot);
 	savestatePic.invalidate();
 }
@@ -5109,6 +5136,9 @@ void gui_display_ui()
 			libraryMenuUi.emplace(settings.display.uiScale / appliedUserUiScale);
 		GuiMenu::renderMainMenuBar();
 	}
+#ifdef TARGET_MAC
+	renderSaveStatePopup();
+#endif
 
 #ifdef TARGET_UWP
 	if (protocolActivated)
@@ -5284,6 +5314,9 @@ void gui_draw_osd()
 	SettingsNew::renderShaderLiveTuneOverlay();
 	// Render menu bar on top during gameplay
 	GuiMenu::renderMainMenuBar();
+#ifdef TARGET_MAC
+	renderSaveStatePopup();
+#endif
 	app_updates::draw(false);
 	// Use this frame's effective bar height, including fullscreen auto-hide.
 	gui_display_debugger();
@@ -5431,7 +5464,7 @@ void gui_error(const std::string& what) {
 	error_msg = what;
 }
 
-void gui_loadState(int slot)
+void gui_loadState(int slot, const std::string& statePath)
 {
 	const LockGuard lock(guiMutex);
 
@@ -5445,7 +5478,12 @@ void gui_loadState(int slot)
 			}
 
 			emu.stop(/*preserveFastForwardHold=*/true);
-			const StateLoadResult result = dc_loadstateResult(slot);
+#ifdef __ANDROID__
+			if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
+				emu.finishPendingPause();
+#endif
+			const StateLoadResult result = statePath.empty()
+					? dc_loadstateResult(slot) : dc_loadstateForPathResult(statePath);
 			if (result == StateLoadResult::PartialApplyFailure)
 				gui_stop_game("", false);
 			else
@@ -5475,7 +5513,13 @@ void gui_saveState(int slot, bool stopRestart)
 	{
 		try {
 			if (stopRestart)
+			{
 				emu.stop(/*preserveFastForwardHold=*/true);
+#ifdef __ANDROID__
+				if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
+					emu.finishPendingPause();
+#endif
+			}
 
 			savestate(slot);
 
@@ -5723,10 +5767,18 @@ struct ThumbnailEntry {
 };
 static std::map<int, ThumbnailEntry> thumbnailCache;
 
+struct SaveStateMenuSlot {
+	time_t timestamp = 0;
+	std::string backupPath;
+	time_t backupTimestamp = 0;
+};
+static std::array<SaveStateMenuSlot, NUM_SAVE_SLOTS> stateMenuSlots;
+static int stateMenuFrame = -2;
+static u64 stateMenuGeneration = 0;
 
-static ImTextureID loadSaveStateThumbnail(int slot)
+static ImTextureID loadSaveStateThumbnail(int slot, const std::string& backupPath)
 {
-	const int key = slot;
+	const int key = backupPath.empty() ? slot : slot + NUM_SAVE_SLOTS;
 	// Check cache first
 	auto cached = thumbnailCache.find(key);
 	if (cached != thumbnailCache.end())
@@ -5734,19 +5786,29 @@ static ImTextureID loadSaveStateThumbnail(int slot)
 
 	// Load screenshot from save state
 	std::vector<u8> pngData;
-	dc_getStateScreenshot(slot, pngData);
-	if (pngData.empty())
+	if (backupPath.empty())
+		dc_getStateScreenshot(slot, pngData);
+	else
+		dc_getStateScreenshotForPath(backupPath, pngData);
+	int width, height, channels;
+	if (pngData.empty() || !stbi_info_from_memory(pngData.data(), pngData.size(), &width, &height, &channels)
+			|| width <= 0 || height <= 0 || width > 2048 || height > 2048)
+	{
+		thumbnailCache[key] = {ImTextureID_Invalid};
 		return ImTextureID_Invalid;
+	}
 
 	// Decode PNG using stb_image
-	int width, height, channels;
-	stbi_set_flip_vertically_on_load(0);
+	stbi_set_flip_vertically_on_load_thread(0);
 	u8* imgData = stbi_load_from_memory(
 		pngData.data(), pngData.size(),
 		&width, &height, &channels, 4);
 
 	if (!imgData)
+	{
+		thumbnailCache[key] = {ImTextureID_Invalid};
 		return ImTextureID_Invalid;
+	}
 
 	// Create texture using imguiDriver abstraction (works with all renderers)
 	std::string texName = "savestate_" + std::to_string(key);
@@ -5755,11 +5817,11 @@ static ImTextureID loadSaveStateThumbnail(int slot)
 		textureId = imguiDriver->updateTextureAndAspectRatio(texName, imgData, width, height, false);
 	} catch (...) {
 		// Renderer might throw during resize
-		free(imgData);
+		stbi_image_free(imgData);
 		return ImTextureID_Invalid;
 	}
 
-	free(imgData);
+	stbi_image_free(imgData);
 
 	// Cache texture
 	thumbnailCache[key] = {textureId};
@@ -5767,13 +5829,21 @@ static ImTextureID loadSaveStateThumbnail(int slot)
 	return textureId;
 }
 
-static void draw_save_state_menu_thumbnail(int slot, float size)
+static void draw_save_state_menu_thumbnail(ImTextureID thumbnail, bool outline)
 {
-	ImTextureID thumbnail = loadSaveStateThumbnail(slot);
+	const ImVec2 box(uiScaled(36.0f), uiScaled(24.0f));
+	ImGui::Dummy(box);
+	const ImVec2 origin = ImGui::GetItemRectMin();
 	if (thumbnail != ImTextureID_Invalid)
-		ImGui::Image(thumbnail, ImVec2(size, size));
-	else
-		ImGui::Dummy(ImVec2(size, size));
+	{
+		const float aspect = std::max(0.01f, imguiDriver->getAspectRatio(thumbnail));
+		const float width = std::min(box.x, box.y * aspect);
+		const float height = width / aspect;
+		const ImVec2 start(origin.x + (box.x - width) / 2, origin.y + (box.y - height) / 2);
+		ImGui::GetWindowDrawList()->AddImage(thumbnail, start, ImVec2(start.x + width, start.y + height));
+	}
+	else if (outline)
+		ImGui::GetWindowDrawList()->AddRect(origin, ImGui::GetItemRectMax(), ImGui::GetColorU32(ImGuiCol_Border));
 }
 
 static void clearThumbnailCache()
@@ -5781,15 +5851,18 @@ static void clearThumbnailCache()
 	// Delete textures before clearing cache
 	for (auto& entry : thumbnailCache)
 	{
+		if (entry.second.id == ImTextureID_Invalid)
+			continue;
 		std::string texName = "savestate_" + std::to_string(entry.first);
 		try {
-			imguiDriver->deleteTexture(texName);
+			imguiDriver->deleteTextureAndAspectRatio(texName);
 		} catch (...) {
 			// Ignore errors during shutdown/cleanup
 		}
 	}
 
 	thumbnailCache.clear();
+	stateMenuFrame = -2;
 }
 
 static std::string format_save_state_menu_time(time_t timestamp)
@@ -5815,43 +5888,95 @@ static std::string format_save_state_menu_time(time_t timestamp)
 
 void render_save_state_slots(bool isSaving)
 {
-    const float thumbnailSize = uiScaled(18.0f);
-    bool hasEntries = false;
+    const int frame = ImGui::GetFrameCount();
+    const u64 generation = dc_getSavestateGeneration();
+    // Reopening refreshes files changed outside the emulator. A publish refreshes an open menu.
+    if (stateMenuFrame != frame && (stateMenuFrame != frame - 1 || stateMenuGeneration != generation)) {
+        clearThumbnailCache();
+        for (int slot = 0; slot < NUM_SAVE_SLOTS; ++slot) {
+            auto& entry = stateMenuSlots[slot];
+            entry.timestamp = dc_getStateCreationDate(slot);
+            entry.backupPath = hostfs::getSavestatePath(slot, false, true);
+            entry.backupTimestamp = dc_getStateCreationDateForPath(entry.backupPath);
+        }
+        stateMenuGeneration = generation;
+    }
+    stateMenuFrame = frame;
+
+    const bool allowed = dc_savestateAllowed()
+            && (isSaving ? !emu.isGgpoGuestGame() : !settings.raHardcoreMode);
 
     for (int slot = 0; slot < NUM_SAVE_SLOTS; slot++)
     {
-        const time_t timestamp = dc_getStateCreationDate(slot);
+        const auto& entry = stateMenuSlots[slot];
+        const time_t timestamp = entry.timestamp;
         const bool isEmpty = (timestamp <= 0);
 
-        // If loading, we only care about occupied slots
-        if (!isSaving && isEmpty) {
-            continue;
-        }
+        const std::string dateStr = isEmpty ? T("Empty") : format_save_state_menu_time(timestamp);
+        const std::string label = isSaving
+                                ? strprintf(T("Save Slot %d (%s)"), slot + 1, dateStr.c_str())
+                                : strprintf(T("Load Slot %d (%s)"), slot + 1, dateStr.c_str());
 
-        hasEntries = true;
-
-        std::string dateStr = isEmpty ? T("Empty") : format_save_state_menu_time(timestamp);
-        std::string label = isSaving
-                          ? strprintf(T("Save Slot %d (%s)"), slot + 1, dateStr.c_str())
-                          : strprintf(T("Load Slot %d (%s)"), slot + 1, dateStr.c_str());
-
-        draw_save_state_menu_thumbnail(slot, thumbnailSize);
+        draw_save_state_menu_thumbnail(isEmpty ? ImTextureID_Invalid : loadSaveStateThumbnail(slot, {}), !isSaving);
         ImGui::SameLine(0, uiScaled(6.0f));
 
-        if (ImGui::MenuItem(label.c_str())) {
+        if (ImGui::MenuItem(label.c_str(), nullptr, false, allowed && (isSaving || !isEmpty))) {
             config::SavestateSlot = slot;
-            if (isSaving) {
-                gui_saveState();
-            } else {
+            if (isSaving)
+                gui_saveState(slot, emu.running());
+            else
                 gui_loadState();
+            return;
+        }
+
+        if (!isSaving && entry.backupTimestamp > 0) {
+            const std::string backupDate = format_save_state_menu_time(entry.backupTimestamp);
+            const std::string backupLabel = strprintf(T("Load Slot %d (BKP, %s)"), slot + 1, backupDate.c_str());
+            draw_save_state_menu_thumbnail(loadSaveStateThumbnail(slot, entry.backupPath), true);
+            ImGui::SameLine(0, uiScaled(6.0f));
+            if (ImGui::MenuItem(backupLabel.c_str(), nullptr, false, allowed)) {
+                config::SavestateSlot = slot;
+                gui_loadState(slot, entry.backupPath);
+                return;
             }
         }
     }
-
-    if (!isSaving && !hasEntries) {
-        ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "%s", T("No Save States"));
-    }
 }
+
+#ifdef TARGET_MAC
+void gui_open_save_state_popup(bool saving)
+{
+	if (game_started && dc_savestateAllowed())
+		saveStatePopup = saving;
+}
+
+static void renderSaveStatePopup()
+{
+	static bool saving = false;
+	constexpr const char* popupId = "##nativeSaveStateSlots";
+	if (saveStatePopup.has_value())
+	{
+		saving = *saveStatePopup;
+		saveStatePopup.reset();
+		const ImGuiViewport* viewport = ImGui::GetMainViewport();
+		ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
+				viewport->WorkPos.y + uiScaled(8.f)), ImGuiCond_Appearing, ImVec2(0.5f, 0.f));
+		ImGui::OpenPopup(popupId);
+	}
+	if (ImGui::BeginPopup(popupId))
+	{
+		if (game_started)
+		{
+			ImGui::TextUnformatted(saving ? T("Save State") : T("Load State"));
+			ImGui::Separator();
+			render_save_state_slots(saving);
+		}
+		else
+			ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+	}
+}
+#endif
 
 #ifdef TARGET_UWP
 // Ugly but a good workaround for MS stupidity
