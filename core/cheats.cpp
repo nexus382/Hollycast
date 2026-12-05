@@ -1,4 +1,5 @@
 /*
+ * Portions Copyright 2026 The Hollycast Authors
     Created on: Sep 23, 2019
 
 	Credits for cheats: Esppiral, S4pph4rad, yzb37859365, Shenmue_Trilogy, Radaron, Virgin KLM, Joel, Zorlon,
@@ -111,6 +112,7 @@ const WidescreenCheat CheatManager::widescreen_cheats[] =
 		// Ecco the Dolphin: Defender of the Future (PAL)
 		{ "MK-5103350", nullptr,    { 0x275418, 0x040E68, 0x040D1C }, { 0x49D9A5DA, 0x3F100000, 0x3F100000 } },
 		{ "T17705D 05", nullptr,    { 0x304870 }, { 0x3F400000 } },		// Evolution - The World of Sacred Device (PAL)
+		{ "T17706N",     nullptr,    { 0x3047F0 }, { 0x3F400000 } },		// Evolution - The World of Sacred Device (USA)
 		{ "T45005D 50", nullptr,    { 0x36CE5C, 0x36CE8C }, { 0x43F00000, 0x3F400000 } },	// Evolution 2 - Far Off Promise (PAL)
 		{ "T1711N",     nullptr,    { 0x36C76C, 0x36C73C }, { 0x3F400000, 0x43F00000 } },	// Evolution 2 - Far Off Promise (USA)
 		{ "T8118D  50", nullptr,    { 0x2C6B7C }, { 0x00004000 } },		// Ferrari F355 Challenge (PAL) vga mode only
