@@ -52,6 +52,7 @@
 #include "imgread/common.h"
 #include "imgread/disc_image.h"
 #include "emulator.h"
+#include "cheats.h"
 #include "wsi/context.h"
 #ifdef USE_HIKARU
 #include "hw/hikaru/roms.h"
@@ -375,6 +376,7 @@ static bool openingHeldNetplayLibrary;
 using LockGuard = std::lock_guard<std::recursive_mutex>;
 
 static Toast toast;
+static std::atomic<bool> cheatAvailabilityPending{false};
 static ScheduledThreadRunner<std::chrono::steady_clock::time_point> uiThreadRunner;
 
 static constexpr float GAME_INFO_LONG_PRESS_SECONDS = 3.f;
@@ -402,6 +404,7 @@ static void emuEventCallback(Event event, void *)
 		vgamepad::startGame();
 		break;
 	case Event::Start:
+		cheatAvailabilityPending = !settings.content.gameId.empty();
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 		// Loading a title can replace the global controller with a per-game device.
 		gui_runOnUiThread([] {
@@ -422,6 +425,7 @@ static void emuEventCallback(Event event, void *)
 		break;
 	case Event::Terminate:
 	{
+		cheatAvailabilityPending = false;
 		auto restart = pendingRestart.load();
 		if (restart == PendingRestart::Save || restart == PendingRestart::Discard)
 			pendingRestart.compare_exchange_strong(restart, PendingRestart::Idle);
@@ -5490,8 +5494,13 @@ void gui_draw_osd()
 	ImGui::NewFrame();
 
 #ifdef USE_RACHIEVEMENTS
-	if (!achievements::notifier.draw())
+	const bool showingAchievement = achievements::notifier.draw();
+#else
+	constexpr bool showingAchievement = false;
 #endif
+	if (gui_state == GuiState::Closed && !showingAchievement && cheatAvailabilityPending.exchange(false))
+		toast.show(cheatManager.availabilityMessage(), "", 3500);
+	if (!showingAchievement)
 		if (!toast.draw())
 		{
 			std::string message = getFPSNotification();

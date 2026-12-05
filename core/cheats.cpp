@@ -31,7 +31,10 @@
 #include "oslib/storage.h"
 #include "oslib/i18n.h"
 
+#include <initializer_list>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace i18n;
@@ -50,7 +53,7 @@ const WidescreenCheat CheatManager::widescreen_cheats[] =
 		{ "MK-51171",   nullptr,    { 0xCA20B8 }, { 0x43700000 } },		// Alien Front Online (USA)
 		{ "T2101M",     nullptr,    { 0x13E8B4, 0x13E8E4 }, { 0x43F00000, 0x3F400000 } },	// Berserk (JP)
 		{ "T13001D 18", nullptr,    { 0x2DAC44 }, { 0x3F400000 } },		// Blue Stinger (En, De) (PAL)
-		{ "xxxxxxxxxx", nullptr,    { 0x2DAB84 }, { 0x3F400000 } },		// Blue Stinger (Fr) (PAL)
+		{ "T13001D 09", "V1.000",   { 0x2DAB84 }, { 0x3F400000 } },		// Blue Stinger (Fr) (PAL)
 		{ "T13001D-05", nullptr,    { 0x2D9C84 }, { 0x3F400000 } },		// Blue Stinger (Es, It?) (PAL)
 		{ "T13001N",    nullptr,    { 0x2D9CA4 }, { 0x3F400000 } },		// Blue Stinger (USA)
 		{ "HDR-0003",   nullptr,    { 0x2D6D80 }, { 0x3F400000 } },		// Blue Stinger (JP)
@@ -199,21 +202,20 @@ const WidescreenCheat CheatManager::widescreen_cheats[] =
 		{ "T9901M",     nullptr,    { 0x1AD848 }, { 0x3F400000 } },		// Rainbow Cotton (JP)
 		{ "T9711D  50", nullptr,    { 0x1574D8 }, { 0x43700000 } },		// Ready 2 Rumble Boxing Round 2 (PAL)
 		{ "T7012D  05", nullptr,    { 0x4FF93C, 0x4FF96C }, { 0x43F00000, 0x3F400000 } },	// Record of Lodoss War (En) (PAL)
-		{ "xxxxxxxxxx", nullptr,    { 0x4FF25C, 0x4FF28C }, { 0x43F00000, 0x3F400000 } },	// Record of Lodoss War (De) (PAL)
+		{ "T7012D  18", "V1.000",   { 0x4FF25C, 0x4FF28C }, { 0x43F00000, 0x3F400000 } },	// Record of Lodoss War (De) (PAL)
 		{ "T7012D  09", nullptr,    { 0x50499C, 0x5049CC }, { 0x43F00000, 0x3F400000 } },	// Record of Lodoss War (Fr) (PAL)
 		{ "MK-5102151", nullptr,    { 0x3511A0 }, { 0x3FC58577 } },		// Red Dog (PAL)
 		{ "HDR-0074",   nullptr,    { 0x1FF60C, 0x1FF610, 0x1FF5DC }, { 0x3F400000, 0x3F800000, 0x43DC0000 } },	//Rent a Hero n°1
 		// Resident Evil: Code Veronica (De) (PAL)
-		// Code 1-4 removes the black bars on top and bottom in FMV
-		{ "xxxxxxxxxx", nullptr,    { 0x32A380, 0x383E18, 0x383E38, 0x383E58, 0x383E78 },
+		// The last four writes remove the black bars in FMVs.
+		{ "T36806D 18", "V1.000",   { 0x32A380, 0x383E18, 0x383E38, 0x383E58, 0x383E78 },
 				{ 0x3F400000, 0x43F00000, 0, 0x43F00000, 0 } },
 		// Resident Evil: Code Veronica (Fr) (PAL)
 		// Code 1-4 removes the black bars on top and bottom in FMV
 		{ "T36806D 09", nullptr,    { 0x32A380, 0x383E18, 0x383E38, 0x383E58, 0x383E78 },
 				{ 0x3F400000, 0x43F00000, 0, 0x43F00000, 0 } },
-		// Resident Evil: Code Veronica (Sp) (PAL)
-		{ "xxxxxxxxxx", nullptr,    { 0x32A3A0 /*, 0x383E18, 0x383E38, 0x383E58, 0x383E78 */ },
-				{ 0x3F400000, 0x43F00000, 0, 0x43F00000, 0 } },
+		// Resident Evil: Code Veronica (Es) (PAL)
+		{ "T36806D 06", "V1.000",   { 0x32A3A0 }, { 0x3F400000 } },
 		// Resident Evil: Code Veronica (USA)
 		// Code 1-4 removes the black bars on top and bottom in FMV
 		{ "T1204N", "RESIDENT EVIL CODE VERONICA                                                                                                     ",
@@ -296,7 +298,7 @@ const WidescreenCheat CheatManager::widescreen_cheats[] =
 		{ "T13008D 05", nullptr,    { 0x1D7C20 }, { 0x3FA66666 } },		// Tony Hawk's Pro Skater 2 (PAL)
 		{ "T13006N",    nullptr,    { 0x1D77A0 }, { 0x3FA66666 } },		// Tony Hawk's Pro Skater 2 (USA)
 		{ "MK-5102050", nullptr,    { 0x0D592C }, { 0x3FD00000 } },		// Toy Commander (PAL)
-		{ "xxxxxxxxxx", nullptr,    { 0x469FCC, 0x469FFC }, { 0x44700000, 0x3F400000 } },	// Toyota Doricatch Series: Land Cruiser 100/Cygnus
+		{ "T39202M",    "V1.002",   { 0x469FCC, 0x469FFC }, { 0x44700000, 0x3F400000 } },	// Toyota Doricatch Series: Land Cruiser 100/Cygnus
 		{ "MK-5109505", nullptr,    { 0x1B2718 }, { 0x3F400000 } },		// UEFA Dream Soccer (PAL)
 		{ "T40203D 50", nullptr,    { 0x1D74E8, 0x1D7518 }, { 0x43F00000, 0x3F400000 } },	// Ultimate Fighting Championship (PAL)
 		{ "T40204N",    nullptr,    { 0x1A9684 }, { 0x3F400000 } },		// Ultimate Fighting Championship (USA) problems with cam in game
@@ -310,7 +312,7 @@ const WidescreenCheat CheatManager::widescreen_cheats[] =
 		{ "MK-51054",   nullptr,    { 0x450A90 }, { 0x43700000 } },		// Virtua Tennis (USA)
 		{ "MK-5118650", nullptr,    { 0x4A4A20 }, { 0x43700000 } },		// Virtua Tennis 2 (PAL)
 //		{ "T0000",      nullptr,    { 0x3A514C, 0x3A6170 }, { 0x3F400000, 0x00000356 } },	// Volgarr the Viking. Not working
-		{ "xxxxxxxxxx", nullptr,    { 0x20BB68, 0x1ACBD0, 0x1B9ADC },	// Code 1 reduces clipping.	Code 2 fixes the clock.
+		{ "6107179",    "V1.004",   { 0x20BB68, 0x1ACBD0, 0x1B9ADC },	// The extra writes reduce clipping and fix the clock.
 				{ 0x43700000, 0x7C1ACC60, 0x3F400000 } },					// What's Shenmue (JP)
 		{ "T40504D 50", nullptr,    { 0x75281C }, { 0x3F400000 } },		// Wetrix+ (PAL)
 		{ "MK-51152",   nullptr,    { 0x014E90 }, { 0x43700000 } },		// World Series Baseball 2K2 (USA)
@@ -332,8 +334,12 @@ const WidescreenCheat CheatManager::naomi_widescreen_cheats[] =
 		{ "METAL SLUG 6", nullptr, { 0xE93478, 0xE9347C }, { 0x3F400000, 0x3F8872B0 } },
 		{ "TOY FIGHTER", nullptr, { 0x133E58 }, { 0x43700000 } },
 		{ "LUPIN THE THIRD  -THE SHOOTING-", nullptr, { 0x045490 }, { 0x3F400000 } },
+		{ "VF4 EVOLUTION JAPAN", "vf4evo", { 0x029A34 }, { 0x3FE38E39 } }, // GDS-0024C
+		{ "VF4 EVOLUTION JAPAN", "vf4evob", { 0x029A34 }, { 0x3FE38E39 } }, // GDS-0024B
 		{ "VF4 FINAL TUNED JAPAN", nullptr, { 0x02B834, 0x0AFB90 }, { 0x3FE38E39, 0x3FE38E39 } },
 		{ "DYNAMITE DEKA EX", nullptr, { 0x0E3598, 0x0C8E84 }, { 0x3FE38E38, 0x3FE38E38 } },
+		{ "DEAD OR ALIVE 2", "doa2", { 0x085B5C, 0x086AE8 }, { 0x3FE38E39, 0x3FE38E39 } },
+		{ "DEAD OR ALIVE 2", "doa2a", { 0x085B5C, 0x086AE8 }, { 0x3FE38E39, 0x3FE38E39 } },
 		{ "DEAD OR ALIVE 2", "doa2m", { 0x085B5C, 0x086AE8 }, { 0x3FE38E39, 0x3FE38E39 } },
 		{ "SLASHOUT JAPAN VERSION", nullptr, { 0x3DDBE4 }, { 0x43CFDC86 } },
 		{ "SPIKERS BATTLE JAPAN VERSION", nullptr, { 0x3626C4 }, { 0x43A551B0 } },
@@ -368,6 +374,60 @@ const WidescreenCheat CheatManager::naomi_widescreen_cheats[] =
 
 		{ nullptr },
 };
+
+struct CheatManager::GameFrameRateCheat
+{
+	struct Patch
+	{
+		u32 address;
+		u32 bits;
+		std::optional<u32> original;
+		u32 replacement;
+	};
+
+	const char *gameId;
+	std::string_view version;
+	std::initializer_list<Patch> patches;
+};
+
+// Codes from the compatibility chart's 60 FPS column.
+// Guarded writes check the stock instruction or the original CodeBreaker condition.
+// https://github.com/nexus382/Flycast-Widescreen-Compatability-And-Cheat-Chart/blob/cb2b562da11a6c94c8e33178c60c52858120253a/Dreamcast%20Widescreen.md
+const CheatManager::GameFrameRateCheat CheatManager::frameRateCheats[] = {
+	// Esppiral's unaligned 32-bit write, expressed as bytes for all host architectures.
+	{ "T6801M", "V1.004", {
+		{ 0x15584F, 8, std::nullopt, 0x01 },
+		{ 0x155850, 8, std::nullopt, 0x54 },
+		{ 0x155851, 8, std::nullopt, 0x66 },
+		{ 0x155852, 8, std::nullopt, 0x15 },
+	} }, // Buggy Heat (Japan)
+	{ "T17714D50", "V1.001", { { 0x0E1B1E, 16, 0x894B, 0x0009 } } }, // Donald Duck: Goin' Quackers (USA)
+	{ "T17716N", "V1.001", { { 0x301582, 16, 0x8BFB, 0x0009 } } }, // Grandia II (USA), battles only
+	// The published PAL code is an unconditional 32-bit write, including at startup.
+	{ "T17715D", "V1.000", { { 0x300010, 32, std::nullopt, 0x00140000 } } }, // Grandia II (Europe), battles only
+	{ "T4503M", "V1.001", { { 0x300010, 32, std::nullopt, 0x00140000 } } }, // Grandia II (Japan), battles only
+	{ "T12502N", "V1.100", { { 0x012CF6, 16, 0x8D04, 0x0009 } } }, // MDK2 (USA)
+	{ "T17702N", "V1.004", { // Speed Devils (USA)
+		{ 0x0D79E8, 16, 0x74FF, 0xE400 },
+		{ 0x05B6EC, 16, 0x0889, 0x0444 }, // Timing and speed correction
+	} },
+	{ "T13006N", "V1.001", { { 0x0CC248, 16, 0x324C, 0x0009 } } }, // Tony Hawk's Pro Skater 2 (USA)
+	// The published Tokyo Bus Guide code specifies the game but no disc revision.
+	{ "T35402M", "", { { 0x34E9BC, 32, std::nullopt, 0x00000001 } } }, // Tokyo Bus Guide (Japan)
+	{ "MK-5114950", "V1.050", { { 0x01FCDC, 16, 0xE402, 0xE401 } } }, // Toy Racer (Europe)
+	{ "T-8102N", "V1.000", { { 0x0F50C8, 16, 0x74FF, 0xE400 } } }, // TrickStyle (USA)
+};
+
+static constexpr struct
+{
+	std::string_view productId;
+	char region;
+	bool widescreen;
+	bool frameRate;
+} nativeGameFeatures[] = {
+#include "native_game_features.inc"
+};
+
 CheatManager cheatManager;
 
 static void vblankCallback(Event event, void *param)
@@ -378,7 +438,7 @@ static void vblankCallback(Event event, void *param)
 void CheatManager::setActive(bool active)
 {
 	this->active = active;
-	if (active || widescreen_cheat != nullptr)
+	if (active || widescreen_cheat != nullptr || frameRateCheat != nullptr)
 		EventManager::listen(Event::VBlank, vblankCallback, this);
 	else
 		EventManager::unlisten(Event::VBlank, vblankCallback, this);
@@ -450,6 +510,9 @@ void CheatManager::loadCheatFile(const std::string& filename)
 void CheatManager::reset(const std::string& gameId)
 {
 	widescreen_cheat = nullptr;
+	frameRateCheat = nullptr;
+	Availability availability;
+	frameRateCheatApplied = false;
 	if (this->gameId != gameId)
 	{
 		cheats.clear();
@@ -603,7 +666,7 @@ found_cheats:
 		if (cheats.size() > cheatCount)
 			setActive(true);
 	}
-	if (config::WidescreenGameHacks && !settings.raHardcoreMode)
+	if (!gameId.empty())
 	{
 		if (settings.platform.isConsole())
 		{
@@ -616,7 +679,6 @@ found_cheats:
 								|| !strncmp(ip_meta.software_name, widescreen_cheats[i].area_or_version, sizeof(ip_meta.software_name))))
 				{
 					widescreen_cheat = &widescreen_cheats[i];
-					NOTICE_LOG(COMMON, "Applying widescreen hack to game %s", gameId.c_str());
 					break;
 				}
 			}
@@ -632,16 +694,79 @@ found_cheats:
 								|| !strcmp(romName.c_str(), naomi_widescreen_cheats[i].area_or_version)))
 				{
 					widescreen_cheat = &naomi_widescreen_cheats[i];
-					NOTICE_LOG(COMMON, "Applying widescreen hack to game %s", gameId.c_str());
 					break;
 				}
 			}
 		}
 		if (widescreen_cheat != nullptr)
+			availability.widescreen = Support::Yes;
+		if (!config::WidescreenGameHacks || settings.raHardcoreMode)
+			widescreen_cheat = nullptr;
+		if (widescreen_cheat != nullptr)
+		{
+			NOTICE_LOG(COMMON, "Applying widescreen hack to game %s", gameId.c_str());
 			for (size_t i = 0; i < std::size(widescreen_cheat->addresses) && widescreen_cheat->addresses[i] != 0; i++)
 				verify(widescreen_cheat->addresses[i] < RAM_SIZE);
+		}
 	}
+	if (!gameId.empty() && settings.platform.isConsole())
+	{
+		const std::string_view version(ip_meta.product_version, sizeof(ip_meta.product_version));
+		for (const auto& cheat : frameRateCheats)
+		{
+			if (gameId == cheat.gameId && (cheat.version.empty() || version == cheat.version))
+			{
+				availability.frameRate = Support::Yes;
+				if (config::FrameRateGameCheats && !settings.raHardcoreMode
+						&& !config::GGPOEnable && !config::BattleCableEnable)
+				{
+					for (const auto& patch : cheat.patches)
+						verify(patch.address + patch.bits / 8 <= RAM_SIZE);
+					frameRateCheat = &cheat;
+				}
+				break;
+			}
+		}
+
+		// Disc headers and published serials differ in separators and the optional MK prefix.
+		std::string productId;
+		for (char ch : gameId)
+			if (ch != ' ' && ch != '-')
+				productId += ch;
+		if (productId.compare(0, 2, "MK") == 0)
+			productId.erase(0, 2);
+
+		const std::string_view regions(ip_meta.area_symbols, sizeof(ip_meta.area_symbols));
+		for (const auto& native : nativeGameFeatures)
+		{
+			if (native.productId != productId || regions.find(native.region) == std::string_view::npos)
+				continue;
+			if (native.widescreen)
+				availability.widescreen = Support::Native;
+			if (native.frameRate)
+				availability.frameRate = Support::Native;
+		}
+	}
+	cheatAvailability.store(availability, std::memory_order_relaxed);
 	setActive(active);
+}
+
+std::string CheatManager::availabilityMessage() const
+{
+	const Availability availability = cheatAvailability.load(std::memory_order_relaxed);
+	const auto label = [](Support support) {
+		switch (support)
+		{
+		case Support::Native:
+			return T("NATIVE");
+		case Support::Yes:
+			return T("YES");
+		default:
+			return T("NO");
+		}
+	};
+	return std::string(T("Widescreen")) + ": " + label(availability.widescreen)
+			+ "\n" + T("60 FPS") + ": " + label(availability.frameRate);
 }
 
 u32 CheatManager::readRam(u32 addr, u32 bits)
@@ -675,6 +800,34 @@ void CheatManager::writeRam(u32 addr, u32 value, u32 bits)
 	}
 }
 
+void CheatManager::applyFrameRateCheat()
+{
+	// Wait until the game loads all expected instructions/data before applying a patch group.
+	bool needsPatch = false;
+	for (const auto& patch : frameRateCheat->patches)
+	{
+		const u32 value = readRam(patch.address, patch.bits);
+		if (!patch.original)
+			needsPatch |= value != patch.replacement;
+		else if (value == *patch.original)
+			needsPatch = true;
+		else if (value != patch.replacement)
+			return;
+	}
+	if (!needsPatch)
+		return;
+
+	for (const auto& patch : frameRateCheat->patches)
+		if (readRam(patch.address, patch.bits) != patch.replacement)
+			writeRam(patch.address, patch.replacement, patch.bits);
+
+	if (!frameRateCheatApplied)
+	{
+		frameRateCheatApplied = true;
+		NOTICE_LOG(COMMON, "Applying 60 FPS game cheat to %s", gameId.c_str());
+	}
+}
+
 void CheatManager::apply()
 {
 	if (widescreen_cheat != nullptr)
@@ -687,6 +840,8 @@ void CheatManager::apply()
 				writeRam(address, widescreen_cheat->values[i], 32);
 		}
 	}
+	if (frameRateCheat != nullptr && !settings.raHardcoreMode && !settings.network.online)
+		applyFrameRateCheat();
 	if (active)
 	{
 		bool skipCheat = false;
