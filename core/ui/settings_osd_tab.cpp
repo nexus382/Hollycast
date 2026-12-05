@@ -286,6 +286,15 @@ void renderOnScreenDisplayTab()
 	if (RenderCollapsingHeader("OsdInGameSection", ICON_FA_DISPLAY, T("In-Game Display"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		RenderGeneralToggleSettingRow(
+			"ShowBootGameFeatures",
+			ICON_FA_BELL,
+			T("Show Widescreen and 60 FPS at Boot"),
+			T("Show widescreen and 60 FPS support when a game starts."),
+			static_cast<bool>(config::ShowBootGameFeatures),
+			[](bool enabled) { config::ShowBootGameFeatures.set(enabled); },
+			T("Shows Yes, No, or Native for widescreen and 60 FPS when a game starts."));
+
+		RenderGeneralToggleSettingRow(
 			"ShowVMU",
 			ICON_FA_GAMEPAD,
 			T("Show VMU In-Game"),

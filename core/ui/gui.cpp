@@ -5498,7 +5498,8 @@ void gui_draw_osd()
 #else
 	constexpr bool showingAchievement = false;
 #endif
-	if (gui_state == GuiState::Closed && !showingAchievement && cheatAvailabilityPending.exchange(false))
+	if (gui_state == GuiState::Closed && !showingAchievement && cheatAvailabilityPending.exchange(false)
+			&& config::ShowBootGameFeatures)
 		toast.show(cheatManager.availabilityMessage(), "", 3500);
 	if (!showingAchievement)
 		if (!toast.draw())
