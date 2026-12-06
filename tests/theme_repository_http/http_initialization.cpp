@@ -37,7 +37,7 @@ namespace http
 void init() { initialized = true; ++initCalls; }
 void term() { initialized = false; }
 int get(const std::string& request, std::vector<u8>& content, const Headers*, Headers*, int timeoutMs,
-        size_t maxBytes, const std::atomic_bool*)
+        const std::atomic_bool*, size_t maxBytes)
 {
     check(timeoutMs > 0 && maxBytes == 2 * 1024 * 1024, "Catalogue request is not bounded");
     ++getCalls;

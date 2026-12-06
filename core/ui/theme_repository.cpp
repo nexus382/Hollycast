@@ -71,7 +71,7 @@ std::vector<unsigned char> download(const std::string& url, size_t limit, const 
 		http::init();
 	// Limit received bytes, including chunked replies, before the HTTP client buffers them.
 	// A finite network timeout also bounds shutdown while a server stops responding.
-	const int status = transport ? transport(url, bytes) : http::get(url, bytes, nullptr, nullptr, 30000, limit, cancelled);
+	const int status = transport ? transport(url, bytes, limit) : http::get(url, bytes, nullptr, nullptr, 30000, cancelled, limit);
 	require(cancelled == nullptr || !cancelled->load(), "Theme download cancelled.");
 	require(http::success(status), "Theme download failed (HTTP " + std::to_string(status) + "). Check your connection and retry.");
 	require(!bytes.empty() && bytes.size() <= limit, "Theme download is empty or exceeds the size limit.");

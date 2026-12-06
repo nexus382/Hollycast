@@ -1,5 +1,6 @@
 /*
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of reicast.
 
@@ -157,6 +158,7 @@ public:
 		dead_zone = other.dead_zone;
 		saturation = other.saturation;
 		rumblePower = other.rumblePower;
+		triggers = other.triggers;
 		for (int port = 0; port < 4; port++)
 		{
 			axes[port] = other.axes[port];
@@ -254,11 +256,12 @@ public:
 	bool save(const std::string& name);
 
 	void set_dirty();
+	void clearDirty() { dirty = false; }
 	bool is_dirty() const { return dirty; }
 
 	static std::shared_ptr<InputMapping> LoadMapping(const std::string& name);
-	static void SaveMapping(const std::string& name, const std::shared_ptr<InputMapping>& mapping);
-	static void DeleteMapping(const std::string& name);
+	static bool SaveMapping(const std::string& name, const std::shared_ptr<InputMapping>& mapping);
+	static bool DeleteMapping(const std::string& name);
 
 	static void ClearMappings();
 
@@ -293,6 +296,7 @@ public:
 		set_button(0, EMU_BTN_ESCAPE, EMU_BTN_ESCAPE);
 		set_button(0, EMU_BTN_PAUSE, EMU_BTN_PAUSE);
 		set_button(0, EMU_BTN_FFORWARD, EMU_BTN_FFORWARD);
+		set_button(0, EMU_BTN_REWIND, EMU_BTN_REWIND);
 		set_axis(0, DC_AXIS_LEFT, DC_AXIS_LEFT, true);
 		set_axis(0, DC_AXIS_RIGHT, DC_AXIS_RIGHT, true);
 		set_axis(0, DC_AXIS_UP, DC_AXIS_UP, true);

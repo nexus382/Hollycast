@@ -386,6 +386,10 @@ extern Option<bool> AutoLoadState;
 extern Option<bool> AutoSaveState;
 extern Option<bool> SaveProtection;
 extern Option<int, false> SavestateSlot;
+extern Option<bool> RewindEnable;
+extern Option<int> RewindInterval;
+extern Option<int> RewindCompression;
+extern Option<int> RewindDuration;
 extern Option<bool> ForceFreePlay;
 extern Option<bool, false> FetchBoxart;
 extern Option<int, false> ArtworkProvider; // 0 -> TheGamesDB, 1 -> ScreenScraper (then LaunchBox, TGDB), 2 -> LaunchBox.
@@ -602,6 +606,8 @@ extern Option<int> AutoSkipFrame;		// 0: none, 1: some, 2: more
 extern Option<int> RenderResolution;
 extern Option<bool> IntegerScale;
 extern Option<bool> LinearInterpolation;
+extern Option<bool> MetalFXUpscaling;
+extern Option<bool> MetalFXTemporal;
 extern OptionString PostProcessShader;
 extern Option<std::vector<std::string>> PostProcessShaders;
 extern Option<std::string, false> PostProcessShaderDirectory;
@@ -613,6 +619,11 @@ extern Option<int> AnisotropicFiltering;
 extern Option<int> TextureFiltering; // 0: default, 1: force nearest, 2: force linear
 extern Option<int> SampleTextureFilter; // 0: disabled, 1-19: reconstruction mode (14 retired)
 extern Option<bool> ThreadedRendering;
+#ifdef LIBRETRO
+extern Option<bool> VblankPacing;
+#else
+constexpr bool VblankPacing = false;
+#endif
 extern Option<bool> DupeFrames;
 extern Option<bool> NativeDepthInterpolation;
 extern Option<bool> EmulateFramebuffer;
@@ -630,6 +641,7 @@ extern Option<int, false> VideoRoutingVRes;
 extern Option<bool> SerialConsole;
 extern Option<bool> SerialPTY;
 extern Option<bool> GDB;
+extern Option<bool> GDBRemote;
 extern Option<int> GDBPort;
 extern Option<bool> GDBWaitForConnection;
 extern Option<bool> UseReios;
@@ -677,6 +689,7 @@ extern Option<bool> EmulateBBA;
 extern Option<bool> EnableUPnP;
 extern Option<bool> GGPOEnable;
 extern Option<int> GGPODelay;
+extern Option<bool> GGPOAutoDelay;
 extern Option<bool> NetworkStats;
 extern Option<int> GGPOAnalogAxes;
 extern Option<bool> GGPOChat;
