@@ -49,6 +49,7 @@ Releases tagged `-dev` are built from the `dev` branch and contain the newest, l
 - **Discord presence (Dev).** Share the current game and, when signed in to RetroAchievements, supported live activity. See the [Discord presence guide](docs/Discord%20presence.md).
 - **Display shaders.** Stack supported effects and adjust them alongside a running game. See the [shader guide](docs/Shaders.md).
 - **Side-by-Side 3D (Dev).** Set up experimental stereoscopic Dreamcast output for a 3D display or headset. See the [Side-by-Side 3D guide](docs/Side-by-Side%203D.md).
+- **Game cheats and frame pacing.** See [60 FPS and widescreen game cheats](docs/Game%20cheats.md), [VRR and smooth frame pacing](docs/Frame%20pacing.md), and [MetalFX upscaling](docs/MetalFX.md).
 - **Library theme packages.** Install themes with custom palettes and library layouts, including Art Book Next, Iconic and Linear ports. See the [theme author guide](docs/Themes.md).
 - **Ready to play.** Sensible defaults let new players start a game straight away, and the advanced settings are still there for power users.
 - **Performance overlay.** A configurable on-screen display with frame timing plus RAM and texture VRAM usage.
