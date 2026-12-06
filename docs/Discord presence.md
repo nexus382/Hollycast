@@ -1,8 +1,10 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Discord presence
 
-On builds with Discord support, **Discord Presence** in Settings can show the
-game you are playing in Discord, with Hollycast branding and artwork when
-available. Basic game information does not require a RetroAchievements account.
-Sign in to RetroAchievements to show live activity details in supported games.
-Turn Discord Presence off in Settings if you do not want to share activity.
+Hollycast can show the game you are playing in Discord, with Hollycast branding and artwork when available. It is available in the December 6 Master build and in Dev on supported builds.
+
+1. Open the Discord desktop app and sign in.
+2. In Hollycast, find **Discord Presence** in Settings and enable it. Start a game, then check your Discord activity.
+3. To show live achievement activity for supported games, sign in to RetroAchievements in Hollycast. The regular game title can appear even if you skip this step.
+
+If your activity does not appear, check whether your Discord activity privacy settings allow it to be shared, and confirm you are using a build with Discord support. To stop sharing from Hollycast, turn **Discord Presence** off.
