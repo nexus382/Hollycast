@@ -22,6 +22,7 @@
 #include "http_client.h"
 #include "achievements/achievements.h"
 #include "android_locale.h"
+#include "swappy_display_mode.h"
 
 #include <android/log.h>
 #include <android/native_window.h>
@@ -31,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <jni.h>
 #include <mutex>
 #include <unistd.h>
@@ -66,6 +68,7 @@ static jmethodID onGameStateChangeMid;
 extern jmethodID setVGamepadEditModeMid;
 static jmethodID showAlertDialogMid;
 static jmethodID copySensitiveTextToClipboardMid;
+static jmethodID setSwappyDisplayModeActiveMid;
 static std::mutex activityRegistrationMutex;
 
 static void emuEventCallback(Event event, void *)
@@ -687,6 +690,32 @@ void os_CopySensitiveTextToClipboard(const char *text)
         env->CallVoidMethod(activity, copyMethod, clipboardText);
 }
 
+void updateSwappyDisplayMode(ANativeWindow *window, SwappyDisplayMode mode)
+{
+    if (mode != SwappyDisplayMode::Active && window != nullptr) {
+        // A zero rate removes Swappy's Surface vote. Resolve the API 30 symbol
+        // at runtime so the same build can still load on older Android versions.
+        using SetFrameRate = int32_t (*)(ANativeWindow *, float, int8_t);
+        static const auto setFrameRate = reinterpret_cast<SetFrameRate>(dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+        if (setFrameRate != nullptr)
+            setFrameRate(window, 0.f, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+    }
+
+    JNIEnv *env = jni::env();
+    jobject activity;
+    jmethodID method;
+    {
+        std::lock_guard lock(activityRegistrationMutex);
+        if (g_activity == nullptr)
+            return;
+        activity = env->NewLocalRef(g_activity);
+        method = setSwappyDisplayModeActiveMid;
+    }
+    const jni::Object activityRef(activity);
+    if (activity != nullptr)
+        env->CallVoidMethod(activity, method, mode == SwappyDisplayMode::Active, mode == SwappyDisplayMode::Suspended);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_BaseGLActivity_register(JNIEnv *env, jobject obj, jobject activity)
 {
     std::lock_guard lock(activityRegistrationMutex);
@@ -703,6 +732,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_BaseGLActivity_reg
         setVGamepadEditModeMid = env->GetMethodID(actClass, "setVGamepadEditMode", "(Z)V");
         showAlertDialogMid = env->GetMethodID(actClass, "showAlertDialog", "(Ljava/lang/String;)V");
         copySensitiveTextToClipboardMid = env->GetMethodID(actClass, "copySensitiveTextToClipboard", "(Ljava/lang/String;)V");
+        setSwappyDisplayModeActiveMid = env->GetMethodID(actClass, "setSwappyDisplayModeActive", "(ZZ)V");
     }
 }
 

@@ -10,6 +10,7 @@
 #include "sdl/sdl.h"
 #include "ui/imgui_driver.h"
 #include "ui/gui.h"
+#include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 #include "cfg/option.h"
 #include "rend/transform_matrix.h"
@@ -325,10 +326,14 @@ void MetalContext::PresentLastFrame()
 			impl->lastGameFrameTime = 0;
 			return;
 		}
-		const bool synchronized = config::VSync && !settings.input.fastForwardMode && impl->swapInterval > 0;
+		const bool variableRefresh = !settings.input.fastForwardMode && config::VariableRefreshRate;
+		const bool synchronized = variableRefresh
+				|| (config::VSync && !settings.input.fastForwardMode && impl->swapInterval > 0);
 		if (impl->layer.displaySyncEnabled != synchronized)
 			impl->layer.displaySyncEnabled = synchronized;
-		const bool paceGame = synchronized && impl->swapInterval > 1 && !gui_is_open();
+		// Let VRR or the shared guest-frame pacer determine when each frame is ready to present.
+		const bool paceGame = synchronized && !variableRefresh && !mainui_frame_pacing_active()
+				&& impl->swapInterval > 1 && !gui_is_open();
 		const NSUInteger drawableCount = paceGame ? Impl::drawableCount : 2;
 		if (impl->layer.maximumDrawableCount != drawableCount)
 			impl->layer.maximumDrawableCount = drawableCount;
@@ -557,6 +562,7 @@ void MetalContext::PresentLastFrame()
 			os_VideoRoutingPublishMetalTexture(device, routed, cmd);
 		}
 #endif
+		mainui_wait_for_frame();
 		if (paceGame && gameFrame)
 		{
 			const CFTimeInterval scheduleTime = CACurrentMediaTime();

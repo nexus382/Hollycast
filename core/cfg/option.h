@@ -616,6 +616,14 @@ extern Option<std::string, false> PostProcessShaderDirectory;
 extern OptionString PostProcessShaderParameters;
 extern OptionString PostProcessShaderTechnique;
 extern Option<bool> VSync;
+#ifndef LIBRETRO
+extern Option<bool> SmoothFramePacing;
+#endif
+#if !defined(LIBRETRO) && !defined(TARGET_IPHONE) && !defined(__ANDROID__) && !defined(TARGET_UWP) && !defined(__SWITCH__)
+extern Option<bool, false> VariableRefreshRate;
+#else
+constexpr bool VariableRefreshRate = false;
+#endif
 extern Option<int64_t> PixelBufferSize;
 extern Option<int> AnisotropicFiltering;
 extern Option<int> TextureFiltering; // 0: default, 1: force nearest, 2: force linear

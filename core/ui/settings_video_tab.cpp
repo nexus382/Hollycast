@@ -700,6 +700,22 @@ void renderVideoTab()
 				"If you enable Integer Scaling, many users prefer disabling Linear Interpolation for a pixel-perfect look."
 			));
 
+#ifndef LIBRETRO
+		if (!hikaruPlatform)
+		{
+			RenderGeneralToggleSettingRow(
+				"SmoothFramePacing",
+				ICON_FA_TIMELINE,
+				T("Smooth Frame Pacing"),
+				T("Space out game frames using the game's own timing."),
+				static_cast<bool>(config::SmoothFramePacing),
+				[](bool enabled) { config::SmoothFramePacing.set(enabled); },
+				T("Works with fixed-refresh and variable-refresh displays in offline gameplay. "
+				  "Early frames can wait up to one emulated refresh interval, which may add input latency.")
+			);
+		}
+#endif
+
 #ifndef TARGET_IPHONE
 		RenderGeneralToggleSettingRow(
 			"VSync",
@@ -717,15 +733,30 @@ void renderVideoTab()
 
 		ImGui::Indent();
 
+#if !defined(__ANDROID__) && !defined(TARGET_UWP) && !defined(__SWITCH__)
+		if (hostRendererType(config::RendererType, settings.platform.isHikaru()) != RenderType::DirectX9)
+		{
+			RenderGeneralToggleSettingRow(
+				"VariableRefreshRate",
+				ICON_FA_DESKTOP,
+				T("Variable Refresh Rate (VRR)"),
+				T("Let a compatible display follow the game's frame timing."),
+				static_cast<bool>(config::VariableRefreshRate),
+				[](bool enabled) { config::VariableRefreshRate.set(enabled); },
+				T("Enable VRR in your display and graphics settings. VRR takes priority over VSync and Duplicate Frames. On DirectX 11, use borderless mode. If your display or driver has VRR disabled, this can cause tearing.")
+			);
+		}
+#endif
+
 #ifdef __ANDROID__
 		RenderGeneralToggleSettingRow(
 			"FramePacing",
 			ICON_FA_TIMELINE,
 			T("Frame Pacing (Experimental)"),
-			T("Provide the GPU with presentation timing for each frame to replicate original frame pacing."),
+			T("Use Android frame pacing when the shared game pacer is inactive."),
 			static_cast<bool>(config::FramePacing),
 			[](bool enabled) { config::FramePacing.set(enabled); },
-			T("Provide the GPU with presentation timing for each frame to replicate original frame pacing.")
+			T("With VSync enabled, Android can pace frames during online play and other modes where Smooth Frame Pacing is inactive.")
 		);
 #else
 		if (isVulkan(config::RendererType))
@@ -740,9 +771,9 @@ void renderVideoTab()
 				T(
 					"Duplicate Frames\n"
 					"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-					"Only available for Vulkan, and only when VSync is disabled."
+					"Available with Vulkan when VSync is enabled and VRR and Smooth Frame Pacing are off."
 				),
-				!config::VSync
+				!config::VSync || config::VariableRefreshRate || (!hikaruPlatform && config::SmoothFramePacing)
 			);
 		}
 #endif
