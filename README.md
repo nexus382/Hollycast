@@ -72,7 +72,8 @@ Hollycast builds on Flycast's RetroAchievements, resolution upscaling and widesc
 
 - **DCnet Buddy.** Open **DCnet** from the library to see online players, active games and lobby counts. Filter to games you own and launch your copy directly from the dashboard.
 - **GGPO rollback netplay.** Connect supported Android and desktop clients for two-player sessions.
-- **Discord presence.** Show the current game and supported RetroAchievements activity on Discord.
+- **Discord presence.** Show the current game and supported RetroAchievements activity on Discord. See the [Discord presence guide](docs/Discord%20presence.md).
+- **MetalFX upscaling.** Set up [MetalFX](docs/MetalFX.md) on a supported Mac.
 - **Phone VMU.** Host on Windows, macOS, Linux or Android. Open **Settings → On-screen display → Phone VMU → Connect Phone**, then pair a browser on the same network. Mirror the VMU LCD, play supported mini-games, or link two browser VMUs. [Phone VMU guide](docs/Phone%20VMU.md)
 - **Virtual memory cards and touch controls.** Create and rename VMU cards. On Windows desktop, macOS, Linux and Android, you can move the on-screen VMU displays and adjust their size and transparency. On mobile, you can also move and resize the virtual controller buttons.
 - **DreamLink hardware support.** Connect DreamConn and DreamPicoPort controllers or use a DreamPotato as a VMU emulator. [DreamLink setup](docs/DreamLink.md) · [DreamPotato integrated mode](docs/DreamPotato%20Integrated%20Mode.md)
@@ -84,6 +85,8 @@ Hollycast builds on Flycast's RetroAchievements, resolution upscaling and widesc
 - **Graphics presets and live texture filtering.** Choose a quality preset for your hardware. During a game, open **Texture Filtering Live Tune** to compare reconstruction filters on the current scene. Standalone macOS builds also include an experimental native Metal renderer. [Metal renderer support](#native-metal-renderer-on-macos)
 - **Performance overlay and fast-forward.** Monitor frame timing, RAM and texture VRAM in the on-screen overlay. Set a fast-forward speed limit and choose whether audio plays during fast-forward.
 - **Rewind.** Hold a button to rewind recent gameplay and release it to keep playing from that point. [Rewind guide](docs/Rewind.md)
+- **Playing together.** Set up [experimental Android and desktop GGPO](docs/Playing%20together.md).
+- **Widescreen game cheats.** See [how to turn on built-in widescreen patches](docs/Widescreen%20game%20cheats.md).
 - **Custom texture packs.** Enable **Split Texture Sheets** when dumping textures to extract individual sprites or texture regions. Edit or upscale the pieces and Hollycast rebuilds the sheet when it loads the replacement pack. [Texture sheet replacement guide](docs/texture-sheet-replacements.md)
 - **SH4 assembly debugger.** During offline play, open **Tools → Assembly Debugger** to pause the Dreamcast CPU, step through instructions and set breakpoints. [Assembly debugger guide](docs/assembly-debugger.md)
 
