@@ -1705,12 +1705,13 @@ void renderVideoTab()
 			ImGui::PushID("VideoRoutingOutputTextureSize");
 				BeginTwoLineSettingRow(
 					"##row",
+					T("Calculated size of the shared output texture."),
 					T(
 						"Output Texture Size\n"
 						"Shows the calculated size of the shared output texture based on your routing settings."
 					),
 					true);
-			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+			BeginTwoLineSettingRowContent();
 
 			SettingIcon(ICON_FA_EXPAND, SettingsLayoutSize(20.0f, 20.0f));
 			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -1727,7 +1728,6 @@ void renderVideoTab()
 			ImGui::TextUnformatted(outputSizeText.c_str());
 			ImGui::PopFont();
 
-			RenderTwoLineSettingDescription(line1Start, T("Calculated size of the shared output texture."));
 			EndTwoLineSettingRow();
 			ImGui::PopID();
 		}
