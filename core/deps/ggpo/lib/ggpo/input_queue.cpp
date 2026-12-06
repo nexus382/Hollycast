@@ -1,5 +1,6 @@
 /* -----------------------------------------------------------------------
  * GGPO.net (http://ggpo.net)  -  Copyright 2009 GroundStorm Studios, LLC.
+ * Portions Copyright 2026 The Hollycast Authors
  *
  * Use of this software is governed by the MIT license that can be found
  * in the LICENSE file.
@@ -63,23 +64,15 @@ InputQueue::DiscardConfirmedFrames(int frame)
 {
    ASSERT(frame >= 0);
 
-   if (_last_frame_requested != GameInput::NullFrame) {
-      frame = MIN(frame, _last_frame_requested);
+   if (_length == 0 || frame < _inputs[_tail].frame) {
+      return;
    }
 
    Log("input q%d | discarding confirmed frames up to %d (last_added:%d length:%d [head:%d tail:%d]).", _id,
        frame, _last_added_frame, _length, _head, _tail);
-   if (frame >= _last_added_frame) {
-      _tail = _head;
-   } else {
-      int offset = frame - _inputs[_tail].frame + 1;
-      
-      Log("input q%d | difference of %d frames.", _id, offset);
-      ASSERT(offset >= 0);
-
-      _tail = (_tail + offset) % INPUT_QUEUE_LENGTH;
-      _length -= offset;
-   }
+   const int count = MIN(frame, _last_added_frame) - _inputs[_tail].frame + 1;
+   _tail = (_tail + count) % INPUT_QUEUE_LENGTH;
+   _length -= count;
 
    Log("input q%d | after discarding, new tail is %d (frame:%d).", _id, _tail, _inputs[_tail].frame);
    ASSERT(_length >= 0);

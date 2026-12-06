@@ -5,7 +5,10 @@
 #include "hw/pvr/ta.h"
 #ifndef LIBRETRO
 #include "gl_shader_chain.h"
+#include "rend/stereo_sbs.h"
+#include "rend/osd.h"
 #include "ui/gui.h"
+#include "ui/settings_new.h"
 #else
 #include "rend/gles/postprocess.h"
 #include "vmu_xhair.h"
@@ -200,6 +203,10 @@ static const char* VertexShaderSource = R"(
 uniform highp vec4 depth_scale;
 uniform highp mat4 ndcMat;
 uniform highp float sp_FOG_DENSITY;
+#ifdef STEREO_SBS
+uniform highp vec4 stereoParams;
+in lowp float in_background;
+#endif
 
 /* Vertex input */
 in highp vec4 in_pos;
@@ -214,6 +221,18 @@ out highp vec3 vtx_uv;
 void main()
 {
 	highp vec4 vpos = ndcMat * in_pos;
+#ifdef STEREO_SBS
+	// Shift guest reciprocal depth in normalized screen coordinates before either
+	// interpolation path applies its own homogeneous-coordinate convention.
+	// A finite-positive comparison also works with legacy GLSL, which lacks isinf.
+	if (stereoParams.x != 0.0 && in_background == 0.0 && in_pos.z > 0.0 && in_pos.z <= 3.402823e38)
+	{
+		highp float disparity = clamp((in_pos.z - stereoParams.y) * stereoParams.x, -stereoParams.z, stereoParams.z);
+		if (stereoParams.w > 0.0)
+			disparity *= 1.0 - smoothstep(stereoParams.w * 0.75, stereoParams.w, in_pos.z);
+		vpos.x += disparity;
+	}
+#endif
 	vtx_base = in_base;
 	vtx_offs = in_offs;
 #if TARGET_GL == GLES2
@@ -1011,6 +1030,10 @@ static void gles_term()
 	gl.vbo.geometry.reset();
 	gl.vbo.modvols.reset();
 	gl.vbo.idxs.reset();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	gl.vbo.backgroundVertices.reset();
+	gl.vbo.backgroundVertexCapacity = 0;
+#endif
 	termGLCommon();
 
 	gl_delete_shaders();
@@ -1215,6 +1238,9 @@ GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader, s
 	glBindAttribLocation(program, VERTEX_UV1_ARRAY,       "in_uv1");
 	// Naomi 2
 	glBindAttribLocation(program, VERTEX_NORM_ARRAY,     "in_normal");
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	glBindAttribLocation(program, VERTEX_BACKGROUND_ARRAY, "in_background");
+#endif
 
 #ifndef GLES
 	if (!gl.is_gles && gl.gl_major >= 3)
@@ -1323,6 +1349,9 @@ public:
 	VertexSource(bool gouraud, bool divPosZ) : OpenGlSource() {
 		addConstant("pp_Gouraud", gouraud);
 		addConstant("DIV_POS_Z", divPosZ);
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		addConstant("STEREO_SBS", true);
+#endif
 
 		addSource(VertexCompatShader);
 		addSource(GouraudSource);
@@ -1421,6 +1450,9 @@ bool CompilePipelineShader(PipelineShader* s)
 		s->fog_clamp_max = -1;
 	}
 	s->ndcMat = glGetUniformLocation(s->program, "ndcMat");
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	s->stereoParams = glGetUniformLocation(s->program, "stereoParams");
+#endif
 	s->ditherDivisor = glGetUniformLocation(s->program, "ditherDivisor");
 	s->texSize = glGetUniformLocation(s->program, "texSize");
 
@@ -1453,6 +1485,9 @@ static void create_modvol_shader()
 
 	gl.modvol_shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
 	gl.modvol_shader.ndcMat = glGetUniformLocation(gl.modvol_shader.program, "ndcMat");
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	gl.modvol_shader.stereoParams = glGetUniformLocation(gl.modvol_shader.program, "stereoParams");
+#endif
 	gl.modvol_shader.sp_ShaderColor = glGetUniformLocation(gl.modvol_shader.program, "sp_ShaderColor");
 	gl.modvol_shader.depth_scale = glGetUniformLocation(gl.modvol_shader.program, "depth_scale");
 
@@ -1624,7 +1659,7 @@ static void updatePaletteTexture(GLenum texture_slot)
 
 void OpenGLRenderer::drawOSD()
 {
-	drawVmusAndCrosshairs(width, height);
+	drawVmusAndCrosshairs(width, height, CanPresentStereoSbs() && HasStereoSbsFrame());
 #ifndef LIBRETRO
 	gui_display_osd();
 #endif
@@ -1682,12 +1717,135 @@ static void upload_vertex_indices()
 	glCheck();
 }
 
+bool OpenGLRenderer::CanPresentStereoSbs() const
+{
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const bool sceneAllocationFailed = failedStereoTargetSize.x != 0
+			&& failedStereoTargetSize == glm::ivec2(width, height);
+	return stereoSbsRequested() && (gl.ofbo2.ready || !sceneAllocationFailed);
+#else
+	return false;
+#endif
+}
+
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+bool OpenGLRenderer::stereoSbsRequested() const
+{
+	return config::RendererType.get() == RenderType::OpenGL && stereo_sbs::requested(RenderType::OpenGL)
+			&& !postprocess::hasConfiguredShaderSelection() && !SettingsNew::shaderLiveTuneActive();
+}
+#endif
+
+bool OpenGLRenderer::HasStereoSbsFrame() const
+{
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	return !clearLastFrame && (gl.ofbo2.ready ? gl.ofbo2.framebuffer != nullptr
+			: stereoFrameReady && gl.ofbo.framebuffer != nullptr && stereoRightFramebuffer != nullptr);
+#else
+	return false;
+#endif
+}
+
 bool OpenGLRenderer::renderFrame(int width, int height)
 {
 	if (!config::EmulateFramebuffer)
 		initVideoRoutingFrameBuffer();
 	
 	bool is_rtt = gl.rendContext->isRTT;
+
+	//setup render target first
+	if (is_rtt) {
+		outputFB = BindRTT();
+	}
+	else
+	{
+		this->width = width;
+		this->height = height;
+		getVideoShift(gl.ofbo.shiftX, gl.ofbo.shiftY);
+#ifdef LIBRETRO
+		if (config::EmulateFramebuffer) {
+			outputFB = init_output_framebuffer(width, height);
+		}
+		else
+		{
+			outputFB = postProcessor.getFramebuffer(width, height);
+			if (outputFB != nullptr)
+				outputFB->bind();
+			glViewport(0, 0, width, height);
+		}
+#else
+		outputFB = init_output_framebuffer(width, height);
+#endif
+	}
+	if (outputFB == nullptr)
+		return false;
+
+	float displayAspect = 0.f;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const bool stereoRequested = !is_rtt && stereoSbsRequested();
+	if (!is_rtt)
+	{
+		stereoFrameReady = false;
+		if (stereoRightFramebuffer != nullptr && (!stereoRequested
+				|| stereoRightFramebuffer->getWidth() != width || stereoRightFramebuffer->getHeight() != height))
+		{
+			stereoRightSecondary.reset();
+			stereoRightFramebuffer.reset();
+		}
+		if (!stereoRequested)
+			failedStereoTargetSize = { 0, 0 };
+	}
+
+	const glm::ivec2 targetSize(width, height);
+	if (stereoRequested && stereoRightFramebuffer == nullptr && failedStereoTargetSize != targetSize)
+	{
+		// Clear unrelated errors before validating this optional allocation.
+		while (glGetError() != GL_NO_ERROR) {}
+		GLint previousTexture = 0;
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+		auto candidate = std::make_unique<GlFramebuffer>(width, height, true, true);
+		const GLenum framebufferStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+		outputFB->bind();
+		if (framebufferStatus == GL_FRAMEBUFFER_COMPLETE && candidate->getFramebuffer() != 0
+				&& candidate->getTexture() != 0 && !gl.rendContext->clearFramebuffer)
+		{
+			// Initialize retained pixels from the left eye before this frame draws either eye.
+			glcache.BindTexture(GL_TEXTURE_2D, candidate->getTexture());
+			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+		}
+		const GLenum error = glGetError();
+		if (framebufferStatus == GL_FRAMEBUFFER_COMPLETE && candidate->getFramebuffer() != 0
+				&& candidate->getTexture() != 0 && error == GL_NO_ERROR)
+			stereoRightFramebuffer = std::move(candidate);
+		else
+		{
+			failedStereoTargetSize = targetSize;
+			WARN_LOG(RENDERER, "OpenGL stereo framebuffer %dx%d unavailable (status %x, error %x)",
+					width, height, framebufferStatus, error);
+			while (glGetError() != GL_NO_ERROR) {}
+		}
+		glcache.BindTexture(GL_TEXTURE_2D, previousTexture);
+	}
+
+	const bool stereo = stereoRequested && stereoRightFramebuffer != nullptr;
+	displayAspect = stereo_sbs::nativeFullEyeAspect(stereo, settings.display.width, settings.display.height, getScaledTopInset());
+	ShaderUniforms.stereoParams = stereo ? stereo_sbs::vertexParams(0) : glm::vec4(0.f);
+	const std::size_t vertexCount = gl.rendContext->verts.size();
+	if (ShaderUniforms.stereoParams.x != 0.f && vertexCount > gl.vbo.backgroundVertexCapacity)
+	{
+		if (gl.vbo.backgroundVertices == nullptr)
+			gl.vbo.backgroundVertices = std::make_unique<GlBuffer>(GL_ARRAY_BUFFER, GL_STATIC_DRAW);
+		const std::size_t capacity = std::max(vertexCount, gl.vbo.backgroundVertexCapacity * 2);
+		std::vector<u8> backgroundVertices(capacity);
+		// TA reserves the first four vertices for the background and reuses them for the shadow quad.
+		std::fill_n(backgroundVertices.begin(), std::min<std::size_t>(capacity, 4), 1);
+		gl.vbo.backgroundVertices->update(backgroundVertices.data(), backgroundVertices.size());
+		gl.vbo.backgroundVertexCapacity = capacity;
+	}
+	const bool needsModifierShader = config::ModifierVolumes || (stereo && config::TranslucentPolygonDepthMask);
+#else
+	const bool needsModifierShader = config::ModifierVolumes;
+#endif
 
 	float vtx_max_fZ = gl.rendContext->fZ_max;
 
@@ -1699,7 +1857,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	//add some extra range to avoid clipping border cases
 	vtx_max_fZ *= 1.001f;
 
-	gl.matrices.CalcMatrices(gl.rendContext, width, height);
+	gl.matrices.CalcMatrices(gl.rendContext, width, height, displayAspect);
 	ShaderUniforms.ndcMat = gl.matrices.GetNormalMatrix();
 
 	ShaderUniforms.depth_coefs[0] = 2.f / vtx_max_fZ;
@@ -1717,7 +1875,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	gl.rendContext->fog_clamp_min.getRGBAColor(ShaderUniforms.fog_clamp_min);
 	gl.rendContext->fog_clamp_max.getRGBAColor(ShaderUniforms.fog_clamp_max);
 	
-	if (config::ModifierVolumes)
+	if (needsModifierShader)
 	{
 		create_modvol_shader();
 		glcache.UseProgram(gl.modvol_shader.program);
@@ -1725,12 +1883,18 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 			glUniform4fv(gl.modvol_shader.depth_scale, 1, ShaderUniforms.depth_coefs);
 		glUniformMatrix4fv(gl.modvol_shader.ndcMat, 1, GL_FALSE, &ShaderUniforms.ndcMat[0][0]);
 		glUniform1f(gl.modvol_shader.sp_ShaderColor, 1 - FPU_SHAD_SCALE.scale_factor / 256.f);
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		glUniform4fv(gl.modvol_shader.stereoParams, 1, &ShaderUniforms.stereoParams[0]);
+#endif
 
-		glcache.UseProgram(gl.n2ModVolShader.program);
-		if (gl.n2ModVolShader.depth_scale != -1)
-			glUniform4fv(gl.n2ModVolShader.depth_scale, 1, ShaderUniforms.depth_coefs);
-		glUniformMatrix4fv(gl.n2ModVolShader.ndcMat, 1, GL_FALSE, &ShaderUniforms.ndcMat[0][0]);
-		glUniform1f(gl.n2ModVolShader.sp_ShaderColor, 1 - FPU_SHAD_SCALE.scale_factor / 256.f);
+		if (gl.n2ModVolShader.program != 0)
+		{
+			glcache.UseProgram(gl.n2ModVolShader.program);
+			if (gl.n2ModVolShader.depth_scale != -1)
+				glUniform4fv(gl.n2ModVolShader.depth_scale, 1, ShaderUniforms.depth_coefs);
+			glUniformMatrix4fv(gl.n2ModVolShader.ndcMat, 1, GL_FALSE, &ShaderUniforms.ndcMat[0][0]);
+			glUniform1f(gl.n2ModVolShader.sp_ShaderColor, 1 - FPU_SHAD_SCALE.scale_factor / 256.f);
+		}
 	}
 
 	ShaderUniforms.PT_ALPHA=(PT_ALPHA_REF&0xFF)/255.0f;
@@ -1777,32 +1941,6 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	}
 #endif
 #endif
-	//setup render target first
-	if (is_rtt) {
-		outputFB = BindRTT();
-	}
-	else
-	{
-		this->width = width;
-		this->height = height;
-		getVideoShift(gl.ofbo.shiftX, gl.ofbo.shiftY);
-#ifdef LIBRETRO
-		if (config::EmulateFramebuffer) {
-			outputFB = init_output_framebuffer(width, height);
-		}
-		else
-		{
-			outputFB = postProcessor.getFramebuffer(width, height);
-			if (outputFB != nullptr)
-				outputFB->bind();
-			glViewport(0, 0, width, height);
-		}
-#else
-		outputFB = init_output_framebuffer(width, height);
-#endif
-	}
-	if (outputFB == nullptr)
-		return false;
 
 	//Color is cleared by the background plane
 
@@ -1849,13 +1987,65 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		else
 			ShaderUniforms.base_clipping.enabled = false;
 	}
-	if (ShaderUniforms.base_clipping.enabled) {
-		glcache.Scissor(ShaderUniforms.base_clipping.x, ShaderUniforms.base_clipping.y,
-				ShaderUniforms.base_clipping.width, ShaderUniforms.base_clipping.height);
-		glcache.Enable(GL_SCISSOR_TEST);
-	}
+	auto drawEye = [&] {
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		if (stereo)
+		{
+			const auto& secondary = outputFB == stereoRightFramebuffer.get() ? stereoRightSecondary : gl.secondaryBuffer;
+			const bool hasSecondary = secondary != nullptr && secondary->getWidth() == outputFB->getWidth()
+					&& secondary->getHeight() == outputFB->getHeight()
+					&& secondary->getDepthBuffer() == outputFB->getDepthBuffer()
+					&& secondary->getDepthTexture() == outputFB->getDepthTexture();
+			glActiveTexture(GL_TEXTURE3);
+			glBindTexture(GL_TEXTURE_2D, hasSecondary ? secondary->getTexture() : 0);
+			glActiveTexture(GL_TEXTURE0);
+		}
+#endif
+		if (ShaderUniforms.base_clipping.enabled) {
+			glcache.Scissor(ShaderUniforms.base_clipping.x, ShaderUniforms.base_clipping.y,
+					ShaderUniforms.base_clipping.width, ShaderUniforms.base_clipping.height);
+			glcache.Enable(GL_SCISSOR_TEST);
+		}
+		drawStrips();
+	};
+	drawEye();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	if (stereo)
+	{
+		GlFramebuffer *leftFramebuffer = outputFB;
+		outputFB = stereoRightFramebuffer.get();
+		outputFB->bind();
+		glViewport(0, 0, width, height);
 
-	drawStrips();
+		glcache.Disable(GL_SCISSOR_TEST);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		glcache.DepthMask(GL_TRUE);
+		glcache.StencilMask(0xFF);
+		glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
+		glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT
+				| (gl.rendContext->clearFramebuffer ? GL_COLOR_BUFFER_BIT : 0));
+
+		ShaderUniforms.stereoParams = stereo_sbs::vertexParams(1);
+		for (const auto& it : gl.shaders)
+		{
+			if (it.second.stereoParams != -1)
+			{
+				glcache.UseProgram(it.second.program);
+				glUniform4fv(it.second.stereoParams, 1, &ShaderUniforms.stereoParams[0]);
+			}
+		}
+		if (needsModifierShader)
+		{
+			glcache.UseProgram(gl.modvol_shader.program);
+			glUniform4fv(gl.modvol_shader.stereoParams, 1, &ShaderUniforms.stereoParams[0]);
+			glUniform1f(gl.modvol_shader.sp_ShaderColor, 1 - FPU_SHAD_SCALE.scale_factor / 256.f);
+		}
+
+		drawEye();
+		outputFB = leftFramebuffer;
+		stereoFrameReady = true;
+	}
+#endif
 #ifdef LIBRETRO
 	if (!is_rtt && !config::EmulateFramebuffer)
 		postProcessor.render(glsm_get_current_framebuffer());
@@ -1888,13 +2078,26 @@ void OpenGLRenderer::initVideoRoutingFrameBuffer()
 			&& (gl.videorouting.framebuffer->getWidth() != targetWidth || gl.videorouting.framebuffer->getHeight() != targetHeight))
 			gl.videorouting.framebuffer.reset();
 		if (gl.videorouting.framebuffer == nullptr)
-			gl.videorouting.framebuffer = std::make_unique<GlFramebuffer>(targetWidth, targetHeight, true, true);
+		{
+			// No alpha channel: receivers that blend with alpha must get an opaque frame
+			gl.videorouting.framebuffer = std::make_unique<GlFramebuffer>(targetWidth, targetHeight, true, 0,
+					GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE);
+		}
 	}
 #endif
 }
 
 void OpenGLRenderer::Term()
 {
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	stereoRightSecondary.reset();
+	stereoRightFramebuffer.reset();
+	failedStereoTargetSize = { 0, 0 };
+	stereoFrameReady = false;
+#endif
+#if defined(HOLLYCAST_HAVE_REMOTE_PLAY) && !defined(GLES2)
+	remotePlayReadback.reset();
+#endif
 	termGpuTiming();
 	TexCache.Clear();
 	clearGpuPreloadedTextures();

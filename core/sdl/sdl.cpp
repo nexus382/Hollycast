@@ -2,6 +2,7 @@
 
 #if defined(USE_SDL)
 #include "types.h"
+#include "rewind.h"
 #include "cfg/cfg.h"
 #include "sdl/sdl.h"
 #ifdef _WIN32
@@ -121,7 +122,11 @@ static void updateFullscreenCursorVisibility(int mouseY)
 
 	const ImGuiContext* context = ImGui::GetCurrentContext();
 	const float revealHeight = (context != nullptr ? ImGui::GetFrameHeight() : 20.0f) * 1.75f;
-	SDL_ShowCursor(mouseY <= revealHeight || gui_mouse_captured() ? SDL_ENABLE : SDL_DISABLE);
+	bool show = mouseY <= revealHeight || gui_mouse_captured();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	show = show && !gui_uses_stereo_pointer();
+#endif
+	SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
 }
 
 bool sdl_is_fullscreen()
@@ -504,6 +509,12 @@ void input_sdl_handle()
 			SDL_free(event.user.data1);
 			continue;
 		}
+		// SDL_FINGER events already deliver touchscreen input. Drop the synthetic
+		// mouse events before they can change the GUI input source or mouse state.
+		if ((event.type == SDL_MOUSEMOTION && event.motion.which == SDL_TOUCH_MOUSEID)
+				|| ((event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP)
+					&& event.button.which == SDL_TOUCH_MOUSEID))
+			continue;
 #ifdef HAVE_SDL_VMUS
 		// Utility-window input and close/resize events belong to that VMU only.
 		// Let keyboard events reach application shortcuts before filtering game input.
@@ -518,8 +529,7 @@ void input_sdl_handle()
 		if ((event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEBUTTONDOWN
 				|| event.type == SDL_MOUSEBUTTONUP || event.type == SDL_MOUSEWHEEL) && vmu_window::blocksMouseInput())
 		{
-			for (int button = 0; button < 3; ++button)
-				gui_set_mouse_button(button, false, false);
+			gui_cancel_mouse_input();
 			if (!config::UseRawInput)
 			{
 				auto mouse = getMouse(event.button.which);
@@ -665,6 +675,19 @@ void input_sdl_handle()
 				}
 				else if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
 				{
+					if (event.window.windowID == SDL_GetWindowID(window))
+					{
+						gui_cancel_mouse_input();
+						// Raw Input does not receive releases made in another window.
+						for (int i = 0; i < GamepadDevice::GetGamepadCount(); ++i)
+						{
+							const auto device = GamepadDevice::GetGamepad(i);
+							if (auto* keyboard = dynamic_cast<KeyboardDevice*>(device.get()))
+								keyboard->releaseKeys();
+						}
+					}
+					rewind_state::releaseRequests();
+					GamepadDevice::ClearFastForwardHold();
 					if (window_fullscreen)
 						SDL_ShowCursor(SDL_ENABLE);
 				}
@@ -822,15 +845,24 @@ void input_sdl_handle()
 			// Switch touchscreen support
 			case SDL_FINGERDOWN:
 			case SDL_FINGERMOTION:
+			case SDL_FINGERUP:
 				{
+					if (window == nullptr || (event.tfinger.windowID != 0 && event.tfinger.windowID != SDL_GetWindowID(window)))
+						break;
 					auto mouse = getMouse(0);
-					int x = event.tfinger.x * settings.display.width;
-					int y = event.tfinger.y * settings.display.height;
+					// GUI input applies the display scale to SDL window coordinates.
+					int windowWidth, windowHeight;
+					SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+					const int x = event.tfinger.x * windowWidth;
+					const int y = event.tfinger.y * windowHeight;
 					gui_set_mouse_position(x, y, true);
+					if (event.type == SDL_FINGERUP)
+						gui_set_mouse_button(0, false, true);
+
 					if (mouseCaptured && gameRunning && event.type == SDL_FINGERMOTION)
 					{
-						int dx = event.tfinger.dx * settings.display.width;
-						int dy = event.tfinger.dy * settings.display.height;
+						const int dx = event.tfinger.dx * windowWidth;
+						const int dy = event.tfinger.dy * windowHeight;
 						mouse->setRelPos(dx, dy);
 					}
 					else
@@ -839,21 +871,32 @@ void input_sdl_handle()
 						mouse->setButton(Mouse::LEFT_BUTTON, true);
 						gui_set_mouse_button(0, true, true);
 					}
-				}
-				break;
-			case SDL_FINGERUP:
-				{
-					auto mouse = getMouse(0);
-					int x = event.tfinger.x * settings.display.width;
-					int y = event.tfinger.y * settings.display.height;
-					gui_set_mouse_position(x, y, true);
-					gui_set_mouse_button(0, false, true);
-					mouse->setAbsPos(x, y);
-					mouse->setButton(Mouse::LEFT_BUTTON, false);
+					else if (event.type == SDL_FINGERUP)
+						mouse->setButton(Mouse::LEFT_BUTTON, false);
 				}
 				break;
 		}
 	}
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	static bool stereoCursorHidden = false;
+	const bool captureActive = gameRunning && mouseCaptured;
+	const bool hideCursor = !captureActive && !keepVmuCursorVisible()
+			&& SDL_GetMouseFocus() == window && gui_uses_stereo_pointer();
+	if (hideCursor)
+		SDL_ShowCursor(SDL_DISABLE);
+	else if (stereoCursorHidden && !captureActive)
+	{
+		if (!gameRunning || SDL_GetMouseFocus() != window || !isWindowFullscreen() || keepVmuCursorVisible())
+			SDL_ShowCursor(SDL_ENABLE);
+		else
+		{
+			int mouseY;
+			SDL_GetMouseState(nullptr, &mouseY);
+			updateFullscreenCursorVisibility(mouseY);
+		}
+	}
+	stereoCursorHidden = hideCursor;
+#endif
 }
 
 void sdlReceiveSlaveKeyboardEvent(u16 scancode, bool pressed)
@@ -904,6 +947,9 @@ bool sdl_update_display_metrics(SDL_Window *window, u32 windowFlags)
 		settings.display.width = windowWidth;
 		settings.display.height = windowHeight;
 	}
+	// windows can report a 0x0 size when window is minimized
+	settings.display.width = std::max(settings.display.width, 1);
+	settings.display.height = std::max(settings.display.height, 1);
 
 	if (windowWidth > 0)
 		settings.display.pointScale = (float)settings.display.width / windowWidth;
@@ -1197,6 +1243,8 @@ bool sdl_recreate_window(u32 flags)
 			}
 		}
 	}
+	settings.display.width = std::max(settings.display.width, 1);
+	settings.display.height = std::max(settings.display.height, 1);
 
 	return true;
 }

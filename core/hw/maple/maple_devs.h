@@ -428,11 +428,18 @@ struct maple_sega_vmu: maple_base
 		((48*32) - sizeof(serialize_magic) - sizeof(accessed_blocks) - sizeof(loaded_us_since_write));
 	//! When true, the entire flash_data must be written to file on next operation
 	bool fullSaveNeeded = false;
+	//! GGPO guest cards keep changes in memory for the lifetime of the device
+	bool memoryOnly = false;
 
 	MapleDeviceType get_device_type() override;
 	void serialize(Serializer& ser) const override;
 	void deserialize(Deserializer& deser) override;
 	virtual bool fullSave();
+	virtual bool isMemoryOnlySession() const;
+	// Kept virtual so migration failure paths can be exercised deterministically.
+	virtual bool writeMigrationImage(FILE *destination, const u8 *image, size_t size);
+	virtual bool publishMigrationImage(const std::string& temporary, const std::string& destination);
+	virtual FILE *reopenMigrationDestination(const std::string& path);
 	void initializeVmu();
 	void OnSetup() override;
 	~maple_sega_vmu() override;

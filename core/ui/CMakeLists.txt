@@ -94,7 +94,15 @@ if(NOT LIBRETRO)
             custom_theme.h
             settings_network.cpp
             settings_video.cpp
+            settings_about_tab.cpp
+            settings_video_tab.cpp
+            settings_shader_tab.cpp
+            settings_osd_tab.cpp
+            settings_audio_tab.cpp
+            settings_controls_tab.cpp
+            settings_network_tab.cpp
             settings_new.cpp
+            settings_new_internal.h
             settings_new.h
             video_preset.cpp
             video_preset.h
@@ -129,4 +137,108 @@ if(NOT LIBRETRO)
     if(USE_DISCORD)
         target_sources(${PROJECT_NAME} PRIVATE discord.cpp)
     endif()
+endif()
+
+if(HOLLYCAST_HAVE_REMOTE_PLAY)
+    target_sources(${PROJECT_NAME} PRIVATE
+            remoteplay/remote_play.cpp
+            remoteplay/remote_play.h
+            remoteplay/remote_play_page.h
+            remoteplay/remote_play_protocol.h
+            remoteplay/cloudflare_tunnel.cpp
+            remoteplay/cloudflare_tunnel.h
+            remoteplay/webrtc_peer.cpp
+            remoteplay/webrtc_peer.h
+            remoteplay/audio_stream.cpp
+            remoteplay/audio_stream.h
+            remoteplay/h264_encoder.h)
+    # WebRTC Remote Play: libdatachannel + a platform H.264 encoder.
+    # Android uses MediaCodec, macOS uses VideoToolbox and Windows uses Media Foundation.
+    option(HOLLYCAST_REMOTEPLAY_WEBRTC "Enable WebRTC for Remote Play" ON)
+    option(HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC "Enable the Windows Remote Play encoder and its OpenSSL dependency" OFF)
+    if((MINGW OR (APPLE AND NOT IOS) OR (MSVC AND NOT WINDOWS_STORE AND HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC)
+            OR (ANDROID AND HOLLYCAST_ANDROID_WEBRTC_OPENSSL))
+            AND HOLLYCAST_REMOTEPLAY_WEBRTC
+            AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/libdatachannel/CMakeLists.txt")
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/opus/CMakeLists.txt")
+            message(FATAL_ERROR "Remote Play audio requires Opus. Run git submodule update --init core/deps/opus")
+        endif()
+        function(add_remoteplay_opus)
+            set(BUILD_TESTING OFF)
+            set(BUILD_SHARED_LIBS OFF)
+            set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+            set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/opus"
+                    "${CMAKE_CURRENT_BINARY_DIR}/opus" EXCLUDE_FROM_ALL)
+        endfunction()
+        add_remoteplay_opus()
+        target_sources(${PROJECT_NAME} PRIVATE remoteplay/opus_encoder.cpp)
+        if(ANDROID)
+            target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_android.cpp)
+            target_link_libraries(${PROJECT_NAME} PRIVATE mediandk EGL)
+            # Chrome may fragment the DTLS ClientHello. The Mbed TLS 3.6
+            # server rejects those fragments before it can negotiate SRTP.
+            set(USE_MBEDTLS OFF)
+            set(ENABLE_OPENSSL ON)
+            set(LIBSRTP_TEST_APPS OFF)
+            set(OPENSSL_ROOT_DIR "${HOLLYCAST_ANDROID_WEBRTC_OPENSSL}")
+            if(EXISTS "${OPENSSL_ROOT_DIR}/${ANDROID_ABI}/include/openssl/ssl.h")
+                set(OPENSSL_ROOT_DIR "${OPENSSL_ROOT_DIR}/${ANDROID_ABI}")
+            endif()
+            set(OPENSSL_USE_STATIC_LIBS TRUE)
+            set(OPENSSL_INCLUDE_DIR "${OPENSSL_ROOT_DIR}/include")
+            set(OPENSSL_SSL_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libssl.a")
+            set(OPENSSL_CRYPTO_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libcrypto.a")
+            find_package(OpenSSL 3 REQUIRED)
+        elseif(MINGW)
+            # MinGW supports direct controller data channels without a media encoder.
+            target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_stub.cpp)
+            set(OPENSSL_USE_STATIC_LIBS TRUE)
+        elseif(APPLE)
+            target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_vt.mm)
+            target_link_libraries(${PROJECT_NAME} PRIVATE
+                    "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
+        else()
+            target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_mf.cpp)
+            target_link_libraries(${PROJECT_NAME} PRIVATE mfplat mfuuid ole32)
+        endif()
+        # Hollycast already vendors libjuice: reuse it instead of letting
+        # libdatachannel create a second "juice" target.
+        if(TARGET juice-static AND NOT TARGET LibJuice::LibJuice)
+            add_library(LibJuice::LibJuice ALIAS juice-static)
+        endif()
+        set(USE_SYSTEM_JUICE ON CACHE BOOL "" FORCE)
+        set(NO_WEBSOCKET ON CACHE BOOL "" FORCE)
+        set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+        set(NO_TESTS ON CACHE BOOL "" FORCE)
+        if(NOT OPENSSL_ROOT_DIR AND EXISTS "/opt/homebrew/opt/openssl@3")
+            set(OPENSSL_ROOT_DIR "/opt/homebrew/opt/openssl@3")
+        elseif(NOT OPENSSL_ROOT_DIR AND EXISTS "/usr/local/opt/openssl@3")
+            set(OPENSSL_ROOT_DIR "/usr/local/opt/openssl@3")
+        endif()
+        # The top-level HTTP configuration also has ENABLE_OPENSSL and
+        # defaults it to OFF on Apple. libdatachannel's bundled libSRTP
+        # needs its crypto backend enabled to support the GCM profiles it
+        # advertises during DTLS negotiation. Keep this override local to
+        # this directory, without changing Hollycast's HTTP backend.
+        if(NOT USE_SYSTEM_SRTP)
+            if(USE_MBEDTLS)
+                set(ENABLE_MBEDTLS ON)
+            elseif(NOT USE_GNUTLS)
+                set(ENABLE_OPENSSL ON)
+            endif()
+        endif()
+        if(APPLE OR MINGW)
+            # Keep warnings visible for the pinned libSRTP, whose diagnostics
+            # also trigger MinGW printf format warnings.
+            set(ENABLE_WARNINGS_AS_ERRORS OFF)
+        endif()
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/libdatachannel"
+                "${CMAKE_CURRENT_BINARY_DIR}/libdatachannel" EXCLUDE_FROM_ALL)
+        target_link_libraries(${PROJECT_NAME} PRIVATE datachannel-static opus)
+        target_compile_definitions(${PROJECT_NAME} PRIVATE HOLLYCAST_HAVE_WEBRTC=1)
+    else()
+        target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_stub.cpp)
+    endif()
+
 endif()

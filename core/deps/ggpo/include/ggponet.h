@@ -1,5 +1,6 @@
 /* -----------------------------------------------------------------------
  * GGPO.net (http://ggpo.net)  -  Copyright 2009 GroundStorm Studios, LLC.
+ * Portions Copyright 2026 The Hollycast Authors
  *
  * Use of this software is governed by the MIT license that can be found
  * in the LICENSE file.
@@ -13,6 +14,7 @@ extern "C" {
 #endif
 
 #include <stdarg.h>
+#include <stdint.h>
 
 // On windows, export at build time and import at runtime.
 // ELF systems don't need an explicit export/import.
@@ -307,6 +309,8 @@ typedef struct GGPONetworkStats {
       int   recv_queue_len;
       int   ping;
       int   kbps_sent;
+      bool  auto_frame_delay;
+      int   startup_rtt_ms;
    } network;
    struct {
       int   local_frames_behind;
@@ -466,6 +470,14 @@ GGPO_API GGPOErrorCode __cdecl ggpo_set_frame_delay(GGPOSession *,
                                                     int frame_delay);
 
 /*
+ * Set the local automatic frame-delay policy for a peer-to-peer session
+ * before adding players. Network stats report whether either peer opted
+ * in once the first sync reply arrives. The startup RTT is the longest
+ * subsequent round trip in milliseconds, or -1 before one is measured.
+ */
+GGPO_API GGPOErrorCode __cdecl ggpo_set_auto_frame_delay(GGPOSession *, bool enabled);
+
+/*
  * ggpo_idle --
  * Should be called periodically by your application to give GGPO.net
  * a chance to do some work.  Most packet transmissions and rollbacks occur
@@ -518,6 +530,9 @@ GGPO_API GGPOErrorCode __cdecl ggpo_synchronize_input(GGPOSession *,
                                                       void *values,
                                                       int size,
                                                       int *disconnect_flags);
+
+/* Returns the last confirmed peer-to-peer frame, or -1 if unavailable. */
+GGPO_API int __cdecl ggpo_get_last_confirmed_frame(GGPOSession *);
 
 /*
  * ggpo_disconnect_player --
@@ -593,6 +608,11 @@ GGPO_API GGPOErrorCode __cdecl ggpo_send_message(GGPOSession *,
 
 #ifdef __cplusplus
 };
+
+// Transfers a prebound gameplay socket to GGPO, invalidating the caller's handle.
+GGPOErrorCode ggpo_start_session_with_socket(GGPOSession **session, GGPOSessionCallbacks *cb,
+                  const char *game, int num_players, int input_size, unsigned short localport,
+                  const void *verification, int verification_size, uintptr_t *bound_socket);
 #endif
 
 #endif

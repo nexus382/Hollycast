@@ -22,6 +22,8 @@
 #include "drawer.h"
 #include "hw/pvr/pvr_mem.h"
 #include "rend/sorter.h"
+#include "rend/stereo_sbs.h"
+#include "rend/osd.h"
 
 TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::Rect2D& clipRect)
 {
@@ -29,7 +31,7 @@ TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::R
 	TileClipping clipmode = matrices.getTileClip(val, rect);
 	if (clipmode != TileClipping::Off)
 	{
-		clipRect.offset.x = rect.origin.x;
+		clipRect.offset.x = rect.origin.x + eyeOffsetX;
 		clipRect.offset.y = rect.origin.y;
 		clipRect.extent.width = rect.size.x;
 		clipRect.extent.height = rect.size.y;
@@ -134,7 +136,7 @@ void Drawer::Term()
 	colorAttachments.clear();
 	depthAttachment.reset();
 	descriptorSets.term();
-	mainBuffers.clear();
+	mainBuffers.reset();
 	pipelineManager.reset();
 }
 
@@ -329,7 +331,8 @@ void Drawer::DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int coun
 	cmdBuffer.drawIndexed(4, 1, 0, 0, 0);
 }
 
-void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const FragmentShaderUniforms& fragmentUniforms)
+void Drawer::UploadMainBuffer(const std::array<VertexShaderUniforms, 2>& vertexUniforms,
+		const FragmentShaderUniforms& fragmentUniforms, bool stereo)
 {
 	BufferPacker packer;
 
@@ -340,7 +343,9 @@ void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const 
 	// Index
 	offsets.indexOffset = packer.add(rendContext->idx.data(), rendContext->idx.size() * sizeof(decltype(*rendContext->idx.data())));
 	// Uniform buffers
-	offsets.vertexUniformOffset = packer.addUniform(&vertexUniforms, sizeof(vertexUniforms));
+	offsets.vertexUniformOffsets[0] = packer.addUniform(&vertexUniforms[0], sizeof(vertexUniforms[0]));
+	if (stereo)
+		offsets.vertexUniformOffsets[1] = packer.addUniform(&vertexUniforms[1], sizeof(vertexUniforms[1]));
 	offsets.fragmentUniformOffset = packer.addUniform(&fragmentUniforms, sizeof(fragmentUniforms));
 
 	std::vector<u8> n2uniforms;
@@ -355,7 +360,7 @@ void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const 
 	curMainBuffer = buffer->buffer.get();
 }
 
-bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
+bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture, bool stereo)
 {
 	FragmentShaderUniforms fragUniforms = MakeFragmentUniforms<FragmentShaderUniforms>();
 	dithering = config::EmulateFramebuffer && rendContext->fb_W_CTRL.fb_dither && rendContext->fb_W_CTRL.fb_packmode <= 3;
@@ -397,16 +402,15 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 		setFirstProvokingVertex(*rendContext);
 	}
 
-	// Upload vertex and index buffers
-	VertexShaderUniforms vtxUniforms;
-	vtxUniforms.ndcMat = matrices.GetNormalMatrix();
-
-	UploadMainBuffer(vtxUniforms, fragUniforms);
-
-	// Update per-frame descriptor set and bind it
-	descriptorSets.updateUniforms(curMainBuffer, (u32)offsets.vertexUniformOffset, (u32)offsets.fragmentUniformOffset,
-			fogTexture->GetImageView(), paletteTexture->GetImageView(), secAccumView);
-	descriptorSets.bindPerFrameDescriptorSets(cmdBuffer);
+	std::array<VertexShaderUniforms, 2> vtxUniforms{};
+	vtxUniforms[0].ndcMat = matrices.GetNormalMatrix();
+	if (stereo)
+	{
+		vtxUniforms[0].stereoParams = stereo_sbs::vertexParams(0);
+		vtxUniforms[1].ndcMat = vtxUniforms[0].ndcMat;
+		vtxUniforms[1].stereoParams = stereo_sbs::vertexParams(1);
+	}
+	UploadMainBuffer(vtxUniforms, fragUniforms, stereo);
 
 	// Bind vertex and index buffers
 	cmdBuffer.bindVertexBuffers(0, curMainBuffer, {0});
@@ -414,8 +418,31 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 
 	// Make sure to push constants even if not used
 	const std::array<float, 6> pushConstants = { 0, 0, 0, 0, 0, 0 };
-	cmdBuffer.pushConstants<float>(pipelineManager->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, pushConstants);
+	for (unsigned eye = 0; eye < (stereo ? 2u : 1u); ++eye)
+	{
+		descriptorSets.updateUniforms(curMainBuffer, (u32)offsets.vertexUniformOffsets[eye], (u32)offsets.fragmentUniformOffset,
+				fogTexture->GetImageView(), paletteTexture->GetImageView(), secAccumView, eye == 0);
+		descriptorSets.bindPerFrameDescriptorSets(cmdBuffer);
+		cmdBuffer.pushConstants<float>(pipelineManager->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, pushConstants);
+		if (eye == 1)
+		{
+			// Clip each eye to its own half of the packed render target.
+			eyeOffsetX = viewport.width / 2;
+			baseScissor.offset.x += eyeOffsetX;
+			cmdBuffer.setViewport(0, vk::Viewport((float)eyeOffsetX, 0.f, (float)eyeOffsetX, (float)viewport.height, 1.f, 0.f));
+			SetScissor(cmdBuffer, baseScissor);
+		}
+		DrawLists(cmdBuffer);
+	}
+	if (stereo)
+		baseScissor.offset.x -= eyeOffsetX;
+	eyeOffsetX = 0;
+	curMainBuffer = nullptr;
+	return !rendContext->isRTT;
+}
 
+void Drawer::DrawLists(vk::CommandBuffer cmdBuffer)
+{
 	RenderPass previous_pass{};
     for (int render_pass = 0; render_pass < (int)rendContext->render_passes.size(); render_pass++)
     {
@@ -440,9 +467,6 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 			DrawList(cmdBuffer, ListType_Translucent, false, rendContext->global_param_tr, previous_pass.tr_count, current_pass.tr_count);
 		previous_pass = current_pass;
     }
-    curMainBuffer = nullptr;
-
-	return !rendContext->isRTT;
 }
 
 TextureDrawer::TextureDrawer()
@@ -485,6 +509,8 @@ vk::CommandBuffer TextureDrawer::BeginRenderPass()
 		depthAttachment->Init(width, height, GetContext()->GetDepthFormat(),
 				vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eTransientAttachment,
 				"RTT DEPTH ATTACHMENT");
+		setImageLayout(commandBuffer, depthAttachment->GetImage(), GetContext()->GetDepthFormat(),
+				1, vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthStencilAttachmentOptimal);
 	}
 	vk::Image colorImage;
 	vk::ImageView colorImageView;
@@ -615,8 +641,10 @@ ScreenDrawer::ScreenDrawer()
 		renderDelegate = std::make_unique<ScreenClassicRender>();
 }
 
-void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderManager, const vk::Extent2D& viewport)
+void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderManager, const vk::Extent2D& extent, bool stereo)
 {
+	this->stereo = stereo;
+	const vk::Extent2D viewport(stereo ? extent.width * 2 : extent.width, extent.height);
 	emulateFramebuffer = config::EmulateFramebuffer;
 	if (this->viewport != viewport)
 	{
@@ -625,13 +653,19 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 		if (depthAttachment)
 			commandPool->addToFlight(new Deleter(depthAttachment.release()));
 	}
+	if (colorAttachments.empty())
+	{
+		initializedColorCount = 0;
+		hasColor = false;
+	}
 	this->viewport = viewport;
 	frameRendered = false;
+	retainedColor = nullptr;
 
 	Drawer::Init(samplerManager, shaderManager);
 }
 
-void ScreenDrawer::createAttachments(vk::CommandBuffer cmdBuffer)
+void ScreenDrawer::allocateAttachments()
 {
 #ifndef LIBRETRO
 	const bool preserveDepth = GetContext()->ShouldPreserveSceneDepth();
@@ -643,31 +677,100 @@ void ScreenDrawer::createAttachments(vk::CommandBuffer cmdBuffer)
 #endif
 	if (!depthAttachment)
 	{
-		depthAttachment = std::make_unique<FramebufferAttachment>(
+		auto attachment = std::make_unique<FramebufferAttachment>(
 				GetContext()->GetPhysicalDevice(), GetContext()->GetDevice());
 		vk::ImageUsageFlags depthUsage = vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eTransientAttachment;
 		// Display shaders borrow the completed scene depth. Sampled attachments
 		// cannot use transient allocation, which may discard depth after the pass.
 		if (preserveSceneDepth)
 			depthUsage = vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled;
-		depthAttachment->Init(viewport.width, viewport.height, GetContext()->GetDepthFormat(), depthUsage,
+		attachment->Init(viewport.width, viewport.height, GetContext()->GetDepthFormat(), depthUsage,
 				"DEPTH ATTACHMENT");
+		depthAttachment = std::move(attachment);
 	}
 
 	while (colorAttachments.size() < GetSwapChainSize())
 	{
-		colorAttachments.push_back(std::make_unique<FramebufferAttachment>(
-				GetContext()->GetPhysicalDevice(), GetContext()->GetDevice()));
+		auto attachment = std::make_unique<FramebufferAttachment>(
+				GetContext()->GetPhysicalDevice(), GetContext()->GetDevice());
 		vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment;
-		if (config::EmulateFramebuffer)
+		if (emulateFramebuffer)
 			usage |= vk::ImageUsageFlagBits::eTransferSrc;
 		else
 			usage |= vk::ImageUsageFlagBits::eSampled;
-		colorAttachments.back()->Init(viewport.width, viewport.height, vk::Format::eR8G8B8A8Unorm, usage,
-				"COLOR ATTACHMENT " + std::to_string(colorAttachments.size() - 1));
-		setImageLayout(cmdBuffer, colorAttachments.back()->GetImage(), vk::Format::eR8G8B8A8Unorm,
-				1, vk::ImageLayout::eUndefined,
-				emulateFramebuffer ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eShaderReadOnlyOptimal);
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		if (!emulateFramebuffer)
+			usage |= vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+#endif
+		attachment->Init(viewport.width, viewport.height, vk::Format::eR8G8B8A8Unorm, usage,
+				"COLOR ATTACHMENT " + std::to_string(colorAttachments.size()), emulateFramebuffer);
+		colorAttachments.push_back(std::move(attachment));
+	}
+}
+
+void ScreenDrawer::PrepareAttachments()
+{
+	allocateAttachments();
+	renderDelegate->prepareAttachments();
+	for (u32 i = 0; i < colorAttachments.size(); ++i)
+		renderDelegate->createAttachments(i, colorAttachments[i]->GetImageView(), colorAttachments[i]->GetImage());
+}
+
+void ScreenDrawer::RetainColorFrom(const ScreenDrawer& source)
+{
+	const u32 eyeWidth = stereo ? viewport.width / 2 : viewport.width;
+	const u32 sourceEyeWidth = source.stereo ? source.viewport.width / 2 : source.viewport.width;
+	if (source.hasColor && !emulateFramebuffer && !source.emulateFramebuffer
+			&& eyeWidth == sourceEyeWidth && viewport.height == source.viewport.height)
+		retainedColor = source.colorAttachments[source.GetCurrentImage()]->GetImage();
+}
+
+void ScreenDrawer::createAttachments(vk::CommandBuffer cmdBuffer)
+{
+	allocateAttachments();
+	const auto format = vk::Format::eR8G8B8A8Unorm;
+	const auto readyLayout = emulateFramebuffer ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eShaderReadOnlyOptimal;
+	const vk::ImageSubresourceRange range(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
+	if (retainedColor)
+	{
+		// The retained color also serves the last presentation until this scene finishes.
+		const vk::ImageMemoryBarrier barrier(
+				vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderRead,
+				vk::AccessFlagBits::eTransferRead, readyLayout, vk::ImageLayout::eTransferSrcOptimal,
+				vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, retainedColor, range);
+		cmdBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
+				vk::PipelineStageFlagBits::eTransfer, {}, nullptr, nullptr, barrier);
+	}
+	for (; initializedColorCount < colorAttachments.size(); ++initializedColorCount)
+	{
+		const vk::Image image = colorAttachments[initializedColorCount]->GetImage();
+		if (!retainedColor)
+		{
+			setImageLayout(cmdBuffer, image, format, 1, vk::ImageLayout::eUndefined, readyLayout);
+			continue;
+		}
+		setImageLayout(cmdBuffer, image, format, 1, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal);
+		const vk::ImageSubresourceLayers layer(vk::ImageAspectFlagBits::eColor, 0, 0, 1);
+		const u32 eyeWidth = stereo ? viewport.width / 2 : viewport.width;
+		vk::ImageCopy region(layer, {}, layer, {}, vk::Extent3D(eyeWidth, viewport.height, 1));
+		// Enabling SBS starts both eyes from mono. Disabling SBS keeps the left eye.
+		for (unsigned eye = 0; eye < (stereo ? 2u : 1u); ++eye)
+		{
+			region.dstOffset.x = static_cast<int32_t>(eye * eyeWidth);
+			cmdBuffer.copyImage(retainedColor, vk::ImageLayout::eTransferSrcOptimal,
+					image, vk::ImageLayout::eTransferDstOptimal, region);
+		}
+		const vk::ImageMemoryBarrier barrier(vk::AccessFlagBits::eTransferWrite,
+				vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite,
+				vk::ImageLayout::eTransferDstOptimal, readyLayout, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, image, range);
+		cmdBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+				vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput,
+				{}, nullptr, nullptr, barrier);
+	}
+	if (retainedColor)
+	{
+		setImageLayout(cmdBuffer, retainedColor, format, 1, vk::ImageLayout::eTransferSrcOptimal, readyLayout);
+		retainedColor = nullptr;
 	}
 	renderDelegate->createAttachments(GetCurrentImage(), colorAttachments[GetCurrentImage()]->GetImageView(),
 			colorAttachments[GetCurrentImage()]->GetImage());
@@ -690,11 +793,15 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 		currentCommandBuffer = commandBuffer;
 		renderPassStarted = true;
 	}
-	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)viewport.width, (float)viewport.height, 1.0f, 0.0f));
+	const u32 eyeWidth = stereo ? viewport.width / 2 : viewport.width;
+	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)eyeWidth, (float)viewport.height, 1.0f, 0.0f));
 
-	matrices.CalcMatrices(rendContext, viewport.width, viewport.height);
+	const float displayAspect = stereo_sbs::nativeFullEyeAspect(stereo, settings.display.width,
+			settings.display.height, getScaledTopInset());
+	matrices.CalcMatrices(rendContext, eyeWidth, viewport.height, displayAspect);
+	aspectRatio = getOutputFramebufferAspectRatio(displayAspect);
 
-	SetBaseScissor(viewport);
+	SetBaseScissor(vk::Extent2D(eyeWidth, viewport.height));
 	currentCommandBuffer.setScissor(0, baseScissor);
 
 	return currentCommandBuffer;
@@ -719,9 +826,9 @@ void ScreenDrawer::EndRenderPass()
 		{
 			currentCommandBuffer.end();
 			commandPool->EndFrame();
-			aspectRatio = getOutputFramebufferAspectRatio();
 		}
 		frameRendered = true;
+		hasColor = true;
 	}
 	else {
 		currentCommandBuffer.end();
@@ -741,7 +848,9 @@ bool ScreenDrawer::PresentFrame()
 			colorAttachments[GetCurrentImage()]->GetImageView(), viewport, aspectRatio
 #ifndef LIBRETRO
 			, preserveSceneDepth ? depthAttachment->GetImage() : vk::Image {},
-			preserveSceneDepth ? depthAttachment->GetImageView() : vk::ImageView {}
+			preserveSceneDepth ? depthAttachment->GetImageView() : vk::ImageView {}, false,
+			vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+			stereo ? VulkanContext::StereoSource::Packed : VulkanContext::StereoSource::None
 #endif
 	);
 
@@ -919,7 +1028,7 @@ void DynamicRender::createAttachments(int index, vk::ImageView imageView, vk::Im
 	renderTarget = imageView;
 }
 
-void DynamicRender::beginRender(vk::CommandBuffer cmdBuffer, int index)
+void DynamicRender::prepareAttachments()
 {
 	if (secAccum && (drawer->viewport.width > secAccum->getExtent().width
 			|| drawer->viewport.height > secAccum->getExtent().height)) {
@@ -927,14 +1036,20 @@ void DynamicRender::beginRender(vk::CommandBuffer cmdBuffer, int index)
 	}
 	if (!secAccum)
 	{
-		secAccum = std::make_unique<FramebufferAttachment>(vkCtx()->GetPhysicalDevice(),
+		auto attachment = std::make_unique<FramebufferAttachment>(vkCtx()->GetPhysicalDevice(),
 				vkCtx()->GetDevice());
-		secAccum->Init(drawer->viewport.width, drawer->viewport.height, vk::Format::eR8G8B8A8Unorm,
+		attachment->Init(drawer->viewport.width, drawer->viewport.height, vk::Format::eR8G8B8A8Unorm,
 				vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransientAttachment
 					| vk::ImageUsageFlagBits::eInputAttachment,
 				"2ND ACCUM");
+		secAccum = std::move(attachment);
 		drawer->secAccumView = secAccum->GetImageView();
 	}
+}
+
+void DynamicRender::beginRender(vk::CommandBuffer cmdBuffer, int index)
+{
+	prepareAttachments();
 	vk::RenderingAttachmentInfoKHR colorAttachments[2] {};
 	colorAttachments[0].imageView = renderTarget;
 	colorAttachments[0].imageLayout = vk::ImageLayout::eColorAttachmentOptimal;

@@ -23,6 +23,7 @@
 #include <string>
 #include <functional>
 #include <chrono>
+#include <vector>
 
 void gui_init();
 void gui_updateStyle();
@@ -48,22 +49,33 @@ void gui_keyboard_inputUTF8(const std::string& s);
 void gui_keyboard_key(u8 keyCode, bool pressed);
 bool gui_keyboard_captured();
 bool gui_mouse_captured();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+bool gui_uses_stereo_pointer();
+#endif
 void gui_set_mouse_position(int x, int y, bool touchscreen, bool harnessInput = false);
 bool gui_is_menu_touch_target(float x, float y);
 // 0: left, 1: right, 2: middle/wheel, 3: button 4
 void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harnessInput = false);
 void gui_set_mouse_wheel(float delta);
+void gui_cancel_mouse_input();
 void gui_set_insets(int left, int right, int top, int bottom);
 void gui_stop_game(const std::string& message = "", bool allowAutoSave = true);
 void gui_request_exit_to_library();
 void gui_request_exit_emulator();
+void gui_request_restart_game();
+void gui_set_restart_suspended(bool suspended);
+void gui_apply_pending_restart();
 void gui_request_initial_auto_load();
 void gui_start_game(const std::string& path);
 void gui_error(const std::string& what);
 void gui_setOnScreenKeyboardCallback(void (*callback)(bool show));
-void gui_loadState(int slot);
+void gui_loadState(int slot, const std::string& statePath = {});
 void gui_loadState(bool inRam = false);
+#ifdef TARGET_MAC
+void gui_open_save_state_popup(bool saving);
+#endif
 void gui_saveState(int slot, bool stopRestart);
+void gui_captureStateThumbnail(std::vector<u8>& pngData);
 void gui_saveState(bool stopRestart = true, bool inRam = false);
 void gui_cycleSaveStateSlot(int step);
 void gui_togglePause();
@@ -104,6 +116,8 @@ extern GuiState gui_state;
 extern bool showExitSaveDialog;
 
 void gui_setState(GuiState newState);
+
+bool gui_has_held_netplay_session();
 
 static inline bool gui_is_open()
 {

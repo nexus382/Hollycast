@@ -49,6 +49,11 @@ else()
 	project(Hollycast)
 endif()
 
+if(MINGW)
+	# Keep the standalone Windows controller transport free of OpenSSL DLL dependencies.
+	set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
+
 option(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS "Pre-seed stable macOS feature checks for faster Xcode generation" ON)
 if(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS)
 	include(DarwinXcodeProbeCache)
@@ -79,6 +84,7 @@ if(NOT APPLE AND (NOT UNIX OR CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|OpenB
 endif()
 
 option(ENABLE_CTEST "Enables unit tests" OFF)
+option(HOLLYCAST_PCH "Use precompiled headers for the Hollycast target" OFF)
 option(ENABLE_OPROFILE "Enable OProfile" OFF)
 option(TEST_AUTOMATION "Enable test automation" OFF)
 option(ENABLE_LOG "Enable full logging" OFF)
@@ -102,6 +108,15 @@ option(USE_DX9 "Build with Direct3D 9 support" ON)
 option(USE_DX11 "Build with Direct3D 11 support" ON)
 option(LIBRETRO "Build libretro core" OFF)
 option(USE_OPENGL "Use OpenGL API" ON)
+if(NOT LIBRETRO AND NOT ANDROID AND NOT IOS AND NOT WEBOS AND NOT NINTENDO_SWITCH
+   AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
+	add_compile_definitions(HOLLYCAST_HAVE_STEREO_SBS)
+endif()
+if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND USE_OPENGL
+   AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+	set(HOLLYCAST_HAVE_REMOTE_PLAY ON)
+	add_compile_definitions(HOLLYCAST_HAVE_REMOTE_PLAY)
+endif()
 set(USE_HIKARU_DEFAULT OFF)
 if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT WEBOS AND NOT IOS AND NOT NINTENDO_SWITCH
    AND USE_OPENGL AND NOT USE_VIDEOCORE AND NOT USE_GLES2
@@ -173,6 +188,10 @@ endif()
 # Without this, CTest silently keeps any manifest left by an older test build.
 if(USE_HIKARU AND HIKARU_VENDOR_BUILD_SMOKE)
 	enable_testing()
+endif()
+
+if(ENABLE_CTEST AND NOT BUILD_TESTING)
+	message(WARNING "ENABLE_CTEST is ON but BUILD_TESTING is OFF. CTest can still register separate checks, but the Hollycast GoogleTest executable will not be built. Set BUILD_TESTING=ON to build it.")
 endif()
 
 if(IOS AND NOT LIBRETRO)
@@ -1079,21 +1098,24 @@ endif()
 
 target_link_libraries(${PROJECT_NAME} PRIVATE Hollycast::res)
 
+set(libretro_vfs_sources
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/memmap/memalign.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/file/file_path.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/file/file_path_io.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/vfs/vfs_implementation.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/encodings/encoding_utf.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/compat/compat_strl.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/compat/fopen_utf8.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/compat/compat_strcasestr.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/file/retro_dirent.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/streams/file_stream.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/time/rtime.c
+	${PROJECT_SOURCE_DIR}/core/deps/libretro-common/string/stdstring.c
+)
+
 if(LIBRETRO)
 	target_include_directories(${PROJECT_NAME} PRIVATE core/deps/libretro-common/include)
-	target_sources(${PROJECT_NAME} PRIVATE
-		core/deps/libretro-common/memmap/memalign.c
-		core/deps/libretro-common/file/file_path.c
-		core/deps/libretro-common/file/file_path_io.c
-		core/deps/libretro-common/vfs/vfs_implementation.c
-		core/deps/libretro-common/encodings/encoding_utf.c
-		core/deps/libretro-common/compat/compat_strl.c
-		core/deps/libretro-common/compat/fopen_utf8.c
-		core/deps/libretro-common/compat/compat_strcasestr.c
-		core/deps/libretro-common/file/retro_dirent.c
-		core/deps/libretro-common/streams/file_stream.c
-		core/deps/libretro-common/time/rtime.c
-		core/deps/libretro-common/string/stdstring.c)
+	target_sources(${PROJECT_NAME} PRIVATE ${libretro_vfs_sources})
 	if(USE_OPENGL)
 		target_sources(${PROJECT_NAME} PRIVATE
 			core/deps/libretro-common/glsm/glsm.c
@@ -1223,6 +1245,10 @@ target_sources(${PROJECT_NAME} PRIVATE
 		core/stdclass.h
 		core/types.h
 		core/debug/gdb_server.h)
+
+if(NOT LIBRETRO)
+	target_sources(${PROJECT_NAME} PRIVATE core/rewind.cpp core/util/rewind_buffer.cpp)
+endif()
 
 set(IMGUI_BACKENDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/core/deps/imgui/backends")
 
@@ -1647,6 +1673,19 @@ if(BUILD_TESTING)
 	add_subdirectory(tests)
 endif()
 
+if(HOLLYCAST_PCH)
+	# Objective-C++ targets can use different ARC settings per source.
+	target_precompile_headers(${PROJECT_NAME} PRIVATE
+		"$<$<COMPILE_LANGUAGE:CXX>:<algorithm$<ANGLE-R>>"
+		"$<$<COMPILE_LANGUAGE:CXX>:<array$<ANGLE-R>>"
+		"$<$<COMPILE_LANGUAGE:CXX>:<filesystem$<ANGLE-R>>"
+		"$<$<COMPILE_LANGUAGE:CXX>:<string$<ANGLE-R>>"
+		"$<$<COMPILE_LANGUAGE:CXX>:<unordered_map$<ANGLE-R>>"
+		"$<$<COMPILE_LANGUAGE:CXX>:<vector$<ANGLE-R>>"
+		"$<$<COMPILE_LANGUAGE:CXX>:<imgui.h$<ANGLE-R>>"
+		"$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/core/types.h>")
+endif()
+
 if(NINTENDO_SWITCH)
 	if(LIBRETRO)
 		add_custom_target(combined ALL
@@ -1673,6 +1712,20 @@ elseif(LIBRETRO)
 	install(TARGETS ${PROJECT_NAME} DESTINATION "${CMAKE_INSTALL_LIBDIR}/libretro")
 else()
 	install(TARGETS ${PROJECT_NAME} DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+
+set(HOLLYCAST_CLOUDFLARED "$ENV{HOLLYCAST_CLOUDFLARED}" CACHE FILEPATH "Windows cloudflared executable to embed")
+if(WIN32 AND HOLLYCAST_HAVE_REMOTE_PLAY AND HOLLYCAST_CLOUDFLARED)
+	get_filename_component(cloudflared_binary "${HOLLYCAST_CLOUDFLARED}" ABSOLUTE)
+	get_filename_component(cloudflared_directory "${cloudflared_binary}" DIRECTORY)
+	set(cloudflared_license "${cloudflared_directory}/cloudflared-LICENSE.txt")
+	if(NOT EXISTS "${cloudflared_binary}" OR NOT EXISTS "${cloudflared_license}")
+		message(FATAL_ERROR "Embedding cloudflared requires the executable and its accompanying cloudflared-LICENSE.txt")
+	endif()
+	set(cloudflared_resource "${CMAKE_CURRENT_BINARY_DIR}/cloudflared.rc")
+	configure_file(shell/windows/cloudflared.rc.in "${cloudflared_resource}" @ONLY)
+	set_property(SOURCE "${cloudflared_resource}" PROPERTY OBJECT_DEPENDS "${cloudflared_binary};${cloudflared_license}")
+	target_sources(${PROJECT_NAME} PRIVATE "${cloudflared_resource}")
 endif()
 
 if(NOT APPLE AND NOT LIBRETRO)

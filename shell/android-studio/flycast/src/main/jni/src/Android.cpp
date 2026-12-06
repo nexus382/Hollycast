@@ -13,6 +13,7 @@
 #include "cfg/option.h"
 #include "stdclass.h"
 #include "oslib/oslib.h"
+#include "frontend_input_queue.h"
 #ifdef USE_BREAKPAD
 #include "client/linux/handler/exception_handler.h"
 #endif
@@ -36,6 +37,7 @@
 #include <exception>
 #include <stdexcept>
 #include <atomic>
+#include <utility>
 
 JavaVM* g_jvm;
 namespace jni
@@ -49,7 +51,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_screenCh
 	settings.display.refreshRate = std::max(std::round(refreshRate), 60.f);
 }
 
-static bool game_started;
+static std::atomic<bool> game_started{false};
+static std::atomic<bool> hikaruGuestLoaded{false};
 
 //stuff for saving prefs
 jobject g_emulator;
@@ -69,6 +72,12 @@ static void emuEventCallback(Event event, void *)
 {
 	switch (event)
 	{
+	case Event::Start:
+		hikaruGuestLoaded = settings.platform.isHikaru();
+		break;
+	case Event::Terminate:
+		hikaruGuestLoaded = false;
+		break;
 	case Event::Pause:
 		game_started = false;
 		if (g_activity != nullptr)
@@ -84,8 +93,31 @@ static void emuEventCallback(Event event, void *)
 	}
 }
 
+static FrontendInputQueue inputActions;
+static thread_local bool isRenderThread = false;
+
+bool os_IsRenderThread()
+{
+	return isRenderThread;
+}
+
+static bool usesFrontendThread()
+{
+	return emu.usesSharedRewind() || hikaruGuestLoaded.load();
+}
+
+void os_DispatchInputAction(void (*action)())
+{
+	if (usesFrontendThread())
+		inputActions.post(action);
+	else
+		action();
+}
+
 void os_DoEvents()
 {
+	// Java input callbacks can arrive while this thread is running the guest CPU.
+	inputActions.drain();
 }
 
 void common_linux_setup();
@@ -105,7 +137,11 @@ static google_breakpad::ExceptionHandler *exceptionHandler;
 
 #endif
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initEnvironment(JNIEnv *env, jobject obj, jobject emulator, jstring filesDirectory, jstring homeDirectory, jstring jlocale)
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "ui/remoteplay/cloudflare_tunnel.h"
+#endif
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initEnvironment(JNIEnv *env, jobject obj, jobject emulator, jstring filesDirectory, jstring homeDirectory, jstring jlocale, jstring nativeLibraryDirectory)
 {
     bool first_init = false;
 
@@ -122,6 +158,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initE
     {
     	LogManager::Init();
     	i18n::init(env);
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+        remoteplay::setAndroidCloudflaredDirectory(jni::String(nativeLibraryDirectory, false).to_string());
+#endif
     }
 
 #if defined(USE_BREAKPAD)
@@ -164,6 +203,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initE
     if (first_init)
     {
         // Do one-time initialization
+		EventManager::listen(Event::Start, emuEventCallback);
+		EventManager::listen(Event::Terminate, emuEventCallback);
     	EventManager::listen(Event::Pause, emuEventCallback);
     	EventManager::listen(Event::Resume, emuEventCallback);
         jstring msg = nullptr;
@@ -192,8 +233,44 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setExter
     gui_refresh_files(refreshArtwork == JNI_TRUE);
 }
 
-static bool stopEmu()
+static bool stopEmu(bool* wasRunning = nullptr, std::vector<u8>* thumbnail = nullptr)
 {
+	const bool frontendGuest = usesFrontendThread();
+	if (frontendGuest || thumbnail != nullptr)
+	{
+		try {
+			// A queued save/load can temporarily leave the emulator in Loaded.
+			// Check whether to resume only after those actions have completed.
+			auto paused = inputActions.postPause([thumbnail] {
+				const bool running = emu.running();
+				emu.stop();
+				emu.finishPendingPause();
+				if (running && thumbnail != nullptr && dc_savestateAllowed())
+				{
+					try {
+						gui_captureStateThumbnail(*thumbnail);
+					} catch (const std::exception& e) {
+						thumbnail->clear();
+						WARN_LOG(SAVESTATE, "Could not capture Android autosave thumbnail: %s", e.what());
+					}
+				}
+				return running;
+			});
+			if (paused.valid() || frontendGuest)
+			{
+				if (!paused.valid() && emu.running())
+					return false;
+				const bool running = paused.valid() && paused.get();
+				game_started = false;
+				if (wasRunning != nullptr)
+					*wasRunning = running;
+				return true;
+			}
+		} catch (const std::exception& e) {
+			WARN_LOG(COMMON, "Could not acknowledge Android pause: %s", e.what());
+			return false;
+		}
+	}
 	if (!emu.running())
 	{
 		game_started = false;
@@ -213,16 +290,32 @@ static bool stopEmu()
 	return true;
 }
 
+static std::vector<u8> autosaveThumbnail;
+static bool lifecycleStateSaved = false;
+
+static void *savestateThreadFunc(void *)
+{
+	lifecycleStateSaved = dc_savestate(dc_getAutoSaveSlot(), autosaveThumbnail.data(), autosaveThumbnail.size());
+	autosaveThumbnail.clear();
+	return nullptr;
+}
+
+static cThread savestateThread(savestateThreadFunc, nullptr, "Flycast-save");
+
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setGameUri(JNIEnv *env, jobject obj, jstring jfileName)
 {
     std::string fileName = jni::String(jfileName, false).to_string();
 	if (!fileName.empty())
 	{
 		NOTICE_LOG(BOOT, "Game Disk URI: '%s'", fileName.c_str());
-		if (game_started)
+		savestateThread.WaitToEnd();
+		const bool saveOnUnload = !std::exchange(lifecycleStateSaved, false);
+		const bool frontendGuest = usesFrontendThread();
+		if (game_started || frontendGuest)
 		{
-			stopEmu();
-			gui_stop_game();
+			if (!stopEmu() && frontendGuest)
+				return;
+			gui_stop_game({}, saveOnUnload);
 		}
 		std::string path = fileName.substr(0, 7) == "file://" ? fileName.substr(7) : fileName;
 		gui_start_game(fileName);
@@ -249,26 +342,26 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setupMic
     stopRecordingMid = env->GetMethodID(env->GetObjectClass(sipemu),"stopRecording","()V");
 }
 
-static void *savestateThreadFunc(void *)
-{
-	dc_savestate(config::SavestateSlot);
-	return nullptr;
-}
-
-static cThread savestateThread(savestateThreadFunc, nullptr, "Flycast-save");
-
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_pause(JNIEnv *env,jobject obj)
 {
+	// A confirmed menu restart must not resume the guest during activity suspension.
+	gui_set_restart_suspended(true);
+	bool wasRunning = true;
+	std::vector<u8> thumbnail;
+	const bool autosave = config::AutoSaveState;
 	if (config::GGPOEnable)
 	{
 		stopEmu();
 		gui_stop_game();
 	}
-	else if (game_started && stopEmu())
+	else if ((game_started || usesFrontendThread())
+			&& stopEmu(&wasRunning, autosave ? &thumbnail : nullptr) && wasRunning)
 	{
 		game_started = true; // restart when resumed
-		if (config::AutoSaveState) {
+		if (autosave) {
 			savestateThread.WaitToEnd();
+			lifecycleStateSaved = false;
+			autosaveThumbnail = std::move(thumbnail);
 			savestateThread.Start();
 		}
 	}
@@ -276,38 +369,61 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_pause(JN
 
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_resume(JNIEnv *env,jobject obj)
 {
-    if (game_started)
-    {
-    	game_started = false;
-		savestateThread.WaitToEnd();
-        emu.start();
-    }
+	// Keep Restart suspended until the background state writer releases the guest.
+	savestateThread.WaitToEnd();
+	lifecycleStateSaved = false;
+	if (!game_started)
+	{
+		gui_set_restart_suspended(false);
+		return;
+	}
+	if (usesFrontendThread())
+	{
+		inputActions.post([] {
+			// Keep the resume marker until the render thread can consume it.
+			if (!emu.running() && game_started.exchange(false))
+				emu.start();
+		});
+		gui_set_restart_suspended(false);
+		return;
+	}
+	game_started = false;
+	emu.start();
+	gui_set_restart_suspended(false);
 }
 
 void input_term();
 
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_stop(JNIEnv *env,jobject obj)
 {
-	stopEmu();
+	const bool frontendGuest = usesFrontendThread();
+	if (!stopEmu() && frontendGuest)
+		return;
 	savestateThread.WaitToEnd();
-	gui_stop_game();
+	gui_stop_game({}, !std::exchange(lifecycleStateSaved, false));
 	input_term();
 }
 
 static void *render_thread_func(void *)
 {
+	isRenderThread = true;
 	try {
 		initRenderApi(g_window);
 
 		mainui_loop(false);
 	} catch (const std::exception& e) {
+		inputActions.setActive(false);
 		ANativeWindow_release(g_window);
 	    g_window = nullptr;
 	    jni::String message(e.what());
 	    jni::env()->CallVoidMethod(g_activity, showAlertDialogMid, (jstring)message);
 	    return nullptr;
+	} catch (...) {
+		inputActions.setActive(false);
+		throw;
 	}
 
+	inputActions.setActive(false);
 	termRenderApi();
 	ANativeWindow_release(g_window);
     g_window = nullptr;
@@ -328,8 +444,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_rendinit
 		}
 		else
 		{
-			settings.display.width = width;
-			settings.display.height = height;
+			settings.display.width = std::max(width, 1);
+			settings.display.height = std::max(height, 1);
 		    mainui_reinit();
 		}
 	}
@@ -337,13 +453,19 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_rendinit
 	{
         g_window = ANativeWindow_fromSurface(env, surface);
         mainui_start();
-        render_thread.Start();
+		inputActions.setActive(true);
+		try {
+			render_thread.Start();
+		} catch (...) {
+			inputActions.setActive(false);
+			throw;
+		}
 	}
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_guiOpenSettings(JNIEnv *env, jobject obj)
 {
-    gui_open_settings();
+	os_DispatchInputAction(gui_open_settings);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_hollycast_emulator_emu_JNIdc_guiIsOpen(JNIEnv *env, jobject obj)

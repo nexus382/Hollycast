@@ -1,5 +1,6 @@
 /* -----------------------------------------------------------------------
  * GGPO.net (http://ggpo.net)  -  Copyright 2009 GroundStorm Studios, LLC.
+ * Portions Copyright 2026 The Hollycast Authors
  *
  * Use of this software is governed by the MIT license that can be found
  * in the LICENSE file.
@@ -48,9 +49,12 @@ void
 Sync::SetLastConfirmedFrame(int frame) 
 {   
    _last_confirmed_frame = frame;
-   if (_last_confirmed_frame > 0) {
+   // Input delay can confirm future frames before the game polls its controllers.
+   // Keep the current frame for repeated reads and the confirmed frame for rollback.
+   const int first_frame_to_keep = MIN(frame, _framecount);
+   if (first_frame_to_keep > 0) {
       for (int i = 0; i < _config.num_players; i++) {
-         _input_queues[i].DiscardConfirmedFrames(frame - 1);
+         _input_queues[i].DiscardConfirmedFrames(first_frame_to_keep - 1);
       }
    }
 }

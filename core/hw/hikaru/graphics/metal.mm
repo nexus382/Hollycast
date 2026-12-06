@@ -371,6 +371,8 @@ public:
         const NSUInteger bpr=(NSUInteger(t.width)*4+255u)&~NSUInteger(255u);
         id<MTLBuffer> staging=[device newBufferWithLength:bpr*t.height options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cmd=[queue commandBuffer];id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
+        if (!staging || !staging.contents || !cmd || !blit)
+            throw std::runtime_error("Cannot allocate Hikaru Metal readback resources");
         [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(t.width,t.height,1) toBuffer:staging destinationOffset:0 destinationBytesPerRow:bpr destinationBytesPerImage:bpr*t.height];
         if(t.storageMode==MTLStorageModeManaged)[blit synchronizeResource:t];
         [blit endEncoding];commitCommandBuffer(cmd);[cmd waitUntilCompleted];

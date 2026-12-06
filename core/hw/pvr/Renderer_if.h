@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 /* Portions Copyright 2026 The Hollycast Authors */
 #include "types.h"
 #include "ta_ctx.h"
@@ -76,11 +77,21 @@ struct Renderer
 	virtual bool Render() = 0;
 	virtual void RenderFramebuffer(const FramebufferInfo& info) = 0;
 	virtual bool RenderLastFrame() { return false; }
+	virtual bool CanPresentStereoSbs() const { return false; }
+	virtual bool HasStereoSbsFrame() const { return false; }
 	// Get the last rendered frame pixel data in RGB format
 	// The returned image is rotated and scaled (upward orientation and square pixels)
 	// If both width and height are zero, the internal render resolution will be used.
 	// Otherwise either width or height will be used as the maximum width or height respectively.
 	virtual bool GetLastFrame(std::vector<u8>& data, int& width, int& height) { return false; }
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#ifdef __ANDROID__
+	using RemotePlaySurfaceSubmit = std::function<bool(int, int, const std::function<void()>&)>;
+	virtual bool SubmitRemotePlaySurface(int, const RemotePlaySurfaceSubmit&) { return false; }
+#endif
+	// Repeated streaming capture may return false while GPU work is pending.
+	virtual bool GetLastFrameForRemotePlay(std::vector<u8>& data, int& width, int& height) { return false; }
+#endif
 
 	virtual bool Present() { return true; }
 	virtual void processCustomTexturePreloads() {}

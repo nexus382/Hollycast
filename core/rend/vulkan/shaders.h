@@ -74,14 +74,16 @@ struct ModVolShaderParams
 {
 	bool naomi2;
 	bool divPosZ;
+	bool stereo = true;
 
-	u32 hash() { return (u32)naomi2 | ((u32)divPosZ << 1); }
+	u32 hash() { return (u32)naomi2 | ((u32)divPosZ << 1) | ((u32)stereo << 2); }
 };
 
 // std140 alignment required
 struct VertexShaderUniforms
 {
 	glm::mat4 ndcMat;
+	glm::vec4 stereoParams{0.f};
 };
 
 // std140 alignment required

@@ -2,6 +2,7 @@
     Created on: Nov 7, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -21,9 +22,16 @@
 #include "quad.h"
 #include "vulkan_context.h"
 
+#include <algorithm>
 #include <memory>
 
 namespace {
+	struct QuadPushConstants
+	{
+		float color[4];
+		std::array<float, 2> uClamp;
+	};
+
 	size_t hashQuadVertex(const QuadVertex& vertex)
 	{
 		size_t seed = 0;
@@ -86,7 +94,7 @@ void QuadPipeline::CreatePipeline()
 		vk::BlendFactor::eSrcAlpha,			// srcColorBlendFactor
 		vk::BlendFactor::eOneMinusSrcAlpha, // dstColorBlendFactor
 		vk::BlendOp::eAdd,					// colorBlendOp
-		vk::BlendFactor::eSrcAlpha,			// srcAlphaBlendFactor
+		vk::BlendFactor::eOne,				// srcAlphaBlendFactor: keeps an opaque target opaque, for video routing
 		vk::BlendFactor::eOneMinusSrcAlpha, // dstAlphaBlendFactor
 		vk::BlendOp::eAdd,					// alphaBlendOp
 		vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG
@@ -137,7 +145,7 @@ void QuadPipeline::Init(ShaderManager *shaderManager, vk::RenderPass renderPass,
 		vk::DescriptorSetLayoutBinding binding(0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment); // texture
 		descSetLayout = GetContext()->GetDevice().createDescriptorSetLayoutUnique(
 				vk::DescriptorSetLayoutCreateInfo(vk::DescriptorSetLayoutCreateFlags(), binding));
-		vk::PushConstantRange pushConstant(vk::ShaderStageFlagBits::eFragment, 0, 4 * sizeof(float));
+		vk::PushConstantRange pushConstant(vk::ShaderStageFlagBits::eFragment, 0, sizeof(QuadPushConstants));
 		pipelineLayout = GetContext()->GetDevice().createPipelineLayoutUnique(
 				vk::PipelineLayoutCreateInfo(vk::PipelineLayoutCreateFlags(), descSetLayout.get(), pushConstant));
 	}
@@ -173,19 +181,25 @@ void QuadPipeline::Init(ShaderManager *shaderManager, vk::RenderPass renderPass,
 	}
 }
 
-void QuadDrawer::Init(QuadPipeline *pipeline)
+void QuadDrawer::Init(QuadPipeline *pipeline, bool perImageVertices)
 {
 	this->pipeline = pipeline;
-	buffer = std::make_unique<QuadBuffer>();
+	this->perImageVertices = perImageVertices;
+	buffers.clear();
+	buffers.push_back(std::make_unique<QuadBuffer>());
+	descriptorSets.clear();
 	descriptorSets.resize(VulkanContext::Instance()->GetSwapChainSize());
-	for (auto& descSet : descriptorSets)
-		descSet.reset();
 }
 
-void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4], bool nearestFilter, const float *color)
+void QuadDrawer::PrepareFrame(unsigned imageIndex)
 {
 	VulkanContext *context = GetContext();
-	const unsigned imageIndex = context->GetCurrentImageIndex();
+	// Presentation can update UVs while other swapchain images are still in flight.
+	const unsigned bufferIndex = perImageVertices ? imageIndex : 0;
+	if (bufferIndex >= buffers.size())
+		buffers.resize(bufferIndex + 1);
+	if (!buffers[bufferIndex])
+		buffers[bufferIndex] = std::make_unique<QuadBuffer>();
 	if (imageIndex >= descriptorSets.size())
 		descriptorSets.resize(imageIndex + 1);
 	auto &descSet = descriptorSets[imageIndex];
@@ -195,6 +209,15 @@ void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, 
 		descSet = std::move(context->GetDevice().allocateDescriptorSetsUnique(
 				vk::DescriptorSetAllocateInfo(context->GetDescriptorPool(), layout)).front());
 	}
+}
+
+void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4],
+		bool nearestFilter, const float *color, std::array<float, 2> uClamp)
+{
+	VulkanContext *context = GetContext();
+	const unsigned imageIndex = context->GetCurrentImageIndex();
+	PrepareFrame(imageIndex);
+	const auto& descSet = descriptorSets[imageIndex];
 	if (imageView)
 	{
 		vk::DescriptorImageInfo imageInfo(nearestFilter ? pipeline->GetNearestSampler() : pipeline->GetLinearSampler(), imageView, vk::ImageLayout::eShaderReadOnlyOptimal);
@@ -203,15 +226,14 @@ void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, 
 	}
 	commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline->GetPipelineLayout(), 0, descSet.get(), nullptr);
 
+	auto& buffer = buffers[perImageVertices ? imageIndex : 0];
 	buffer->Update(vertices);
 	buffer->Bind(commandBuffer);
 
-	if (color == nullptr)
-	{
-		static float fullWhite[] { 1.f, 1.f, 1.f, 1.f };
-		color = fullWhite;
-	}
-	commandBuffer.pushConstants(pipeline->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, sizeof(float) * 4, color);
+	QuadPushConstants constants { { 1.f, 1.f, 1.f, 1.f }, uClamp };
+	if (color != nullptr)
+		std::copy_n(color, 4, constants.color);
+	commandBuffer.pushConstants(pipeline->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants), &constants);
 	buffer->Draw(commandBuffer);
 }
 
