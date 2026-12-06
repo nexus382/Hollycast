@@ -115,6 +115,7 @@ Option<bool> UseMipmaps("rend.UseMipmaps", true);
 Option<bool> Widescreen("rend.WideScreen");
 Option<bool> SuperWidescreen("rend.SuperWideScreen");
 Option<bool> ShowFPS("rend.ShowFPS");
+Option<bool, false> ShowBootGameFeatures("osd.ShowBootGameFeatures", true);
 Option<bool> RenderToTextureBuffer("rend.RenderToTextureBuffer");
 Option<bool> TranslucentPolygonDepthMask("rend.TranslucentPolygonDepthMask");
 Option<bool> ModifierVolumes("rend.ModifierVolumes", true);
@@ -146,6 +147,7 @@ Option<bool> DelayFrameSwapping("rend.DelayFrameSwapping", false);
 Option<bool> DelayFrameSwapping("rend.DelayFrameSwapping", true);
 #endif
 Option<bool> WidescreenGameHacks("rend.WidescreenGameHacks");
+Option<bool> FrameRateGameCheats("rend.FrameRateGameCheats");
 std::array<Option<int>, 4> CrosshairColor {
 	Option<int>("rend.CrossHairColor1"),
 	Option<int>("rend.CrossHairColor2"),

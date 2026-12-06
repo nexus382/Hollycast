@@ -970,6 +970,15 @@ void renderVideoTab()
 			));
 
 		RenderGeneralToggleSettingRow(
+			"FrameRateGameCheats",
+			ICON_FA_CODE,
+			T("60 FPS Game Cheats"),
+			T("Enables 60 FPS patches for supported Dreamcast game revisions. Restart the game to apply changes."),
+			static_cast<bool>(config::FrameRateGameCheats),
+			[](bool enabled) { config::FrameRateGameCheats.set(enabled); },
+			T("Some games may not function properly. Please report any games that have issues with speed, timing, or physics when 60 FPS codes are enabled."));
+
+		RenderGeneralToggleSettingRow(
 			"StretchToFill",
 			ICON_FA_EXPAND,
 			T("Stretch to Fill"),
