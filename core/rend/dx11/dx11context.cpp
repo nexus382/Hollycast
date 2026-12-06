@@ -494,8 +494,18 @@ void DX11Context::EndImGuiFrame()
 {
 	if (pDevice && pDeviceContext && renderTargetView)
 	{
-		if (overlayOnly) {
-			overlay.draw(settings.display.width, settings.display.height, config::FloatVMUs, true);
+		if (overlayOnly)
+		{
+			const int width = settings.display.width;
+			const int height = settings.display.height;
+			if (stereoOverlay)
+			{
+				for (unsigned eye = 0; eye < 2; ++eye)
+					if (const auto layout = getStereoOverlayLayout(eye, width, height))
+						overlay.draw(width, height, config::FloatVMUs, true, &*layout);
+			}
+			else
+				overlay.draw(width, height, config::FloatVMUs, true);
 		}
 		else
 		{
@@ -507,10 +517,10 @@ void DX11Context::EndImGuiFrame()
 				drawExternalFrame();
 			else
 #endif
-			if (renderer != nullptr)
+			if (renderer != nullptr && (!imguiDriver->isStereoMenu() || renderer->HasStereoSbsFrame()))
 				renderer->RenderLastFrame();
 		}
-		ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+		imguiDriver->renderMenuDrawData(ImGui::GetDrawData(), ImGui_ImplDX11_RenderDrawData);
 	}
 	frameRendered = true;
 }
@@ -575,6 +585,8 @@ void DX11Context::resize()
 			settings.display.height = desc.BufferDesc.Height;
 			NOTICE_LOG(RENDERER, "Swapchain resized: %d x %d", desc.BufferDesc.Width, desc.BufferDesc.Height);
 		}
+		settings.display.width = std::max(settings.display.width, 1);
+		settings.display.height = std::max(settings.display.height, 1);
 	}
 	// TODO minimized window
 }

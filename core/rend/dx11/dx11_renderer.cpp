@@ -32,6 +32,10 @@
 #include "rend/postprocess/shader_chain.h"
 #include "rend/osd.h"
 #include "rend/sample_filter.h"
+#include "rend/stereo_sbs.h"
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+#include "input/mouse.h"
+#endif
 
 #include <memory>
 
@@ -205,6 +209,11 @@ void DX11Renderer::Term()
 	fbScaledTexture.reset();
 #ifndef LIBRETRO
 	shaderChain.reset();
+	rightEye = {};
+	stereoSceneValid = false;
+	frameSource = FrameSource::Scene;
+	dcfbTextureView.reset();
+	dcfbTexture.reset();
 	shaderDepthView.reset();
 	shaderDepthTexture.reset();
 	sceneDepthValid = false;
@@ -299,10 +308,17 @@ void DX11Renderer::createTexAndRenderTarget(ComPtr<ID3D11Texture2D>& texture, Co
 
 void DX11Renderer::resize(int w, int h)
 {
+#ifndef LIBRETRO
+	frameSource = FrameSource::Scene;
+#endif
 	if (width == (u32)w && height == (u32)h)
 		return;
 	width = w;
 	height = h;
+#ifndef LIBRETRO
+	rightEye = {};
+	stereoSceneValid = false;
+#endif
 
 	// Create framebuffer texture
 	{
@@ -400,9 +416,9 @@ void DX11Renderer::resetContextState()
 	deviceContext->SOSetTargets(0, nullptr, nullptr);
 }
 
-void DX11Renderer::configVertexShader()
+void DX11Renderer::configVertexShader(const glm::vec4& stereoParams, float displayAspect)
 {
-	matrices.CalcMatrices(rendContext, rendContext->framebufferWidth, rendContext->framebufferHeight);
+	matrices.CalcMatrices(rendContext, rendContext->framebufferWidth, rendContext->framebufferHeight, displayAspect);
 	setBaseScissor();
 
 	if (rendContext->isRTT)
@@ -418,6 +434,11 @@ void DX11Renderer::configVertexShader()
 		vp.MaxDepth = 1.f;
 		deviceContext->RSSetViewports(1, &vp);
 	}
+	uploadVertexConstants(stereoParams);
+}
+
+void DX11Renderer::uploadVertexConstants(const glm::vec4& stereoParams)
+{
 	VertexConstants constant{};
 	memcpy(&constant.transMatrix, &matrices.GetNormalMatrix(), sizeof(constant.transMatrix));
 	constant.leftPlane[0] = 1;
@@ -428,6 +449,7 @@ void DX11Renderer::configVertexShader()
 	constant.topPlane[3] = 1;
 	constant.bottomPlane[1] = -1;
 	constant.bottomPlane[3] = 1;
+	constant.stereoParams = stereoParams;
 	D3D11_MAPPED_SUBRESOURCE mappedSubres;
 	deviceContext->Map(vtxConstants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedSubres);
 	memcpy(mappedSubres.pData, &constant, sizeof(constant));
@@ -520,6 +542,86 @@ void DX11Renderer::setupPixelShaderConstants()
 	deviceContext->PSSetConstantBuffers(0, std::size(buffers), buffers);
 }
 
+bool DX11Renderer::CanPresentStereoSbs() const
+{
+#ifndef LIBRETRO
+	return stereoSbsRequested() && (!rightEye.allocationFailed || frameSource != FrameSource::Scene);
+#else
+	return false;
+#endif
+}
+
+bool DX11Renderer::HasStereoSbsFrame() const
+{
+#ifndef LIBRETRO
+	return frameRenderedOnce && !clearLastFrame && CanPresentStereoSbs()
+			&& (stereoSceneValid || frameSource != FrameSource::Scene);
+#else
+	return false;
+#endif
+}
+
+#ifndef LIBRETRO
+bool DX11Renderer::stereoSbsRequested() const
+{
+	return config::RendererType.get() == RenderType::DirectX11 && stereo_sbs::requested(RenderType::DirectX11)
+			&& !postprocess::hasConfiguredShaderSelection() && !SettingsNew::shaderLiveTuneActive();
+}
+
+bool DX11Renderer::updateStereoSbs()
+{
+	const bool enabled = stereoSbsRequested();
+	if (!enabled)
+	{
+		rightEye = {};
+		stereoSceneValid = false;
+	}
+	return enabled;
+}
+
+bool DX11Renderer::prepareRightEye()
+{
+	if (rightEye.view)
+		return true;
+	if (rightEye.allocationFailed)
+		return false;
+
+	createTexAndRenderTarget(rightEye.texture, rightEye.target, width, height);
+	if (rightEye.target)
+	{
+		if (SUCCEEDED(device->CreateShaderResourceView(rightEye.texture, nullptr, &rightEye.view.get())))
+			return true;
+		WARN_LOG(RENDERER, "Right-eye framebuffer view creation failed");
+	}
+
+	// Resize or a transition out of SBS clears this failure for the current scene size.
+	rightEye = {};
+	rightEye.allocationFailed = true;
+	return false;
+}
+
+void DX11Renderer::swapEyeTargets()
+{
+	std::swap(fbRenderTarget, rightEye.target);
+	std::swap(fbSecondAccumTex, rightEye.secondAccumTex);
+	std::swap(fbSecondAccum, rightEye.secondAccum);
+	std::swap(fbSecondAccumView, rightEye.secondAccumView);
+}
+#endif
+
+void DX11Renderer::bindSceneTarget(bool clearColor)
+{
+	deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), depthTexView);
+	deviceContext->ClearDepthStencilView(depthTexView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 0);
+	if (clearColor)
+	{
+		float colors[4];
+		VO_BORDER_COL.getRGBColor(colors);
+		colors[3] = 1.f;
+		deviceContext->ClearRenderTargetView(fbRenderTarget, colors);
+	}
+}
+
 bool DX11Renderer::Render()
 {
 	const bool is_rtt = rendContext->isRTT;
@@ -527,23 +629,26 @@ bool DX11Renderer::Render()
 	DX11GpuTimingScope gpuTiming(DX11Context::Instance(), !is_rtt);
 #endif
 	resetContextState();
+#ifndef LIBRETRO
+	const bool stereoRequested = updateStereoSbs();
+#endif
+	bool stereo = false;
 	if (!is_rtt)
 	{
-#ifndef LIBRETRO
-		sceneDepthValid = true;
-#endif
 		resize(rendContext->framebufferWidth, rendContext->framebufferHeight);
-		deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), depthTexView);
-		deviceContext->ClearDepthStencilView(depthTexView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 0);
-		if (rendContext->clearFramebuffer)
-		{
-			float colors[4];
-			VO_BORDER_COL.getRGBColor(colors);
-			colors[3] = 1.f;
-			deviceContext->ClearRenderTargetView(fbRenderTarget, colors);
-		}
+#ifndef LIBRETRO
+		const bool wasStereo = stereoSceneValid;
+		stereo = stereoRequested && prepareRightEye();
+		stereoSceneValid = stereo;
+		sceneDepthValid = !stereo;
+		// A scene can load color retained from a previous frame when stereo starts.
+		if (stereo && !wasStereo && !rendContext->clearFramebuffer && fbTex)
+			deviceContext->CopyResource(rightEye.texture, fbTex);
+#endif
+		bindSceneTarget(rendContext->clearFramebuffer);
 	}
-	configVertexShader();
+	const float displayAspect = stereo_sbs::nativeFullEyeAspect(stereo, settings.display.width, settings.display.height, getScaledTopInset());
+	configVertexShader(stereo ? stereo_sbs::vertexParams(0) : glm::vec4(0.f), displayAspect);
 
 	deviceContext->IASetInputLayout(mainInputLayout);
 
@@ -555,7 +660,34 @@ bool DX11Renderer::Render()
 
 	setupPixelShaderConstants();
 
-	drawStrips();
+#ifndef LIBRETRO
+	// A polygon can read secondary accumulation before writing to it. The
+	// last RTT or scene may have left a buffer with different dimensions.
+	if (stereo)
+	{
+		discardMismatchedSecondAccum(width, height);
+		deviceContext->PSSetShaderResources(6, 1, &fbSecondAccumView.get());
+	}
+#endif
+	drawStrips(stereo);
+
+#ifndef LIBRETRO
+	if (stereo)
+	{
+		// Separate eye targets keep guest scissor and secondary-accumulation
+		// coordinates local, and retain each eye's color across scene loads.
+		deviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+		ID3D11ShaderResourceView* nullView = nullptr;
+		deviceContext->PSSetShaderResources(6, 1, &nullView);
+		swapEyeTargets();
+		bindSceneTarget(rendContext->clearFramebuffer);
+		deviceContext->PSSetShaderResources(6, 1, &fbSecondAccumView.get());
+		uploadVertexConstants(stereo_sbs::vertexParams(1));
+		drawStrips(true);
+		deviceContext->PSSetShaderResources(6, 1, &nullView);
+		swapEyeTargets();
+	}
+#endif
 
 	if (is_rtt)
 	{
@@ -587,14 +719,90 @@ bool DX11Renderer::Render()
 	return !is_rtt;
 }
 
+#ifndef LIBRETRO
+void DX11Renderer::displayStereoFramebuffer()
+{
+	const int outWidth = settings.display.width;
+	const int outHeight = settings.display.height;
+	if (outWidth <= 0 || outHeight <= 0)
+		return;
+
+	deviceContext->OMSetRenderTargets(1, &DX11Context::Instance()->getRenderTarget().get(), nullptr);
+	D3D11_VIEWPORT vp{};
+	vp.Width = static_cast<float>(outWidth);
+	vp.Height = static_cast<float>(outHeight);
+	vp.MaxDepth = 1.f;
+	deviceContext->RSSetViewports(1, &vp);
+	float colors[4];
+	VO_BORDER_COL.getRGBColor(colors);
+	colors[3] = 1.f;
+	deviceContext->ClearRenderTargetView(DX11Context::Instance()->getRenderTarget(), colors);
+	deviceContext->OMSetBlendState(blendStates.getState(false, 0, 0, false, false), nullptr, 0xffffffff);
+
+	const auto sampler = samplers->getSampler(config::LinearInterpolation);
+	const int topInset = getScaledTopInset();
+	const bool scene = frameSource == FrameSource::Scene;
+	const float displayAspect = stereo_sbs::nativeFullEyeAspect(true, outWidth, outHeight, topInset);
+	const bool useUpload = frameSource == FrameSource::DirectUpload;
+	const u32 sourceWidth = useUpload ? directFramebufferWidth : width;
+	const u32 sourceHeight = useUpload ? directFramebufferHeight : height;
+	float shiftX, shiftY;
+	stereo_sbs::getVideoShift(shiftX, shiftY, displayAspect, scene);
+	shiftX /= sourceWidth;
+	shiftY /= sourceHeight;
+	const float gameAspect = displayAspect <= 0.f ? aspectRatio
+			: scene ? getOutputFramebufferAspectRatio(displayAspect) : getDCFramebufferAspectRatio(displayAspect);
+	const Rect leftEye = stereo_sbs::eyeRectangle(0, outWidth, outHeight, topInset, gameAspect);
+	const Rect eyeRects[] { leftEye, {leftEye.origin + glm::ivec2(outWidth / 2, 0), leftEye.size} };
+	for (unsigned eye = 0; eye < 2; ++eye)
+	{
+		const Rect& rect = eyeRects[eye];
+		if (rect.size.x <= 0 || rect.size.y <= 0)
+			continue;
+		if (eye == 0)
+			performance_overlay::recordOutputViewport(rect.size.x, rect.size.y);
+		const bool rightSource = (eye != 0) != config::StereoSwapEyes.get();
+		const D3D11_RECT clip { rect.origin.x, rect.origin.y,
+			rect.origin.x + rect.size.x, rect.origin.y + rect.size.y };
+		const float eyeShiftX = shiftX * rect.size.x;
+		const float eyeShiftY = shiftY * rect.size.y;
+		auto& source = useUpload ? dcfbTextureView : (rightSource && frameSource == FrameSource::Scene ? rightEye.view : fbTextureView);
+		quad->draw(source, sampler, nullptr,
+				(rect.origin.x + eyeShiftX) * 2.f / outWidth - 1.f,
+				1.f - (clip.bottom + eyeShiftY) * 2.f / outHeight,
+				rect.size.x * 2.f / outWidth, rect.size.y * 2.f / outHeight, false, &clip);
+	}
+	const D3D11_RECT screen { 0, 0, outWidth, outHeight };
+	deviceContext->RSSetScissorRects(1, &screen);
+	ID3D11ShaderResourceView* nullView = nullptr;
+	deviceContext->PSSetShaderResources(0, 1, &nullView);
+	deviceContext->VSSetShaderResources(0, 1, &nullView);
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	SetMouseStereoViewport(outWidth, outHeight, eyeRects[0], eyeRects[1], shiftX, shiftY, scene, displayAspect);
+#endif
+}
+#endif
+
 void DX11Renderer::displayFramebuffer()
 {
 #ifndef LIBRETRO
-	ComPtr<ID3D11ShaderResourceView> displayTexture = fbTextureView;
+	if (updateStereoSbs() && (stereoSceneValid || frameSource != FrameSource::Scene))
+	{
+		displayStereoFramebuffer();
+		return;
+	}
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	ClearMouseStereoViewport();
+#endif
+	const bool useUpload = frameSource == FrameSource::DirectUpload;
+	auto& source = useUpload ? dcfbTextureView : fbTextureView;
+	const u32 sourceWidth = useUpload ? directFramebufferWidth : width;
+	const u32 sourceHeight = useUpload ? directFramebufferHeight : height;
+	ComPtr<ID3D11ShaderResourceView> displayTexture = source;
 	float shiftX, shiftY;
 	getVideoShift(shiftX, shiftY);
-	shiftX *=  2.f / width;
-	shiftY *=  -2.f / height;
+	shiftX *=  2.f / sourceWidth;
+	shiftY *=  -2.f / sourceHeight;
 
 	int outwidth = settings.display.width;
 	int outheight = settings.display.height;
@@ -663,7 +871,7 @@ void DX11Renderer::displayFramebuffer()
 					WARN_LOG(RENDERER, "Scene depth is unavailable for display shaders");
 			}
 		}
-		postprocess::ShaderFrameInfo shaderFrame { static_cast<int>(width), static_cast<int>(height),
+		postprocess::ShaderFrameInfo shaderFrame { static_cast<int>(sourceWidth), static_cast<int>(sourceHeight),
 						config::Rotate90 ? viewportHeight : viewportWidth,
 						config::Rotate90 ? viewportWidth : viewportHeight,
 						FrameCount, config::Rotate90, config::Rotate90 ? 1.f / aspectRatio : aspectRatio };
@@ -676,7 +884,7 @@ void DX11Renderer::displayFramebuffer()
 				presentationDx, presentationDy,
 				presentationWidth - 2 * presentationDx, presentationHeight - 2 * presentationDy,
 				{ VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f } };
-		const bool processed = shaderChain->render(fbTextureView, shaderFrame, displayTexture, presentationTransformApplied,
+		const bool processed = shaderChain->render(source, shaderFrame, displayTexture, presentationTransformApplied,
 				sceneDepthValid ? shaderDepthView : ComPtr<ID3D11ShaderResourceView> {});
 		fullPresentation = processed && shaderChain->startsInDisplaySpace() && shaderFrame.presentation.hasBorders();
 	}
@@ -733,7 +941,8 @@ void DX11Renderer::displayFramebuffer()
 			std::swap(w, h);
 		}
 	}
-	deviceContext->OMSetBlendState(blendStates.getState(false), nullptr, 0xffffffff);
+	// Preserve the cleared alpha for video-routing receivers that blend frames.
+	deviceContext->OMSetBlendState(blendStates.getState(false, 0, 0, false, false), nullptr, 0xffffffff);
 	if (fullPresentation) {
 		x = -1.f;
 		y = 1.f - (getScaledTopInset() + presentationHeight) * 2.f / settings.display.height;
@@ -1014,7 +1223,7 @@ void DX11Renderer::drawSorted(int first, int count, bool multipass)
 	}
 }
 
-void DX11Renderer::drawModVols(int first, int count)
+void DX11Renderer::drawModVols(int first, int count, bool stereo)
 {
 	if (count == 0 || rendContext->modtrig.empty() || !config::ModifierVolumes)
 		return;
@@ -1095,12 +1304,12 @@ void DX11Renderer::drawModVols(int first, int count)
 	deviceContext->IASetIndexBuffer(indexBuffer, DXGI_FORMAT_R32_UINT, 0);
 	deviceContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
-	// Use the background poly as a quad
-	deviceContext->VSSetShader(shaders->getMVVertexShader(false), nullptr, 0);
+	// The stencil resolve covers the full background in both eyes.
+	deviceContext->VSSetShader(shaders->getMVVertexShader(false, stereo), nullptr, 0);
 	deviceContext->DrawIndexed(4, 0, 0);
 }
 
-void DX11Renderer::drawStrips()
+void DX11Renderer::drawStrips(bool stereo)
 {
 	renderingToSecAccum = false;
 	RenderPass previous_pass {};
@@ -1118,7 +1327,7 @@ void DX11Renderer::drawStrips()
 
 		drawList<ListType_Punch_Through, false>(rendContext->global_param_pt, previous_pass.pt_count, pt_count);
 
-		drawModVols(previous_pass.mvo_count, mvo_count);
+		drawModVols(previous_pass.mvo_count, mvo_count, stereo);
 
 		if (current_pass.autosort)
 		{
@@ -1138,7 +1347,12 @@ void DX11Renderer::drawStrips()
 bool DX11Renderer::RenderLastFrame()
 {
 	if (!frameRenderedOnce || clearLastFrame)
+	{
+#ifndef LIBRETRO
+		updateStereoSbs();
+#endif
 		return false;
+	}
 	displayFramebuffer();
 	return true;
 }
@@ -1169,17 +1383,10 @@ void DX11Renderer::RenderFramebuffer(const FramebufferInfo& info)
 #ifndef LIBRETRO
 	DX11GpuTimingScope gpuTiming(DX11Context::Instance(), true);
 #endif
+	D3D11_TEXTURE2D_DESC currentDesc{};
 	if (dcfbTexture)
-	{
-		D3D11_TEXTURE2D_DESC desc;
-		dcfbTexture->GetDesc(&desc);
-		if ((int)desc.Width != width || (int)desc.Height != height)
-		{
-			dcfbTexture.reset();
-			dcfbTextureView.reset();
-		}
-	}
-	if (!dcfbTexture)
+		dcfbTexture->GetDesc(&currentDesc);
+	if (currentDesc.Width != static_cast<u32>(width) || currentDesc.Height != static_cast<u32>(height))
 	{
 		D3D11_TEXTURE2D_DESC desc{};
 		desc.Width = width;
@@ -1191,47 +1398,63 @@ void DX11Renderer::RenderFramebuffer(const FramebufferInfo& info)
 		desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
 		desc.MipLevels = 1;
 
-		HRESULT hr = device->CreateTexture2D(&desc, nullptr, &dcfbTexture.get());
+		ComPtr<ID3D11Texture2D> texture;
+		HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture.get());
 		if (FAILED(hr))
+		{
 			WARN_LOG(RENDERER, "DC Framebuffer texture creation failed");
+			return;
+		}
 		D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
 		viewDesc.Format = desc.Format;
 		viewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 		viewDesc.Texture2D.MipLevels = 1;
-		hr = device->CreateShaderResourceView(dcfbTexture, &viewDesc, &dcfbTextureView.get());
+		ComPtr<ID3D11ShaderResourceView> view;
+		hr = device->CreateShaderResourceView(texture, &viewDesc, &view.get());
 		if (FAILED(hr))
+		{
 			WARN_LOG(RENDERER, "DC Framebuffer texture view creation failed");
+			return;
+		}
+		dcfbTexture = std::move(texture);
+		dcfbTextureView = std::move(view);
 	}
 	deviceContext->UpdateSubresource(dcfbTexture, 0, nullptr, pb.data(), width * sizeof(u32), width * sizeof(u32) * height);
 
 #ifndef LIBRETRO
-	ID3D11ShaderResourceView *nullResView = nullptr;
-	// VRAM framebuffer uploads contain color only; an older 3D depth surface
-	// must never masquerade as depth for this image.
+	// In SBS the upload is presented independently of the retained TA eye targets.
+	const bool useUpload = updateStereoSbs();
+	if (!useUpload)
+	{
+		ID3D11ShaderResourceView *nullResView = nullptr;
+		deviceContext->PSSetShaderResources(0, 1, &nullResView);
+		resize(width, height);
+		deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), nullptr);
+		float colors[4];
+		info.vo_border_col.getRGBColor(colors);
+		colors[3] = 1.f;
+		deviceContext->ClearRenderTargetView(fbRenderTarget, colors);
+		D3D11_VIEWPORT vp{};
+		vp.Width = (FLOAT)this->width;
+		vp.Height = (FLOAT)this->height;
+		vp.MinDepth = 0.f;
+		vp.MaxDepth = 1.f;
+		deviceContext->RSSetViewports(1, &vp);
+		const D3D11_RECT r = { 0, 0, (LONG)this->width, (LONG)this->height };
+		deviceContext->RSSetScissorRects(1, &r);
+		deviceContext->OMSetBlendState(blendStates.getState(false), nullptr, 0xffffffff);
+		deviceContext->GSSetShader(nullptr, nullptr, 0);
+		deviceContext->HSSetShader(nullptr, nullptr, 0);
+		deviceContext->DSSetShader(nullptr, nullptr, 0);
+		deviceContext->CSSetShader(nullptr, nullptr, 0);
+
+		quad->draw(dcfbTextureView, samplers->getSampler(true));
+	}
+	// VRAM framebuffer uploads contain color only.
 	sceneDepthValid = false;
-    deviceContext->PSSetShaderResources(0, 1, &nullResView);
-	resize(width, height);
-	deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), nullptr);
-	float colors[4];
-	info.vo_border_col.getRGBColor(colors);
-	colors[3] = 1.f;
-	deviceContext->ClearRenderTargetView(fbRenderTarget, colors);
-	D3D11_VIEWPORT vp{};
-	vp.Width = (FLOAT)this->width;
-	vp.Height = (FLOAT)this->height;
-	vp.MinDepth = 0.f;
-	vp.MaxDepth = 1.f;
-	deviceContext->RSSetViewports(1, &vp);
-	const D3D11_RECT r = { 0, 0, (LONG)this->width, (LONG)this->height };
-	deviceContext->RSSetScissorRects(1, &r);
-	deviceContext->OMSetBlendState(blendStates.getState(false), nullptr, 0xffffffff);
-	deviceContext->GSSetShader(nullptr, nullptr, 0);
-	deviceContext->HSSetShader(nullptr, nullptr, 0);
-	deviceContext->DSSetShader(nullptr, nullptr, 0);
-	deviceContext->CSSetShader(nullptr, nullptr, 0);
-
-	quad->draw(dcfbTextureView, samplers->getSampler(true));
-
+	frameSource = useUpload ? FrameSource::DirectUpload : FrameSource::Direct;
+	directFramebufferWidth = width;
+	directFramebufferHeight = height;
 	aspectRatio = getDCFramebufferAspectRatio();
 
 	deviceContext->OMSetRenderTargets(1, &DX11Context::Instance()->getRenderTarget().get(), nullptr);
@@ -1404,7 +1627,8 @@ void DX11Renderer::updateFogTexture()
 void DX11Renderer::drawOSD()
 {
 #ifndef LIBRETRO
-	DX11Context::Instance()->setOverlay(true);
+	const bool stereo = CanPresentStereoSbs() && (stereoSceneValid || frameSource != FrameSource::Scene);
+	DX11Context::Instance()->setOverlay(true, stereo);
 	gui_display_osd();
 	DX11Context::Instance()->setOverlay(false);
 #endif
@@ -1512,6 +1736,16 @@ bool DX11Renderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	if (!frameRenderedOnce)
 		return false;
 
+#ifndef LIBRETRO
+	const bool useUpload = frameSource == FrameSource::DirectUpload;
+	const u32 sourceWidth = useUpload ? directFramebufferWidth : this->width;
+	const u32 sourceHeight = useUpload ? directFramebufferHeight : this->height;
+	auto& source = useUpload ? dcfbTextureView : fbTextureView;
+#else
+	const u32 sourceWidth = this->width;
+	const u32 sourceHeight = this->height;
+	auto& source = fbTextureView;
+#endif
 	if (width != 0) {
 		height = width / aspectRatio;
 	}
@@ -1520,8 +1754,8 @@ bool DX11Renderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	}
 	else
 	{
-		width = this->width;
-		height = this->height;
+		width = sourceWidth;
+		height = sourceHeight;
 		if (config::Rotate90)
 			std::swap(width, height);
 		// We need square pixels for PNG
@@ -1553,7 +1787,7 @@ bool DX11Renderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	deviceContext->DSSetShader(nullptr, nullptr, 0);
 	deviceContext->CSSetShader(nullptr, nullptr, 0);
 
-	quad->draw(fbTextureView, samplers->getSampler(true), nullptr, -1.f, -1.f, 2.f, 2.f, config::Rotate90);
+	quad->draw(source, samplers->getSampler(true), nullptr, -1.f, -1.f, 2.f, 2.f, config::Rotate90);
 
 #ifndef LIBRETRO
 	deviceContext->OMSetRenderTargets(1, &DX11Context::Instance()->getRenderTarget().get(), nullptr);
@@ -1663,6 +1897,7 @@ void DX11Renderer::renderVideoRouting()
 			deviceContext->OMSetRenderTargets(1, &vrScaledRenderTarget.get(), nullptr);
 			deviceContext->RSSetViewports(1, &scaledViewPort);
 			deviceContext->CopyResource(vrStagingTexture.get(), backBufferTexture);
+			deviceContext->OMSetBlendState(blendStates.getState(false), nullptr, 0xffffffff);
 			quad->draw(vrStagingTextureSRV, samplers->getSampler(true));
 			os_VideoRoutingPublishFrameTexture(vrScaledTexture);
 
@@ -1682,6 +1917,20 @@ void DX11Renderer::renderVideoRouting()
 #endif
 }
 
+void DX11Renderer::discardMismatchedSecondAccum(u32 width, u32 height)
+{
+	if (!fbSecondAccumTex)
+		return;
+	D3D11_TEXTURE2D_DESC desc;
+	fbSecondAccumTex->GetDesc(&desc);
+	if (desc.Width != width || desc.Height != height)
+	{
+		fbSecondAccumTex.reset();
+		fbSecondAccum.reset();
+		fbSecondAccumView.reset();
+	}
+}
+
 void DX11Renderer::makeSecondAccumFB()
 {
 	u32 width, height;
@@ -1693,17 +1942,7 @@ void DX11Renderer::makeSecondAccumFB()
 		width = this->width;
 		height = this->height;
 	}
-	if (fbSecondAccumTex != nullptr)
-	{
-		D3D11_TEXTURE2D_DESC desc;
-		fbSecondAccumTex->GetDesc(&desc);
-		if (desc.Width != width || desc.Height != height)
-		{
-			fbSecondAccumTex.reset();
-			fbSecondAccum.reset();
-			fbSecondAccumView.reset();
-		}
-	}
+	discardMismatchedSecondAccum(width, height);
 	if (fbSecondAccumTex == nullptr)
 	{
 		createTexAndRenderTarget(fbSecondAccumTex, fbSecondAccum, width, height);

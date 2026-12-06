@@ -55,8 +55,9 @@ public:
 		V61,
 		V62,
 		V63,
-		V64, // Platform-tagged Hikaru state headers; other platforms write V63.
-		Current = V64,
+		V64, // Platform-tagged Hikaru state headers.
+		V65, // Platform-tagged state with BBA configured but no adapter payload.
+		Current = V65,
 
 		Next = Current + 1,
 	};
@@ -77,7 +78,9 @@ protected:
 class Deserializer : public SerializeBase
 {
 public:
-	Deserializer(const void *data, size_t limit, bool rollback = false);
+	Deserializer(const void *data, size_t limit, bool rollback = false, bool rewind = false);
+	// Full-format, in-memory restores keep live Maple devices open. This is not serialized.
+	bool rewind() const { return _rewind; }
 
 	template<typename T>
 	void deserialize(T& obj)
@@ -125,6 +128,7 @@ private:
 
 	Version _version;
 	const u8 *data;
+	bool _rewind;
 };
 
 class Serializer : public SerializeBase
@@ -159,6 +163,7 @@ public:
 		this->_size += size;
 	}
 	bool dryrun() const { return data == nullptr; }
+	Version version() const { return _version; }
 
 private:
 	void doSerialize(const void *src, size_t size)
@@ -177,6 +182,7 @@ private:
 	}
 
 	u8 *data;
+	Version _version;
 };
 
 template<typename T>

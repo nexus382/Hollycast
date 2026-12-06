@@ -386,6 +386,10 @@ extern Option<bool> AutoLoadState;
 extern Option<bool> AutoSaveState;
 extern Option<bool> SaveProtection;
 extern Option<int, false> SavestateSlot;
+extern Option<bool> RewindEnable;
+extern Option<int> RewindInterval;
+extern Option<int> RewindCompression;
+extern Option<int> RewindDuration;
 extern Option<bool> ForceFreePlay;
 extern Option<bool, false> FetchBoxart;
 extern Option<int, false> ArtworkProvider; // 0 -> TheGamesDB, 1 -> ScreenScraper (then LaunchBox, TGDB), 2 -> LaunchBox.
@@ -602,6 +606,8 @@ extern Option<int> AutoSkipFrame;		// 0: none, 1: some, 2: more
 extern Option<int> RenderResolution;
 extern Option<bool> IntegerScale;
 extern Option<bool> LinearInterpolation;
+extern Option<bool> MetalFXUpscaling;
+extern Option<bool> MetalFXTemporal;
 extern OptionString PostProcessShader;
 extern Option<std::vector<std::string>> PostProcessShaders;
 extern Option<std::string, false> PostProcessShaderDirectory;
@@ -613,9 +619,25 @@ extern Option<int> AnisotropicFiltering;
 extern Option<int> TextureFiltering; // 0: default, 1: force nearest, 2: force linear
 extern Option<int> SampleTextureFilter; // 0: disabled, 1-19: reconstruction mode (14 retired)
 extern Option<bool> ThreadedRendering;
+#ifdef LIBRETRO
+extern Option<bool> VblankPacing;
+#else
+constexpr bool VblankPacing = false;
+#endif
 extern Option<bool> DupeFrames;
 extern Option<bool> NativeDepthInterpolation;
 extern Option<bool> EmulateFramebuffer;
+extern Option<bool> StereoSbs;
+extern Option<bool> StereoFullSbs;
+extern Option<bool> StereoNativeFullSbs;
+inline constexpr float DefaultStereoSeparation = 0.15f;
+extern Option<float> StereoSeparation;
+inline constexpr float DefaultStereoConvergence = 0.01f;
+extern Option<float> StereoConvergence;
+extern Option<bool> StereoNearCutoffEnabled;
+inline constexpr float DefaultStereoNearCutoff = 1.f;
+extern Option<float> StereoNearCutoff;
+extern Option<bool> StereoSwapEyes;
 extern Option<bool> FixUpscaleBleedingEdge;
 extern Option<bool> CustomGpuDriver;
 extern Option<bool> FramePacing;
@@ -630,6 +652,7 @@ extern Option<int, false> VideoRoutingVRes;
 extern Option<bool> SerialConsole;
 extern Option<bool> SerialPTY;
 extern Option<bool> GDB;
+extern Option<bool> GDBRemote;
 extern Option<int> GDBPort;
 extern Option<bool> GDBWaitForConnection;
 extern Option<bool> UseReios;
@@ -677,6 +700,7 @@ extern Option<bool> EmulateBBA;
 extern Option<bool> EnableUPnP;
 extern Option<bool> GGPOEnable;
 extern Option<int> GGPODelay;
+extern Option<bool> GGPOAutoDelay;
 extern Option<bool> NetworkStats;
 extern Option<int> GGPOAnalogAxes;
 extern Option<bool> GGPOChat;
@@ -700,10 +724,22 @@ extern Option<bool> VirtualGamepadEnabled;
 extern Option<bool> VirtualGamepadHapticFeedback;
 extern Option<bool> VirtualGamepadVisualFeedback;
 extern Option<bool> VirtualGamepadCircularStick;
+extern Option<bool> VirtualGamepadFastForwardHold;
 extern Option<int> VirtualGamepadVibration;
 extern Option<int> VirtualGamepadTransparency;
 extern Option<int> VirtualGamepadIdleTimeout;
 extern Option<int> VirtualGamepadFingerSize;
+// Remote Play (phone over Cloudflare Tunnel)
+extern Option<int> RemotePlayPort;
+extern Option<int> RemotePlayFps;
+extern Option<int> RemotePlayWidth;
+extern Option<int> RemotePlayJpegQuality;
+extern OptionString RemotePlayCloudflaredPath;
+extern Option<int> RemotePlayBitrateKbps;
+extern Option<bool> RemotePlaySendAudio;
+extern OptionString RemotePlayTurnUrl;
+extern OptionString RemotePlayTurnUsername;
+extern OptionString RemotePlayTurnPassword;
 extern std::array<Option<MapleDeviceType>, 4> MapleMainDevices;
 extern std::array<std::array<Option<MapleDeviceType>, 2>, 4> MapleExpansionDevices;
 extern std::array<std::array<Option<int>, 2>, 4> NetworkExpansionDevices;
@@ -729,6 +765,13 @@ extern Option<std::string, false> LuaFileName;
 
 extern Option<bool> EnableAchievements;
 extern Option<bool> ShowAchievementPopups;
+extern Option<bool> AchievementsSoundEffects;
+extern Option<bool> AchievementsLoginSound;
+extern Option<bool> AchievementsUnlockSound;
+extern Option<bool> AchievementsLeaderboardSound;
+extern Option<bool> AchievementsGameCompleteSound;
+extern Option<bool> AchievementsGameSetSound;
+extern Option<bool> AchievementsLeaderboardCancelSound;
 extern Option<bool> AchievementsHardcoreMode;
 extern OptionString AchievementsUserName;
 extern OptionString AchievementsToken;

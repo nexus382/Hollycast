@@ -114,6 +114,7 @@ int hikaru_engine_build_frame(HikaruEngine *engine, const HikaruEngineInputs *in
 // Requires the current graphics context/scope. Errors are separate from the
 // emulation thread's engine error buffer. Packets retain no graphics handles.
 int hikaru_engine_draw_frame(HikaruEngine *engine, HikaruFrame *frame, char *error, size_t error_size);
+bool hikaru_engine_read_gl_output(HikaruEngine *engine, int width, int height, uint8_t *rgba);
 // After discarding accepted packets, rebase the next draw against live RAM.
 // CPU-only, serialized with frame building; retains the live CP strip carry.
 void hikaru_engine_discard_frames(HikaruEngine *engine);

@@ -42,6 +42,10 @@ Option<bool> AutoLoadState("Dreamcast.AutoLoadState");
 Option<bool> AutoSaveState("Dreamcast.AutoSaveState");
 Option<bool> SaveProtection("Dreamcast.SaveProtection", true);
 Option<int, false> SavestateSlot("Dreamcast.SavestateSlot");
+Option<bool> RewindEnable("Dreamcast.RewindEnable", false);
+Option<int> RewindInterval("Dreamcast.RewindInterval", 250);
+Option<int> RewindCompression("Dreamcast.RewindCompression", 0);
+Option<int> RewindDuration("Dreamcast.RewindDuration", 30);
 Option<bool> ForceFreePlay("ForceFreePlay", true);
 Option<bool, false> FetchBoxart("FetchBoxart", true);
 Option<int, false> ArtworkProvider("ArtworkProvider", 1); // ScreenScraper first, then library-wide LaunchBox and TGDB passes.
@@ -155,6 +159,8 @@ Option<int> AutoSkipFrame("pvr.AutoSkipFrame", 0);
 Option<int> RenderResolution("rend.Resolution", 480);
 Option<bool> IntegerScale("rend.IntegerScale", false);
 Option<bool> LinearInterpolation("rend.LinearInterpolation", true);
+Option<bool> MetalFXUpscaling("rend.MetalFXUpscaling", false);
+Option<bool> MetalFXTemporal("rend.MetalFXTemporal", false);
 OptionString PostProcessShader("rend.PostProcessShader");
 Option<std::vector<std::string>> PostProcessShaders("rend.PostProcessShaders");
 Option<std::string, false> PostProcessShaderDirectory("rend.PostProcessShaderDirectory");
@@ -174,6 +180,16 @@ Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", true);
 Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", false);
 #endif
 Option<bool> EmulateFramebuffer("rend.EmulateFramebuffer", false);
+// Keep the configuration keys used by the first Vulkan prototype.
+Option<bool> StereoSbs("rend.VulkanStereoSbs", false);
+Option<bool> StereoFullSbs("rend.VulkanStereoFullSbs", false);
+// Keep reading the old native-only selection as Full SBS.
+Option<bool> StereoNativeFullSbs("rend.StereoNativeFullSbs", false);
+Option<float> StereoSeparation("rend.StereoSeparation", DefaultStereoSeparation);
+Option<float> StereoConvergence("rend.StereoConvergence", DefaultStereoConvergence);
+Option<bool> StereoNearCutoffEnabled("rend.StereoNearCutoffEnabled", false);
+Option<float> StereoNearCutoff("rend.StereoNearCutoff", DefaultStereoNearCutoff);
+Option<bool> StereoSwapEyes("rend.StereoSwapEyes", false);
 Option<bool> FixUpscaleBleedingEdge("rend.FixUpscaleBleedingEdge", true);
 Option<bool> CustomGpuDriver("rend.CustomGpuDriver", false);
 Option<bool> FramePacing("rend.FramePacing", true);
@@ -208,6 +224,7 @@ Option<int, false> VideoRoutingVRes("rend.VideoRoutingVRes", 720);
 Option<bool> SerialConsole("Debug.SerialConsoleEnabled");
 Option<bool> SerialPTY("Debug.SerialPTY");
 Option<bool> GDB("Debug.GDBEnabled");
+Option<bool> GDBRemote("Debug.GDBRemote");
 Option<int> GDBPort("Debug.GDBPort", debugger::DEFAULT_PORT);
 Option<bool> GDBWaitForConnection("Debug.GDBWaitForConnection");
 Option<bool> UseReios("UseReios");
@@ -255,6 +272,7 @@ Option<bool> EmulateBBA("EmulateBBA", false, "network");
 Option<bool> EnableUPnP("EnableUPnP", true, "network");
 Option<bool> GGPOEnable("GGPO", false, "network");
 Option<int> GGPODelay("GGPODelay", 0, "network");
+Option<bool> GGPOAutoDelay("GGPOAutoDelay", false, "network");
 Option<bool> NetworkStats("Stats", true, "network");
 Option<int> GGPOAnalogAxes("GGPOAnalogAxes", 0, "network");
 Option<bool> GGPOChat("GGPOChat", true, "network");
@@ -279,10 +297,21 @@ Option<bool> VirtualGamepadHapticFeedback("VirtualGamepadHapticFeedback", true, 
 Option<bool> VirtualGamepadVisualFeedback("VirtualGamepadVisualFeedback", true, "input");
 // Preserve the original stick response for existing configurations.
 Option<bool> VirtualGamepadCircularStick("VirtualGamepadCircularStick", false, "input");
+Option<bool> VirtualGamepadFastForwardHold("VirtualGamepadFastForwardHold", false, "input");
 Option<int> VirtualGamepadVibration("VirtualGamepadVibration", 20, "input");
 Option<int> VirtualGamepadTransparency("VirtualGamepadTransparency", 37, "input");
 Option<int> VirtualGamepadIdleTimeout("VirtualGamepadIdleTimeout", 10, "input");
 Option<int> VirtualGamepadFingerSize("VirtualGamepadFingerSize", 0, "input");
+Option<int> RemotePlayPort("RemotePlayPort", 8765, "remoteplay");
+Option<int> RemotePlayFps("RemotePlayFps", 30, "remoteplay");
+Option<int> RemotePlayWidth("RemotePlayWidth", 640, "remoteplay");
+Option<int> RemotePlayJpegQuality("RemotePlayJpegQuality", 70, "remoteplay");
+OptionString RemotePlayCloudflaredPath("RemotePlayCloudflaredPath", "", "remoteplay");
+Option<int> RemotePlayBitrateKbps("RemotePlayBitrateKbps", 1500, "remoteplay");
+Option<bool> RemotePlaySendAudio("RemotePlaySendAudio", true, "remoteplay");
+OptionString RemotePlayTurnUrl("RemotePlayTurnUrl", "", "remoteplay");
+OptionString RemotePlayTurnUsername("RemotePlayTurnUsername", "", "remoteplay");
+OptionString RemotePlayTurnPassword("RemotePlayTurnPassword", "", "remoteplay");
 
 std::array<Option<MapleDeviceType>, 4> MapleMainDevices {
 	Option<MapleDeviceType>("device1", MDT_SegaController, "input"),
@@ -360,6 +389,13 @@ Option<std::string, false> LuaFileName("LuaFileName", "flycast.lua");
 
 Option<bool> EnableAchievements("Enabled", false, "achievements");
 Option<bool> ShowAchievementPopups("Show", true, "achievements");
+Option<bool> AchievementsSoundEffects("SoundEffects", false, "achievements");
+Option<bool> AchievementsLoginSound("LoginSound", false, "achievements");
+Option<bool> AchievementsUnlockSound("UnlockSound", false, "achievements");
+Option<bool> AchievementsLeaderboardSound("LeaderboardSound", false, "achievements");
+Option<bool> AchievementsGameCompleteSound("GameCompleteSound", false, "achievements");
+Option<bool> AchievementsGameSetSound("GameSetSound", false, "achievements");
+Option<bool> AchievementsLeaderboardCancelSound("LeaderboardCancelSound", false, "achievements");
 Option<bool> AchievementsHardcoreMode("HardcoreMode", false, "achievements");
 OptionString AchievementsUserName("UserName", "", "achievements");
 OptionString AchievementsToken("Token", "", "achievements");

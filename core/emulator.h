@@ -38,10 +38,20 @@ void SaveSettings();
 int flycast_init(int argc, char* argv[]);
 void flycast_term();
 void dc_exit();
-void dc_savestate(int index = 0, const u8 *pngData = nullptr, u32 pngSize = 0);
+bool dc_savestate(int index = 0, const u8 *pngData = nullptr, u32 pngSize = 0);
+u64 dc_getSavestateGeneration();
+enum class StateLoadResult
+{
+	Loaded,
+	Rejected,
+	PartialApplyFailure
+};
 void dc_loadstate(int index = 0);
+StateLoadResult dc_loadstateResult(int index = 0);
+bool dc_consumeAutoSaveSkipOnNextUnload();
 // Resume uses the exact file inspected in the library, independent of the active-slot path cache.
 bool dc_loadstateForPath(const std::string& statePath);
+StateLoadResult dc_loadstateForPathResult(const std::string& statePath);
 struct SavestateInfo {
 	std::string path;
 	time_t creationDate = 0;
@@ -69,7 +79,8 @@ enum class Event {
 	Network,
 	DiskChange,
 	LocaleChange,
-	max = LocaleChange
+	RichPresence,
+	max = RichPresence
 };
 
 class EventManager
@@ -160,7 +171,13 @@ public:
 	 * Stops the execution thread if in multi-thread mode. The game can be restarted by calling start().
 	 * Does nothing if the game isn't running.
 	 */
-	void stop();
+	void stop(bool preserveFastForwardHold = false);
+	// Soft-reset the loaded title from the frontend between render frames.
+	bool resetGame();
+#ifndef LIBRETRO
+	// Android controls must use the render thread even during a save-state's temporary stop.
+	bool usesSharedRewind() const { return sharedRewind.load(std::memory_order_relaxed); }
+#endif
 	/**
 	 * Execute a single instruction.
 	 */
@@ -173,16 +190,20 @@ public:
 	 * Return whether the emulator is currently running.
 	 */
 	bool running() const {
-		return state == Running;
+		return state == Running && !partialRestoreFailed;
 	}
 	/**
 	 * Wait for the next frame and render it. If in single-thread mode, it will run the emulator until a frame is rendered.
 	 */
 	bool render();
+	void pollHeldNetplay();
+	// Consume a frontend pause on the render thread, including while a menu is open.
+	bool finishPendingPause();
 	/**
 	 * Set the network state.
 	 */
 	void setNetworkState(bool online);
+	bool isGgpoGuestGame() const { return ggpoGuestGame.load(); }
 	/**
 	 * Called internally to reset the emulator.
 	 */
@@ -261,7 +282,8 @@ private:
 		Error,
 		Terminated,
 	};
-	State state = Uninitialized;
+	std::atomic<State> state{Uninitialized};
+	std::atomic<bool> partialRestoreFailed{false};
 	std::shared_future<void> threadResult;
 	bool resetRequested = false;
 	bool singleStep = false;
@@ -270,6 +292,10 @@ private:
 	u32 stepRangeFrom = 0;
 	u32 stepRangeTo = 0;
 	std::atomic<bool> stopRequested{false};
+	std::atomic<bool> ggpoGuestGame{false};
+#ifndef LIBRETRO
+	std::atomic<bool> sharedRewind{false};
+#endif
 #ifdef USE_HIKARU
 	bool hikaruAudioActive = false; // Android render thread only
 #endif
@@ -280,4 +306,4 @@ private:
 };
 extern Emulator emu;
 
-int getGamePlatform(const std::string& filename);
+int getGamePlatform(const std::string& filename, bool *multiboard = nullptr);

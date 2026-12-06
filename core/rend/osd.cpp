@@ -23,6 +23,7 @@
 #else
 #include "imgui.h"
 #include "ui/gui_menu.h"
+#include "rend/stereo_sbs.h"
 #endif
 
 u32 vmu_lcd_data[8][48 * 32];
@@ -108,7 +109,38 @@ const u32 *getCrosshairTextureData()
 
 #ifndef LIBRETRO
 #include "input/mouse.h"
+#endif
 
+std::optional<StereoOverlayLayout> getStereoOverlayLayout([[maybe_unused]] unsigned eye,
+		[[maybe_unused]] int width, [[maybe_unused]] int height)
+{
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const Rect canvas = stereo_sbs::eyeRectangle(eye, width, height, 0, 0.f);
+	Rect game;
+	float shiftX, shiftY, scaleX;
+	if (canvas.size.x > 0 && canvas.size.y > 0 && GetMouseStereoViewport(eye, width, height, game, shiftX, shiftY, scaleX))
+	{
+		const auto logicalSize = stereo_sbs::overlaySize(canvas, width, height);
+		const int topInset = stereo_sbs::eyeRectangle(eye, width, height, getScaledTopInset(), 0.f).origin.y;
+		return StereoOverlayLayout{canvas, game, logicalSize.x, logicalSize.y, topInset, shiftX, shiftY, scaleX};
+	}
+#endif
+	return std::nullopt;
+}
+
+std::optional<std::pair<float, float>> StereoOverlayLayout::crosshairPosition([[maybe_unused]] int playerNum) const
+{
+#ifndef LIBRETRO
+	const float x = mo_x_abs[playerNum] / 640.f;
+	const float y = mo_y_abs[playerNum] / 480.f;
+	if (x >= 0.f && y >= 0.f && x < 1.f && y < 1.f)
+		return std::pair{(game.origin.x - eye.origin.x + (x * scaleX + shiftX) * game.size.x) * width / eye.size.x,
+				(game.origin.y - eye.origin.y + (y + shiftY) * game.size.y) * height / eye.size.y};
+#endif
+	return std::nullopt;
+}
+
+#ifndef LIBRETRO
 std::pair<float, float> getCrosshairPosition(int playerNum)
 {
 	float fx = mo_x_abs[playerNum];

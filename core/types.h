@@ -215,7 +215,7 @@ struct settings_t
 
 	struct {
 		KeyboardLayout keyboardLangId = KeyboardLayout::US;
-		bool fastForwardMode;
+		std::atomic_bool fastForwardMode{false};
 		// The following flags are only set for arcade games
 		bool lightgunGame; // or touchscreen
 		bool keyboardGame;
@@ -245,7 +245,7 @@ struct settings_t
 		int drivingSimSlave;
 	} naomi;
 
-	bool raHardcoreMode;
+	std::atomic<bool> raHardcoreMode{false}; // Updated by achievement server callbacks.
 };
 
 extern settings_t settings;

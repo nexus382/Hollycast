@@ -46,6 +46,8 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 public class HttpClient {
+    // Shared with http::bodyTooLarge in the native transport.
+    private static final int BODY_TOO_LARGE = -2;
     private CloseableHttpClient httpClient;
     private String userAgent = "Flycast/1.0";
 
@@ -58,7 +60,7 @@ public class HttpClient {
 
     public int openUrl(String url_string, byte[][] content, String[] reqHeaderNames, String[] reqHeaderValues,
                        String[][] respHeaderNames, String[][] respHeaderValues, int timeoutMs,
-                       long maxBytes, long cancellationToken)
+                       long cancellationToken, long maxBytes)
     {
         final long startedAtNanos = System.nanoTime();
         HttpURLConnection conn = null;
@@ -123,7 +125,7 @@ public class HttpClient {
                 }
                 int contentLength = conn.getContentLength();
                 if (maxBytes >= 0 && contentLength >= 0 && contentLength > maxBytes)
-                    return 413;
+                    return BODY_TOO_LARGE;
                 byte[] buffer = new byte[1024];
                 long bytesRead = 0;
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -145,7 +147,7 @@ public class HttpClient {
                         if (cancellationToken != 0 && isCancelled(cancellationToken))
                             return 499;
                         if (maxBytes >= 0 && length > maxBytes - bytesRead)
-                            return 413;
+                            return BODY_TOO_LARGE;
                         baos.write(buffer, 0, length);
                         bytesRead += length;
                     }

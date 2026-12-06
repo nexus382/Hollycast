@@ -40,6 +40,7 @@ void hikaru_renderer_seal_capture(vk_renderer_t *, void *gpu, HikaruFrame *);
 void hikaru_renderer_end_capture(vk_renderer_t *, void *gpu);
 void hikaru_renderer_draw_packet(vk_renderer_t *, HikaruFrame *);
 void hikaru_renderer_finish_packet(vk_renderer_t *, HikaruFrame *);
+bool hikaru_renderer_recompose(vk_renderer_t *, unsigned width, unsigned height);
 #ifdef HIKARU_VENDOR_TESTING
 int hikaru_vendor_test_packet_ownership(vk_renderer_t *, void *gpu);
 void hikaru_vendor_test_fail_next_packet_draw(void);

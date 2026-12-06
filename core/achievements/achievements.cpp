@@ -22,6 +22,7 @@
 #include "achievements.h"
 #include "serialize.h"
 #ifdef USE_RACHIEVEMENTS
+#include "audio/ui_sound.h"
 #include "oslib/directory.h"
 #include "oslib/http_client.h"
 #include "hw/sh4/sh4_mem.h"
@@ -33,6 +34,8 @@
 #include "stdclass.h"
 #include "oslib/i18n.h"
 #include <cassert>
+#include <chrono>
+#include <mutex>
 #include <rc_client.h>
 #include <rc_hash.h>
 #include <unordered_map>
@@ -61,6 +64,11 @@ public:
 	Game getCurrentGame();
 	std::vector<Achievement> getAchievementList();
 	bool canPause();
+	std::string getRichPresence() const
+	{
+		std::lock_guard<std::mutex> lock(richPresenceMutex);
+		return lastRichPresence;
+	}
 	void serialize(Serializer& ser);
 	void deserialize(Deserializer& deser);
 
@@ -107,11 +115,16 @@ private:
 	static void emuEventCallback(Event event, void *arg);
 
 	rc_client_t *rc_client = nullptr;
-	bool loggedOn = false;
+	std::atomic_bool loggedOn {};
+	// A filename is available before per-game settings (including Hardcore) are final.
+	std::atomic_bool gameReady {};
 	std::atomic_bool loadingGame {};
 	bool active = false;
 	bool paused = false;
 	std::string lastError;
+	mutable std::mutex richPresenceMutex;
+	std::string lastRichPresence;
+	std::chrono::steady_clock::time_point nextRichPresenceUpdate{};
 	std::string cachePath;
 	std::unordered_map<u64, std::string> cacheMap;
 	std::mutex cacheMutex;
@@ -202,8 +215,8 @@ void Achievements::asyncTask(std::function<void()>&& f) {
 }
 
 void Achievements::stopThreads() {
-	taskThread.stop();
 	idleThread.stop();
+	taskThread.stop();
 }
 
 bool Achievements::init()
@@ -367,12 +380,14 @@ std::string Achievements::getOrDownloadImage(const char *url)
 
 void Achievements::term()
 {
+	gameReady = false;
 	if (rc_client == nullptr)
 		return;
 	unloadGame();
 	stopThreads();
 	rc_client_destroy(rc_client);
 	rc_client = nullptr;
+	loggedOn = false;
 }
 
 void Achievements::authenticationSuccess(const rc_client_user_t *user)
@@ -386,11 +401,11 @@ void Achievements::authenticationSuccess(const rc_client_user_t *user)
 		{
 			std::string image = getOrDownloadImage(url.c_str());
 			std::string text = strprintf(i18n::T("User %s authenticated"), config::AchievementsUserName.get().c_str());
-			notifier.notify(Notification::Login, image, text);
+			notifier.notify(Notification::Login, image, text, {}, {}, AchievementSound::Login);
 		});
 	}
 	loggedOn = true;
-	if (!settings.content.fileName.empty()) // TODO better test?
+	if (gameReady)
 		loadGame();
 }
 
@@ -573,9 +588,6 @@ void Achievements::clientEventHandler(const rc_client_event_t* event, rc_client_
 	case RC_CLIENT_EVENT_LEADERBOARD_FAILED:
 		achievements->handleLeaderboardFailed(event);
 		break;
-	case RC_CLIENT_EVENT_LEADERBOARD_SUBMITTED:
-		achievements->handleLeaderboardSubmitted(event);
-		break;
 	case RC_CLIENT_EVENT_LEADERBOARD_TRACKER_SHOW:
 		achievements->handleShowLeaderboardTracker(event);
 		break;
@@ -585,7 +597,10 @@ void Achievements::clientEventHandler(const rc_client_event_t* event, rc_client_
 	case RC_CLIENT_EVENT_LEADERBOARD_TRACKER_UPDATE:
 		achievements->handleUpdateLeaderboardTracker(event);
 		break;
-// TODO case RC_CLIENT_EVENT_LEADERBOARD_SCOREBOARD:
+	case RC_CLIENT_EVENT_LEADERBOARD_SCOREBOARD:
+		// SUBMITTED only means the attempt was sent. The scoreboard confirms acceptance.
+		achievements->handleLeaderboardSubmitted(event);
+		break;
 
 	case RC_CLIENT_EVENT_DISCONNECTED:
 		notifyError(i18n::Ts("RetroAchievements disconnected"));
@@ -613,7 +628,7 @@ void Achievements::handleUnlockEvent(const rc_client_event_t *event)
 	const rc_client_achievement_t* cheevo = event->achievement;
 	assert(cheevo != nullptr);
 
-	INFO_LOG(COMMON, "RA: Achievement %s (%u) for game %s unlocked", cheevo->title, cheevo->id, settings.content.title.c_str());
+	NOTICE_LOG(COMMON, "RA: Achievement %s (%u) for game %s unlocked", cheevo->title, cheevo->id, settings.content.title.c_str());
 	std::string title(cheevo->title);
 	std::string description(cheevo->description);
 	std::string url(512, '\0');
@@ -623,7 +638,7 @@ void Achievements::handleUnlockEvent(const rc_client_event_t *event)
 		asyncTask([this, url, title, description]() {
 			std::string image = getOrDownloadImage(url.c_str());
 			std::string text = strprintf(i18n::T("Achievement %s unlocked!"), title.c_str());
-			notifier.notify(Notification::Login, image, text, description);
+			notifier.notify(Notification::Login, image, text, description, {}, AchievementSound::Unlock);
 		});
 	}
 }
@@ -670,14 +685,14 @@ void Achievements::handleLeaderboardFailed(const rc_client_event_t *event)
 	const rc_client_leaderboard_t *leaderboard = event->leaderboard;
 	INFO_LOG(COMMON, "RA: Leaderboard failed: %s", leaderboard->title);
 	std::string text = strprintf(i18n::T("Leaderboard %s failed"), leaderboard->title);
-	notifier.notify(Notification::Unlocked, "", text, leaderboard->description);
+	notifier.notify(Notification::Unlocked, "", text, leaderboard->description, {}, AchievementSound::LeaderboardCancel);
 }
 void Achievements::handleLeaderboardSubmitted(const rc_client_event_t *event)
 {
 	const rc_client_leaderboard_t *leaderboard = event->leaderboard;
 	INFO_LOG(COMMON, "RA: Leaderboard submitted: %s", leaderboard->title);
 	std::string text = strprintf(i18n::T("Leaderboard %s submitted"), leaderboard->title);
-	notifier.notify(Notification::Unlocked, "", text, leaderboard->description);
+	notifier.notify(Notification::Unlocked, "", text, leaderboard->description, {}, AchievementSound::Leaderboard);
 }
 void Achievements::handleShowLeaderboardTracker(const rc_client_event_t *event)
 {
@@ -701,6 +716,8 @@ void Achievements::handleUpdateLeaderboardTracker(const rc_client_event_t *event
 void Achievements::handleGameCompleted(const rc_client_event_t *event)
 {
 	const rc_client_game_t* game = rc_client_get_game_info(rc_client);
+	NOTICE_LOG(COMMON, "RA: Game %s (%u) %s", game->title, game->id,
+			rc_client_get_hardcore_enabled(rc_client) ? "mastered" : "completed");
 	std::string text1 = strprintf(rc_client_get_hardcore_enabled(rc_client) ? i18n::T("Mastered %s") : i18n::T("Completed %s"), game->title);
 	rc_client_user_game_summary_t summary;
 	rc_client_get_user_game_summary(rc_client, &summary);
@@ -713,7 +730,7 @@ void Achievements::handleGameCompleted(const rc_client_event_t *event)
 		std::string image;
 		if (!url.empty())
 			image = getOrDownloadImage(url.c_str());
-		notifier.notify(Notification::Mastery, image, text1, text2, text3);
+		notifier.notify(Notification::Mastery, image, text1, text2, text3, AchievementSound::GameComplete);
 	});
 }
 
@@ -838,7 +855,12 @@ void Achievements::resumeGame()
 	if (config::EnableAchievements && !settings.naomi.slave)
 	{
 		idleThread.stop();
-		loadGame();
+		if (init())
+		{
+			gameReady = true;
+			if (isLoggedOn())
+				loadGame();
+		}
 		if (settings.raHardcoreMode && !config::AchievementsHardcoreMode)
 		{
 			settings.raHardcoreMode = false;
@@ -859,11 +881,31 @@ void Achievements::emuEventCallback(Event event, void *arg)
 		instance->resumeGame();
 		break;
 	case Event::Terminate:
+		instance->gameReady = false;
 		instance->unloadGame();
 		break;
 	case Event::VBlank:
+	{
 		rc_client_do_frame(instance->rc_client);
+		// Adapted from https://github.com/flyinghead/flycast/pull/2625.
+		// Keep live status responsive without formatting it on every emulated frame.
+		const auto now = std::chrono::steady_clock::now();
+		if (now < instance->nextRichPresenceUpdate)
+			break;
+		instance->nextRichPresenceUpdate = now + std::chrono::seconds(1);
+		char message[512]{};
+		if (rc_client_has_rich_presence(instance->rc_client))
+			rc_client_get_rich_presence_message(instance->rc_client, message, sizeof(message));
+		{
+			std::lock_guard<std::mutex> lock(instance->richPresenceMutex);
+			if (instance->lastRichPresence == message)
+				break;
+			instance->lastRichPresence = message;
+		}
+		NOTICE_LOG(COMMON, "RA: Rich presence updated: %s", message);
+		EventManager::event(Event::RichPresence);
 		break;
+	}
 	case Event::Pause:
 		instance->pauseGame();
 		break;
@@ -883,12 +925,6 @@ void Achievements::loadGame()
 	if (active)
 	{
 		// already loaded
-		loadingGame = false;
-		return;
-	}
-	if (!init() || !isLoggedOn()) {
-		if (!isLoggedOn())
-			INFO_LOG(COMMON, "Not logged on. Not loading game yet");
 		loadingGame = false;
 		return;
 	}
@@ -955,12 +991,13 @@ void Achievements::gameLoaded(int result, const char *errorMessage)
 		text2 = strprintf(i18n::T("You have %d of %d achievements unlocked."), summary.num_unlocked_achievements, summary.num_core_achievements);
 	else
 		text2 = i18n::Ts("This game has no achievements.");
-	asyncTask([this, url, text1, text2]() {
+	const auto sound = summary.num_core_achievements > 0 ? AchievementSound::GameSet : AchievementSound::Count;
+	asyncTask([this, url, text1, text2, sound]() {
 		std::string image;
 		if (!url.empty())
 			image = getOrDownloadImage(url.c_str());
 		std::string text3 = settings.raHardcoreMode ? i18n::T("Hardcore Mode") : "";
-		notifier.notify(Notification::Login, image, text1, text2, text3);
+		notifier.notify(Notification::GameLoaded, image, text1, text2, text3, sound);
 	});
 }
 
@@ -975,6 +1012,16 @@ void Achievements::unloadGame()
 	stopThreads();
 	rc_client_unload_game(rc_client);
 	settings.raHardcoreMode = false;
+	NOTICE_LOG(COMMON, "RA: game unloaded");
+	nextRichPresenceUpdate = {};
+	bool hadRichPresence;
+	{
+		std::lock_guard<std::mutex> lock(richPresenceMutex);
+		hadRichPresence = !lastRichPresence.empty();
+		lastRichPresence.clear();
+	}
+	if (hadRichPresence && EventManager::isGameRunning())
+		EventManager::event(Event::RichPresence);
 }
 
 void Achievements::diskChange()
@@ -1080,12 +1127,11 @@ void Achievements::serialize(Serializer& ser)
 	u32 size = (u32)rc_client_progress_size(rc_client);
 	if (size > 0)
 	{
-		u8 *buffer = new u8[size];
-		if (rc_client_serialize_progress(rc_client, buffer) != RC_OK)
+		std::vector<u8> buffer(size);
+		if (rc_client_serialize_progress_sized(rc_client, buffer.data(), buffer.size()) != RC_OK)
 			size = 0;
 		ser << size;
-		ser.serialize(buffer, size);
-		delete[] buffer;
+		ser.serialize(buffer.data(), size);
 	}
 	else {
 		ser << size;
@@ -1094,22 +1140,28 @@ void Achievements::serialize(Serializer& ser)
 void Achievements::deserialize(Deserializer& deser)
 {
 	if (deser.version() < Deserializer::V50) {
-		 rc_client_deserialize_progress(rc_client, nullptr);
+		 rc_client_deserialize_progress_sized(rc_client, nullptr, 0);
 	}
 	else {
 		u32 size;
 		deser >> size;
 		if (size > 0)
 		{
-			u8 *buffer = new u8[size];
-			deser.deserialize(buffer, size);
-			rc_client_deserialize_progress(rc_client, buffer);
-			delete[] buffer;
+			if (size > deser.remaining())
+				throw Deserializer::Exception("Truncated achievement state");
+			std::vector<u8> buffer(size);
+			deser.deserialize(buffer.data(), size);
+			rc_client_deserialize_progress_sized(rc_client, buffer.data(), buffer.size());
 		}
 		else {
-			rc_client_deserialize_progress(rc_client, nullptr);
+			rc_client_deserialize_progress_sized(rc_client, nullptr, 0);
 		}
 	}
+}
+
+std::string getRichPresence()
+{
+	return Achievements::Instance().getRichPresence();
 }
 
 }	// namespace achievements

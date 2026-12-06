@@ -28,6 +28,7 @@ static const char VertexShaderSource[] = R"(
 layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms
 {
 	mat4 ndcMat;
+	vec4 stereoParams;
 } uniformBuffer;
 
 layout (location = 0) in vec4         in_pos;
@@ -42,6 +43,16 @@ layout (location = 2) out highp vec3 vtx_uv;
 void main()
 {
 	vec4 vpos = uniformBuffer.ndcMat * in_pos;
+	// The first four TA vertices form a background plane shared by both eyes.
+	// Dreamcast vertices carry reciprocal depth before the host perspective divide.
+	vec4 stereo = uniformBuffer.stereoParams;
+	if (stereo.x != 0.0 && gl_VertexIndex >= 4 && in_pos.z > 0.0 && !isinf(in_pos.z))
+	{
+		float disparity = clamp(stereo.x * (in_pos.z - stereo.y), -stereo.z, stereo.z);
+		if (stereo.w > 0.0)
+			disparity *= 1.0 - smoothstep(stereo.w * 0.75, stereo.w, in_pos.z);
+		vpos.x += disparity;
+	}
 #if DIV_POS_Z == 1
 	vpos /= vpos.z;
 	vpos.z = vpos.w;
@@ -734,6 +745,9 @@ extern const char ModVolVertexShaderSource[] = R"(
 layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms
 {
 	mat4 ndcMat;
+#if CLASSIC_STEREO
+	vec4 stereoParams;
+#endif
 } uniformBuffer;
 
 layout (location = 0) in vec4 in_pos;
@@ -742,6 +756,17 @@ layout (location = 0) out highp float depth;
 void main()
 {
 	vec4 vpos = uniformBuffer.ndcMat * in_pos;
+#if CLASSIC_STEREO
+	// Dreamcast vertices carry reciprocal depth before the host perspective divide.
+	vec4 stereo = uniformBuffer.stereoParams;
+	if (stereo.x != 0.0 && in_pos.z > 0.0 && !isinf(in_pos.z))
+	{
+		float disparity = clamp(stereo.x * (in_pos.z - stereo.y), -stereo.z, stereo.z);
+		if (stereo.w > 0.0)
+			disparity *= 1.0 - smoothstep(stereo.w * 0.75, stereo.w, in_pos.z);
+		vpos.x += disparity;
+	}
+#endif
 #if DIV_POS_Z == 1
 	vpos /= vpos.z;
 	vpos.z = vpos.w;
@@ -799,6 +824,7 @@ layout (set = 0, binding = 0) uniform sampler2D tex;
 layout (push_constant) uniform pushBlock
 {
 	vec4 color;
+	vec2 uClamp;
 } pushConstants;
 
 layout (location = 0) in vec2 inUV;
@@ -806,11 +832,14 @@ layout (location = 0) out vec4 FragColor;
 
 void main() 
 {
+	vec2 uv = inUV;
+	if (pushConstants.uClamp.x <= pushConstants.uClamp.y)
+		uv.x = clamp(uv.x, pushConstants.uClamp.x, pushConstants.uClamp.y);
 #if IGNORE_TEX_ALPHA == 1
-	FragColor.rgb = pushConstants.color.rgb * texture(tex, inUV).rgb;
+	FragColor.rgb = pushConstants.color.rgb * texture(tex, uv).rgb;
 	FragColor.a = pushConstants.color.a;
 #else
-	FragColor = pushConstants.color * texture(tex, inUV);
+	FragColor = pushConstants.color * texture(tex, uv);
 #endif
 }
 )";
@@ -1198,6 +1227,7 @@ vk::UniqueShaderModule ShaderManager::compileShader(const ModVolShaderParams& pa
 {
 	return ShaderCompiler::Compile(vk::ShaderStageFlagBits::eVertex,
 			VulkanSource().addConstant("DIV_POS_Z", (int)params.divPosZ)
+				.addConstant("CLASSIC_STEREO", (int)params.stereo)
 				.addSource(params.naomi2 ? N2ModVolVertexShaderSource : ModVolVertexShaderSource).generate());
 }
 

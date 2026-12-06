@@ -1,5 +1,6 @@
 /*
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of reicast.
 
@@ -21,7 +22,10 @@
 #include "stdclass.h"
 #include "cfg/option.h"
 #include "oslib/storage.h"
+#include <cerrno>
 #include <cmath>
+#include <cstring>
+#include <memory>
 
 static struct
 {
@@ -51,6 +55,7 @@ button_list[] =
 	{ EMU_BTN_ESCAPE, "emulator", "btn_escape" },
 	{ EMU_BTN_PAUSE, "emulator", "btn_pause" },
 	{ EMU_BTN_FFORWARD, "emulator", "btn_fforward" },
+	{ EMU_BTN_FFORWARD_HOLD, "emulator", "btn_fforward_hold" },
 	{ DC_AXIS_LT, "compat", "btn_trigger_left" },
 	{ DC_AXIS_RT, "compat", "btn_trigger_right" },
 	{ DC_AXIS_LT2, "compat", "btn_trigger2_left" },
@@ -69,6 +74,7 @@ button_list[] =
 	{ EMU_BTN_SAVESTATE_RAM, "emulator", "btn_quick_save_ram" },
 	{ EMU_BTN_BYPASS_KB, "emulator", "btn_bypass_kb" },
 	{ EMU_BTN_SCREENSHOT, "emulator", "btn_screenshot" },
+	{ EMU_BTN_REWIND, "emulator", "btn_rewind" },
 };
 
 static struct
@@ -828,6 +834,138 @@ void InputMapping::ClearMappings()
 	loaded_mappings.clear();
 }
 
+namespace mapping_internal
+{
+
+static bool readBlock(hostfs::File& file, u8* buffer, size_t capacity, size_t& count, bool& eof)
+{
+	count = 0;
+	eof = false;
+	while (count < capacity)
+	{
+		const size_t read = file.read(buffer + count, 1, capacity - count);
+		if (read > capacity - count || file.error())
+			return false;
+		count += read;
+		if (file.eof())
+		{
+			eof = true;
+			break;
+		}
+		if (read == 0)
+			return false;
+	}
+	return true;
+}
+
+static bool compareFiles(hostfs::Storage& storage, const std::string& sourcePath, const std::string& stagedPath)
+{
+	std::unique_ptr<hostfs::File> source(storage.openFile(sourcePath, "rb"));
+	std::unique_ptr<hostfs::File> staged(storage.openFile(stagedPath, "rb"));
+	if (source == nullptr || staged == nullptr)
+	{
+		if (source != nullptr)
+			source->close();
+		if (staged != nullptr)
+			staged->close();
+		return false;
+	}
+
+	u8 sourceBuffer[4096];
+	u8 stagedBuffer[4096];
+	bool matches = true;
+	while (true)
+	{
+		size_t sourceCount, stagedCount;
+		bool sourceEof, stagedEof;
+		if (!readBlock(*source, sourceBuffer, sizeof(sourceBuffer), sourceCount, sourceEof)
+			|| !readBlock(*staged, stagedBuffer, sizeof(stagedBuffer), stagedCount, stagedEof)
+			|| sourceCount != stagedCount
+			|| std::memcmp(sourceBuffer, stagedBuffer, sourceCount) != 0)
+		{
+			matches = false;
+			break;
+		}
+		if (sourceEof && stagedEof)
+			break;
+	}
+	const bool sourceClosed = source->close();
+	const bool stagedClosed = staged->close();
+	return matches && sourceClosed && stagedClosed;
+}
+
+static bool backupIsEmpty(hostfs::Storage& storage, const std::string& path, bool& empty)
+{
+	if (!storage.exists(path))
+	{
+		empty = true;
+		return true;
+	}
+	if (storage.getFileInfo(path).isDirectory)
+		return false;
+	std::unique_ptr<hostfs::File> file(storage.openFile(path, "rb"));
+	if (file == nullptr)
+		return false;
+	u8 byte;
+	const size_t count = file->read(&byte, 1, 1);
+	const bool readable = !file->error() && (count != 0 || file->eof());
+	const bool closed = file->close();
+	if (!readable || !closed)
+		return false;
+	empty = count == 0;
+	return true;
+}
+
+bool createLegacyBackup(hostfs::Storage& storage, const std::string& sourcePath)
+{
+	const hostfs::FileInfo sourceInfo = storage.getFileInfo(sourcePath);
+	if (sourceInfo.name.empty())
+		return false;
+	const std::string parentPath = storage.getParentPath(sourcePath);
+	if (parentPath.empty())
+		return false;
+	const std::string backupPath = storage.getSubPath(parentPath, sourceInfo.name + ".save");
+
+	bool empty;
+	if (!backupIsEmpty(storage, backupPath, empty))
+		return false;
+	if (!empty)
+		return true;
+
+	std::unique_ptr<hostfs::File> source(storage.openFile(sourcePath, "rb"));
+	if (source == nullptr)
+		return false;
+	hostfs::AtomicFile transaction(storage, backupPath);
+	if (transaction.file() == nullptr)
+		return false;
+	std::unique_ptr<hostfs::File> staged(transaction.takeFile());
+	u8 buffer[4096];
+	bool copied = true;
+	while (true)
+	{
+		size_t count;
+		bool eof;
+		if (!readBlock(*source, buffer, sizeof(buffer), count, eof)
+			|| (count != 0 && (staged->write(buffer, 1, count) != count || staged->error())))
+		{
+			copied = false;
+			break;
+		}
+		if (eof)
+			break;
+	}
+	copied = source->close() && copied;
+	const bool flushed = staged->flush();
+	const bool closed = staged->close();
+	if (!copied || !flushed || !closed || !compareFiles(storage, sourcePath, transaction.temporaryPath()))
+		return false;
+	if (!backupIsEmpty(storage, backupPath, empty))
+		return false;
+	return !empty || transaction.publish();
+}
+
+} // namespace mapping_internal
+
 std::shared_ptr<InputMapping> InputMapping::LoadMapping(const std::string& name)
 {
 	auto it = loaded_mappings.find(name);
@@ -870,26 +1008,14 @@ std::shared_ptr<InputMapping> InputMapping::LoadMapping(const std::string& name)
 
 	if (mapping->is_dirty())
 	{
-		// Make a backup of the current mapping file
-		hostfs::File *out = hostfs::storage().openFile((path + ".save").c_str(), "w");
-		if (out == nullptr)
-			WARN_LOG(INPUT, "Can't backup controller mapping file %s", path.c_str());
-		else
+		try
 		{
-			fp = hostfs::storage().openFile(path.c_str(), "r");
-			if (fp != nullptr)
-			{
-				u8 buf[4096];
-				while (true)
-				{
-					size_t n = fp->read(buf, 1, sizeof(buf));
-					if (n <= 0)
-						break;
-					fp->write(buf, 1, n);
-				}
-				delete fp;
-			}
-			delete out;
+			if (!mapping_internal::createLegacyBackup(hostfs::storage(), path))
+				WARN_LOG(INPUT, "Failed to create or verify backup of controller mapping file %s", path.c_str());
+		}
+		catch (const hostfs::StorageException& e)
+		{
+			WARN_LOG(INPUT, "Can't backup controller mapping file %s: %s", path.c_str(), e.what());
 		}
 	}
 
@@ -920,20 +1046,29 @@ bool InputMapping::save(const std::string& name)
 		return true;
 
 	std::string path;
-	// Prefer first user-defined mapping path for writes
-	if (!config::MappingsPath.get().empty() && !config::MappingsPath.get()[0].empty())
+	hostfs::File *fp;
+	try
 	{
-		std::string base = config::MappingsPath.get()[0];
-		make_directory(base);
-		path = hostfs::storage().getSubPath(base, name);
+		// Prefer first user-defined mapping path for writes
+		if (!config::MappingsPath.get().empty() && !config::MappingsPath.get()[0].empty())
+		{
+			std::string base = config::MappingsPath.get()[0];
+			make_directory(base);
+			path = hostfs::storage().getSubPath(base, name);
+		}
+		else
+		{
+			std::string base = get_writable_config_path("mappings/");
+			make_directory(base);
+			path = get_writable_config_path(std::string("mappings/") + name);
+		}
+		fp = hostfs::storage().openFile(path, "w");
 	}
-	else
+	catch (const hostfs::StorageException& e)
 	{
-		std::string base = get_writable_config_path("mappings/");
-		make_directory(base);
-		path = get_writable_config_path(std::string("mappings/") + name);
+		WARN_LOG(INPUT, "Cannot save controller mapping %s: %s", name.c_str(), e.what());
+		return false;
 	}
-	hostfs::File *fp = hostfs::storage().openFile(path.c_str(), "w");
 	if (fp == NULL)
 	{
 		WARN_LOG(INPUT, "Cannot save controller mappings into %s", path.c_str());
@@ -1029,35 +1164,73 @@ bool InputMapping::save(const std::string& name)
 			triggerString += '~';
 	}
 	mf.set("emulator", "triggers", triggerString);
-	mf.save(fp);
-	dirty = false;
+	std::string data;
+	mf.save(data);
+	const bool saved = fp->write(data.data(), 1, data.size()) == data.size() && !fp->error();
 	delete fp;
 
+	if (!saved)
+	{
+		WARN_LOG(INPUT, "Cannot write controller mappings into %s", path.c_str());
+		return false;
+	}
+	dirty = false;
 	return true;
 }
 
-void InputMapping::SaveMapping(const std::string& name, const std::shared_ptr<InputMapping>& mapping)
+bool InputMapping::SaveMapping(const std::string& name, const std::shared_ptr<InputMapping>& mapping)
 {
-	mapping->save(name);
+	if (!mapping->save(name))
+		return false;
 	InputMapping::loaded_mappings[name] = mapping;
+	return true;
 }
 
-void InputMapping::DeleteMapping(const std::string& name)
+bool InputMapping::DeleteMapping(const std::string& name)
 {
-	loaded_mappings.erase(name);
-	// Try delete from user-defined mapping path first
-	if (!config::MappingsPath.get().empty() && !config::MappingsPath.get()[0].empty())
+	const auto removeIfPresent = [](const std::string& path) {
+		return nowide::remove(path.c_str()) == 0 || errno == ENOENT;
+	};
+	const auto& roots = config::MappingsPath.get();
+	const std::string relative = "mappings/" + name;
+	bool removedFirst = true;
+	if (!roots.empty() && !roots.front().empty())
 	{
 		try
 		{
-			std::string candidate = hostfs::storage().getSubPath(config::MappingsPath.get()[0], name);
-			nowide::remove(candidate.c_str());
+			const auto candidate = hostfs::storage().getSubPath(roots.front(), name);
+			// Hostfs cannot delete provider-backed files. Check the root too because
+			// a revoked grant can look like a missing child.
+			if (hostfs::customStorage().isKnownPath(candidate))
+				removedFirst = hostfs::storage().exists(roots.front()) && !hostfs::storage().exists(candidate);
+			else
+				removedFirst = removeIfPresent(candidate);
 		}
 		catch (const hostfs::StorageException&)
 		{
+			removedFirst = false;
 		}
 	}
-	nowide::remove(get_writable_config_path(std::string("mappings/") + name).c_str());
+	if (!removeIfPresent(get_writable_config_path(relative)) || !removedFirst)
+		return false;
+
+	loaded_mappings.erase(name);
+	// Report a surviving mapping that would take effect after the writable copies are removed.
+	for (size_t i = 1; i < roots.size(); ++i)
+	{
+		if (roots[i].empty())
+			continue;
+		try
+		{
+			if (hostfs::storage().exists(hostfs::storage().getSubPath(roots[i], name)))
+				return false;
+		}
+		catch (const hostfs::StorageException&)
+		{
+			// LoadMapping also skips unavailable secondary roots.
+		}
+	}
+	return !hostfs::storage().exists(get_readonly_config_path(relative));
 }
 
 std::vector<std::string> InputMapping::strSplit(const std::string str, char c, size_t maxsplit)

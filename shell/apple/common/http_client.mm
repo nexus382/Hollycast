@@ -65,6 +65,13 @@ struct BoundedGetState
 	_state->headers.clear();
 	NSHTTPURLResponse *httpResponse = (NSHTTPURLResponse *)response;
 	_state->statusCode = [httpResponse statusCode];
+	if (response.expectedContentLength >= 0 && static_cast<unsigned long long>(response.expectedContentLength) > _maxBytes)
+	{
+		_state->failure = http::bodyTooLarge;
+		_state->done = true;
+		[connection cancel];
+		return;
+	}
 	for (id key in [httpResponse allHeaderFields])
 	{
 		std::string name([key UTF8String]);
@@ -78,19 +85,12 @@ struct BoundedGetState
 {
 	if (_state->failure != 0)
 		return;
-	const size_t size = [data length];
-	if (size > _maxBytes - _state->content.size())
+	if (!http::appendBody(_state->content, data.bytes, data.length, _maxBytes))
 	{
-		_state->content.clear();
-		_state->failure = 413;
+		_state->failure = http::bodyTooLarge;
 		_state->done = true;
 		[connection cancel];
-		return;
 	}
-	if (size == 0)
-		return;
-	const u8 *begin = (const u8 *)[data bytes];
-	_state->content.insert(_state->content.end(), begin, begin + size);
 }
 
 - (void)connectionDidFinishLoading:(NSURLConnection *)connection
@@ -109,8 +109,11 @@ struct BoundedGetState
 namespace http {
 
 int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders,
-		int timeoutMs, size_t maxBytes, const std::atomic_bool *cancelled)
+		int timeoutMs, const std::atomic_bool *cancelled, size_t maxBytes)
 {
+	content.clear();
+	if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+		return 499;
 	NSString *nsurl = [NSString stringWithCString:url.c_str() 
                                          encoding:[NSString defaultCStringEncoding]];
     NSString *userAgent = [NSString stringWithCString:getUserAgent().c_str()
@@ -134,10 +137,6 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	{
 		@autoreleasepool
 		{
-			content.clear();
-			if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
-				return 499;
-
 			const int timeout = timeoutMs > 0 ? timeoutMs : 30000;
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
 			auto state = std::make_shared<BoundedGetState>();

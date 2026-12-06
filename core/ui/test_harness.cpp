@@ -7,6 +7,7 @@
 #include "cfg/cfg.h"
 #include "cfg/option.h"
 #include "emulator.h"
+#include "rewind.h"
 #include "input/gamepad_device.h"
 #include "gui.h"
 #include "imgui.h"
@@ -38,6 +39,8 @@ static fs::path root;
 static std::string session;
 static bool announced;
 static std::atomic<bool> ownsControllerInput{false};
+static std::atomic<bool> allowPhoneRodInput{false};
+static std::atomic<bool> allowPhoneWheelInput{false};
 static Clock::time_point nextPoll;
 struct Pending {
 	std::string id, op;
@@ -80,6 +83,18 @@ static void reply(const std::string& id, const Json& value, bool ok = true)
 }
 
 bool controllerInputOwned() { return ownsControllerInput.load(std::memory_order_relaxed); }
+
+bool acceptsControllerInput(std::string_view api, std::string_view id)
+{
+	constexpr std::string_view phoneRodPrefix = "phone_fishing_rod_uid";
+	constexpr std::string_view phoneWheelPrefix = "phone_steering_wheel_uid";
+	return !controllerInputOwned() || api == ControllerApiName
+			|| (api == "remoteplay"
+				&& ((allowPhoneRodInput.load(std::memory_order_relaxed)
+					&& id.substr(0, phoneRodPrefix.size()) == phoneRodPrefix)
+					|| (allowPhoneWheelInput.load(std::memory_order_relaxed)
+						&& id.substr(0, phoneWheelPrefix.size()) == phoneWheelPrefix)));
+}
 
 class HarnessGamepad final : public GamepadDevice {
 public:
@@ -201,9 +216,13 @@ static Json mappingLastInput = nullptr;
 // The adapters use the regular mapping path without registering persistent
 // physical devices or changing the user's controller-to-port assignments.
 static std::array<std::unique_ptr<HarnessGamepad>, 4> gamepads;
+// Stable identity for this harness's rewind hold, refcounted in the core by
+// source so releasing it never drops a physical device's hold.
+static const char harnessRewindSource = 0;
 
 void releaseInputs()
 {
+	rewind_state::releaseSource(&harnessRewindSource);
 	ui::release();
 	if (mappingDevice)
 		mappingDevice->cancelDetection();
@@ -465,6 +484,50 @@ static std::string captureGame;
 static int captureRenderer;
 static std::uint64_t captureGuestStart;
 
+void recordRewind()
+{
+	if (recording)
+		captureProblems.insert("rewind_restore");
+}
+
+static Json rewindStatus()
+{
+	// Loading runs on a worker and may still be building the Maple device array.
+	// Resume marks the completed game ready before host-side device inspection.
+	const bool optionsReady = gui_state != GuiState::Loading || game_started;
+	const char *reason = game_started ? rewind_state::unavailableReason()
+			: gui_state == GuiState::Loading ? "Game is still loading."
+			: "Start a game to record rewind history.";
+	return {{"enabled", optionsReady ? Json(static_cast<bool>(config::RewindEnable)) : Json(nullptr)},
+		{"available", reason == nullptr},
+		{"unavailable_reason", reason == nullptr ? Json(nullptr) : Json(reason)},
+		{"can_step", reason == nullptr && rewind_state::canStep()}, {"requested", rewind_state::requested()},
+		{"held_by_harness", rewind_state::requested(&harnessRewindSource)},
+		{"snapshots", rewind_state::snapshotCount()}, {"memory_bytes", rewind_state::memoryUsed()},
+		{"interval_ms", optionsReady ? Json(config::RewindInterval.get()) : Json(nullptr)},
+		{"duration_s", optionsReady ? Json(config::RewindDuration.get()) : Json(nullptr)},
+		{"compression", optionsReady ? Json(config::RewindCompression.get()) : Json(nullptr)}};
+}
+
+static Json rewindOperation(const Json& args)
+{
+	fields(args, {"held"});
+	require(args.at("held").is_boolean(), "Rewind held state must be boolean");
+	const bool held = args.at("held").get<bool>();
+	if (held)
+	{
+		require(game_started && emu.running(), "Rewind hold requires a running game");
+		const char *reason = rewind_state::unavailableReason();
+		require(reason == nullptr, reason == nullptr ? "" : reason);
+		recordRewind();
+		if (!rewind_state::requested(&harnessRewindSource))
+			rewind_state::setRequested(&harnessRewindSource, true);
+	}
+	else
+		rewind_state::releaseSource(&harnessRewindSource);
+	return rewindStatus();
+}
+
 static Json state()
 {
 	Json osd = Json::object();
@@ -491,7 +554,7 @@ static Json state()
 			{"threaded_rendering", config::ThreadedRendering.get()}, {"frame_skip", config::SkipFrame.get()},
 			{"auto_frame_skip", config::AutoSkipFrame.get()}, {"show_fps", config::ShowFPS.get()},
 			{"dsp", config::DSPEnabled.get()}, {"osd", osd}}},
-		{"controllers", pads}, {"performance_recording", recording}};
+		{"controllers", pads}, {"rewind", rewindStatus()}, {"performance_recording", recording}};
 }
 
 static Json execute(const std::string& op, const Json& args)
@@ -512,6 +575,10 @@ static Json execute(const std::string& op, const Json& args)
 	if (op == "mapping" && args.is_object() && args.contains("action")
 			&& args.at("action").is_string() && args.at("action").get<std::string>() == "cancel")
 		return mappingOperation(args);
+	// Releasing a rewind hold stays available if the session became restricted.
+	if (op == "rewind" && args.is_object() && args.contains("held")
+			&& args.at("held").is_boolean() && !args.at("held").get<bool>())
+		return rewindOperation(args);
 	require(!restricted() || op == "performance_end" || op == "quit",
 		"Interactive control is unavailable during hardcore, netplay or multiboard sessions");
 	if (op == "live")
@@ -544,6 +611,8 @@ static Json execute(const std::string& op, const Json& args)
 	}
 	if (op == "settings")
 		return openSettingsPage(args);
+	if (op == "rewind")
+		return rewindOperation(args);
 	if (op == "mapping")
 		return mappingOperation(args);
 	if (op == "menu")
@@ -620,6 +689,10 @@ void prepareStorage()
 	session = token;
 	// Raw-input devices may have their own polling threads. Ownership is
 	// published atomically before they can affect this disposable session.
+	const char *phoneRod = std::getenv("HOLLYCAST_HARNESS_ALLOW_PHONE_ROD");
+	allowPhoneRodInput.store(phoneRod && std::string_view(phoneRod) == "1", std::memory_order_relaxed);
+	const char *phoneWheel = std::getenv("HOLLYCAST_HARNESS_ALLOW_PHONE_WHEEL");
+	allowPhoneWheelInput.store(phoneWheel && std::string_view(phoneWheel) == "1", std::memory_order_relaxed);
 	ownsControllerInput.store(true, std::memory_order_relaxed);
 	set_user_config_dir(utf8(root / "home"));
 	set_user_data_dir(utf8(root / "home" / "data"));
@@ -673,7 +746,7 @@ void poll()
 #else
 				getpid()
 #endif
-			)}, {"capabilities", {"controller", "exclusive_controller_input", "exclusive_ui_input", "native_ui", "settings_navigation", "mapping_test_device", "native_capture", "live_telemetry", "typed_memory_watches", "osd_metrics", "present_intervals", "benchmark_frame_counts"}}});
+			)}, {"capabilities", {"controller", "exclusive_controller_input", "exclusive_ui_input", "native_ui", "settings_navigation", "mapping_test_device", "native_capture", "live_telemetry", "typed_memory_watches", "osd_metrics", "present_intervals", "benchmark_frame_counts", "rewind"}}});
 			announced = true;
 		}
 		const auto path = root / "command.json";

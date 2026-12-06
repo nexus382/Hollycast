@@ -15,6 +15,7 @@
 #include "wsi/gl_context.h"
 #include "hw/maple/maple_devs.h"
 #include "emulator.h"
+#include "rewind.h"
 
 #include "x11_keyboard.h"
 
@@ -93,6 +94,9 @@ void event_x11_handle()
 
 static bool capturing_mouse;
 static Cursor empty_cursor = None;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+static bool stereoCursorHidden;
+#endif
 
 static Cursor create_empty_cursor()
 {
@@ -139,6 +143,9 @@ static void x11_uncapture_mouse()
 	x11_window_set_text("Hollycast");
 	capturing_mouse = false;
 	XUndefineCursor(x11_disp, x11_win);
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	stereoCursorHidden = false;
+#endif
 	XUngrabPointer(x11_disp, CurrentTime);
 }
 
@@ -208,10 +215,17 @@ void input_x11_handle()
 				if (capturing_mouse)
 					x11_uncapture_mouse();
 				capturing_mouse = false;
+				gui_cancel_mouse_input();
+				// X11 stops delivering key releases when the window loses focus.
+				x11Keyboard->releaseKeys();
+				rewind_state::releaseRequests();
+				GamepadDevice::ClearFastForwardHold();
 				break;
 
 			case ButtonPress:
 			case ButtonRelease:
+				x11Mouse->setAbsPos(e.xbutton.x, e.xbutton.y, x11_width, x11_height);
+				mouse_moved = true;
 				switch (e.xbutton.button)
 				{
 				case Button1:		// Left button
@@ -232,7 +246,7 @@ void input_x11_handle()
 				default:
 					break;
 				}
-				/* no break */
+				break;
 
 			case MotionNotify:
 				x11Mouse->setAbsPos(e.xmotion.x, e.xmotion.y, x11_width, x11_height);
@@ -245,6 +259,17 @@ void input_x11_handle()
 		x11_uncapture_mouse();
 		capturing_mouse = false;
 	}
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const bool hideStereoCursor = gui_uses_stereo_pointer();
+	if (!capturing_mouse && stereoCursorHidden != hideStereoCursor)
+	{
+		stereoCursorHidden = hideStereoCursor;
+		if (stereoCursorHidden)
+			XDefineCursor(x11_disp, x11_win, create_empty_cursor());
+		else
+			XUndefineCursor(x11_disp, x11_win);
+	}
+#endif
 	if (capturing_mouse && mouse_moved)
 	{
 		mo_x_prev[0] = x11_width / 2;

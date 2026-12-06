@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "util/worker_thread.h"
 #include <atomic>
@@ -67,4 +68,15 @@ TEST_F(WorkerThreadTest, Future)
 	};
 	std::future<u32> f = worker.runFuture(task, 42);
 	ASSERT_EQ(42, f.get());
+}
+
+TEST_F(WorkerThreadTest, StopDrainsWorkScheduledByRunningTask)
+{
+	WorkerThread worker{"Test"};
+	std::atomic_bool followUpRan = false;
+	worker.run([&] {
+		worker.run([&] { followUpRan = true; });
+	});
+	worker.stop();
+	EXPECT_TRUE(followUpRan);
 }

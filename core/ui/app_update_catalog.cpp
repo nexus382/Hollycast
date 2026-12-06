@@ -69,8 +69,8 @@ Check check(const std::string& channel, const std::string& current, bool switchT
             std::vector<u8> bytes;
             const http::Headers headers{{"Accept", "application/vnd.github+json"},
                     {"User-Agent", "Hollycast-Updater"}};
-            const int status = http::get(url, bytes, &headers, nullptr, 15000, metadataLimit, &cancelled);
-            require(status != 413, "Update response exceeds the metadata limit.");
+            const int status = http::get(url, bytes, &headers, nullptr, 15000, &cancelled, metadataLimit);
+            require(status != http::bodyTooLarge, "Update response exceeds the metadata limit.");
             if (!http::success(status))
                 throw std::runtime_error("Update check failed (HTTP " + std::to_string(status) + "). Please retry later.");
             text.assign(bytes.begin(), bytes.end());
@@ -190,7 +190,7 @@ Check playNotes(int installedCode, int availableCode, const std::atomic<bool>& c
         http::init();
         std::vector<u8> bytes;
         const int status = http::get("https://raw.githubusercontent.com/nexus382/Hollycast/master/resources/update/play-releases.json",
-            bytes, nullptr, nullptr, 15000, playNotesLimit, &cancelled);
+            bytes, nullptr, nullptr, 15000, &cancelled, playNotesLimit);
         require(http::success(status) && bytes.size() <= playNotesLimit, "Play release notes are unavailable.");
         require(!cancelled.load(), "Update check cancelled.");
         const auto releases = Json::parse(std::string(bytes.begin(), bytes.end())).at("releases");

@@ -67,7 +67,12 @@ public:
 		return viewportMatrix;
 	}
 
-	void CalcMatrices(const rend_context *renderingContext, int width = 0, int height = 0);
+	void CalcMatrices(const rend_context *renderingContext, int width = 0, int height = 0, float displayAspect = 0.f);
+	// Subpixel translation in clip space. Hardware scissor rectangles stay fixed.
+	void offsetProjection(float x, float y) {
+		normalMatrix[3][0] += x;
+		normalMatrix[3][1] += y;
+	}
 	Rect getBaseScissor() const;
 	TileClipping getTileClip(u32 val, Rect& clipRect);
 
@@ -85,17 +90,18 @@ private:
 
 void getPvrFramebufferSize(const rend_context& rendCtx, int& width, int& height);
 void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& height);
-float getOutputFramebufferAspectRatio();
+float getOutputFramebufferAspectRatio(float displayAspect = 0.f);
+float getWidescreenHorizontalScale(float displayAspect = 0.f);
 void getDCFramebufferReadSize(const FramebufferInfo& info, int& width, int& height);
 void getWriteFBToVramParams(const rend_context& ctx, glm::ivec2& scaledSize, Rect& finalClip);
 
-inline static float getDCFramebufferAspectRatio() {
+inline static float getDCFramebufferAspectRatio(float displayAspect = 0.f) {
 	if (config::StretchToFill)
-		return (float)settings.display.width / settings.display.height;
+		return displayAspect > 0.f ? displayAspect : (float)settings.display.width / settings.display.height;
 
 	float aspectRatio = config::Rotate90 ? 3.f / 4.f : 4.f / 3.f;
 	return aspectRatio * config::ScreenStretching / 100.f;
 }
 
 void getWindowboxDimensions(int outwidth, int outheight, float renderAR, int& dx, int& dy, bool rotate);
-void getVideoShift(float& x, float& y);
+void getVideoShift(float& x, float& y, float displayAspect = 0.f);

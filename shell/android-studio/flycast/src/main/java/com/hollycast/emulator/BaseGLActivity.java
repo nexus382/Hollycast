@@ -104,7 +104,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         }
 
         String result = JNIdc.initEnvironment((Emulator)getApplicationContext(), getFilesDir().getAbsolutePath(), homeDir,
-                Locale.getDefault().toString());
+                Locale.getDefault().toString(), getApplicationInfo().nativeLibraryDir);
         if (result != null) {
             showAlertDialog(result);
             return;
