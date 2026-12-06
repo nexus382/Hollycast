@@ -44,7 +44,7 @@ int main() {
     auto request = std::async(std::launch::async, [&] {
         std::vector<u8> bytes;
         return http::get("http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/delayed",
-                         bytes, nullptr, nullptr, 15000, 1024, &cancelled);
+                         bytes, nullptr, nullptr, 15000, &cancelled, 1024);
     });
     const bool reachedServer = incoming.wait_for(3s) == std::future_status::ready;
     cancelled = true;

@@ -9,6 +9,7 @@
 #include "cfg/option.h"
 #include "stdclass.h"
 #include "serialize.h"
+#include "rewind.h"
 #include "input/dreamlink/maplelinkregistry.h"
 #include "input/mouse.h"
 
@@ -493,11 +494,22 @@ static void createDreamcastDevices()
 
 	for (int bus = 0; bus < MAPLE_PORTS; ++bus)
 	{
-		switch (config::MapleMainDevices[bus])
+		// A GGPO session emulates one console shared by two players, so ports
+		// A and B must both carry a standard pad. Port B defaults to None, which
+		// leaves player 2 without a controller. Upgrade an empty A/B slot for
+		// this session only: the persisted device configuration is never
+		// modified, so offline play keeps the user's own choices.
+		MapleDeviceType mainDevice = config::MapleMainDevices[bus];
+		if (config::GGPOEnable && bus < 2 && mainDevice == MDT_None)
+		{
+			mainDevice = MDT_SegaController;
+			INFO_LOG(MAPLE, "GGPO session: standard controller assigned to port %c", 'A' + bus);
+		}
+		switch (mainDevice)
 		{
 		case MDT_SegaController:
 		case MDT_SegaControllerXL:
-			mcfg_Create(config::MapleMainDevices[bus], bus, MAPLE_MAIN_DEV_IDX);
+			mcfg_Create(mainDevice, bus, MAPLE_MAIN_DEV_IDX);
 			if (config::MapleExpansionDevices[bus][0] != MDT_None)
 				mcfg_Create(config::MapleExpansionDevices[bus][0], bus, 0);
 			if (config::MapleExpansionDevices[bus][1] != MDT_None)
@@ -512,8 +524,8 @@ static void createDreamcastDevices()
 		case MDT_DenshaDeGoController:
 		case MDT_Dreameye:
 		case MDT_DreamParaParaController:
-			mcfg_Create(config::MapleMainDevices[bus], bus, MAPLE_MAIN_DEV_IDX);
-			if (config::MapleMainDevices[bus] == MDT_FishingController)
+			mcfg_Create(mainDevice, bus, MAPLE_MAIN_DEV_IDX);
+			if (mainDevice == MDT_FishingController)
 				// integrated vibration pack
 				mcfg_Create(MDT_PurupuruPack, bus, 4);
 			break;
@@ -522,7 +534,7 @@ static void createDreamcastDevices()
 		case MDT_TwinStick:
 		case MDT_AsciiStick:
 		case MDT_RacingController:
-			mcfg_Create(config::MapleMainDevices[bus], bus, MAPLE_MAIN_DEV_IDX);
+			mcfg_Create(mainDevice, bus, MAPLE_MAIN_DEV_IDX);
 			if (config::MapleExpansionDevices[bus][0] != MDT_None)
 				mcfg_Create(config::MapleExpansionDevices[bus][0], bus, 0);
 			break;
@@ -531,7 +543,7 @@ static void createDreamcastDevices()
 			break;
 
 		default:
-			WARN_LOG(MAPLE, "Invalid device type %d for port %d", (MapleDeviceType)config::MapleMainDevices[bus], bus);
+			WARN_LOG(MAPLE, "Invalid device type %d for port %d", (MapleDeviceType)mainDevice, bus);
 			break;
 		}
 	}
@@ -568,6 +580,7 @@ static void vmuDigest()
 
 void mcfg_CreateDevices()
 {
+	rewind_state::invalidate();
 	settings.input.lightgunGame = false;
 	settings.input.keyboardGame = false;
 	settings.input.mouseGame = false;
@@ -595,9 +608,24 @@ void mcfg_CreateDevices()
 	vmuDigest();
 }
 
+void mcfg_GetDeviceTypes(u8 deviceTypes[MAPLE_PORTS * 6])
+{
+	for (int bus = 0; bus < MAPLE_PORTS; bus++)
+		for (int port = 0; port < 6; port++)
+			deviceTypes[bus * 6 + port] = MapleDevices[bus][port] != nullptr
+				? static_cast<u8>(MapleDevices[bus][port]->get_device_type())
+				: static_cast<u8>(MDT_None);
+}
+
+void mcfg_UpdateVmuDigest()
+{
+	vmuDigest();
+}
+
 // Don't destroy the JVS MIE or DreamLink if full is false
 void mcfg_DestroyDevices(bool full)
 {
+	rewind_state::invalidate();
 	for (int i = 0; i < MAPLE_PORTS; i++)
 		for (int j = 0; j < MAPLE_DEVS_PER_PORT; j++)
 		{
@@ -651,7 +679,7 @@ void mcfg_SerializeDevices(Serializer& ser)
 
 void mcfg_DeserializeDevices(Deserializer& deser)
 {
-	if (!deser.rollback())
+	if (!deser.rollback() && !deser.rewind())
 		mcfg_DestroyDevices(false);
 	deser >> maple_ddt_pending_reset;
 	if (deser.version() >= Deserializer::V47)
@@ -677,9 +705,18 @@ void mcfg_DeserializeDevices(Deserializer& deser)
 		{
 			u8 deviceType;
 			deser >> deviceType;
+			if (deser.rewind())
+			{
+				// Recreating VMUs closes their files and writes transient historical cards.
+				// A topology change invalidates history instead of reconnecting during rewind.
+				const auto& device = MapleDevices[i][j];
+				const u8 liveType = device ? device->get_device_type() : MDT_None;
+				if (liveType != deviceType)
+					throw Deserializer::Exception("Maple devices changed during rewind");
+			}
 			if (deviceType != MDT_None)
 			{
-				if (!deser.rollback() && deviceType != MDT_NaomiJamma)
+				if (!deser.rollback() && !deser.rewind() && deviceType != MDT_NaomiJamma)
 					mcfg_Create((MapleDeviceType)deviceType, i, j);
 
 				std::shared_ptr<maple_device> dev = MapleDevices[i][j];

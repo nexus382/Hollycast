@@ -108,7 +108,7 @@ TEST_F(HttpTimeoutTest, AcceptsResponseAtExactByteLimit)
 	const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd";
 	StalledServer server(response, true);
 	std::vector<u8> content;
-	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, 4), 200);
+	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, nullptr, 4), 200);
 	EXPECT_EQ(content, (std::vector<u8>{'a', 'b', 'c', 'd'}));
 }
 
@@ -117,7 +117,7 @@ TEST_F(HttpTimeoutTest, RejectsAdvertisedResponseLargerThanByteLimit)
 	const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef";
 	StalledServer server(response, true);
 	std::vector<u8> content;
-	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, 4), 413);
+	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, nullptr, 4), http::bodyTooLarge);
 	EXPECT_TRUE(content.empty());
 }
 
@@ -127,7 +127,7 @@ TEST_F(HttpTimeoutTest, RejectsChunkedResponseLargerThanByteLimit)
 		"3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
 	StalledServer server(response, true);
 	std::vector<u8> content;
-	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, 4), 413);
+	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, nullptr, 4), http::bodyTooLarge);
 	EXPECT_TRUE(content.empty());
 }
 
@@ -137,7 +137,7 @@ TEST_F(HttpTimeoutTest, RejectsOversizedResponseWithCancellationEnabled)
 	StalledServer server(response, true);
 	std::atomic_bool cancelled{false};
 	std::vector<u8> content;
-	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, 4, &cancelled), 413);
+	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, &cancelled, 4), http::bodyTooLarge);
 	EXPECT_TRUE(content.empty());
 }
 
@@ -148,7 +148,7 @@ TEST_F(HttpTimeoutTest, CancelsBeforeMakingTheRequest)
 	std::atomic_bool cancelled{true};
 	std::vector<u8> content;
 	const auto start = std::chrono::steady_clock::now();
-	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, 4, &cancelled), 499);
+	EXPECT_EQ(http::get(server.url(), content, nullptr, nullptr, 500, &cancelled, 4), 499);
 	EXPECT_TRUE(content.empty());
 	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
 }
@@ -161,7 +161,7 @@ TEST_F(HttpTimeoutTest, CancelsWhileWaitingForTheResponseBody)
 	std::vector<u8> content;
 	const auto start = std::chrono::steady_clock::now();
 	auto request = std::async(std::launch::async, [&] {
-		return http::get(server.url(), content, nullptr, nullptr, 500, 10, &cancelled);
+		return http::get(server.url(), content, nullptr, nullptr, 5000, &cancelled, 10);
 	});
 	ASSERT_TRUE(server.waitForResponse(std::chrono::seconds(2))) << "The local server did not send the partial body";
 	ASSERT_EQ(request.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout)
@@ -172,4 +172,17 @@ TEST_F(HttpTimeoutTest, CancelsWhileWaitingForTheResponseBody)
 	EXPECT_EQ(request.get(), 499);
 	EXPECT_TRUE(content.empty());
 	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(9));
+}
+
+TEST_F(HttpTimeoutTest, EnforcesByteLimitWithoutContentLength)
+{
+	const std::string response = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n12345";
+	StalledServer bounded(response, true);
+	std::vector<u8> content;
+	EXPECT_EQ(http::get(bounded.url(), content, nullptr, nullptr, 1000, nullptr, 4), http::bodyTooLarge);
+	EXPECT_TRUE(content.empty());
+
+	StalledServer unlimited(response, true);
+	EXPECT_EQ(http::get(unlimited.url(), content), 200);
+	EXPECT_EQ(std::string(content.begin(), content.end()), "12345");
 }

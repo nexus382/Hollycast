@@ -25,10 +25,10 @@
 namespace http
 {
 
-int get(const std::string& url, std::vector<u8>& content, std::string& contentType)
+int get(const std::string& url, std::vector<u8>& content, std::string& contentType, size_t maxBodyBytes)
 {
 	Headers headers;
-	int code = get(url, content, nullptr, &headers);
+	int code = get(url, content, nullptr, &headers, 0, nullptr, maxBodyBytes);
 	for (const auto& [ key, value ] : headers)
 	{
 		if (key == "content-type") {
@@ -182,6 +182,11 @@ static int cancellableGet(const std::string& url, std::vector<u8>& content, cons
 			}
 		}
 	}
+	if (maxBytes != unlimitedBody) {
+		DWORD length = 0, lengthSize = sizeof(length);
+		if (HttpQueryInfoA(request.get(), HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &length, &lengthSize, nullptr)
+				&& static_cast<u64>(length) > maxBytes) return bodyTooLarge;
+	}
 	std::vector<u8> received;
 	for (;;) {
 		if (const int status = interrupted()) return status;
@@ -191,15 +196,14 @@ static int cancellableGet(const std::string& url, std::vector<u8>& content, cons
 		if (!wait(InternetReadFile(request.get(), buffer, sizeof(buffer), &read))) return requestFailure();
 		if (const int status = interrupted()) return status;
 		if (read == 0) break;
-		if (read > maxBytes - received.size()) return 413;
-		received.insert(received.end(), buffer, buffer + read);
+		if (!appendBody(received, buffer, read, maxBytes)) return bodyTooLarge;
 	}
 	content = std::move(received);
 	return static_cast<int>(status);
 }
 
 int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs,
-		size_t maxBytes, const std::atomic_bool* cancelled)
+		const std::atomic_bool* cancelled, size_t maxBytes)
 {
 	content.clear();
 	if (cancelled != nullptr) return cancellableGet(url, content, reqHeaders, respHeaders, timeoutMs, maxBytes, *cancelled);
@@ -288,6 +292,15 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 				}
 			}
 		}
+		if (maxBytes != unlimitedBody) {
+			DWORD length = 0, lengthSize = sizeof(length);
+			if (HttpQueryInfo(hreq, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &length, &lengthSize, nullptr)
+					&& static_cast<u64>(length) > maxBytes) {
+				InternetCloseHandle(hreq);
+				InternetCloseHandle(ic);
+				return bodyTooLarge;
+			}
+		}
 		u8 buffer[4096];
 		DWORD bytesRead = sizeof(buffer);
 
@@ -313,8 +326,7 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			if (const int status = interrupted()) { rc = status; content.clear(); break; }
 			if (bytesRead == 0)
 				break;
-			if (bytesRead > maxBytes - content.size()) { rc = 413; content.clear(); break; }
-			content.insert(content.end(), buffer, buffer + bytesRead);
+			if (!appendBody(content, buffer, bytesRead, maxBytes)) { rc = bodyTooLarge; break; }
 		}
 	}
 	InternetCloseHandle(hreq);
@@ -477,38 +489,27 @@ void init()
 	curl_global_init(CURL_GLOBAL_ALL);
 }
 
-static size_t receiveData(void *buffer, size_t size, size_t nmemb, std::vector<u8> *recvBuffer)
+struct ReceiveContext
 {
-	recvBuffer->insert(recvBuffer->end(), (u8 *)buffer, (u8 *)buffer + size * nmemb);
-	return nmemb * size;
-}
-
-struct GetTransfer
-{
-	std::vector<u8>& content;
-	size_t maxBytes;
-	const std::atomic_bool* cancelled;
-	bool oversized = false;
+	std::vector<u8> *buffer;
+	size_t limit;
+	const std::atomic_bool *cancelled = nullptr;
+	bool exceeded = false;
 };
 
-static size_t receiveGetData(void *buffer, size_t size, size_t count, GetTransfer* transfer)
+static size_t receiveData(void *buffer, size_t size, size_t nmemb, ReceiveContext *context)
 {
-	if ((size != 0 && count > std::numeric_limits<size_t>::max() / size)
-			|| size * count > transfer->maxBytes - transfer->content.size())
-	{
-		transfer->oversized = true;
+	if (context->cancelled != nullptr && context->cancelled->load()) return 0;
+	if (size != 0 && nmemb > std::numeric_limits<size_t>::max() / size) {
+		context->exceeded = true;
 		return 0;
 	}
-	if (transfer->cancelled != nullptr && transfer->cancelled->load()) return 0;
-	const size_t bytes = size * count;
-	transfer->content.insert(transfer->content.end(), static_cast<u8*>(buffer), static_cast<u8*>(buffer) + bytes);
+	const size_t bytes = size * nmemb;
+	if (!appendBody(*context->buffer, buffer, bytes, context->limit)) {
+		context->exceeded = true;
+		return 0;
+	}
 	return bytes;
-}
-
-static int cancelGet(void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
-{
-	const auto* transfer = static_cast<GetTransfer*>(data);
-	return transfer->cancelled != nullptr && transfer->cancelled->load() ? 1 : 0;
 }
 
 static size_t receiveHeader(const char *buffer, size_t size, size_t nitems, Headers *headers)
@@ -540,13 +541,20 @@ static CURL *makeCurlEasy(const std::string& url)
 	return curl;
 }
 
-int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs,
-		size_t maxBytes, const std::atomic_bool* cancelled)
+int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
 {
 	content.clear();
-	if (cancelled != nullptr && cancelled->load()) return 499;
+	if (cancelled && cancelled->load()) return 499;
 	CURL *curl = makeCurlEasy(url);
 	if (curl == nullptr) return 500;
+	if (cancelled != nullptr) {
+		curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+		curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancelled);
+		curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+			+[](void* token, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+				return static_cast<const std::atomic<bool>*>(token)->load() ? 1 : 0;
+			});
+	}
 
 	if (timeoutMs > 0)
 	{
@@ -554,6 +562,8 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 		// DCnet GETs run on workers; libcurl must not install process-wide signals.
 		curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	}
+	if (maxBodyBytes != unlimitedBody && maxBodyBytes <= static_cast<size_t>(std::numeric_limits<curl_off_t>::max()))
+		curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(maxBodyBytes));
 	curl_slist *headers = nullptr;
 	if (reqHeaders != nullptr)
 	{
@@ -561,16 +571,9 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			headers = curl_slist_append(headers, (key + ": " + value).c_str());
 		curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	}
-	std::vector<u8> recvBuffer;
-	GetTransfer transfer{recvBuffer, maxBytes, cancelled};
-	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveGetData);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &transfer);
-	if (cancelled != nullptr)
-	{
-		curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-		curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelGet);
-		curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
-	}
+	ReceiveContext receive{&content, maxBodyBytes, cancelled};
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveData);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &receive);
 	if (respHeaders != nullptr) {
 		curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, receiveHeader);
 		curl_easy_setopt(curl, CURLOPT_HEADERDATA, respHeaders);
@@ -580,11 +583,17 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	if (res == CURLE_OK)
 	{
 		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-		content = std::move(recvBuffer);
 	}
-	else if (transfer.oversized) httpCode = 413;
-	else if (cancelled != nullptr && cancelled->load()) httpCode = 499;
-	else if (res == CURLE_OPERATION_TIMEDOUT) httpCode = 408;
+	else
+	{
+		content.clear();
+		if (receive.exceeded || res == CURLE_FILESIZE_EXCEEDED)
+			httpCode = bodyTooLarge;
+		else if (cancelled != nullptr && cancelled->load())
+			httpCode = 499;
+		else if (res == CURLE_OPERATION_TIMEDOUT)
+			httpCode = 408;
+	}
 	curl_slist_free_all(headers);
 	curl_easy_cleanup(curl);
 
@@ -607,8 +616,9 @@ int post(const std::string& url, const char *payload, const char *contentType, s
 	}
 
 	std::vector<u8> recvBuffer;
+	ReceiveContext receive{&recvBuffer, unlimitedBody};
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveData);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &recvBuffer);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &receive);
 	CURLcode res = curl_easy_perform(curl);
 
 	long httpCode = 500;

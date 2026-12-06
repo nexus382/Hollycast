@@ -7,6 +7,8 @@
 #include "screenscraper.h"
 #include "stdclass.h"
 
+#include <exception>
+
 ArtworkAdapter::ArtworkAdapter(int provider, std::unique_ptr<Scraper> primary,
   std::unique_ptr<Scraper> fallback)
  : provider(provider), primary(std::move(primary)), fallback(std::move(fallback))
@@ -21,8 +23,28 @@ bool ArtworkAdapter::initialize(const std::string& directory)
 
 bool ArtworkAdapter::ready() const
 {
+ return primary->ready();
+}
+
+bool ArtworkAdapter::fallbackReady() const
+{
  std::lock_guard<std::mutex> lock(fallbackMutex);
- return primary->ready() && (!fallback || fallback->ready());
+ return !fallback || fallback->ready();
+}
+
+void ArtworkAdapter::beginBulk()
+{
+ primary->beginBulk();
+ if (fallback) fallback->beginBulk();
+}
+
+void ArtworkAdapter::endBulk()
+{
+	std::exception_ptr failure;
+	try { primary->endBulk(); } catch (...) { failure = std::current_exception(); }
+	if (fallback)
+		try { fallback->endBulk(); } catch (...) { if (!failure) failure = std::current_exception(); }
+	if (failure) std::rethrow_exception(failure);
 }
 
 u32 ArtworkAdapter::supportedMedia(int provider)
@@ -106,6 +128,10 @@ void ArtworkAdapter::scrape(GameBoxart& item)
  const u32 missing = fallbackMedia(item, provider, requested, primaryFailure != nullptr);
  if (!fallback || !missing) { if (primaryFailure) std::rethrow_exception(primaryFailure); return; }
  std::lock_guard<std::mutex> lock(fallbackMutex);
+ if (!fallback->ready()) {
+  if (primaryFailure) std::rethrow_exception(primaryFailure);
+  return;
+ }
  // Keep richer primary metadata when TGDB only fills an unavailable image slot.
  const bool matched = provider == 1 ? item.screenScraperId != 0 : item.launchboxId != 0;
  const GameBoxart before = item;

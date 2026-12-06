@@ -21,7 +21,10 @@
 
 #include "types.h"
 #include "json.hpp"
+#include "oslib/http_client.h"
 
+#include <array>
+#include <chrono>
 #include <optional>
 #include <functional>
 #include <map>
@@ -65,6 +68,9 @@ struct GameBoxart
 	std::optional<u64> playTimeSeconds;
 
 	bool arcade = false;
+	// Exact ROM basename and game ID candidates that returned HTTP 404.
+	std::array<std::string, 2> legacyArcadeMissing;
+	std::chrono::steady_clock::time_point legacyArcadeRetryAfter{};
 	OfflineArtState offlineArtState = OfflineArtState::Pending;
 	u64 workRevision = 0;
 	// Per-job shared media bits; never persisted or inferred from the current theme.
@@ -97,7 +103,9 @@ struct GameBoxart
 	static void loadProperty(T& i, const json& j, const std::string& propName)
 	{
 		try {
-			i = j.at(propName).get<T>();
+			// Older Flycast rows omit the provider fields on every game.
+			const auto value = j.find(propName);
+			i = value == j.end() ? T{} : value->get<T>();
 		} catch (const json::exception& e) {
 			i = T();
 		}
@@ -123,7 +131,7 @@ struct GameBoxart
 class Scraper
 {
 public:
- using Transport = std::function<int(const std::string&, std::vector<u8>&, std::string&)>;
+ using Transport = http::LimitAwareTransport<const std::string&, std::vector<u8>&, std::string&>;
 	virtual bool initialize(const std::string& saveDirectory) {
 		this->saveDirectory = saveDirectory;
 		return true;
@@ -131,6 +139,8 @@ public:
 
 	virtual void scrape(GameBoxart& item) = 0;
 	virtual bool ready() const { return true; }
+	virtual void beginBulk() {}
+	virtual void endBulk() {}
 
 	virtual void scrape(std::vector<GameBoxart>& items) {
 		for (GameBoxart& item : items)
@@ -143,7 +153,6 @@ protected:
  // Validate and atomically publish an original image. A 404 is unavailable;
  // transient or invalid responses throw so callers can retain partial work.
  static bool downloadMediaImage(const std::string& url, const std::string& path, const Transport& transport = {});
- bool downloadImage(const std::string& url, const std::string& localName, bool mute = false);
 	std::string makeUniqueFilename(const std::string& url);
 
 private:

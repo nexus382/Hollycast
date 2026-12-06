@@ -5,6 +5,7 @@
 #include "ui/boxart/gamesdb.h"
 #include "ui/game_scanner.h"
 #include <stb_image_write.h>
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -46,9 +47,10 @@ protected:
 		item.requestedMedia = artwork::allMedia;
 	}
 	void TearDown() override { std::filesystem::remove_all(root); }
-	int respond(const std::string& url, std::vector<u8>& bytes, std::string& contentType)
+	int respond(const std::string& url, std::vector<u8>& bytes, std::string& contentType, size_t maxBytes = http::unlimitedBody)
 	{
 		++requests;
+		limits.push_back(maxBytes);
 		if (url.find("cdn.example/") != std::string::npos)
 		{
 			downloads.push_back(url);
@@ -78,13 +80,14 @@ protected:
 	}
 	TheGamesDb scraper()
 	{
-		return TheGamesDb([&](const std::string& url, std::vector<u8>& bytes, std::string& type) { return respond(url, bytes, type); });
+		return TheGamesDb([&](const std::string& url, std::vector<u8>& bytes, std::string& type, size_t maxBytes) { return respond(url, bytes, type, maxBytes); });
 	}
 	std::filesystem::path root;
 	GameBoxart item;
 	json game, otherGame, images;
 	std::vector<std::string> downloads;
 	int requests = 0, referenceRequests = 0;
+	std::vector<size_t> limits;
 	bool failImage = false, missingImage = false, ambiguous = false;
 };
 
@@ -93,6 +96,7 @@ TEST_F(TheGamesDbTest, OriginalImagesAndMetadataUseDistinctPersistentSlots)
 	auto source = scraper(); ASSERT_TRUE(source.initialize(root.string())); source.scrape(item);
 	ASSERT_EQ(item.tgdbMedia.size(), 7u);
 	EXPECT_EQ(downloads.size(), 7u);
+	EXPECT_NE(std::find(limits.begin(), limits.end(), 64u * 1024 * 1024), limits.end());
 	for (const auto& url : downloads) EXPECT_NE(url.find("/original/"), std::string::npos);
 	EXPECT_NE(item.tgdbMedia.at("cover"), item.tgdbMedia.at("backcover"));
 	EXPECT_EQ(item.boxartPath, item.tgdbMedia.at("cover"));
@@ -120,6 +124,72 @@ TEST_F(TheGamesDbTest, AutomaticFetchDownloadsOnlyCoverAndManualRequestAddsExtra
 	EXPECT_EQ(item.tgdbMedia.size(), 7u); EXPECT_EQ(downloads.size(), 7u);
 	EXPECT_EQ(item.boxartPath, cover);
 	EXPECT_EQ(referenceRequests, 3) << "Reference names should be reused across launches";
+}
+
+TEST_F(TheGamesDbTest, CredentialRejectionPausesApiUntilReset)
+{
+	for (const int code : {401, 403})
+		for (const bool inPayload : {false, true})
+		{
+			SCOPED_TRACE(::testing::Message() << code << " payload " << inPayload);
+			auto authorization = std::make_shared<TheGamesDbAuthorization>();
+			bool reject = true;
+			int attempts = 0;
+			const auto transport = [&](const std::string& url, std::vector<u8>& bytes, std::string& type) {
+				++attempts;
+				if (!reject)
+					return respond(url, bytes, type);
+				if (!inPayload)
+					return code;
+				const auto body = json{{"code", code}}.dump();
+				bytes.assign(body.begin(), body.end());
+				return 200;
+			};
+			GameBoxart pending = item;
+			pending.requestedMedia = artwork::metadataMedia;
+			TheGamesDb source(transport, authorization);
+			ASSERT_TRUE(source.initialize(root.string()));
+			EXPECT_THROW(source.scrape(pending), std::runtime_error);
+			EXPECT_FALSE(source.ready());
+			EXPECT_FALSE(pending.tgdbSearched);
+			EXPECT_EQ(pending.tgdbCheckedMedia, 0u);
+
+			// Recreating the fallback for another artwork batch must retain the pause.
+			TheGamesDb fallback(transport, authorization);
+			ASSERT_TRUE(fallback.initialize(root.string()));
+			EXPECT_THROW(fallback.scrape(pending), std::runtime_error);
+			EXPECT_EQ(attempts, 1);
+
+			reject = false;
+			authorization->reset();
+			ASSERT_TRUE(source.ready());
+			source.scrape(pending);
+			EXPECT_TRUE(pending.tgdbSearched);
+			EXPECT_GT(attempts, 1);
+		}
+}
+
+TEST_F(TheGamesDbTest, TemporaryApiFailuresKeepAuthorizationAvailable)
+{
+	for (const int status : {-1, 429, 503})
+	{
+		auto authorization = std::make_shared<TheGamesDbAuthorization>();
+		TheGamesDb source([status](const std::string&, std::vector<u8>&, std::string&) { return status; }, authorization);
+		ASSERT_TRUE(source.initialize(root.string()));
+		EXPECT_THROW(source.scrape(item), std::runtime_error);
+		EXPECT_FALSE(source.ready());
+		EXPECT_TRUE(authorization->beginRequest().has_value());
+	}
+}
+
+TEST(TheGamesDbAuthorizationTest, OldResponseDoesNotSuspendNewAttempt)
+{
+	TheGamesDbAuthorization authorization;
+	const auto previous = authorization.beginRequest();
+	ASSERT_TRUE(previous.has_value());
+	authorization.reset();
+	authorization.reject(*previous);
+	EXPECT_TRUE(authorization.beginRequest().has_value());
 }
 
 TEST_F(TheGamesDbTest, MissingTypesAreRememberedAndDeletedDownloadsBecomePending)
