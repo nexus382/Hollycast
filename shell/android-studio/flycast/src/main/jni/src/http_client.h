@@ -36,7 +36,7 @@ namespace http {
     }
 
     int get(const std::string &url, std::vector<u8> &content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs,
-            size_t maxBytes, const std::atomic_bool* cancelled)
+            const std::atomic_bool* cancelled, size_t maxBytes)
     {
         content.clear();
         if (cancelled != nullptr && cancelled->load())
@@ -77,13 +77,15 @@ namespace http {
                 static_cast<jobjectArray>(respHeaderKeys),
                 static_cast<jobjectArray>(respHeaderValues),
                 static_cast<jint>(timeoutMs),
-                javaMaxBytes,
-                cancellationToken);
+                cancellationToken,
+                javaMaxBytes);
 
         if (cancelled != nullptr && cancelled->load())
             return 499;
-        if (http::success(httpStatus))
-            content = contentOut[0];
+        if (http::success(httpStatus)) {
+            jni::ByteArray response = contentOut[0];
+            if (!response.isNull()) content = response;
+        }
         if (respHeaders != nullptr)
         {
         	jni::ObjectArray<jni::String> keys = respHeaderKeys[0];
@@ -151,8 +153,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_HttpClient_nat
     																		"[[Ljava/lang/String;"	// resp header names (out)
     																		"[[Ljava/lang/String;"	// resp header values (out)
 																		"I"					// network timeout (ms)
-                                                                        "J"                    // maximum response body bytes (-1 means unlimited)
                                                                         "J"                    // cancellation token
+                                                                        "J"                    // maximum response body bytes (-1 means unlimited)
     																		")I");
     http::postMid = env->GetMethodID(env->GetObjectClass(obj), "post", "(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)I");
     http::postRawMid = env->GetMethodID(env->GetObjectClass(obj), "post", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[[B)I");
