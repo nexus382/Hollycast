@@ -3803,7 +3803,12 @@ static void renderSettingsContentTab(SettingsTab tab)
 			ImGui::BeginDisabled(!configured || config::ScreenScraperUser.get().empty() || !password[0]);
 			if (ImGui::Button(T("Sign In / Refresh Account")))
 			{
-				screenscraper::connect(trim_ws(config::ScreenScraperUser.get()), password);
+				const std::string username = trim_ws(config::ScreenScraperUser.get());
+				if (!username.empty())
+				{
+					gui_cancel_library_media_downloads();
+					screenscraper::connect(username, password);
+				}
 				std::fill(std::begin(password), std::end(password), '\0');
 				SaveSettings();
 			}
