@@ -19,6 +19,7 @@
 */
 #include "rend/vulkan/swappyvk.h"
 #include "jni_util.h"
+#include "swappy_display_mode.h"
 #include "wsi/context.h"
 #include "cfg/option.h"
 #include "ui/mainui.h"
@@ -34,6 +35,7 @@ static bool googleTimingSupported;
 static vk::PhysicalDevice phyDevice;
 static vk::Device device;
 static vk::SwapchainKHR swapchain;
+static ANativeWindow *swappyWindow;
 static bool swappyInitAttempted;
 static bool swappyAvailable;
 static bool swappyActive;
@@ -88,6 +90,13 @@ void setSwapInterval(int interval)
 		SwappyVk_setSwapIntervalNS((VkDevice)device, (VkSwapchainKHR)swapchain, SWAPPY_SWAP_60FPS * interval);
 }
 
+static void detachWindow(SwappyDisplayMode mode)
+{
+	updateSwappyDisplayMode(swappyWindow, mode);
+	SwappyVk_setWindow((VkDevice)device, (VkSwapchainKHR)swapchain, nullptr);
+	swappyWindow = nullptr;
+}
+
 vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo)
 {
 	const bool nativePacing = config::FramePacing && config::VSync && !config::VariableRefreshRate
@@ -105,14 +114,16 @@ vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo)
 			{
 				void *window, *display;
 				context->getWindow(&window, &display);
-				SwappyVk_setWindow((VkDevice)device, (VkSwapchainKHR)swapchain, static_cast<ANativeWindow *>(window));
+				swappyWindow = static_cast<ANativeWindow *>(window);
+				SwappyVk_setWindow((VkDevice)device, (VkSwapchainKHR)swapchain, swappyWindow);
 			}
+			updateSwappyDisplayMode(nullptr, SwappyDisplayMode::Active);
 			SwappyVk_setSwapIntervalNS((VkDevice)device, (VkSwapchainKHR)swapchain, SWAPPY_SWAP_60FPS * gameSwapInterval);
 		}
 		else
 		{
 			// Preserve Swappy's present resources until the swapchain is idle.
-			SwappyVk_setWindow((VkDevice)device, (VkSwapchainKHR)swapchain, nullptr);
+			detachWindow(SwappyDisplayMode::Suspended);
 			SwappyVk_resetFramePacing((VkSwapchainKHR)swapchain);
 		}
 	}
@@ -129,7 +140,7 @@ void detachSwapchain()
 {
 	if (swappyAvailable)
 	{
-		SwappyVk_setWindow((VkDevice)device, (VkSwapchainKHR)swapchain, nullptr);
+		detachWindow(SwappyDisplayMode::Released);
 		SwappyVk_destroySwapchain((VkDevice)device, (VkSwapchainKHR)swapchain);
 	}
 	swapchain = nullptr;

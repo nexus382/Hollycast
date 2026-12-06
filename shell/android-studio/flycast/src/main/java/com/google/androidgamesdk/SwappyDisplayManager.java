@@ -1,3 +1,5 @@
+// Portions Copyright 2026 The Hollycast Authors
+
 package com.google.androidgamesdk;
 
 import android.annotation.TargetApi;
@@ -13,6 +15,8 @@ import android.util.Log;
 import android.view.Display;
 import android.view.Window;
 import android.view.WindowManager;
+
+import com.hollycast.emulator.BaseGLActivity;
 
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -143,6 +147,10 @@ public class SwappyDisplayManager implements DisplayManager.DisplayListener {
         mActivity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (mActivity instanceof BaseGLActivity) {
+                    ((BaseGLActivity) mActivity).requestSwappyDisplayMode(modeId);
+                    return;
+                }
                 Window w = mActivity.getWindow();
                 WindowManager.LayoutParams l = w.getAttributes();
                 if (DEBUG) {

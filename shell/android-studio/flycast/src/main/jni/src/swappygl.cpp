@@ -21,6 +21,7 @@
 #include "wsi/egl.h"
 #include "cfg/option.h"
 #include "jni_util.h"
+#include "swappy_display_mode.h"
 #include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 #ifdef SWAPPY
@@ -57,6 +58,7 @@ SwappyGLGC::~SwappyGLGC()
 {
 	if (swappyAvailable)
 	{
+		updateSwappyDisplayMode(swappyActive ? static_cast<ANativeWindow *>(window) : nullptr, SwappyDisplayMode::Released);
 		SwappyGL_setWindow(nullptr);
 		SwappyGL_destroy();
 	}
@@ -88,10 +90,12 @@ void SwappyGLGC::swap()
 		if (useSwappy)
 		{
 			SwappyGL_setWindow(static_cast<ANativeWindow *>(window));
+			updateSwappyDisplayMode(nullptr, SwappyDisplayMode::Active);
 			eglSwapInterval(display, 1);
 		}
 		else
 		{
+			updateSwappyDisplayMode(static_cast<ANativeWindow *>(window), SwappyDisplayMode::Suspended);
 			SwappyGL_setWindow(nullptr);
 			SwappyGL_resetFramePacing();
 		}
