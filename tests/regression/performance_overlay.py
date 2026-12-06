@@ -25,6 +25,7 @@ def function(source, signature):
 
 shim = r'''
 // Portions Copyright 2026 The Hollycast Authors
+#include <atomic>
 #include <cassert>
 #include <iostream>
 #include <map>
@@ -71,6 +72,8 @@ struct Settings {
 } settings;
 constexpr int DC_PLATFORM_DREAMCAST = 0;
 enum class Event { Resume, Start, Terminate, Pause, VBlank };
+enum class PendingRestart { Idle, Suspended, Save, Discard };
+static std::atomic<PendingRestart> pendingRestart{PendingRestart::Idle};
 bool game_started = false;
 struct Boxart { void resumePlaytime() {} void startPlaytime(const std::string&, const std::string&) {} void checkpointPlaytime(bool) {} } boxart;
 struct GamepadDevice { static void load_system_mappings() {} };
@@ -114,9 +117,9 @@ struct TestRenderQueue {
     enum Type { Render, RenderFramebuffer, Present, Stop, NoMessage };
     struct Message { Type type; int config = 0; };
     int dispatched = 0;
-    void render() { ++dispatched; }
+    void render(const Message&) { ++dispatched; }
     void renderFramebuffer(int) { ++dispatched; }
-    void present() { ++dispatched; }
+    void present(const Message&) { ++dispatched; }
 ''', function(renderer, 'bool execute(Message msg)'), '};']
 pieces.append(r'''
 int main() {

@@ -24,7 +24,6 @@
 #include "sdl/sdl.h"
 #endif
 #include "hw/pvr/Renderer_if.h"
-#include "emulator.h"
 #include "dx11_driver.h"
 #include "dx11_quad.h"
 #ifdef USE_HIKARU
@@ -34,6 +33,7 @@
 #include "ui/shader_preview_layout.h"
 #endif
 #include "imgui_impl_dx11.h"
+#include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 #include <dxgi1_6.h>
 #ifdef TARGET_UWP
@@ -89,15 +89,9 @@ bool DX11Context::init(bool keepCurrentWindow)
 	if (SUCCEEDED(hr))
 	{
 		dxgiFactory.as(dxgiFactory6);
-		if (dxgiFactory6) 
-		{
+		if (dxgiFactory6)
 			dxgiFactory6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter), (void **)&dxgiAdapter.get());
-			UINT tearing;
-			if (SUCCEEDED(dxgiFactory6->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing,
-			                                                 sizeof(tearing))) && tearing != 0)
-				allowTearing = true;
-			dxgiFactory6.reset();
-		}
+		dxgiFactory6.reset();
 	}
 	dxgiFactory.reset();
 
@@ -138,6 +132,14 @@ bool DX11Context::init(bool keepCurrentWindow)
 	vendorId = desc.VendorId;
 
 	dxgiAdapter->GetParent(__uuidof(IDXGIFactory1), (void **)&dxgiFactory.get());
+
+	// Tearing support is exposed by DXGI 1.5, independently of the adapter preference API.
+	ComPtr<IDXGIFactory5> dxgiFactory5;
+	dxgiFactory.as(dxgiFactory5);
+	BOOL tearing = FALSE;
+	if (dxgiFactory5 && SUCCEEDED(dxgiFactory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+			&tearing, sizeof(tearing))))
+		allowTearing = tearing != FALSE;
 
 	ComPtr<IDXGIFactory2> dxgiFactory2;
 	dxgiFactory.as(dxgiFactory2);
@@ -364,13 +366,23 @@ void DX11Context::Present()
 	if (!frameRendered)
 		return;
 	frameRendered = false;
-	bool swapOnVSync = !settings.input.fastForwardMode && config::VSync;
+	// DXGI requires Present(0, ALLOW_TEARING) on a tearing-capable flip swap chain for VRR.
+	const bool swapOnVSync = !settings.input.fastForwardMode
+			&& (config::VariableRefreshRate ? !allowTearing : bool(config::VSync));
+	const bool smoothPacing = mainui_frame_pacing_active();
+	if (swapchain && smoothPacing)
+	{
+		// Submit rendering work so the GPU can finish the frame during the pacing wait.
+		pDeviceContext->Flush();
+	}
+	mainui_wait_for_frame();
 	HRESULT hr;
 	if (!swapchain) {
 		hr = DXGI_ERROR_DEVICE_RESET;
 	}
 	else if (swapOnVSync) {
-		int swapInterval = std::clamp((int)(settings.display.refreshRate / 60.f * gameSwapInterval), 1, 4);
+		const int swapInterval = smoothPacing ? 1
+				: std::clamp((int)(settings.display.refreshRate / 60.f * gameSwapInterval), 1, 4);
 		hr = swapchain->Present(swapInterval, 0);
 	}
 	else {

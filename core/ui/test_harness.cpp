@@ -551,6 +551,7 @@ static Json state()
 		{"settings", {{"renderer", static_cast<int>(config::RendererType.get())},
 			{"host_renderer", static_cast<int>(config::RendererType.get())},
 			{"render_resolution", config::RenderResolution.get()}, {"vsync", config::VSync.get()},
+			{"smooth_frame_pacing", bool(config::SmoothFramePacing)}, {"variable_refresh_rate", bool(config::VariableRefreshRate)},
 			{"threaded_rendering", config::ThreadedRendering.get()}, {"frame_skip", config::SkipFrame.get()},
 			{"auto_frame_skip", config::AutoSkipFrame.get()}, {"show_fps", config::ShowFPS.get()},
 			{"dsp", config::DSPEnabled.get()}, {"osd", osd}}},

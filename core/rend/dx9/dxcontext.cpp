@@ -27,6 +27,7 @@
 #include "emulator.h"
 #include "dx9_driver.h"
 #include "imgui_impl_dx9.h"
+#include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 
 void DXContext::Create(void *window, void *display) {
@@ -257,6 +258,7 @@ void DXContext::Present()
 		}
 		return;
 	}
+	mainui_wait_for_frame();
 	HRESULT result = pDevice->Present(NULL, NULL, NULL, NULL);
 	// Handle loss of D3D9 device
 	if (result == D3DERR_DEVICELOST)

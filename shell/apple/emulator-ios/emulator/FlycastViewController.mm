@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 	Copyright (c) 2014 Karen Tsai (angelXwind). All rights reserved.
 
 	This file is part of Flycast.
@@ -21,6 +22,7 @@
 #import <Network/Network.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/CADisplayLink.h>
 
 #import <OpenGLES/ES3/gl.h>
 #import <OpenGLES/ES3/glext.h>
@@ -32,10 +34,13 @@
 #import "EditPadViewController.h"
 #import "EmulatorView.h"
 
+#include "DisplayFramePacer.h"
+
 #include "types.h"
 #include "wsi/context.h"
 #include "ui/mainui.h"
 #include "emulator.h"
+#include "hw/pvr/Renderer_if.h"
 #include "log/LogManager.h"
 #include "stdclass.h"
 #include "cfg/option.h"
@@ -174,6 +179,8 @@ static void updateAudioSession(Event event, void *)
 	BOOL showingKeyboard;
 	NSString *changeText;
 	NSString *obligateForBackspace;
+	CADisplayLink *displayLink;
+	DisplayFramePacer displayFramePacer;
 }
 
 - (id)initWithCoder:(NSCoder *)coder
@@ -234,10 +241,15 @@ static void updateAudioSession(Event event, void *)
     
     EmulatorView *emuView = (EmulatorView *)self.view;
     emuView.context = self.context;
-
-	// Set preferred refresh rate
-	[self setPreferredFramesPerSecond:60];
+	emuView.delegate = self;
+	emuView.enableSetNeedsDisplay = NO;
 	[EAGLContext setCurrentContext:self.context];
+
+	NSNotificationCenter *notifications = [NSNotificationCenter defaultCenter];
+	[notifications addObserver:self selector:@selector(renderingWillResignActive:)
+						   name:UIApplicationWillResignActiveNotification object:nil];
+	[notifications addObserver:self selector:@selector(renderingDidBecomeActive:)
+						   name:UIApplicationDidBecomeActiveNotification object:nil];
 
     if (@available(iOS 14.0, *)) {
         self.keyboardConnectObserver = [[NSNotificationCenter defaultCenter]
@@ -332,8 +344,6 @@ static void updateAudioSession(Event event, void *)
 		raise(SIGTRAP);
 	}
 #endif
-	mainui_init();
-
 	[self altKitStart];
 }
 
@@ -357,14 +367,51 @@ static void updateAudioSession(Event event, void *)
 	return UIRectEdgeAll;
 }
 
+- (void)viewDidAppear:(BOOL)animated
+{
+	[super viewDidAppear:animated];
+	if (displayLink != nil)
+		return;
+
+	UIScreen *screen = self.view.window.screen ?: [UIScreen mainScreen];
+	displayLink = [screen displayLinkWithTarget:self selector:@selector(drawDisplayFrame:)];
+	if (displayLink == nil)
+		return;
+
+	[EAGLContext setCurrentContext:self.context];
+	mainui_init();
+	displayLink.preferredFramesPerSecond = 60;
+	displayLink.paused = [UIApplication sharedApplication].applicationState != UIApplicationStateActive;
+	[displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
 - (void)viewDidDisappear:(BOOL)animated;
 {
 	[super viewDidDisappear:animated];
+	if (displayLink == nil)
+		return;
+
+	[displayLink invalidate];
+	displayLink = nil;
+	displayFramePacer.reset();
+	[EAGLContext setCurrentContext:self.context];
 	mainui_term();
+}
+
+- (void)renderingWillResignActive:(NSNotification *)notification
+{
+	displayLink.paused = YES;
+	displayFramePacer.reset();
+}
+
+- (void)renderingDidBecomeActive:(NSNotification *)notification
+{
+	displayLink.paused = NO;
 }
 
 - (void)dealloc
 {
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
 	[self deinitKeyboard];
 	IOSGamepad::removeAll();
 	EventManager::unlisten(Event::Resume, updatePointerLock);
@@ -690,11 +737,25 @@ bool checkTryDebug()
 	return YES;
 }
 
-#pragma mark - GLKView and GLKViewController delegate methods
+#pragma mark - Display link and GLKView delegate
 
-- (void)update
+- (void)drawDisplayFrame:(CADisplayLink *)link
 {
+	const CFTimeInterval target = link.targetTimestamp;
+	const CFTimeInterval refreshPeriod = target - link.timestamp;
+	const bool paced = mainui_frame_pacing_active() && link.timestamp > 0
+			&& refreshPeriod > 0 && refreshPeriod <= 1.0 / 15;
+	// GLKit presents as soon as display returns, so gate the drawable request
+	// before rendering and let the main run loop continue between display ticks.
+	if (paced && !displayFramePacer.isDue(target, refreshPeriod))
+		return;
 
+	[(GLKView *)self.view display];
+	const PvrFrameTiming timing = rend_take_frame_timing();
+	if (paced && mainui_frame_pacing_active())
+		displayFramePacer.observe(target, refreshPeriod, timing.cycles, timing.fieldCycles, SH4_MAIN_CLOCK);
+	else
+		displayFramePacer.reset();
 }
 
 - (void)glkView:(GLKView *)view drawInRect:(CGRect)rect

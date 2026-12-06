@@ -250,6 +250,7 @@ private:
 	u32 height = 0;
 	bool resized = false;
 	bool swapOnVSync = true;
+	bool variableRefresh = false;
 	vk::UniqueInstance instance;
 	vk::PhysicalDevice physicalDevice;
 

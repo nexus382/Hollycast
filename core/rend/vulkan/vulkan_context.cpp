@@ -26,6 +26,7 @@
 #include "imgui_impl_vulkan.h"
 #include "ui/gui.h"
 #ifndef LIBRETRO
+#include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 #include "ui/settings_new.h"
 #include "ui/shader_preview_layout.h"
@@ -807,10 +808,13 @@ void VulkanContext::CreateSwapChain()
 			}
 			SetWindowSize(swapchainExtent.width, swapchainExtent.height);
 			resized = false;
+			// Cache the requested mode even while minimized so Present does not retry every frame.
+			variableRefresh = !settings.input.fastForwardMode && config::VariableRefreshRate;
+			swapOnVSync = !settings.input.fastForwardMode && (config::VSync || variableRefresh);
 			if (!IsValid())
 				throw InvalidVulkanContext();
 
-			// The FIFO present mode is guaranteed by the spec to be supported
+			// FIFO lets the presentation engine handle display timing, including VRR when available.
 			vk::PresentModeKHR swapchainPresentMode = vk::PresentModeKHR::eFifo;
 			// Use FIFO if VSync is enabled, otherwise use Immediate, or Mailbox if Immediate not available
 			if (!swapOnVSync)
@@ -835,7 +839,7 @@ void VulkanContext::CreateSwapChain()
 				}
 			}
 #ifndef SWAPPY
-			if (swapOnVSync && config::DupeFrames && settings.display.refreshRate > 60.f)
+			if (swapOnVSync && !variableRefresh && config::DupeFrames && settings.display.refreshRate > 60.f)
 				swapInterval = settings.display.refreshRate / 60.f;
 			else
 #endif
@@ -1217,6 +1221,7 @@ void VulkanContext::Present() noexcept
 	{
 		try {
 			DoSwapAutomation();
+			mainui_wait_for_frame();
 			vk::Result res = swappyvk::present(presentQueue, vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentImage]), 1, &(*swapChain), &currentImage));
 			if (res == vk::Result::eSuccess || res == vk::Result::eSuboptimalKHR)
 				performance_overlay::recordPresentedFrame();
@@ -1233,8 +1238,8 @@ void VulkanContext::Present() noexcept
 				resized = true;
 #endif
 #ifndef SWAPPY
-			if (lastFrameView && IsValid() && !gui_is_open()
-					&& swapOnVSync && config::DupeFrames)
+			if (lastFrameView && IsValid() && !gui_is_open() && !mainui_frame_pacing_active()
+					&& swapOnVSync && !variableRefresh && config::DupeFrames)
 			{
 				const int interval = swapInterval * gameSwapInterval;
 				for (int i = 1; i < interval && !resized; i++)
@@ -1266,11 +1271,10 @@ void VulkanContext::Present() noexcept
 		}
 		renderDone = false;
 	}
-	if (swapOnVSync == (settings.input.fastForwardMode || !config::VSync))
-	{
-		swapOnVSync = (!settings.input.fastForwardMode && config::VSync);
+	const bool useVariableRefresh = !settings.input.fastForwardMode && config::VariableRefreshRate;
+	const bool useVSync = !settings.input.fastForwardMode && (config::VSync || useVariableRefresh);
+	if (swapOnVSync != useVSync || variableRefresh != useVariableRefresh)
 		resized = true;
-	}
 	if (resized)
 		try {
 			CreateSwapChain();
@@ -1643,6 +1647,17 @@ void VulkanContext::term()
 	lastFrameView = nullptr;
 	if (device && graphicsQueue)
 		WaitIdle();
+#ifdef SWAPPY
+	// Swappy's present semaphores belong to the present queue, which can be separate.
+	if (device && presentQueue && presentQueue != graphicsQueue)
+	{
+		try {
+			presentQueue.waitIdle();
+		} catch (const vk::Error& err) {
+			WARN_LOG(RENDERER, "VulkanContext::term: present queue waitIdle failed: %s", err.what());
+		}
+	}
+#endif
 	if (device && !drawFences.empty())
 	{
 		std::vector<vk::Fence> allFences = vk::uniqueToRaw(drawFences);
@@ -1674,6 +1689,7 @@ void VulkanContext::term()
 	ResetGpuTiming();
 	gpuTimingAvailable = false;
 	ShaderCompiler::Term();
+	swappyvk::detachSwapchain();
 	swapChain.reset();
 	imageViews.clear();
 	framebuffers.clear();

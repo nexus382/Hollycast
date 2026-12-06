@@ -24,6 +24,7 @@
 #ifdef USE_EGL
 #include "types.h"
 #include "cfg/option.h"
+#include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 
 #ifndef EGL_OPENGL_ES3_BIT
@@ -263,12 +264,18 @@ void EGLGraphicsContext::swap()
 
 void EGLGraphicsContext::changeSwapInterval()
 {
-	if (!gameSwapIntervalChanged && swapOnVSync == (!settings.input.fastForwardMode && config::VSync))
+	const bool useVariableRefresh = !settings.input.fastForwardMode && config::VariableRefreshRate;
+	const bool onVSync = !settings.input.fastForwardMode && (config::VSync || useVariableRefresh);
+	const bool useSingleRefresh = useVariableRefresh || (onVSync && mainui_frame_pacing_active());
+	if (!gameSwapIntervalChanged && swapOnVSync == onVSync && singleRefresh == useSingleRefresh)
 		return;
-	swapOnVSync = (!settings.input.fastForwardMode && config::VSync);
+	swapOnVSync = onVSync;
+	singleRefresh = useSingleRefresh;
 	gameSwapIntervalChanged = false;
 	currentSwapInterval = 0;
-	if (swapOnVSync)
+	if (singleRefresh)
+		currentSwapInterval = 1;
+	else if (swapOnVSync)
 	{
 		if (settings.display.refreshRate > 60.f)
 			currentSwapInterval = settings.display.refreshRate / 60.f * gameSwapInterval;

@@ -167,6 +167,12 @@ Option<std::string, false> PostProcessShaderDirectory("rend.PostProcessShaderDir
 OptionString PostProcessShaderParameters("rend.PostProcessShaderParameters");
 OptionString PostProcessShaderTechnique("rend.PostProcessShaderTechnique");
 Option<bool> VSync("rend.vsync", true);
+#ifndef LIBRETRO
+Option<bool> SmoothFramePacing("rend.SmoothFramePacing", true);
+#endif
+#if !defined(LIBRETRO) && !defined(TARGET_IPHONE) && !defined(__ANDROID__) && !defined(TARGET_UWP) && !defined(__SWITCH__)
+Option<bool, false> VariableRefreshRate("rend.VariableRefreshRate", false);
+#endif
 Option<int64_t> PixelBufferSize("rend.PixelBufferSize", 512_MB);
 Option<int> AnisotropicFiltering("rend.AnisotropicFiltering", 1);
 Option<int> TextureFiltering("rend.TextureFiltering", 0); // Default

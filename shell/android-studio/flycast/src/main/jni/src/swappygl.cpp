@@ -21,6 +21,7 @@
 #include "wsi/egl.h"
 #include "cfg/option.h"
 #include "jni_util.h"
+#include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 #ifdef SWAPPY
 
@@ -36,11 +37,9 @@ public:
 	void swap() override;
 
 private:
-	void changeSwapInterval();
-	void activate(bool enable);
-
+	bool swappyInitAttempted = false;
 	bool swappyAvailable = false;
-	bool enabled = false;
+	bool swappyActive = false;
 };
 
 extern jobject g_activity;
@@ -52,77 +51,68 @@ void EGLGraphicsContext::Create(void *window, void *display) {
 SwappyGLGC::SwappyGLGC(void *window, void *display)
 	: EGLGraphicsContext(window, display)
 {
-	activate(config::FramePacing);
 }
 
-SwappyGLGC::~SwappyGLGC() {
-	activate(false);
-}
-
-void SwappyGLGC::activate(bool enable)
+SwappyGLGC::~SwappyGLGC()
 {
-	if (this->enabled == enable)
-		return;
-	this->enabled = enable;
-	if (enable && g_activity != nullptr)
-	{
-		SwappyGL_init(jni::env(), g_activity);
-		swappyAvailable = SwappyGL_isEnabled();
-		if (swappyAvailable)
-		{
-			SwappyGL_setWindow((ANativeWindow *)window);
-			SwappyGL_setSwapIntervalNS(SWAPPY_SWAP_60FPS);
-			SwappyGL_setAutoSwapInterval(false);
-			SwappyGL_setAutoPipelineMode(false);
-		}
-	}
-	else
+	if (swappyAvailable)
 	{
 		SwappyGL_setWindow(nullptr);
 		SwappyGL_destroy();
-		swappyAvailable = false;
 	}
 }
 
 void SwappyGLGC::swap()
 {
-	activate(config::FramePacing);
-	do_swap_automation();
-	changeSwapInterval();
-	const bool presented = swapOnVSync && swappyAvailable
-		? SwappyGL_swap(display, surface)
-		: eglSwapBuffers(display, surface) == EGL_TRUE;
-	if (presented)
-		performance_overlay::recordPresentedFrame();
-}
-
-void SwappyGLGC::changeSwapInterval()
-{
-	if (!swappyAvailable) {
-		EGLGraphicsContext::changeSwapInterval();
-		return;
-	}
-	if (!gameSwapIntervalChanged
-			&& swapOnVSync == (!settings.input.fastForwardMode && config::VSync))
-		return;
-	gameSwapIntervalChanged = false;
-	const bool oldSwapOnVSync = swapOnVSync;
-	swapOnVSync = (!settings.input.fastForwardMode && config::VSync);
-	if (swapOnVSync)
+	const bool nativePacing = config::FramePacing && config::VSync && !config::VariableRefreshRate
+			&& !settings.input.fastForwardMode && !mainui_frame_pacing_active();
+	if (nativePacing && !swappyInitAttempted && g_activity != nullptr)
 	{
-		if (!oldSwapOnVSync)
-			// put swappy back in control
+		swappyInitAttempted = true;
+		swappyAvailable = SwappyGL_init(jni::env(), g_activity);
+		if (swappyAvailable)
+		{
+			SwappyGL_setAutoSwapInterval(false);
+			SwappyGL_setAutoPipelineMode(false);
+		}
+		else
+			SwappyGL_destroy();
+	}
+
+	const bool useSwappy = nativePacing && swappyAvailable;
+	if (swappyActive != useSwappy)
+	{
+		swappyActive = useSwappy;
+		// Reapply the interval when EGL and Swappy hand presentation back and forth.
+		gameSwapIntervalChanged = true;
+		if (useSwappy)
+		{
+			SwappyGL_setWindow(static_cast<ANativeWindow *>(window));
 			eglSwapInterval(display, 1);
-		currentSwapInterval = gameSwapInterval;
-		if (swappyAvailable) {
-			SwappyGL_setSwapIntervalNS(SWAPPY_SWAP_60FPS * currentSwapInterval);
-			NOTICE_LOG(RENDERER, "Swap interval changed to %d (EGL max %d)", currentSwapInterval, maxSwapInterval);
+		}
+		else
+		{
+			SwappyGL_setWindow(nullptr);
+			SwappyGL_resetFramePacing();
 		}
 	}
-	else {
-		// No way to disable swappy so use EGL to disable sync wait
-		eglSwapInterval(display, 0);
+
+	if (!useSwappy)
+	{
+		EGLGraphicsContext::swap();
+		return;
 	}
+
+	do_swap_automation();
+	if (gameSwapIntervalChanged)
+	{
+		gameSwapIntervalChanged = false;
+		currentSwapInterval = gameSwapInterval;
+		SwappyGL_setSwapIntervalNS(SWAPPY_SWAP_60FPS * currentSwapInterval);
+		NOTICE_LOG(RENDERER, "Swap interval changed to %d (EGL max %d)", currentSwapInterval, maxSwapInterval);
+	}
+	if (SwappyGL_swap(display, surface))
+		performance_overlay::recordPresentedFrame();
 }
 
 #endif	// SWAPPY
