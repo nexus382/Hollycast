@@ -1896,6 +1896,8 @@ TEST_F(BoxartTest, DeletedTgdbArcadeCoverRemainsEligible)
 	EXPECT_TRUE(queued.busy);
 }
 
+} // namespace
+
 TEST_F(BoxartTest, ExpiredLegacyCooldownCanRetryAfterTgdbMiss)
 {
 	config::ArtworkProvider = 0;
