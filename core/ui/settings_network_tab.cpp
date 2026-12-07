@@ -252,9 +252,19 @@ static void renderRemotePlaySettings()
 
 	if (!session.running)
 	{
-		const bool openGL = isOpenGL(config::RendererType);
-		if (!openGL)
+#if defined(USE_OPENGL) && defined(USE_VULKAN)
+		const bool supportedRenderer = isOpenGL(config::RendererType) || isVulkan(config::RendererType);
+		if (!supportedRenderer)
+			ImGui::TextWrapped("%s", T("Select OpenGL or Vulkan in Video settings to stream gameplay."));
+#elif defined(USE_VULKAN)
+		const bool supportedRenderer = isVulkan(config::RendererType);
+		if (!supportedRenderer)
+			ImGui::TextWrapped("%s", T("Select Vulkan in Video settings to stream gameplay."));
+#else
+		const bool supportedRenderer = isOpenGL(config::RendererType);
+		if (!supportedRenderer)
 			ImGui::TextWrapped("%s", T("Select OpenGL in Video settings to stream gameplay."));
+#endif
 		const bool needsCloudflared = internet && !remoteplay::cloudflaredAvailable();
 		if (needsCloudflared)
 #ifdef __ANDROID__
@@ -270,7 +280,7 @@ static void renderRemotePlaySettings()
 			ImGui::TextWrapped(T("After starting, join on this PC at http://127.0.0.1:%d. Home-network addresses will also appear here."),
 					std::clamp(port, 1, 65535));
 		{
-			DisabledScope disabled(!openGL || needsCloudflared);
+			DisabledScope disabled(!supportedRenderer || needsCloudflared);
 			if (ImGui::Button(internet ? T("Start Internet Remote Play") : T("Start Local Remote Play")))
 			{
 				tunnelError.clear();

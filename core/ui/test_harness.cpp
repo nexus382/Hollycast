@@ -88,7 +88,14 @@ bool acceptsControllerInput(std::string_view api, std::string_view id)
 {
 	constexpr std::string_view phoneRodPrefix = "phone_fishing_rod_uid";
 	constexpr std::string_view phoneWheelPrefix = "phone_steering_wheel_uid";
-	return !controllerInputOwned() || api == ControllerApiName
+	if (!controllerInputOwned() || api == ControllerApiName)
+		return true;
+	// Explicit opt-in for testing the real browser-to-guest input path.
+	static const bool allowRemotePlay = [] {
+		const char *value = std::getenv("HOLLYCAST_HARNESS_ALLOW_REMOTE_PLAY");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return (allowRemotePlay && api == "remoteplay")
 			|| (api == "remoteplay"
 				&& ((allowPhoneRodInput.load(std::memory_order_relaxed)
 					&& id.substr(0, phoneRodPrefix.size()) == phoneRodPrefix)

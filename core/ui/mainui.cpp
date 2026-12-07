@@ -294,7 +294,8 @@ void mainui_loop(bool forceStart)
 #endif
 				test_harness::presented();
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
-				remoteplay::capturePresentedFrame();
+				if (!isVulkan(currentHostRenderer))
+					remoteplay::capturePresentedFrame();
 #endif
 			} catch (const FlycastException& e) {
 				forceReinit = true;
