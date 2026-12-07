@@ -56,6 +56,7 @@
 #include <cstring>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace hikaru::frontend {
@@ -162,6 +163,11 @@ bool audioModeKnown = false, previousFastForward = false, previousMuted = false,
 HikaruEngine* engine = nullptr;
 std::unique_ptr<graphics::Device> nativeGraphics;
 GlShaderPresentation glShaderPresentation;
+// GPU objects remain owned by the render thread and its context.
+std::thread::id lastOutputThread;
+GraphicsContext* lastOutputContext = nullptr;
+int lastOutputWidth = 0;
+int lastOutputHeight = 0;
 unsigned internalWidth = 0, internalHeight = 0;
 float internalAspectRatio = 0;
 uint64_t clocks = 0;
@@ -533,6 +539,7 @@ void releaseGraphicsLocked() {
     }
     nativeGraphics.reset();
     glShaderPresentation.reset();
+    lastOutputContext = nullptr;
 }
 }
 void releaseGraphics() {
@@ -553,6 +560,7 @@ void suspendGraphics() {
         loadStateEventGeneration.store(generation, std::memory_order_release);
     graphics::Device::Scope graphicsScope(nativeGraphics.get());
     glShaderPresentation.reset();
+    lastOutputContext = nullptr;
     if (!engine) { nativeGraphics.reset(); return; }
     if (hikaru_engine_get_bram(engine, savedBram.data(), savedBram.size()) == 0) {
         hasSavedBram = true;
@@ -1133,6 +1141,13 @@ static bool renderFrame() {
             && (nativeGraphics ? nativeGraphics->needsSceneDepth() : glShaderPresentation.needsSceneDepth());
     hikaru_engine_set_depth_output(engine, exportDepth);
     const auto present = [&](uint32_t depthTexture) {
+        {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            lastOutputThread = std::this_thread::get_id();
+            lastOutputContext = graphicsContext;
+            lastOutputWidth = outputWidth;
+            lastOutputHeight = outputHeight;
+        }
         if (nativeGraphics)
             nativeGraphics->present(depthTexture);
         else
@@ -1400,6 +1415,39 @@ void framePresented() {
         loadStateEventGeneration.compare_exchange_strong(restored, 0, std::memory_order_acq_rel);
     }
 }
+bool getLastFrame(std::vector<uint8_t>& rgb, int& width, int& height) {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    if (!lastOutputContext || lastOutputThread != std::this_thread::get_id()
+            || GraphicsContext::Instance() != lastOutputContext)
+        return false;
+    if (!nativeGraphics && !glGetString(GL_VERSION))
+        return false;
+    try {
+        std::vector<uint8_t> rgba(size_t(lastOutputWidth) * lastOutputHeight * 4);
+        const bool captured = nativeGraphics
+            ? nativeGraphics->readOutput(rgba.data(), lastOutputWidth, lastOutputHeight)
+            : hikaru_engine_read_gl_output(engine, lastOutputWidth, lastOutputHeight, rgba.data());
+        if (!captured)
+            return false;
+
+        width = width > 0 ? std::min(width, lastOutputWidth) : lastOutputWidth;
+        height = std::max(1, width * lastOutputHeight / lastOutputWidth);
+        rgb.resize(size_t(width) * height * 3);
+        for (int y = 0; y < height; ++y) {
+            const int sourceY = lastOutputHeight - 1 - y * lastOutputHeight / height;
+            for (int x = 0; x < width; ++x) {
+                const int sourceX = x * lastOutputWidth / width;
+                const auto* pixel = rgba.data() + (size_t(sourceY) * lastOutputWidth + sourceX) * 4;
+                std::copy_n(pixel, 3, rgb.data() + (size_t(y) * width + x) * 3);
+            }
+        }
+        return true;
+    } catch (const std::exception& error) {
+        WARN_LOG(RENDERER, "Hikaru screenshot readback failed: %s", error.what());
+        return false;
+    }
+}
+
 bool render() {
     try { return renderFrame(); }
     catch (const FlycastException&) { throw; }

@@ -2,6 +2,7 @@
     Created on: Oct 18, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -44,6 +45,7 @@ protected:
 	EGLSurface surface = EGL_NO_SURFACE;
 	EGLContext context = EGL_NO_CONTEXT;
 	bool swapOnVSync = false;
+	bool singleRefresh = false;
 	int maxSwapInterval = 1;
 	int currentSwapInterval = 1;
 };

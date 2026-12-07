@@ -92,9 +92,9 @@ public:
 		joystickInput(0, 0);
 		gamepad_axis_input(DC_AXIS_LT, -32768);
 		gamepad_axis_input(DC_AXIS_RT, -32768);
-		if (previousFastForward)
-			gamepad_btn_input(EMU_BTN_FFORWARD, false);
-		previousFastForward = false;
+		if (fastForwardTouches != 0)
+			gamepad_btn_input(fastForwardKey, false);
+		fastForwardTouches = 0;
 		if (rewindTouches != 0)
 			gamepad_btn_input(EMU_BTN_REWIND, false);
 		rewindTouches = 0;
@@ -113,6 +113,21 @@ public:
 			return;
 		if (handleButtonInput(buttonState, kcode, pressed))
 			return;
+		if (kcode == EMU_BTN_FFORWARD)
+		{
+			if (pressed)
+			{
+				if (fastForwardTouches++ == 0)
+				{
+					// Keep the action chosen on the first touch until the last release.
+					fastForwardKey = config::VirtualGamepadFastForwardHold ? EMU_BTN_FFORWARD_HOLD : EMU_BTN_FFORWARD;
+					gamepad_btn_input(fastForwardKey, true);
+				}
+			}
+			else if (fastForwardTouches != 0 && --fastForwardTouches == 0)
+				gamepad_btn_input(fastForwardKey, false);
+			return;
+		}
 		if (kcode == EMU_BTN_REWIND)
 		{
 			// Keep the hold active until the last touch is released.
@@ -152,17 +167,14 @@ public:
 				gamepad_btn_input(kcode & (DC_DPAD_UP | DC_DPAD_DOWN), pressed);
 			}
 			else
-			{
-				if (kcode == EMU_BTN_FFORWARD)
-					previousFastForward = pressed;
 				gamepad_btn_input(kcode, pressed);
-			}
 		}
 	}
 
 private:
 	u32 buttonState = 0;
-	bool previousFastForward = false;
+	DreamcastKey fastForwardKey = EMU_BTN_NONE;
+	unsigned fastForwardTouches = 0;
 	unsigned rewindTouches = 0;
 };
 #endif

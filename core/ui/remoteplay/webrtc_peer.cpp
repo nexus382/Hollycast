@@ -54,6 +54,7 @@ struct RtcSession
 {
 	RtcSendCallback send;
 	RtcInputCallback input;
+	bool inputOnly = false;
 	std::shared_ptr<rtc::PeerConnection> pc;
 	std::shared_ptr<rtc::Track> track;
 	std::shared_ptr<rtc::RtpPacketizationConfig> videoRtpConfig;
@@ -137,16 +138,19 @@ void createPeer(int player, const std::shared_ptr<RtcSession>& session)
 	});
 #endif
 	rtc::Configuration config;
-	config.forceMediaTransport = true;
+	config.forceMediaTransport = !session->inputOnly;
 	config.disableAutoNegotiation = true;
-	config.iceServers.emplace_back("stun:stun.l.google.com:19302");
-	std::string turnUrl = (std::string)config::RemotePlayTurnUrl;
-	if (!turnUrl.empty())
+	if (!session->inputOnly)
 	{
-		rtc::IceServer turn(turnUrl);
-		turn.username = (std::string)config::RemotePlayTurnUsername;
-		turn.password = (std::string)config::RemotePlayTurnPassword;
-		config.iceServers.emplace_back(turn);
+		config.iceServers.emplace_back("stun:stun.l.google.com:19302");
+		std::string turnUrl = (std::string)config::RemotePlayTurnUrl;
+		if (!turnUrl.empty())
+		{
+			rtc::IceServer turn(turnUrl);
+			turn.username = (std::string)config::RemotePlayTurnUsername;
+			turn.password = (std::string)config::RemotePlayTurnPassword;
+			config.iceServers.emplace_back(turn);
+		}
 	}
 	auto pc = std::make_shared<rtc::PeerConnection>(config);
 	session->pc = pc;
@@ -172,31 +176,35 @@ void createPeer(int player, const std::shared_ptr<RtcSession>& session)
 			keyframeRequested = true;
 	});
 
-	const uint32_t ssrc = 42 + (uint32_t)player;
-	rtc::Description::Video media("video", rtc::Description::Direction::SendOnly);
-	media.addH264Codec(96);
-	media.addExtMap({ playoutDelayId, playoutDelayUri, rtc::Description::Direction::SendOnly });
-	media.addSSRC(ssrc, "remoteplay", "remoteplay", "video");
-	auto track = pc->addTrack(media);
-	auto rtpConfig = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "remoteplay", 96, rtc::H264RtpPacketizer::ClockRate);
-	// Prefer prompt display for interactive video. The wire units are 10 ms.
-	rtpConfig->playoutDelayMin = 0;
-	rtpConfig->playoutDelayMax = 3;
-	session->videoRtpConfig = rtpConfig;
-	auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::Length, rtpConfig);
-	packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(rtpConfig));
-	packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
-	packetizer->addToChain(std::make_shared<rtc::PliHandler>([] { keyframeRequested = true; }));
-	track->setMediaHandler(packetizer);
-	session->track = track;
-	rtc::Description::Audio audio("audio", rtc::Description::Direction::SendOnly);
-	audio.addOpusCodec(111, "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1");
-	audio.addSSRC(100 + player, "remoteplay", "remoteplay", "audio");
-	session->audioTrack = pc->addTrack(audio);
-	auto audioConfig = std::make_shared<rtc::RtpPacketizationConfig>(100 + player, "remoteplay", 111, 48000);
-	auto audioPacketizer = std::make_shared<rtc::OpusRtpPacketizer>(audioConfig);
-	audioPacketizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(audioConfig));
-	session->audioTrack->setMediaHandler(audioPacketizer);
+	if (!session->inputOnly)
+	{
+		const uint32_t ssrc = 42 + (uint32_t)player;
+		rtc::Description::Video media("video", rtc::Description::Direction::SendOnly);
+		media.addH264Codec(96);
+		media.addExtMap({ playoutDelayId, playoutDelayUri, rtc::Description::Direction::SendOnly });
+		media.addSSRC(ssrc, "remoteplay", "remoteplay", "video");
+		auto track = pc->addTrack(media);
+		auto rtpConfig = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "remoteplay", 96, rtc::H264RtpPacketizer::ClockRate);
+		// Prefer prompt display for interactive video. The wire units are 10 ms.
+		rtpConfig->playoutDelayMin = 0;
+		rtpConfig->playoutDelayMax = 3;
+		session->videoRtpConfig = rtpConfig;
+		auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::Length, rtpConfig);
+		packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(rtpConfig));
+		packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+		packetizer->addToChain(std::make_shared<rtc::PliHandler>([] { keyframeRequested = true; }));
+		track->setMediaHandler(packetizer);
+		session->track = track;
+		rtc::Description::Audio audio("audio", rtc::Description::Direction::SendOnly);
+		audio.addOpusCodec(111, "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1");
+		audio.addSSRC(100 + player, "remoteplay", "remoteplay", "audio");
+		session->audioTrack = pc->addTrack(audio);
+		auto audioConfig = std::make_shared<rtc::RtpPacketizationConfig>(100 + player, "remoteplay", 111, 48000);
+		auto audioPacketizer = std::make_shared<rtc::OpusRtpPacketizer>(audioConfig);
+		audioPacketizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(audioConfig));
+		session->audioTrack->setMediaHandler(audioPacketizer);
+
+	}
 
 	// Controller input follows the same direct route as video instead of
 	// taking a second trip through the HTTPS tunnel. Reliable delivery keeps
@@ -215,27 +223,36 @@ void createPeer(int player, const std::shared_ptr<RtcSession>& session)
 				input(*text);
 		}
 	});
-
-	pc->setLocalDescription();
-	keyframeRequested = true;
 }
 
 } // namespace
 
 bool webrtcAvailable() { return h264EncoderAvailable(); }
+bool webrtcInputAvailable() { return true; }
 
-void rtcSessionStart(int player, RtcSendCallback send, RtcInputCallback input)
+void rtcSessionStart(int player, RtcSendCallback send, RtcInputCallback input, bool inputOnly)
 {
 	auto session = std::make_shared<RtcSession>();
 	session->send = std::move(send);
 	session->input = std::move(input);
-	{
-		std::lock_guard<std::mutex> lock(rtcMutex);
-		rtcSessions[player] = session;
-	}
+	session->inputOnly = inputOnly;
 	try {
 		createPeer(player, session);
-	} catch (...) {}
+		{
+			// Media workers can visit this peer as soon as it appears in the map.
+			std::lock_guard<std::mutex> lock(rtcMutex);
+			rtcSessions[player] = session;
+		}
+		// Signaling can call back into the session, so start it after publication.
+		session->pc->setLocalDescription();
+		keyframeRequested = true;
+	} catch (...) {
+		WARN_LOG(NETWORK, "Remote Play could not start WebRTC for player %d", player + 1);
+		std::lock_guard<std::mutex> lock(rtcMutex);
+		auto it = rtcSessions.find(player);
+		if (it != rtcSessions.end() && it->second == session)
+			rtcSessions.erase(it);
+	}
 }
 
 void rtcSessionStop(int player)
@@ -288,7 +305,8 @@ void rtcSessionHandleMessage(int player, const std::string& json)
 				session->pc->setRemoteDescription(std::move(answer));
 				// The outgoing packetizer reads this field under the same lock in rtcPushSample.
 				std::lock_guard<std::mutex> lock(rtcMutex);
-				session->videoRtpConfig->playoutDelayId = usePlayoutDelay ? playoutDelayId : 0;
+				if (session->videoRtpConfig)
+					session->videoRtpConfig->playoutDelayId = usePlayoutDelay ? playoutDelayId : 0;
 			}
 		}
 		else if (kind == "candidate" && session->pc != nullptr)
@@ -360,7 +378,8 @@ void rtcPushAudioSample(const std::vector<u8>& packet, uint32_t timestamp)
 #else // HOLLYCAST_HAVE_WEBRTC
 
 bool webrtcAvailable() { return false; }
-void rtcSessionStart(int, RtcSendCallback, RtcInputCallback) {}
+bool webrtcInputAvailable() { return false; }
+void rtcSessionStart(int, RtcSendCallback, RtcInputCallback, bool) {}
 void rtcSessionStop(int) {}
 void rtcSessionHandleMessage(int, const std::string&) {}
 bool rtcSessionConnected(int) { return false; }

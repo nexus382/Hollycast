@@ -56,7 +56,7 @@ public:
 			bool alphaTest, bool clipInside, bool dithering, int sampleTextureFilter, int maxFilteredTextureSize, bool secondAccum);
 	const ComPtr<ID3D11VertexShader>& getVertexShader(bool gouraud, bool naomi2);
 	const ComPtr<ID3D11PixelShader>& getModVolShader();
-	const ComPtr<ID3D11VertexShader>& getMVVertexShader(bool naomi2);
+	const ComPtr<ID3D11VertexShader>& getMVVertexShader(bool naomi2, bool stereoResolve = false);
 	const ComPtr<ID3D11PixelShader>& getQuadPixelShader();
 	const ComPtr<ID3D11VertexShader>& getQuadVertexShader(bool rotate);
 
@@ -73,7 +73,7 @@ private:
 	std::unordered_map<u64, ComPtr<ID3D11PixelShader>> shaders;
 	ComPtr<ID3D11VertexShader> vertexShaders[8];
 	ComPtr<ID3D11PixelShader> modVolShader;
-	ComPtr<ID3D11VertexShader> modVolVertexShaders[4];
+	ComPtr<ID3D11VertexShader> modVolVertexShaders[6];
 	ComPtr<ID3D11PixelShader> quadPixelShader;
 	ComPtr<ID3D11VertexShader> quadVertexShader;
 	ComPtr<ID3D11VertexShader> quadRotateVertexShader;

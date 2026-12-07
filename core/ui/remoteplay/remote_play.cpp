@@ -23,6 +23,7 @@
 // explicit LAN bind) is how phones reach it. A session PIN gates login.
 #include "remote_play.h"
 #include "remote_play_page.h"
+#include "fishing_rod_page.h"
 #include "remote_play_protocol.h"
 #include "cloudflare_tunnel.h"
 #include "cfg/option.h"
@@ -69,8 +70,11 @@ constexpr auto loginGuardDuration = std::chrono::minutes(1);
 constexpr auto joinTimeout = std::chrono::seconds(10);
 constexpr auto pingInterval = std::chrono::seconds(3);
 constexpr auto pongTimeout = std::chrono::seconds(8);
+constexpr auto phoneInputTimeout = std::chrono::seconds(3);
+constexpr auto rodRumbleInterval = std::chrono::milliseconds(50);
 
 std::atomic<bool> running { false };
+std::mutex lifecycleMutex;
 sock_t listenSocket = INVALID_SOCKET;
 std::thread acceptThread;
 std::thread captureThread;
@@ -79,6 +83,8 @@ std::mutex stateMutex;
 std::string sessionPin;
 std::string startError;
 int sessionPort = 0;
+PhoneController sessionPhoneController = PhoneController::None;
+int sessionPhonePort = -1;
 bool secureSessionCookie = false;
 struct PlayerSession
 {
@@ -183,6 +189,18 @@ std::string headerValue(const HttpRequest& req, const char *name)
 {
 	auto it = req.headers.find(name);
 	return it == req.headers.end() ? "" : it->second;
+}
+
+bool phoneOriginAllowed(const HttpRequest& req)
+{
+	const std::string origin = headerValue(req, "origin");
+	if (secureSessionCookie)
+	{
+		const auto tunnel = tunnelStatus();
+		return tunnel.state == TunnelState::Running && origin == tunnel.publicUrl;
+	}
+	const std::string host = headerValue(req, "host");
+	return !host.empty() && origin == "http://" + host;
 }
 
 // Wait for input without setting a socket receive timeout. The WebSocket
@@ -373,8 +391,13 @@ void handleLogin(sock_t sock, const HttpRequest& req)
 	detail::jsonString(req.body, "pin", pin);
 	int requested = -1;
 	double playerNum = -1;
-	if (detail::jsonNumber(req.body, "player", playerNum) && playerNum >= 0)
-		requested = playerNum < 4 ? (int)playerNum : 4;
+	if (detail::jsonNumber(req.body, "player", playerNum))
+	{
+		if (sessionPhonePort >= 0 && (!std::isfinite(playerNum) || std::floor(playerNum) != playerNum || playerNum < 0))
+			requested = 4;
+		else if (playerNum >= 0)
+			requested = playerNum < 4 ? (int)playerNum : 4;
+	}
 	std::string expected;
 	{
 		std::lock_guard<std::mutex> lock(stateMutex);
@@ -391,21 +414,33 @@ void handleLogin(sock_t sock, const HttpRequest& req)
 		sendResponse(sock, 403, "Forbidden", "application/json", "{\"error\":\"Wrong PIN.\"}");
 		return;
 	}
+	if ((requested >= 0 || sessionPhoneController == PhoneController::SteeringWheel)
+			&& sessionPhonePort >= 0 && requested != sessionPhonePort)
+	{
+		sendResponse(sock, 400, "Bad Request", "application/json",
+				sessionPhoneController == PhoneController::FishingRod
+				? "{\"error\":\"This player has no phone rod. Scan the QR code for the fishing controller in Hollycast.\"}"
+				: "{\"error\":\"This player has no phone wheel. Scan the QR code for the steering wheel in Hollycast.\"}");
+		return;
+	}
 	const std::string token = makeToken();
 	int slot;
 	{
 		std::lock_guard<std::mutex> lock(stateMutex);
 		const auto now = Clock::now();
 		expireJoiningSessions(now);
-		slot = slots.claim(requested);
+		slot = slots.claim(sessionPhonePort < 0 ? requested : sessionPhonePort);
 		if (slot >= 0)
 			sessions.emplace(token, PlayerSession { slot, now + joinTimeout });
 	}
 	if (slot < 0)
 	{
-		sendResponse(sock, 409, "Conflict", "application/json",
-			requested >= 0 ? "{\"error\":\"That controller is in use. If you just disconnected, retry in a few seconds.\"}"
-						   : "{\"error\":\"All four controller slots are in use.\"}");
+		sendResponse(sock, 409, "Conflict", "application/json", sessionPhonePort >= 0
+			? (sessionPhoneController == PhoneController::SteeringWheel
+				? "{\"error\":\"Another wheel page is using this port. Close the other tab and tap Connect again.\"}"
+				: "{\"error\":\"Another rod page is using this port. Close the other tab and tap Connect again, or restart the phone rod in Hollycast and scan the new QR code.\"}")
+			: requested >= 0 ? "{\"error\":\"That controller is in use. If you just disconnected, retry in a few seconds.\"}"
+							 : "{\"error\":\"All four controller slots are in use.\"}");
 		return;
 	}
 	{
@@ -483,6 +518,9 @@ void releasePlayerSession(int player)
 
 void handleWebSocket(sock_t sock, const HttpRequest& req)
 {
+	const bool rodMode = sessionPhoneController == PhoneController::FishingRod;
+	const bool wheelMode = sessionPhoneController == PhoneController::SteeringWheel;
+	const bool streaming = sessionPhoneController == PhoneController::None;
 	std::string key = headerValue(req, "sec-websocket-key");
 	if (key.empty())
 	{
@@ -522,17 +560,21 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 		return;
 	}
 	setNoDelay(sock);
-	ensureControllerDevice(player);
+	if (streaming)
+		ensureControllerDevice(player);
 	auto pad = pads[player];
+	if (rodMode)
+		pad->takeRumbleDuration();
 	// WebRTC signaling sends happen on libdatachannel threads while pongs
 	// are sent here: serialize socket writes through one mutex.
 	auto sendMutex = std::make_shared<std::mutex>();
 	auto alive = std::make_shared<std::atomic<bool>>(true);
 	auto inputMutex = std::make_shared<std::mutex>();
-	auto applyInput = [pad, alive, inputMutex](const std::string& message) {
+	auto directInputActive = std::make_shared<bool>(!wheelMode);
+	auto applyInput = [pad, alive, inputMutex, directInputActive](const std::string& message) {
 		std::lock_guard<std::mutex> lock(*inputMutex);
 		RemoteInputEvent event;
-		if (*alive && pad && parseRemoteInputMessage(message, event)) pad->applyEvent(event);
+		if (*alive && *directInputActive && pad && parseRemoteInputMessage(message, event)) pad->applyEvent(event);
 	};
 	auto sendFrame = [sock, sendMutex, alive](WsOpcode opcode, const std::string& payload) {
 		std::lock_guard<std::mutex> lock(*sendMutex);
@@ -547,10 +589,10 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	auto sendText = [sendFrame](const std::string& text) {
 		sendFrame(WsOpcode::Text, text);
 	};
-	if (webrtcAvailable())
+	if ((streaming && webrtcAvailable()) || (wheelMode && webrtcInputAvailable()))
 	{
 		sendText("{\"t\":\"rtc-ready\"}");
-		rtcSessionStart(player, sendText, applyInput);
+		rtcSessionStart(player, sendText, applyInput, wheelMode);
 	}
 	std::string buffer;
 	std::string message;
@@ -559,14 +601,26 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	// depend on JavaScript timers, even when input is sent over WebRTC.
 	auto nextPing = Clock::now() + pingInterval;
 	auto pongDeadline = Clock::time_point::max();
+	auto inputDeadline = Clock::now() + phoneInputTimeout;
+	auto nextRumble = Clock::now();
 	unsigned pingSequence = 0;
 	std::string pendingPing;
 	char buf[4096];
 	while (running && *alive)
 	{
 		const auto now = Clock::now();
-		if (now >= pongDeadline)
+		if (now >= pongDeadline || (!streaming && now >= inputDeadline))
 			break;
+		if (rodMode && now >= nextRumble)
+		{
+			// The socket thread owns network writes. The Maple thread only
+			// publishes the most recent vibration command.
+			const int duration = pad->takeRumbleDuration();
+			if (duration >= 0 && !sendFrame(WsOpcode::Text,
+					"{\"t\":\"rumble\",\"duration\":" + std::to_string(duration) + "}"))
+				break;
+			nextRumble = now + rodRumbleInterval;
+		}
 		if (pendingPing.empty() && now >= nextPing)
 		{
 			pendingPing = std::to_string(++pingSequence);
@@ -574,7 +628,11 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 				break;
 			pongDeadline = now + pongTimeout;
 		}
-		const auto wakeAt = pendingPing.empty() ? nextPing : pongDeadline;
+		auto wakeAt = pendingPing.empty() ? nextPing : pongDeadline;
+		if (rodMode)
+			wakeAt = std::min(wakeAt, nextRumble);
+		if (!streaming)
+			wakeAt = std::min(wakeAt, inputDeadline);
 		const int ready = waitForInput(sock, wakeAt);
 		if (ready == 0)
 			continue;
@@ -626,19 +684,60 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 				message.clear();
 				continue;
 			}
-			if (message.find("\"rtc\"") != std::string::npos && message.find("\"kind\"") != std::string::npos)
+			if (wheelMode && message.size() <= 128)
+			{
+				std::string type;
+				if (detail::jsonString(message, "t", type) && type == "wheel-route-fence")
+				{
+					std::lock_guard<std::mutex> lock(*inputMutex);
+					*directInputActive = true;
+					sendText("{\"t\":\"wheel-route-ready\"}");
+					message.clear();
+					continue;
+				}
+				if (type == "wheel-route-fallback")
+				{
+					// Ignore late data-channel messages once the browser resumes
+					// WebSocket input, including delayed presses after a release.
+					std::lock_guard<std::mutex> lock(*inputMutex);
+					*directInputActive = false;
+					if (pad) pad->releaseAll();
+					message.clear();
+					continue;
+				}
+			}
+			if ((streaming || wheelMode) && message.find("\"rtc\"") != std::string::npos && message.find("\"kind\"") != std::string::npos)
 			{
 				rtcSessionHandleMessage(player, message);
 				message.clear();
 				continue;
 			}
 			RemoteInputEvent event;
-			if (parseRemoteInputMessage(message, event))
+			if (parseRemoteInputMessage(message, event, rodMode))
 			{
 				if (event.type == RemoteInputEvent::Type::Ping)
 					sendText("{\"t\":\"pong\"}");
+				else if (rodMode)
+				{
+					if (event.type == RemoteInputEvent::Type::Rod)
+						inputDeadline = Clock::now() + phoneInputTimeout;
+					pad->applyEvent(event);
+				}
 				else if (pad != nullptr)
-					applyInput(message);
+				{
+					if (wheelMode)
+						inputDeadline = Clock::now() + phoneInputTimeout;
+					std::lock_guard<std::mutex> lock(*inputMutex);
+					if (*alive)
+						pad->applyEvent(event);
+				}
+			}
+			else if (wheelMode && message.size() <= 512)
+			{
+				// Browser Pong replies can continue even if the page stops running.
+				std::string inputType;
+				if (detail::jsonString(message, "t", inputType) && inputType == "keepalive")
+					inputDeadline = Clock::now() + phoneInputTimeout;
 			}
 			message.clear();
 		}
@@ -649,7 +748,8 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 		std::lock_guard<std::mutex> lock(*sendMutex);
 		*alive = false;
 	}
-	rtcSessionStop(player);
+	if (streaming || wheelMode)
+		rtcSessionStop(player);
 	if (pad != nullptr)
 	{
 		std::lock_guard<std::mutex> lock(*inputMutex);
@@ -907,7 +1007,15 @@ void handleClient(sock_t sock, std::string clientIp)
 	req.clientIp = clientIp;
 	if (readRequest(sock, req))
 	{
-		if (req.method == "GET" && req.path == "/")
+		const bool rodMode = sessionPhoneController == PhoneController::FishingRod;
+		const bool wheelMode = sessionPhoneController == PhoneController::SteeringWheel;
+		const bool streaming = sessionPhoneController == PhoneController::None;
+		if (rodMode && req.method == "GET" && req.path == "/rod")
+			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", fishingRodPage);
+		else if (!streaming && (req.path == "/api/login" || req.path == "/ws") && !phoneOriginAllowed(req))
+			sendResponse(sock, 403, "Forbidden", "text/plain",
+					rodMode ? "Open the fishing rod page first." : "Open the steering wheel page first.");
+		else if (req.method == "GET" && ((streaming && req.path == "/") || (wheelMode && req.path == "/wheel")))
 			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", remotePlayPage());
 		else if (req.method == "POST" && req.path == "/api/login")
 			handleLogin(sock, req);
@@ -920,7 +1028,7 @@ void handleClient(sock_t sock, std::string clientIp)
 				sendResponse(sock, 200, "OK", "application/json",
 					"{\"player\":" + std::to_string(player) + ",\"players\":" + std::to_string(slots.usedCount()) + "}");
 		}
-		else if (req.method == "GET" && req.path == "/stream.mjpg")
+		else if (streaming && req.method == "GET" && req.path == "/stream.mjpg")
 		{
 			if (sessionPlayer(req) < 0)
 				sendResponse(sock, 401, "Unauthorized", "text/plain", "Log in first.");
@@ -1030,10 +1138,16 @@ void capturePresentedFrame()
 	request->result.set_value(captured);
 }
 
-bool serverStart(bool bindLan, std::string& error)
+static bool startServer(bool bindLan, int phonePort, PhoneController controller, std::string& error)
 {
 	if (running)
-		return true;
+	{
+		if (controller == sessionPhoneController && phonePort == sessionPhonePort
+				&& (phonePort < 0 || secureSessionCookie == !bindLan))
+			return true;
+		error = "Stop the active phone controller session first.";
+		return false;
+	}
 	const auto fail = [&](std::string message) {
 		error = std::move(message);
 		std::lock_guard<std::mutex> lock(stateMutex);
@@ -1084,6 +1198,8 @@ bool serverStart(bool bindLan, std::string& error)
 		std::lock_guard<std::mutex> lock(stateMutex);
 		sessionPin = makePin();
 		sessionPort = port;
+		sessionPhoneController = controller;
+		sessionPhonePort = phonePort;
 		secureSessionCookie = !bindLan;
 		sessions.clear();
 		startError.clear();
@@ -1096,23 +1212,31 @@ bool serverStart(bool bindLan, std::string& error)
 	}
 	for (int i = 0; i < 4; i++)
 	{
-		pads[i] = std::make_shared<RemoteGamepad>(i);
+		if (phonePort >= 0 && i != phonePort)
+			continue;
+		pads[i] = std::make_shared<RemoteGamepad>(i, controller);
 		GamepadDevice::Register(pads[i]);
 	}
-	updateStreamSettings();
+	if (controller == PhoneController::None)
+		updateStreamSettings();
 	running = true;
-	startAudioStreaming();
+	if (controller == PhoneController::None)
+		startAudioStreaming();
 	acceptThread = std::thread(acceptLoop);
-	captureThread = std::thread(captureLoop);
+	if (controller == PhoneController::None)
+		captureThread = std::thread(captureLoop);
 	return true;
 }
 
-void serverStop()
+static void stopServer()
 {
 	if (!running && !VALID(listenSocket))
 		return;
 	running = false;
-	stopAudioStreaming();
+	// Stop the helper and any readiness request before waiting for sockets.
+	tunnelStop();
+	if (sessionPhonePort < 0)
+		stopAudioStreaming();
 	frameCv.notify_all();
 	if (VALID(listenSocket))
 	{
@@ -1135,7 +1259,8 @@ void serverStop()
 	{
 		if (pads[i] != nullptr)
 		{
-			pads[i]->releaseAll();
+			if (sessionPhoneController != PhoneController::FishingRod)
+				pads[i]->releaseAll();
 			GamepadDevice::Unregister(pads[i]);
 			pads[i].reset();
 		}
@@ -1144,26 +1269,80 @@ void serverStop()
 	{
 		std::lock_guard<std::mutex> lock(stateMutex);
 		sessions.clear();
+		sessionPin.clear();
+		sessionPhoneController = PhoneController::None;
+		sessionPhonePort = -1;
 	}
 	{
 		std::lock_guard<std::mutex> lock(loginMutex);
 		loginGuards.clear();
 	}
-	tunnelStop();
 #ifdef _WIN32
 	WSACleanup();
 #endif
 }
 
-bool serverIsRunning() { return running; }
+bool serverStart(bool bindLan, std::string& error)
+{
+	std::lock_guard<std::mutex> lock(lifecycleMutex);
+	return startServer(bindLan, -1, PhoneController::None, error);
+}
+
+PhoneController phoneControllerForPort(int maplePort)
+{
+	if (maplePort < 0 || maplePort >= 4 || (game_started && !settings.platform.isConsole()))
+		return PhoneController::None;
+	switch (config::MapleMainDevices[maplePort].get())
+	{
+	case MDT_FishingController: return PhoneController::FishingRod;
+	case MDT_SegaController:
+	case MDT_RacingController: return PhoneController::SteeringWheel;
+	default: return PhoneController::None;
+	}
+}
+
+bool phoneServerStart(bool bindLan, int maplePort, PhoneController controller, std::string& error)
+{
+	std::lock_guard<std::mutex> lock(lifecycleMutex);
+	if (controller == PhoneController::None || controller != phoneControllerForPort(maplePort))
+	{
+		error = controller == PhoneController::FishingRod
+				? "Select a Fishing Controller for that Dreamcast port first."
+				: "Select a Controller or Racing Controller for that Dreamcast port first.";
+		return false;
+	}
+	return startServer(bindLan, maplePort, controller, error);
+}
+
+void serverStop()
+{
+	std::lock_guard<std::mutex> lock(lifecycleMutex);
+	if (sessionPhonePort < 0)
+		stopServer();
+}
+
+void phoneServerStop()
+{
+	std::lock_guard<std::mutex> lock(lifecycleMutex);
+	if (sessionPhonePort >= 0)
+		stopServer();
+}
+
+bool serverIsRunning()
+{
+	std::lock_guard<std::mutex> lock(stateMutex);
+	return running && sessionPhonePort < 0;
+}
 
 ServerStatus serverStatus()
 {
 	ServerStatus out;
-	out.running = running;
 	{
 		std::lock_guard<std::mutex> lock(stateMutex);
+		out.running = running;
 		out.port = sessionPort;
+		out.phoneController = sessionPhoneController;
+		out.phonePort = sessionPhonePort;
 		expireJoiningSessions(Clock::now());
 		out.players = slots.snapshot();
 		if (running)
@@ -1171,6 +1350,12 @@ ServerStatus serverStatus()
 		out.error = startError;
 	}
 	return out;
+}
+
+ServerStatus phoneServerStatus()
+{
+	auto status = serverStatus();
+	return status.phonePort >= 0 ? status : ServerStatus{};
 }
 
 } // namespace remoteplay

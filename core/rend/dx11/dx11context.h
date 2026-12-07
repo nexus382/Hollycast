@@ -60,7 +60,12 @@ public:
 	const pD3DCompile getCompiler();
 
 	void resize() override;
-	void setOverlay(bool overlayOnly) { this->overlayOnly = overlayOnly; }
+	void setOverlay(bool overlayOnly, bool stereo = false)
+	{
+		this->overlayOnly = overlayOnly;
+		stereoOverlay = stereo;
+	}
+	bool isStereoOverlay() const { return stereoOverlay; }
 	std::string getDriverName() override {
 		return adapterDesc;
 	}
@@ -115,6 +120,7 @@ private:
 	ComPtr<IDXGISwapChain1> swapchain1;
 	ComPtr<ID3D11RenderTargetView> renderTargetView;
 	bool overlayOnly = false;
+	bool stereoOverlay = false;
 #ifdef USE_HIKARU
 	ComPtr<ID3D11ShaderResourceView> externalFrame;
 	ComPtr<ID3D11ShaderResourceView> externalDepth;

@@ -141,6 +141,36 @@ TEST(RemotePlayTest, RejectsMalformedInputMessages)
 	EXPECT_FALSE(parseRemoteInputMessage("{\"t\":\"explode\"}", event));
 }
 
+TEST(RemotePlayTest, RodInputRequiresRodModeAndClampsMotionAndReel)
+{
+	RemoteInputEvent event;
+	const std::string message = R"({"t":"rod","x":-2,"y":0.25,"z":1.4,"reel":2})";
+	EXPECT_FALSE(parseRemoteInputMessage(message, event));
+	ASSERT_TRUE(parseRemoteInputMessage(message, event, true));
+	EXPECT_EQ(event.type, RemoteInputEvent::Type::Rod);
+	EXPECT_FLOAT_EQ(event.x, -1.f);
+	EXPECT_FLOAT_EQ(event.y, 0.25f);
+	EXPECT_FLOAT_EQ(event.z, 1.f);
+	EXPECT_FLOAT_EQ(event.value, 1.f);
+	EXPECT_FALSE(parseRemoteInputMessage(R"({"t":"rod","x":0,"y":0,"z":0})", event, true));
+	EXPECT_FALSE(parseRemoteInputMessage(R"({"t":"rod","x":0,"y":0,"z":nan,"reel":0})", event, true));
+	EXPECT_FALSE(parseRemoteInputMessage(R"({"t":"btn","k":"MENU","p":1})", event, true));
+	EXPECT_FALSE(parseRemoteInputMessage(R"({"t":"axis","k":"RT","v":1})", event, true));
+}
+
+TEST(RemotePlayTest, CastRequiresRodAndNormalizedStrength)
+{
+	RemoteInputEvent event;
+	const char *cast = R"({"t":"cast","power":0.375})";
+	EXPECT_FALSE(parseRemoteInputMessage(cast, event));
+	ASSERT_TRUE(parseRemoteInputMessage(cast, event, true));
+	EXPECT_EQ(event.type, RemoteInputEvent::Type::Cast);
+	EXPECT_FLOAT_EQ(event.value, 0.375f);
+	EXPECT_FALSE(parseRemoteInputMessage(R"({"t":"cast"})", event, true));
+	EXPECT_FALSE(parseRemoteInputMessage(R"({"t":"cast","power":-0.1})", event, true));
+	EXPECT_FALSE(parseRemoteInputMessage(R"({"t":"cast","power":1.1})", event, true));
+}
+
 TEST(RemotePlayTest, ParsesQuickTunnelUrlFromCloudflaredOutput)
 {
 	EXPECT_EQ(parseQuickTunnelUrl("INF https://brave-river-1234.trycloudflare.com |"), "https://brave-river-1234.trycloudflare.com");

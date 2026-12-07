@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -22,6 +23,8 @@
 #include "glcache.h"
 #include "gles.h"
 #include "hw/pvr/Renderer_if.h"
+#include "ui/gui.h"
+#include "ui/mainui.h"
 
 #ifndef GL_CLAMP_TO_BORDER
 #define GL_CLAMP_TO_BORDER 0x812D
@@ -48,6 +51,8 @@ OpenGLDriver::~OpenGLDriver()
 
 void OpenGLDriver::newFrame()
 {
+	setStereoMenu(renderer != nullptr && renderer->CanPresentStereoSbs()
+			&& (gui_is_open() || renderer->HasStereoSbsFrame()));
 	ImGui_ImplOpenGL3_NewFrame();
 }
 
@@ -61,18 +66,22 @@ void OpenGLDriver::renderDrawData(ImDrawData* drawData, bool gui_open)
 		glcache.Disable(GL_SCISSOR_TEST);
 		glcache.ClearColor(0, 0, 0, 0);
 		glClear(GL_COLOR_BUFFER_BIT);
-		if (renderer != nullptr)
+		if (renderer != nullptr && (!isStereoMenu() || renderer->HasStereoSbsFrame()))
 			renderer->RenderLastFrame();
-	}
-	ImGui_ImplOpenGL3_RenderDrawData(drawData);
-	if (gui_open)
 		frameRendered = true;
+	}
+	renderMenuDrawData(drawData, ImGui_ImplOpenGL3_RenderDrawData);
 }
 
 void OpenGLDriver::present()
 {
 	if (frameRendered)
+	{
+		if (mainui_frame_pacing_active())
+			glFlush();
+		mainui_wait_for_frame();
 		GLGraphicsContext::Instance()->swap();
+	}
 	frameRendered = false;
 }
 

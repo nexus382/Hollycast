@@ -49,6 +49,11 @@ else()
 	project(Hollycast)
 endif()
 
+if(MINGW)
+	# Keep the standalone Windows controller transport free of OpenSSL DLL dependencies.
+	set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
+
 option(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS "Pre-seed stable macOS feature checks for faster Xcode generation" ON)
 if(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS)
 	include(DarwinXcodeProbeCache)
@@ -103,6 +108,10 @@ option(USE_DX9 "Build with Direct3D 9 support" ON)
 option(USE_DX11 "Build with Direct3D 11 support" ON)
 option(LIBRETRO "Build libretro core" OFF)
 option(USE_OPENGL "Use OpenGL API" ON)
+if(NOT LIBRETRO AND NOT ANDROID AND NOT IOS AND NOT WEBOS AND NOT NINTENDO_SWITCH
+   AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
+	add_compile_definitions(HOLLYCAST_HAVE_STEREO_SBS)
+endif()
 if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND USE_OPENGL
    AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
 	set(HOLLYCAST_HAVE_REMOTE_PLAY ON)

@@ -43,6 +43,14 @@ cmrc_add_resources(Hollycast-resources
         fonts/printer_kanji24x24.bin.zip)
 
 if(NOT LIBRETRO)
+    cmrc_add_resources(Hollycast-resources
+            WHENCE resources
+            resources/sounds/retroachievements/login.wav
+            resources/sounds/retroachievements/unlock.wav
+            resources/sounds/retroachievements/leaderboard.wav
+            resources/sounds/retroachievements/game-complete.wav
+            resources/sounds/retroachievements/leaderboard-cancel.wav
+            resources/sounds/retroachievements/game-set.wav)
     # Embed the original shader dependency notices in every standalone package.
     cmrc_add_resources(Hollycast-resources
             WHENCE core/deps PREFIX licenses

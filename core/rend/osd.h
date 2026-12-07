@@ -21,6 +21,8 @@
 #include "cfg/option.h"
 #include "rend/vmu_window.h"
 #include "network/phone_vmu.h"
+#include "hw/pvr/ta_ctx.h"
+#include <optional>
 
 // VMUs
 extern u32 vmu_lcd_data[8][48 * 32];
@@ -31,6 +33,22 @@ void push_vmu_screen(int bus_id, int bus_port, u8* buffer);
 void reset_vmu_screen(int bus_id, int bus_port);
 
 int getScaledTopInset();
+
+struct StereoOverlayLayout
+{
+	Rect eye;
+	Rect game;
+	int width;
+	int height;
+	int topInset;
+	float shiftX;
+	float shiftY;
+	float scaleX;
+
+	std::optional<std::pair<float, float>> crosshairPosition(int playerNum) const;
+};
+
+std::optional<StereoOverlayLayout> getStereoOverlayLayout(unsigned eye, int width, int height);
 
 // Crosshair
 const u32 *getCrosshairTextureData();

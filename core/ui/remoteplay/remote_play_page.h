@@ -72,6 +72,51 @@ inline const char *remotePlayPage()
   #startBtn { position:absolute; left:50%; transform:translateX(-50%); bottom:calc(16px + env(safe-area-inset-bottom));
     width:auto; padding:0 18px; height:38px; border-radius:999px; font-size:12px; letter-spacing:1px; }
   @media (max-height:420px) { .padbtn{width:50px;height:50px} .diamond{grid-template-columns:repeat(3,50px);grid-template-rows:repeat(3,50px)} #stick{width:104px;height:104px} #knob{left:25px;top:25px} }
+  #wheelToolbar[hidden], #wheelPedals[hidden] { display:none; }
+  .wheel-login, .wheel-login body { touch-action:pan-y; }
+  .wheel-mode #login { height:100%; overflow:auto; align-items:flex-start; }
+  .wheel-mode #login .card { margin-block:auto; }
+  .wheel-mode #game { background:#14191d; }
+  .wheel-mode #streamWrap, .wheel-mode #hud { display:none; }
+  #wheelToolbar { position:absolute; z-index:3; inset:env(safe-area-inset-top) 0 auto; display:flex; flex-wrap:wrap; gap:6px; padding:8px max(8px,env(safe-area-inset-right)) 8px max(8px,env(safe-area-inset-left)); pointer-events:none; }
+  #wheelToolbar button, #wheelSettings button { pointer-events:auto; padding:7px 10px; min-height:42px; border:1px solid #58636b; border-radius:8px; background:#252d33; }
+  #wheelToolbar button:focus-visible, #wheelSettings :focus-visible { outline:2px solid #ffc88f; outline-offset:2px; }
+  #wheelToolbar button:disabled { opacity:.55; }
+  #wheelStatus { margin:0; flex-basis:100%; color:#cad4db; font-size:13px; }
+  #wheelPedals { position:absolute; inset:0; display:grid; grid-template-columns:1fr 1fr; touch-action:none; }
+  .pedal { position:relative; overflow:hidden; border-inline-start:1px solid #333e46; color:#d6e3ea; pointer-events:none; }
+  .pedal .fill { position:absolute; inset:0; transform:scaleY(0); transform-origin:bottom; background:#923c2b; opacity:.44; }
+  .pedal + .pedal .fill { background:#1b867c; }
+  .pedal .reading { position:absolute; left:0; right:0; top:28%; text-align:center; font-size:clamp(14px,3vw,21px); font-variant-numeric:tabular-nums; }
+  .wheel-mode .cluster, .wheel-mode .diamond, .wheel-mode .dpad { pointer-events:none; }
+  .wheel-mode #stick, .wheel-mode [data-btn], .wheel-mode [data-trig] { pointer-events:auto; }
+  .wheel-mode .diamond > span { display:none; }
+  .wheel-mode .diamond [data-btn="Y"] { grid-area:1 / 2; }
+  .wheel-mode .diamond [data-btn="X"] { grid-area:2 / 1; }
+  .wheel-mode .diamond [data-btn="B"] { grid-area:2 / 3; }
+  .wheel-mode .diamond [data-btn="A"] { grid-area:3 / 2; }
+  .wheel-mode #leftCluster { flex-direction:row; align-items:flex-end; gap:8px; }
+  .wheel-mode .dpad { grid-template-columns:repeat(3,36px); grid-template-rows:repeat(3,36px); }
+  .wheel-mode .dpad .padbtn { width:36px; height:36px; }
+  .wheel-mode #stick { width:88px; height:88px; }
+  .wheel-mode #knob { width:40px; height:40px; left:23px; top:23px; }
+  .wheel-mode .padbtn { box-shadow:0 2px 7px #0005; }
+  .wheel-mode [data-wheel-move] { position:fixed; z-index:2; transform:translate(-50%,-50%); }
+  #game.wheel-edit [data-btn]:not([data-wheel-face]), #game.wheel-edit #stick { pointer-events:none; opacity:.35; }
+  #game.wheel-edit [data-wheel-face] { outline:2px dashed #ffc88f; }
+  .wheel-mode [data-wheel-hidden] { visibility:hidden; }
+  .wheel-mode .wheel-select [data-wheel-hidden] { visibility:visible; outline:3px solid #f78a54; opacity:.5; }
+  .wheel-mode .wheel-select [data-btn], .wheel-mode .wheel-select [data-trig] { cursor:pointer; }
+  #wheelSettings { width:min(26rem,calc(100% - 24px)); max-height:calc(100% - 24px); overflow:auto; touch-action:pan-y; padding:16px; color:var(--text); background:#21282e; border:1px solid #58636b; border-radius:12px; }
+  #wheelSettings::backdrop { background:#0a0d10cb; }
+  #wheelSettings h2 { margin:0; font-size:20px; }
+  #wheelSettings p { color:#d6e3ea; }
+  #wheelSettings input { padding:0; min-height:42px; accent-color:#f78a54; }
+  #wheelSettings output { float:right; font-variant-numeric:tabular-nums; }
+  #wheelSettings .actions { display:flex; flex-wrap:wrap; gap:8px; }
+  @media (max-width:520px) and (orientation:portrait) {
+    .wheel-mode #leftCluster { flex-direction:column; align-items:flex-start; }
+  }
 </style>
 </head>
 <body>
@@ -96,6 +141,20 @@ inline const char *remotePlayPage()
 <div id="game">
   <div id="streamWrap"><img id="stream" alt="Game stream"><video id="rtcVideo" autoplay playsinline muted style="display:none;max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain"></video></div>
   <div id="hud"><span class="badge"><span class="dot">&#9679;</span> <span id="hudPlayer">Player ?</span></span><button class="badge" id="sound" type="button" hidden>Enable sound</button><span class="badge" id="hudPing">-- ms</span></div>
+  <div id="wheelPedals" hidden>
+    <div class="pedal"><span class="fill" id="wheelBrakeFill"></span><span class="reading">Brake <span id="wheelBrake">0%</span></span></div>
+    <div class="pedal"><span class="fill" id="wheelGasFill"></span><span class="reading">Gas <span id="wheelGas">0%</span></span></div>
+  </div>
+  <div id="wheelToolbar" hidden>
+    <button type="button" id="wheelMotion">Enable tilt</button>
+    <button type="button" id="wheelFullscreen">Fullscreen</button>
+    <span id="wheelConnection" role="status">Cloudflare fallback</span>
+    <button type="button" id="wheelCenter" disabled>Center wheel</button>
+    <button type="button" id="wheelTune">Wheel settings</button>
+    <button type="button" id="wheelLayout" aria-pressed="false">Move buttons</button>
+    <button type="button" id="wheelVisibility" aria-pressed="false">Hide buttons</button>
+    <p id="wheelStatus" role="status">Drag up or down to use the pedals. Lift to release.</p>
+  </div>
   <div class="cluster" id="leftCluster">
     <div class="dpad">
       <span></span><div class="padbtn" data-btn="UP">&#9650;</div><span></span>
@@ -105,18 +164,35 @@ inline const char *remotePlayPage()
     <div id="stick"><div id="knob"></div></div>
   </div>
   <div class="cluster" id="rightCluster">
-    <div class="trigrow"><div class="padbtn trig" data-trig="LT">L</div><div class="padbtn trig" data-trig="RT">R</div></div>
+    <div class="trigrow"><div class="padbtn trig" data-trig="LT">LT</div><div class="padbtn trig" data-trig="RT">RT</div></div>
     <div class="diamond">
-      <span></span><div class="padbtn" data-btn="Y">Y</div><span></span>
-      <div class="padbtn" data-btn="X">X</div><span></span><div class="padbtn" data-btn="B">B</div>
-      <span></span><div class="padbtn" data-btn="A">A</div><span></span>
+      <span></span><div class="padbtn" data-btn="Y" data-wheel-face>Y</div><span></span>
+      <div class="padbtn" data-btn="X" data-wheel-face>X</div><span></span><div class="padbtn" data-btn="B" data-wheel-face>B</div>
+      <span></span><div class="padbtn" data-btn="A" data-wheel-face>A</div><span></span>
     </div>
   </div>
   <div class="padbtn" id="startBtn" data-btn="START">START</div>
 </div>
+<dialog id="wheelSettings" aria-labelledby="wheelSettingsTitle">
+  <h2 id="wheelSettingsTitle">Wheel settings</h2>
+  <p id="wheelPreview">Enable tilt to preview steering.</p>
+  <label for="wheelDead">Dead zone <output id="wheelDeadValue"></output></label>
+  <input type="range" id="wheelDead" min="0" max="25" step="1">
+  <label for="wheelLock">Turn for full lock <output id="wheelLockValue"></output></label>
+  <input type="range" id="wheelLock" min="15" max="90" step="1">
+  <label for="wheelTravel">Pedal travel <output id="wheelTravelValue"></output></label>
+  <input type="range" id="wheelTravel" min="10" max="90" step="5">
+  <div class="actions">
+    <button type="button" id="wheelReset">Reset steering</button>
+    <button type="button" id="wheelResetLayout">Reset buttons</button>
+    <button type="button" id="wheelDone">Done</button>
+  </div>
+</dialog>
 )HTML" R"HTML(<script>
 "use strict";
 const $ = s => document.querySelector(s);
+const wheelMode = location.pathname === "/wheel";
+let wheel = null;
 let ws = null, player = -1, pingStart = 0;
 let pingTimer = null, keepaliveTimer = null;
 
@@ -139,11 +215,26 @@ async function login(ev) {
   } catch (e) { $("#loginError").textContent = e.message || "Could not connect."; }
 }
 $("#loginForm").addEventListener("submit", login);
+if (wheelMode) {
+  document.documentElement.classList.add("wheel-mode", "wheel-login");
+  document.title = "Hollycast Phone Steering Wheel";
+  $("#login h1").textContent = document.title;
+  $("#login p").textContent = "Enter the PIN shown in Hollycast. Watch the game on the host display.";
+  const query = new URLSearchParams(location.search);
+  const port = query.get("player");
+  if (/^[0-3]$/.test(port)) $("#player").value = port;
+}
 
 let inputChannel = null;
+let wheelRoutePending = false, wheelDirectReady = false, wheelQueuedInput = [];
 function send(obj) {
+  if (wheelMode && wheelDirectReady && inputChannel?.readyState !== "open") {
+    wheelDirectReady = false;
+    if (ws?.readyState === 1) ws.send(JSON.stringify({t:"wheel-route-fallback"}));
+  }
   const message = JSON.stringify(obj);
-  if (inputChannel && inputChannel.readyState === "open" && obj.t !== "rtc") inputChannel.send(message);
+  if (wheelRoutePending && obj.t !== "rtc") { wheelQueuedInput.push(obj); return; }
+  if (inputChannel && inputChannel.readyState === "open" && obj.t !== "rtc" && (!wheelMode || wheelDirectReady)) inputChannel.send(message);
   else if (ws && ws.readyState === 1) ws.send(message);
 }
 function receivedPong() {
@@ -179,6 +270,7 @@ $("#sound").addEventListener("click", () => {
 });
 
 function useMjpeg() {
+  if (wheelMode) return;
   if (rtcLive) return;
   if (rtcTimer) { clearTimeout(rtcTimer); rtcTimer = null; }
   $("#rtcVideo").style.display = "none";
@@ -191,10 +283,10 @@ function useMjpeg() {
 let rtcPendingCandidates = [], rtcSignaling = Promise.resolve();
 
 function startRtc() {
-  if (!window.RTCPeerConnection) { useMjpeg(); return; }
+  if (!window.RTCPeerConnection) { if (!wheelMode) useMjpeg(); return; }
   if (rtcPc) return;
   // The host sends the offer; this phone answers.
-  rtcPc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+  rtcPc = new RTCPeerConnection({ iceServers: wheelMode ? [] : [{ urls: "stun:stun.l.google.com:19302" }] });
   const pc = rtcPc;
   const stream = new MediaStream();
   const video = $("#rtcVideo");
@@ -203,10 +295,28 @@ function startRtc() {
   pc.ondatachannel = e => {
     if (e.channel.label !== "input") return;
     inputChannel = e.channel;
+    e.channel.onopen = () => {
+      if (!wheelMode) return;
+      // Drain the WebSocket before moving input to a faster transport, so a
+      // delayed button press cannot overtake its direct-channel release.
+      wheelRoutePending = true;
+      ws.send(JSON.stringify({t:"wheel-route-fence"}));
+    };
     e.channel.onmessage = event => {
       try { if (JSON.parse(event.data).t === "pong") receivedPong(); } catch (e) {}
     };
-    e.channel.onclose = () => { if (inputChannel === e.channel) inputChannel = null; };
+    e.channel.onclose = () => {
+      if (inputChannel === e.channel) {
+        inputChannel = null;
+        if (wheelMode) {
+          if (ws?.readyState === 1) ws.send(JSON.stringify({t:"wheel-route-fallback"}));
+          wheelRoutePending = wheelDirectReady = false;
+          wheelQueuedInput = [];
+          wheel?.reset();
+          $("#wheelConnection").textContent = "Cloudflare fallback";
+        }
+      }
+    };
   };
   rtcPc.ontrack = e => {
     if (rtcPc !== pc) return;
@@ -215,9 +325,15 @@ function startRtc() {
       try { e.receiver.jitterBufferTarget = 0; } catch (error) {}
     }
     stream.addTrack(e.track);
-    if (e.track.kind === "audio") $("#sound").hidden = false;
+    if (e.track.kind === "audio" && !$("#stream").src) $("#sound").hidden = false;
     const showVideo = () => {
       if (rtcPc !== pc || !video.videoWidth) return;
+      if (!rtcLive && $("#stream").src) {
+        // A late first frame can take over from the video-only fallback.
+        video.muted = soundMuted;
+        $("#sound").hidden = stream.getAudioTracks().length === 0;
+        playRemoteVideo();
+      }
       rtcLive = true;
       if (rtcTimer) { clearTimeout(rtcTimer); rtcTimer = null; }
       video.style.display = "";
@@ -238,35 +354,42 @@ function startRtc() {
 
 async function handleRtc(m) {
   if (!rtcPc) startRtc();
-  if (!rtcPc) return;
+  const pc = rtcPc;
+  if (!pc) return;
   try {
     if (m.kind === "offer") {
-      await rtcPc.setRemoteDescription({ type: "offer", sdp: m.sdp });
-      for (const c of rtcPendingCandidates) await rtcPc.addIceCandidate(c);
+      // Bound negotiation as well as the wait for the first video frame.
+      clearTimeout(rtcTimer);
+      if (!wheelMode) rtcTimer = setTimeout(useMjpeg, 8000);
+      const candidates = rtcPendingCandidates;
       rtcPendingCandidates = [];
-      const answer = await rtcPc.createAnswer();
-      await rtcPc.setLocalDescription(answer);
-      send({ t:"rtc", kind:"answer", sdp: rtcPc.localDescription.sdp });
-      // No video within 8 seconds (NAT blocked WebRTC): fall back to MJPEG.
-      if (rtcTimer) clearTimeout(rtcTimer);
-      rtcTimer = setTimeout(() => { if (!rtcLive) useMjpeg(); }, 8000);
+      await pc.setRemoteDescription({ type: "offer", sdp: m.sdp });
+      if (rtcPc !== pc) return;
+      for (const c of candidates) await pc.addIceCandidate(c);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      if (rtcPc === pc) send({ t:"rtc", kind:"answer", sdp: pc.localDescription.sdp });
     }
     else if (m.kind === "candidate" && m.candidate) {
       const cand = { candidate: m.candidate, sdpMid: m.mid || "video" };
-      if (rtcPc.remoteDescription) await rtcPc.addIceCandidate(cand);
+      if (pc.remoteDescription) await pc.addIceCandidate(cand);
       else rtcPendingCandidates.push(cand);
     }
-  } catch (e) { useMjpeg(); }
+  } catch (e) { if (rtcPc === pc) useMjpeg(); }
 }
 
 function startGame() {
   $("#login").style.display = "none";
   $("#game").style.display = "block";
+  if (wheel) {
+    document.documentElement.classList.remove("wheel-login");
+    wheel.applyPositions();
+  }
   $("#hudPlayer").textContent = "Player " + (player + 1);
   // Start with MJPEG hidden until WebRTC proves itself; useMjpeg shows it.
   $("#stream").style.display = "none";
-  // If the host never offers WebRTC, fall back to MJPEG shortly.
-  rtcTimer = setTimeout(() => { if (!rtcLive && !rtcPc) useMjpeg(); }, 3000);
+  // A ready announcement alone does not guarantee the host can send an offer.
+  if (!wheelMode) rtcTimer = setTimeout(useMjpeg, 3000);
   connectWs();
   if (navigator.wakeLock) navigator.wakeLock.request("screen").catch(() => {});
 }
@@ -276,24 +399,46 @@ function connectWs() {
   ws = new WebSocket(proto + location.host + "/ws");
   ws.onopen = () => {
     stopConnectionTimers();
+    if (wheel) wheel.reset();
     pingStart = Date.now();
     send({t:"ping"});
     // Proxies still need traffic on the signaling socket after controller
     // messages and latency probes move onto the direct WebRTC channel.
     keepaliveTimer = setInterval(() => {
       if (ws && ws.readyState === 1) ws.send(JSON.stringify({t:"keepalive"}));
-    }, 15000);
+    }, wheelMode ? 500 : 15000);
   };
   ws.onmessage = ev => {
     try { const m = JSON.parse(ev.data);
       if (m.t === "pong") receivedPong();
+      else if (wheelMode && m.t === "wheel-route-ready" && wheelRoutePending && inputChannel?.readyState === "open") {
+        wheelRoutePending = false;
+        wheelDirectReady = true;
+        $("#wheelConnection").textContent = "Direct Wi-Fi";
+        const queued = wheelQueuedInput;
+        wheelQueuedInput = [];
+        queued.forEach(send);
+      }
       else if (m.t === "rtc-ready") startRtc();
-      else if (m.t === "rtc") rtcSignaling = rtcSignaling.then(() => handleRtc(m));
+      else if (m.t === "rtc") {
+        const socket = ev.currentTarget;
+        rtcSignaling = rtcSignaling.then(() => {
+          if (ws === socket && socket.readyState === WebSocket.OPEN) return handleRtc(m);
+        });
+      }
     } catch (e) {}
   };
   ws.onclose = () => {
+    wheelRoutePending = wheelDirectReady = false;
+    wheelQueuedInput = [];
+    if (wheelMode) $("#wheelConnection").textContent = "Cloudflare fallback";
     stopConnectionTimers();
+    if (wheel) {
+      document.documentElement.classList.add("wheel-login");
+      wheel.disconnect();
+    }
     if (rtcTimer) clearTimeout(rtcTimer);
+    rtcTimer = null;
     const pc = rtcPc;
     rtcPc = null;
     inputChannel = null;
@@ -311,12 +456,23 @@ function connectWs() {
   };
 }
 
+const releaseTouchControls = [];
 function bindButton(el, down, up) {
-  el.addEventListener("pointerdown", e => { e.preventDefault(); el.setPointerCapture(e.pointerId); el.classList.add("on"); down(); });
-  const end = e => { el.classList.remove("on"); up(); };
+  let active = null;
+  const reset = () => { active = null; el.classList.remove("on"); };
+  releaseTouchControls.push(reset);
+  el.addEventListener("pointerdown", e => {
+    if (active !== null || (wheel && wheel.blocked())) return;
+    e.preventDefault();
+    active = e.pointerId;
+    el.setPointerCapture(active);
+    el.classList.add("on");
+    down();
+  });
+  const end = e => { if (e.pointerId === active) { reset(); up(); } };
   el.addEventListener("pointerup", end);
   el.addEventListener("pointercancel", end);
-  el.addEventListener("lostpointercapture", () => el.classList.remove("on"));
+  el.addEventListener("lostpointercapture", end);
 }
 document.querySelectorAll("[data-btn]").forEach(el => {
   const name = el.getAttribute("data-btn");
@@ -324,13 +480,16 @@ document.querySelectorAll("[data-btn]").forEach(el => {
 });
 document.querySelectorAll("[data-trig]").forEach(el => {
   const name = el.getAttribute("data-trig");
-  bindButton(el, () => send({t:"axis", k:name, v:1}), () => send({t:"axis", k:name, v:0}));
+  bindButton(el, () => wheel ? wheel.trigger(name, true) : send({t:"axis", k:name, v:1}),
+    () => wheel ? wheel.trigger(name, false) : send({t:"axis", k:name, v:0}));
 });
 
 // Analog stick
 (function () {
   const stick = $("#stick"), knob = $("#knob");
   let active = null, lastSent = 0;
+  const reset = () => { active = null; knob.style.transform = ""; };
+  releaseTouchControls.push(reset);
   function move(e) {
     const r = stick.getBoundingClientRect();
     let dx = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
@@ -341,15 +500,27 @@ document.querySelectorAll("[data-trig]").forEach(el => {
     const now = Date.now();
     if (now - lastSent > 16) { lastSent = now; send({t:"stick", x:+dx.toFixed(3), y:+dy.toFixed(3)}); }
   }
-  stick.addEventListener("pointerdown", e => { active = e.pointerId; stick.setPointerCapture(active); move(e); });
+  stick.addEventListener("pointerdown", e => {
+    if (active !== null || (wheel && wheel.blocked())) return;
+    active = e.pointerId;
+    stick.setPointerCapture(active);
+    if (wheel) wheel.touchSteering(true);
+    move(e);
+  });
   stick.addEventListener("pointermove", e => { if (e.pointerId === active) move(e); });
-  const end = () => { active = null; knob.style.transform = ""; send({t:"stick", x:0, y:0}); };
+  const end = e => {
+    if (e.pointerId !== active) return;
+    reset();
+    send({t:"stick", x:0, y:0});
+    if (wheel) wheel.touchSteering(false);
+  };
   stick.addEventListener("pointerup", end);
   stick.addEventListener("pointercancel", end);
+  stick.addEventListener("lostpointercapture", end);
 })();
 
 // Bluetooth / USB gamepad paired to the phone (standard mapping)
-(function () {
+if (!wheelMode) (function () {
   const prev = [];
   const names = ["A","B","X","Y",null,null,"LT","RT",null,"START",null,null,"UP","DOWN","LEFT","RIGHT"];
   function poll() {
@@ -376,8 +547,360 @@ document.querySelectorAll("[data-trig]").forEach(el => {
   requestAnimationFrame(poll);
 })();
 
-window.addEventListener("pagehide", () => send({t:"release"}));
+window.addEventListener("pagehide", () => wheel ? wheel.reset() : send({t:"release"}));
 document.addEventListener("contextmenu", e => e.preventDefault());
+</script>
+)HTML" R"HTML(<script>
+if (wheelMode) {
+  const game = $("#game"), pedalArea = $("#wheelPedals"), toolbar = $("#wheelToolbar");
+  const motionButton = $("#wheelMotion"), centerButton = $("#wheelCenter"), status = $("#wheelStatus");
+  const settings = $("#wheelSettings"), preview = $("#wheelPreview");
+  const editButton = $("#wheelLayout"), visibilityButton = $("#wheelVisibility");
+  const fullscreenButton = $("#wheelFullscreen");
+  fullscreenButton.addEventListener("click", async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+    } catch {
+      status.textContent = "Fullscreen is unavailable in this browser.";
+    }
+  });
+  document.addEventListener("fullscreenchange", () => {
+    fullscreenButton.textContent = document.fullscreenElement ? "Exit fullscreen" : "Fullscreen";
+  });
+  const faceButtons = [...document.querySelectorAll("[data-wheel-face]")];
+  const visibilityButtons = [...document.querySelectorAll("[data-btn], [data-trig]")];
+  let selectingHidden = false;
+  const hiddenButtons = new Set();
+  const buttonKey = button => button.dataset.btn || button.dataset.trig;
+  const settingsKey = "hollycast.wheel.settings";
+  const defaults = {dead:5, lock:40, travel:50};
+  const pedals = [
+    {key:"LT", value:0, label:$("#wheelBrake"), fill:$("#wheelBrakeFill")},
+    {key:"RT", value:0, label:$("#wheelGas"), fill:$("#wheelGasFill")}
+  ];
+  let tuning = {...defaults};
+  let positions = {}, editing = false, drag = null;
+  let enabled = false, touchStick = false, angle = null, center = null;
+  let lastSample = -Infinity, sentSteering = 0, filteredSteering = 0;
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  const wrappedAngle = degrees => ((degrees + 540) % 360) - 180;
+  const connected = () => ws?.readyState === WebSocket.OPEN;
+  const blocked = () => !connected() || document.hidden || !document.hasFocus() || editing || selectingHidden || settings.open;
+  try {
+    const saved = JSON.parse(localStorage.getItem(settingsKey));
+    if (Number.isInteger(saved?.dead) && Number.isInteger(saved.lock) &&
+        saved.dead >= 0 && saved.dead <= 25 && saved.lock > saved.dead && saved.lock >= 15 && saved.lock <= 90) {
+      tuning.dead = saved.dead;
+      tuning.lock = saved.lock;
+    }
+    if (Number.isInteger(saved?.travel) && saved.travel >= 10 && saved.travel <= 90)
+      tuning.travel = saved.travel;
+    if (saved?.positions) {
+      for (const button of faceButtons) {
+        const point = saved.positions[button.dataset.btn];
+        if (Array.isArray(point) && point.length === 2 && point.every(n => Number.isFinite(n) && n >= 0 && n <= 1))
+          positions[button.dataset.btn] = point;
+      }
+    }
+    for (const button of visibilityButtons)
+      if (saved?.hidden === true || saved?.hiddenButtons?.includes(buttonKey(button))) hiddenButtons.add(buttonKey(button));
+  } catch {}
+  function save() {
+    try { localStorage.setItem(settingsKey, JSON.stringify({...tuning, positions, hiddenButtons:[...hiddenButtons]})); } catch {}
+  }
+  function pedalValue(pedal, value) {
+    const rounded = +value.toFixed(3);
+    if (rounded === pedal.value) return;
+    pedal.value = rounded;
+    pedal.label.textContent = Math.round(rounded * 100) + "%";
+    pedal.fill.style.transform = "scaleY(" + rounded + ")";
+    send({t:"axis", k:pedal.key, v:pedal.buttonHeld ? 1 : rounded});
+  }
+  function sendSteering(value) {
+    const rounded = +value.toFixed(3);
+    if (rounded === sentSteering) return;
+    sentSteering = rounded;
+    send({t:"stick", x:rounded, y:0});
+  }
+  function reset() {
+    releaseTouchControls.forEach(callback => callback());
+    drag = null;
+    for (const pedal of pedals) {
+      pedal.pointer = null;
+      pedal.buttonHeld = false;
+      pedalValue(pedal, 0);
+    }
+    touchStick = false;
+    filteredSteering = sentSteering = 0;
+    send({t:"release"});
+  }
+  function refreshPreview() {
+    if (angle === null || center === null) {
+      preview.textContent = "Enable tilt and center the wheel to preview steering.";
+      return 0;
+    }
+    const degrees = wrappedAngle(angle - center);
+    const value = Math.sign(degrees) * clamp((Math.abs(degrees) - tuning.dead) / (tuning.lock - tuning.dead), 0, 1);
+    if (settings.open) {
+      const turn = Math.abs(degrees) < 0.5 ? "Centered" : Math.round(Math.abs(degrees)) + "° " + (degrees < 0 ? "left" : "right");
+      preview.textContent = turn + " · " + Math.round(Math.abs(value) * 100) + "% steering";
+    }
+    return value;
+  }
+  function onMotion(event) {
+    const gravity = event.accelerationIncludingGravity;
+    if (!Number.isFinite(gravity?.x) || !Number.isFinite(gravity?.y) || Math.hypot(gravity.x, gravity.y) < 3) return;
+    const now = performance.now();
+    const elapsed = now - lastSample;
+    lastSample = now;
+    // Measure roll relative to the centered pose. Using gravity avoids the drift
+    // that comes from integrating gyroscope rotation rates.
+    angle = Math.atan2(gravity.x, -gravity.y) * 180 / Math.PI;
+    if (center === null) {
+      center = angle;
+      centerButton.disabled = false;
+      status.textContent = "Tilt steering is ready. Drag up or down for gas or brake.";
+    }
+    const target = refreshPreview();
+    if (blocked() || touchStick) return;
+    // A short filter settles micro-movements without delaying deliberate turns.
+    filteredSteering += (target - filteredSteering) * (1 - Math.exp(-Math.min(elapsed, 100) / 35));
+    if (Math.abs(target - filteredSteering) < 0.005) filteredSteering = target;
+    sendSteering(filteredSteering);
+  }
+  function stopMotion() {
+    window.removeEventListener("devicemotion", onMotion);
+    enabled = false;
+    center = angle = null;
+    lastSample = -Infinity;
+    motionButton.textContent = "Enable tilt";
+    centerButton.disabled = true;
+    filteredSteering = 0;
+    if (!touchStick) sendSteering(0);
+  }
+  motionButton.addEventListener("click", async () => {
+    if (enabled) {
+      stopMotion();
+      status.textContent = "Tilt is off. Use the on-screen stick.";
+      return;
+    }
+    const motion = window.DeviceMotionEvent;
+    if (!window.isSecureContext || !motion) {
+      status.textContent = "Tilt needs motion support and the HTTPS pairing link. You can still use the stick.";
+      return;
+    }
+    motionButton.disabled = true;
+    const connection = ws;
+    try {
+      if (typeof motion.requestPermission === "function" && await motion.requestPermission() !== "granted")
+        throw Error("Motion disabled");
+      if (ws !== connection || !connected()) return;
+      enabled = true;
+      lastSample = performance.now();
+      window.addEventListener("devicemotion", onMotion);
+      motionButton.textContent = "Disable tilt";
+      status.textContent = "Hold the phone upright in your starting position.";
+    } catch {
+      status.textContent = "Allow motion access in your browser to enable tilt.";
+    } finally {
+      motionButton.disabled = false;
+    }
+  });
+  centerButton.addEventListener("click", () => {
+    center = angle;
+    filteredSteering = 0;
+    if (!touchStick) sendSteering(0);
+    refreshPreview();
+  });
+  setInterval(() => {
+    if (!enabled) return;
+    const silence = performance.now() - lastSample;
+    if (silence >= 250 && !touchStick) {
+      filteredSteering = 0;
+      sendSteering(0);
+    }
+    if (silence >= 3000 && !document.hidden) {
+      stopMotion();
+      status.textContent = "No motion data. Hold the phone upright and try Enable tilt again.";
+    }
+  }, 100);
+
+  pedalArea.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || blocked()) return;
+    const bounds = pedalArea.getBoundingClientRect();
+    const pedal = pedals[Number(event.clientX >= bounds.left + bounds.width / 2)];
+    if (pedal.pointer != null) return;
+    pedal.pointer = event.pointerId;
+    pedal.origin = event.clientY;
+    pedal.travel = bounds.height * tuning.travel / 100;
+    pedal.direction = 0;
+    pedalArea.setPointerCapture(event.pointerId);
+    send({t:"axis", k:pedal.key, v:pedal.buttonHeld ? 1 : 0});
+  });
+  pedalArea.addEventListener("pointermove", event => {
+    const pedal = pedals.find(item => item.pointer === event.pointerId);
+    if (!pedal || blocked()) return;
+    const delta = event.clientY - pedal.origin;
+    if (!pedal.direction && Math.abs(delta) >= 2) pedal.direction = Math.sign(delta);
+    pedalValue(pedal, clamp(delta * pedal.direction / pedal.travel, 0, 1));
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    pedalArea.addEventListener(type, event => {
+      const pedal = pedals.find(item => item.pointer === event.pointerId);
+      if (!pedal) return;
+      pedal.pointer = null;
+      pedalValue(pedal, 0);
+    });
+  }
+
+  function buttonCenter(button, x, y) {
+    const halfWidth = button.offsetWidth / 2;
+    const halfHeight = button.offsetHeight / 2;
+    const maxY = innerHeight - halfHeight;
+    const minY = Math.min(maxY, toolbar.getBoundingClientRect().bottom + halfHeight);
+    return [clamp(x, halfWidth, innerWidth - halfWidth), clamp(y, minY, maxY)];
+  }
+  function applyPositions() {
+    for (const button of faceButtons) {
+      const point = positions[button.dataset.btn];
+      button.toggleAttribute("data-wheel-move", !!point);
+      if (point) {
+        const [x, y] = buttonCenter(button, point[0] * innerWidth, point[1] * innerHeight);
+        button.style.left = x + "px";
+        button.style.top = y + "px";
+      } else {
+        button.style.removeProperty("left");
+        button.style.removeProperty("top");
+      }
+    }
+  }
+  function setEditing(value) {
+    reset();
+    editing = value;
+    game.classList.toggle("wheel-edit", editing);
+    editButton.textContent = editing ? "Done moving" : "Move buttons";
+    editButton.setAttribute("aria-pressed", String(editing));
+    if (editing) status.textContent = "Drag A, B, X or Y, then tap Done moving.";
+  }
+  function refreshVisibility() {
+    game.classList.toggle("wheel-select", selectingHidden);
+    for (const button of visibilityButtons)
+      button.toggleAttribute("data-wheel-hidden", hiddenButtons.has(buttonKey(button)));
+    visibilityButton.setAttribute("aria-pressed", String(selectingHidden));
+    editButton.disabled = selectingHidden;
+    if (game.style.display === "block") applyPositions();
+  }
+  editButton.addEventListener("click", () => {
+    setEditing(!editing);
+    if (!editing) status.textContent = "Drag up or down for gas or brake. Lift to release the pedal.";
+  });
+  visibilityButton.addEventListener("click", () => {
+    setEditing(false);
+    selectingHidden = !selectingHidden;
+    refreshVisibility();
+    save();
+    status.textContent = selectingHidden ? "Tap buttons to highlight those to hide, then tap Hide buttons again." : "Drag up or down for gas or brake.";
+  });
+  for (const button of visibilityButtons) {
+    button.addEventListener("pointerdown", event => {
+      if (!selectingHidden) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const key = buttonKey(button);
+      if (!hiddenButtons.delete(key)) hiddenButtons.add(key);
+      refreshVisibility();
+    }, true);
+  }
+  for (const button of faceButtons) {
+    button.addEventListener("pointerdown", event => {
+      if (!editing || drag || event.button !== 0) return;
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      const bounds = button.getBoundingClientRect();
+      drag = {button, pointer:event.pointerId, offsetX:event.clientX - bounds.left - bounds.width / 2,
+        offsetY:event.clientY - bounds.top - bounds.height / 2};
+      button.setPointerCapture(event.pointerId);
+    }, true);
+    button.addEventListener("pointermove", event => {
+      if (drag?.button !== button || drag.pointer !== event.pointerId) return;
+      const [x, y] = buttonCenter(button, event.clientX - drag.offsetX, event.clientY - drag.offsetY);
+      positions[button.dataset.btn] = [x / innerWidth, y / innerHeight];
+      applyPositions();
+    });
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      button.addEventListener(type, event => {
+        if (drag?.button === button && drag.pointer === event.pointerId) { drag = null; save(); }
+      });
+    }
+  }
+  function refreshSettings() {
+    $("#wheelDead").value = tuning.dead;
+    $("#wheelLock").value = tuning.lock;
+    $("#wheelDeadValue").textContent = tuning.dead + "°";
+    $("#wheelLockValue").textContent = tuning.lock + "°";
+    $("#wheelTravel").value = tuning.travel;
+    $("#wheelTravelValue").textContent = tuning.travel + "% of screen height";
+    refreshPreview();
+  }
+  $("#wheelTune").addEventListener("click", () => {
+    setEditing(false);
+    settings.showModal();
+    refreshSettings();
+  });
+  $("#wheelDone").addEventListener("click", () => settings.close());
+  $("#wheelDead").addEventListener("input", event => {
+    tuning.dead = Math.min(Number(event.target.value), tuning.lock - 1);
+    refreshSettings();
+    save();
+  });
+  $("#wheelLock").addEventListener("input", event => {
+    tuning.lock = Math.max(Number(event.target.value), tuning.dead + 1);
+    refreshSettings();
+    save();
+  });
+  $("#wheelTravel").addEventListener("input", event => {
+    tuning.travel = clamp(Number(event.target.value), 10, 90);
+    refreshSettings();
+    save();
+  });
+  $("#wheelReset").addEventListener("click", () => { tuning = {...defaults}; refreshSettings(); save(); });
+  $("#wheelResetLayout").addEventListener("click", () => { positions = {}; applyPositions(); save(); });
+
+  wheel = {
+    applyPositions,
+    blocked,
+    reset,
+    trigger(key, pressed) {
+      const pedal = pedals.find(item => item.key === key);
+      pedal.buttonHeld = pressed;
+      send({t:"axis", k:key, v:pressed ? 1 : pedal.value});
+    },
+    disconnect() {
+      stopMotion();
+      if (settings.open) settings.close();
+      selectingHidden = false;
+      refreshVisibility();
+      setEditing(false);
+      status.textContent = "Drag up or down on either half to use the pedals.";
+    },
+    touchSteering(active) {
+      touchStick = active;
+      filteredSteering = sentSteering = 0;
+    }
+  };
+  window.addEventListener("blur", reset);
+  window.addEventListener("resize", () => { reset(); applyPositions(); });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) reset(); });
+  toolbar.hidden = pedalArea.hidden = false;
+  refreshVisibility();
+  const pin = new URLSearchParams(location.hash.slice(1)).get("pin");
+  if (pin) {
+    history.replaceState(null, "", location.pathname + location.search);
+    $("#pin").value = pin;
+    login(new Event("submit"));
+  }
+}
 </script>
 </body>
 </html>

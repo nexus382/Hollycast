@@ -1,5 +1,6 @@
 /*
 	Copyright 2025 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -48,6 +49,13 @@ public:
 	}
 
 	void run(Function&& task) {
+		// A callback can enqueue follow-up work while stop() is joining us.
+		if (activeWorker == this)
+		{
+			queue.push(std::move(task));
+			return;
+		}
+		std::lock_guard<std::mutex> _(mutex);
 		start();
 		queue.push(std::move(task));
 	}
@@ -68,18 +76,24 @@ public:
 private:
 	void start()
 	{
-		std::lock_guard<std::mutex> _(mutex);
 		if (thread != nullptr && thread->joinable())
 			return;
 		queue.clear();
 		thread = std::make_unique<std::thread>([this]()
 		{
 			ThreadName _(name);
+			activeWorker = this;
 			while (true)
 			{
 				Task t = queue.pop();
 				if (std::get_if<Exit>(&t) != nullptr)
-					break;
+				{
+					if (queue.empty())
+						break;
+					// Drain work scheduled by the worker before it exits.
+					queue.push(Exit());
+					continue;
+				}
 				Function& func = std::get<Function>(t);
 				func();
 			}
@@ -92,4 +106,5 @@ private:
 	TsQueue<Task> queue;
 	std::unique_ptr<std::thread> thread;
 	std::mutex mutex;
+	static inline thread_local const WorkerThread* activeWorker = nullptr;
 };

@@ -6817,21 +6817,12 @@ composite_framebuffers (hikaru_renderer_t *hr, GLuint n1, GLuint n2,
 	glUseProgram(depth_output ? hr->scene_depth.compose_program : hr->framebuffer.program);
 	VK_ASSERT_NO_GL_ERROR ();
 
-	/* Figure out the GPU framebuffer assignments. */
-	glActiveTexture (GL_TEXTURE0 + 0);
-	glBindTexture (GL_TEXTURE_2D, f);
-	VK_ASSERT_NO_GL_ERROR ();
-
-	glActiveTexture (GL_TEXTURE0 + 1);
-	glBindTexture (GL_TEXTURE_2D, b);
-	VK_ASSERT_NO_GL_ERROR ();
-
-	glActiveTexture (GL_TEXTURE0 + 2);
-	glBindTexture (GL_TEXTURE_2D, (f != layer1 && b != layer1) ? layer1 : 0);
-	VK_ASSERT_NO_GL_ERROR ();
-
-	glActiveTexture (GL_TEXTURE0 + 3);
-	glBindTexture (GL_TEXTURE_2D, (f != layer2 && b != layer2) ? layer2 : 0);
+	const GLuint textures[] = {f, b, f != layer1 && b != layer1 ? layer1 : 0,
+	                           f != layer2 && b != layer2 ? layer2 : 0};
+	for (unsigned i = 0; i < NUMELEM(textures); ++i) {
+		glActiveTexture(GL_TEXTURE0 + i);
+		glBindTexture(GL_TEXTURE_2D, textures[i]);
+	}
 	VK_ASSERT_NO_GL_ERROR ();
 
 	glUniform1i (locs->u_front,  0);
@@ -6861,6 +6852,38 @@ composite_framebuffers (hikaru_renderer_t *hr, GLuint n1, GLuint n2,
 
 	glDrawArrays (GL_TRIANGLE_STRIP, 0, 4);
 	VK_ASSERT_NO_GL_ERROR ();
+	if (!depth_output)
+		memcpy(hr->last_composite.textures, textures, sizeof(textures));
+}
+
+bool
+hikaru_renderer_recompose(vk_renderer_t *renderer, unsigned width, unsigned height)
+{
+	hikaru_renderer_t *hr = (hikaru_renderer_t *)renderer;
+	if (hr->last_composite.width != width || hr->last_composite.height != height)
+		return false;
+
+	const unsigned view_width = hr->last_composite.view_width;
+	const unsigned view_height = hr->last_composite.view_height;
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_BLEND);
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_POLYGON_OFFSET_FILL);
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glViewport((width - view_width) / 2, (height - view_height) / 2, view_width, view_height);
+
+	// The color compositor retains its uniforms. Depth uses a separate
+	// program, and the scene and bitmap textures live until the next draw.
+	glUseProgram(hr->framebuffer.program);
+	for (unsigned i = 0; i < NUMELEM(hr->last_composite.textures); ++i) {
+		glActiveTexture(GL_TEXTURE0 + i);
+		glBindTexture(GL_TEXTURE_2D, hr->last_composite.textures[i]);
+	}
+	glBindVertexArray(hr->framebuffer.vao);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	return glGetError() == GL_NO_ERROR;
 }
 
 static void
@@ -6894,6 +6917,7 @@ compose_output_depth(hikaru_renderer_t *hr, GLuint n1, GLuint n2, GLuint layer1,
 static void
 draw (hikaru_renderer_t *hr)
 {
+	hr->last_composite.width = 0;
     /* Capture packets do no GL work. Queries and CPU counters stay with the
      * real graphics owner, and the native backends collect their own costs. */
     if (!hr->capture_only && !hikaru_graphics_has_native_dispatch()) {
@@ -7045,7 +7069,10 @@ draw (hikaru_renderer_t *hr)
 	glUseProgram (0);
 	VK_ASSERT_NO_GL_ERROR ();
     hikaru_gl_diagnostics_end_frame(hr->diagnostics, true);
-
+	hr->last_composite.width = output_width;
+	hr->last_composite.height = output_height;
+	hr->last_composite.view_width = view_width;
+	hr->last_composite.view_height = view_height;
 }
 
 /****************************************************************************
