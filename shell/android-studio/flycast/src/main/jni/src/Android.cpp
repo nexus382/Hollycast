@@ -380,8 +380,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_resume(J
 		gui_set_restart_suspended(false);
 		return;
 	}
-	// Keep Restart suspended until the background state writer releases the guest.
-	savestateThread.WaitToEnd();
 	if (usesFrontendThread())
 	{
 		inputActions.post([] {
