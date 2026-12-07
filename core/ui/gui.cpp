@@ -5764,7 +5764,7 @@ void gui_saveState(int slot, bool stopRestart)
 	{
 		try {
 			if (stopRestart)
-			pauseForQuickState();
+				pauseForQuickState();
 
 			savestate(slot);
 
