@@ -60,8 +60,7 @@ void gui_poll_debugger()
     if (!assembly_debugger::available())
     {
         assembly_debugger::close();
-        // Closing joins the interpreter and leaves the guest paused.
-        if (gui_state == GuiState::Debugger || gui_state == GuiState::Closed)
+        if (gui_state == GuiState::Debugger)
             gui_setState(GuiState::Commands);
         return;
     }
@@ -134,7 +133,7 @@ void gui_display_debugger()
         open = false;
 
     ImGui::Text("%s  PC: %08X  PR: %08X  SR: %08X", T("Paused"), Sh4cntx.pc, Sh4cntx.pr, Sh4cntx.sr.getFull());
-    ImGui::TextWrapped("%s", T("Step executes a taken branch and its delay slot together. During Resume, a breakpoint in that slot stops before the branch."));
+    ImGui::TextWrapped("%s", T("Taken delayed branches step with their delay slots. A breakpoint in that slot stops before the branch."));
 
     ImGui::SetNextItemWidth(uiScaled(135));
     const bool enter = ImGui::InputText("##assemblyAddress", addressText, sizeof(addressText), ImGuiInputTextFlags_EnterReturnsTrue);
@@ -201,19 +200,16 @@ void gui_display_debugger()
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, 0.85f, 0.25f, 1.f));
                 if (ImGui::Selectable(text, current || selectedAddress == address, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(0, ImGui::GetTextLineHeight())))
                 {
-                    if (selectedAddress != address)
-                        breakpointError = false;
                     selectedAddress = address;
                     if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && readable[row])
-                        breakpointError = !assembly_debugger::setBreakpoint(address, !breakpoint);
+                        assembly_debugger::setBreakpoint(address, !breakpoint);
                 }
                 if (current)
                     ImGui::PopStyleColor();
                 if (ImGui::BeginPopupContextItem())
                 {
-                    if (ImGui::MenuItem(T("Breakpoint"), nullptr, breakpoint, readable[row])
-                            && assembly_debugger::setBreakpoint(address, !breakpoint))
-                        breakpointError = false;
+                    if (ImGui::MenuItem(T("Breakpoint"), nullptr, breakpoint, readable[row]))
+                        assembly_debugger::setBreakpoint(address, !breakpoint);
                     ImGui::EndPopup();
                 }
                 ImGui::PopID();
@@ -244,8 +240,8 @@ void gui_display_debugger()
             }
             ImGui::PopID();
         }
-        if (remove && assembly_debugger::setBreakpoint(removeAddress, false))
-            breakpointError = false;
+        if (remove)
+            assembly_debugger::setBreakpoint(removeAddress, false);
         ImGui::EndChild();
         ImGui::EndTable();
     }

@@ -325,15 +325,9 @@ function startRtc() {
       try { e.receiver.jitterBufferTarget = 0; } catch (error) {}
     }
     stream.addTrack(e.track);
-    if (e.track.kind === "audio" && !$("#stream").src) $("#sound").hidden = false;
+    if (e.track.kind === "audio") $("#sound").hidden = false;
     const showVideo = () => {
       if (rtcPc !== pc || !video.videoWidth) return;
-      if (!rtcLive && $("#stream").src) {
-        // A late first frame can take over from the video-only fallback.
-        video.muted = soundMuted;
-        $("#sound").hidden = stream.getAudioTracks().length === 0;
-        playRemoteVideo();
-      }
       rtcLive = true;
       if (rtcTimer) { clearTimeout(rtcTimer); rtcTimer = null; }
       video.style.display = "";
@@ -354,28 +348,25 @@ function startRtc() {
 
 async function handleRtc(m) {
   if (!rtcPc) startRtc();
-  const pc = rtcPc;
-  if (!pc) return;
+  if (!rtcPc) return;
   try {
     if (m.kind === "offer") {
-      // Bound negotiation as well as the wait for the first video frame.
-      clearTimeout(rtcTimer);
-      if (!wheelMode) rtcTimer = setTimeout(useMjpeg, 8000);
-      const candidates = rtcPendingCandidates;
+      await rtcPc.setRemoteDescription({ type: "offer", sdp: m.sdp });
+      for (const c of rtcPendingCandidates) await rtcPc.addIceCandidate(c);
       rtcPendingCandidates = [];
-      await pc.setRemoteDescription({ type: "offer", sdp: m.sdp });
-      if (rtcPc !== pc) return;
-      for (const c of candidates) await pc.addIceCandidate(c);
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      if (rtcPc === pc) send({ t:"rtc", kind:"answer", sdp: pc.localDescription.sdp });
+      const answer = await rtcPc.createAnswer();
+      await rtcPc.setLocalDescription(answer);
+      send({ t:"rtc", kind:"answer", sdp: rtcPc.localDescription.sdp });
+      // No video within 8 seconds (NAT blocked WebRTC): fall back to MJPEG.
+      if (rtcTimer) clearTimeout(rtcTimer);
+      if (!wheelMode) rtcTimer = setTimeout(() => { if (!rtcLive) useMjpeg(); }, 8000);
     }
     else if (m.kind === "candidate" && m.candidate) {
       const cand = { candidate: m.candidate, sdpMid: m.mid || "video" };
-      if (pc.remoteDescription) await pc.addIceCandidate(cand);
+      if (rtcPc.remoteDescription) await rtcPc.addIceCandidate(cand);
       else rtcPendingCandidates.push(cand);
     }
-  } catch (e) { if (rtcPc === pc) useMjpeg(); }
+  } catch (e) { useMjpeg(); }
 }
 
 function startGame() {
@@ -388,8 +379,8 @@ function startGame() {
   $("#hudPlayer").textContent = "Player " + (player + 1);
   // Start with MJPEG hidden until WebRTC proves itself; useMjpeg shows it.
   $("#stream").style.display = "none";
-  // A ready announcement alone does not guarantee the host can send an offer.
-  if (!wheelMode) rtcTimer = setTimeout(useMjpeg, 3000);
+  // If the host never offers WebRTC, fall back to MJPEG shortly.
+  if (!wheelMode) rtcTimer = setTimeout(() => { if (!rtcLive && !rtcPc) useMjpeg(); }, 3000);
   connectWs();
   if (navigator.wakeLock) navigator.wakeLock.request("screen").catch(() => {});
 }
@@ -420,12 +411,7 @@ function connectWs() {
         queued.forEach(send);
       }
       else if (m.t === "rtc-ready") startRtc();
-      else if (m.t === "rtc") {
-        const socket = ev.currentTarget;
-        rtcSignaling = rtcSignaling.then(() => {
-          if (ws === socket && socket.readyState === WebSocket.OPEN) return handleRtc(m);
-        });
-      }
+      else if (m.t === "rtc") rtcSignaling = rtcSignaling.then(() => handleRtc(m));
     } catch (e) {}
   };
   ws.onclose = () => {
@@ -438,7 +424,6 @@ function connectWs() {
       wheel.disconnect();
     }
     if (rtcTimer) clearTimeout(rtcTimer);
-    rtcTimer = null;
     const pc = rtcPc;
     rtcPc = null;
     inputChannel = null;

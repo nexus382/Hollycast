@@ -7,10 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <future>
-#include <mutex>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -20,8 +17,6 @@ namespace
 {
 using Bytes = std::vector<uint8_t>;
 using Clock = std::chrono::steady_clock;
-using Tcp = asio::ip::tcp;
-constexpr auto cancelPollInterval = std::chrono::milliseconds(25);
 
 uint16_t be16(const Bytes& data, size_t pos)
 {
@@ -67,73 +62,19 @@ uint16_t pppCrc(const Bytes& data)
 	return crc ^ 0xffff;
 }
 
-Tcp::resolver::results_type resolve(const std::string& host, Clock::time_point deadline,
-		const std::atomic<bool> *cancelled)
-{
-	using Result = Tcp::resolver::results_type;
-	static std::mutex mutex;
-	static std::string pendingHost;
-	static std::shared_future<Result> pending;
-	const auto checkDeadline = [&] {
-		if (Clock::now() >= deadline)
-			throw asio::system_error(asio::error::timed_out);
-		if (cancelled && cancelled->load())
-			throw asio::system_error(asio::error::operation_aborted);
-	};
-	for (;;)
-	{
-		checkDeadline();
-		std::shared_future<Result> lookup;
-		bool sameHost;
-		{
-			std::lock_guard lock(mutex);
-			if (!pending.valid() || pending.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready)
-			{
-				// Cancelling Asio's resolver cannot interrupt a running system DNS call.
-				// Keep one lookup in flight, shared across ports. Its task owns all its
-				// inputs, and dropping a packaged_task future never waits for the worker.
-				pendingHost = host;
-				std::packaged_task<Result()> task([host] {
-					asio::io_context context;
-					Tcp::resolver resolver(context);
-					return resolver.resolve(Tcp::v4(), host, "0", Tcp::resolver::numeric_service);
-				});
-				auto result = task.get_future();
-				std::thread(std::move(task)).detach();
-				pending = result.share();
-			}
-			lookup = pending;
-			sameHost = pendingHost == host;
-		}
-		for (;;)
-		{
-			checkDeadline();
-			const auto waitUntil = cancelled ? std::min(deadline, Clock::now() + cancelPollInterval) : deadline;
-			if (lookup.wait_until(waitUntil) == std::future_status::ready)
-				break;
-		}
-		if (sameHost)
-			return lookup.get();
-	}
-}
-
-// Socket I/O runs on the probe's worker. One overall deadline also bounds a peer
+// All I/O runs on the probe's worker. One overall deadline also bounds a peer
 // that keeps sending partial frames. The short read timeout permits LCP retries.
 class Connection
 {
 public:
-	Connection(const std::string& host, unsigned short port, std::chrono::milliseconds timeout,
-			const std::atomic<bool> *cancelled)
-		: deadline(Clock::now() + timeout), cancelled(cancelled), socket(io)
+	Connection(const std::string& host, unsigned short port, std::chrono::milliseconds timeout)
+		: deadline(Clock::now() + timeout), resolver(io), socket(io), timer(io)
 	{
-		std::vector<Tcp::endpoint> endpoints;
-		asio::error_code error;
-		const auto address = asio::ip::make_address_v4(host, error);
-		if (!error)
-			endpoints.emplace_back(address, port);
-		else
-			for (const auto& result : resolve(host, deadline, cancelled))
-				endpoints.emplace_back(result.endpoint().address(), port);
+		asio::ip::tcp::resolver::results_type endpoints;
+		perform([&](auto done) {
+			resolver.async_resolve(asio::ip::tcp::v4(), host, std::to_string(port),
+					[&, done](const asio::error_code& ec, auto result) { endpoints = result; done(ec); });
+		});
 		perform([&](auto done) {
 			asio::async_connect(socket, endpoints, [done](const asio::error_code& ec, auto) { done(ec); });
 		});
@@ -163,8 +104,6 @@ public:
 		}
 		if (Clock::now() >= deadline)
 			throw std::runtime_error("Service deadline exceeded");
-		if (cancelled && cancelled->load())
-			throw asio::system_error(asio::error::operation_aborted);
 		return buffer[position++];
 	}
 
@@ -176,51 +115,32 @@ private:
 	{
 		if (expired())
 			throw std::runtime_error("Service deadline exceeded");
-		if (cancelled && cancelled->load())
-			throw asio::system_error(asio::error::operation_aborted);
 		io.restart();
 		asio::error_code result;
-		bool completed = false;
-		const auto operationDeadline = std::min(deadline, Clock::now() + limit);
-		start([&](const asio::error_code& ec) {
-			result = ec;
-			completed = true;
-		});
-		// Wait on socket completions directly to avoid creating an IOCP timer
-		// thread for this short-lived connection on Windows.
-		while (!completed)
-		{
-			const bool stopping = cancelled && cancelled->load();
-			const auto now = Clock::now();
-			if (stopping || now >= operationDeadline)
+		bool timedOut = false;
+		timer.expires_at(std::min(deadline, Clock::now() + limit));
+		timer.async_wait([&](const asio::error_code& ec) {
+			if (!ec)
 			{
-				asio::error_code cancelError;
-				if (!stopping && now < deadline)
-					socket.cancel(cancelError);
-				// Closing also stops async_connect from trying the next resolved address.
-				if (stopping || now >= deadline || cancelError)
-				{
-					asio::error_code ignored;
-					socket.close(ignored);
-				}
-				// Drain cancellation before the handler's captures expire.
-				io.run();
-				if (stopping)
-					throw asio::system_error(asio::error::operation_aborted);
-				if (cancelError)
-					throw asio::system_error(cancelError);
-				throw asio::system_error(asio::error::timed_out);
+				timedOut = true;
+				resolver.cancel();
+				asio::error_code ignored;
+				socket.cancel(ignored);
 			}
-			io.run_one_until(cancelled ? std::min(operationDeadline, now + cancelPollInterval) : operationDeadline);
-		}
+		});
+		start([&](const asio::error_code& ec) { result = ec; timer.cancel(); });
+		io.run();
+		if (timedOut)
+			throw asio::system_error(asio::error::timed_out);
 		if (result)
 			throw asio::system_error(result);
 	}
 
 	Clock::time_point deadline;
-	const std::atomic<bool> *cancelled;
 	asio::io_context io;
-	Tcp::socket socket;
+	asio::ip::tcp::resolver resolver;
+	asio::ip::tcp::socket socket;
+	asio::steady_timer timer;
 	std::array<uint8_t, 4096> buffer{};
 	size_t position = 0;
 	size_t available = 0;
@@ -232,9 +152,8 @@ private:
 class PbaConnection
 {
 public:
-	PbaConnection(const std::string& host, unsigned short port, std::chrono::milliseconds timeout,
-			const std::atomic<bool> *cancelled)
-		: connection(host, port, timeout, cancelled) {}
+	PbaConnection(const std::string& host, unsigned short port, std::chrono::milliseconds timeout)
+		: connection(host, port, timeout) {}
 
 	void send(uint16_t protocol, const Bytes& payload)
 	{
@@ -701,11 +620,10 @@ Bytes c203Frame(Bytes payload)
 }
 }
 
-bool probePba(const std::string& host, unsigned short port, std::chrono::milliseconds timeout,
-		const std::atomic<bool> *cancelled)
+bool probePba(const std::string& host, unsigned short port, std::chrono::milliseconds timeout)
 {
 	try {
-		PbaConnection connection(host, port, timeout, cancelled);
+		PbaConnection connection(host, port, timeout);
 		connection.negotiate();
 		const auto response = connection.queryLobby(connection.resolveMaster());
 		// This server's lobby counters are constants, so never use them as counts.
@@ -717,11 +635,10 @@ bool probePba(const std::string& host, unsigned short port, std::chrono::millise
 	}
 }
 
-bool probeSegaRally(const std::string& host, unsigned short port, std::chrono::milliseconds timeout,
-		const std::atomic<bool> *cancelled)
+bool probeSegaRally(const std::string& host, unsigned short port, std::chrono::milliseconds timeout)
 {
 	try {
-		Connection connection(host, port, timeout, cancelled);
+		Connection connection(host, port, timeout);
 		Bytes hello(26);
 		hello[24] = 566 & 255;
 		hello[25] = 566 >> 8;

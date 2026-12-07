@@ -6,7 +6,6 @@
 #include "serialize.h"
 #include "cfg/option.h"
 #include "audio/audiostream.h"
-#include "debug/gdb_server.h"
 #include "hw/sh4/sh4_sched.h"
 #include "hw/maple/maple_if.h"
 #include "hw/naomi/card_reader.h"
@@ -193,8 +192,6 @@ const char* unsupportedReason(bool checkThreadMode)
 		return Tnop("Rewind is not available for this arcade platform.");
 	if (settings.raHardcoreMode)
 		return Tnop("Rewind is unavailable in RetroAchievements hardcore mode.");
-	if (debugger::isRegistered())
-		return Tnop("Rewind is unavailable while the GDB server is enabled.");
 	const bool threaded = checkThreadMode && config::ThreadedRendering;
 	const char* restartReason = Tnop("Restart the game to use Rewind with shared emulation and rendering.");
 	// The guest thread can change the network connection and reconnect Maple devices.

@@ -221,6 +221,7 @@ int main()
 	event.window.data2 = 0;
 	handleEvent(event);
 	require(config::values["vmu-sdl/0.left"] == 320, "Wayland synthetic coordinates never overwrite desktop preference");
+	require(reachablePosition(0, 96, 64).x == SDL_WINDOWPOS_UNDEFINED, "Wayland leaves placement to compositor");
 	pretendWayland = false;
 	event = {};
 	event.type = SDL_MOUSEBUTTONDOWN;

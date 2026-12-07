@@ -1166,8 +1166,6 @@ void gui_set_restart_suspended(bool suspended)
 	pendingRestart.store(suspended ? PendingRestart::Suspended : PendingRestart::Idle);
 }
 
-static void request_auto_load(library::LaunchMode launchMode, const std::string& resumePath, bool networkStartup);
-
 void gui_apply_pending_restart()
 {
 	auto restart = pendingRestart.load();
@@ -1186,19 +1184,10 @@ void gui_apply_pending_restart()
 		}
 		if (!emu.resetGame())
 			return;
+		gui_setState(GuiState::Closed);
 		if (assembly_debugger::active())
-		{
-			gui_setState(GuiState::Closed);
 			assembly_debugger::resume();
-			return;
-		}
-		// A reset uses the default boot policy without repeating a library action
-		// or loading a local auto-save into a network session.
-		if (NetworkHandshake::instance != nullptr || config::GGPOEnable)
-			gui_setState(GuiState::Closed);
 		else
-			request_auto_load(library::LaunchMode::Default, {}, false);
-		if (gui_state == GuiState::Closed)
 			emu.start();
 	} catch (const FlycastException& e) {
 		gui_stop_game(e.what(), false);
@@ -1210,12 +1199,8 @@ void gui_request_initial_auto_load()
 	// A library action applies to this boot only, never the saved auto-load preference.
 	const auto launchMode = std::exchange(libraryLaunchMode, library::LaunchMode::Default);
 	const std::string resumePath = std::exchange(libraryResumeStatePath, std::string{});
-	request_auto_load(launchMode, resumePath, !game_started && NetworkHandshake::instance != nullptr);
-}
-
-static void request_auto_load(library::LaunchMode launchMode, const std::string& resumePath, bool networkStartup)
-{
 	const bool stateAllowed = dc_savestateAllowed() && !settings.raHardcoreMode;
+	const bool networkStartup = !game_started && NetworkHandshake::instance != nullptr;
 	const int autoSaveSlot = dc_getAutoSaveSlot();
 	const bool stateAvailable = launchMode == library::LaunchMode::Resume ? !resumePath.empty()
 			: !networkStartup && stateAllowed && dc_getStateCreationDate(autoSaveSlot) != 0;
@@ -5709,16 +5694,6 @@ void gui_error(const std::string& what) {
 	error_msg = what;
 }
 
-static void pauseForQuickState()
-{
-	emu.stop(/*preserveFastForwardHold=*/true);
-#ifdef __ANDROID__
-	// Complete render-thread pauses before serializing guest state.
-	if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRendering()))
-		emu.finishPendingPause();
-#endif
-}
-
 void gui_loadState(int slot, const std::string& statePath)
 {
 	const LockGuard lock(guiMutex);
@@ -5732,7 +5707,11 @@ void gui_loadState(int slot, const std::string& statePath)
 				gui_setState(GuiState::Closed);
 			}
 
-			pauseForQuickState();
+			emu.stop(/*preserveFastForwardHold=*/true);
+#ifdef __ANDROID__
+			if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
+				emu.finishPendingPause();
+#endif
 			const StateLoadResult result = statePath.empty()
 					? dc_loadstateResult(slot) : dc_loadstateForPathResult(statePath);
 			if (result == StateLoadResult::PartialApplyFailure)
@@ -5764,7 +5743,13 @@ void gui_saveState(int slot, bool stopRestart)
 	{
 		try {
 			if (stopRestart)
-				pauseForQuickState();
+			{
+				emu.stop(/*preserveFastForwardHold=*/true);
+#ifdef __ANDROID__
+				if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
+					emu.finishPendingPause();
+#endif
+			}
 
 			savestate(slot);
 
@@ -5788,7 +5773,7 @@ void gui_saveState(bool stopRestart, bool inRam)
 		{
 			try {
 				if (stopRestart)
-					pauseForQuickState();
+					emu.stop(/*preserveFastForwardHold=*/true);
 				dc_savestate(-2);
 				if (stopRestart)
 					emu.start();
