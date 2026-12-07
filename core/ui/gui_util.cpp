@@ -2660,6 +2660,23 @@ struct EndMenuButtons {
     EndMenuButtons() = default;
 };
 
+static float RenderPopupRowLabel(const char* label, const char* icon, float iconSize,
+        float iconSpacing, float valueWidth, float valuePadding)
+{
+    const float rowWidth = ImGui::GetContentRegionAvail().x;
+    // Share narrow rows between the label and value so the value cannot
+    // overwrite the label when the configured column width no longer fits.
+    const float rowRightX = ImGui::GetCursorPosX() + rowWidth;
+    const float valueX = rowRightX - std::min(uiScaled(valueWidth + valuePadding), rowWidth * 0.5f);
+    SettingIcon(icon, ScaledVec2(iconSize, iconSize));
+    ImGui::SameLine(0, uiScaled(iconSpacing));
+    ImGui::PushFont(largeFont);
+    const float labelWidth = std::max(0.0f, valueX - ImGui::GetCursorPosX() - ImGui::GetStyle().ItemSpacing.x);
+    ImGui::TextUnformatted(middleEllipsis(label, labelWidth).c_str());
+    ImGui::PopFont();
+    return valueX;
+}
+
 // Internal helper to render options popup
 bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
 {
@@ -2708,13 +2725,9 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
 		editingPopup = 0;
 	}
 
-    // Icon and row label
-    SettingIcon(cfg.icon, ImVec2(uiScaled(cfg.iconSize), uiScaled(cfg.iconSize)));
-    ImGui::SameLine(0, uiScaled(cfg.iconSpacing));
     const char* rowLabel = cfg.label ? cfg.label : "";
-    ImGui::PushFont(largeFont);
-    ImGui::TextUnformatted(rowLabel);
-    ImGui::PopFont();
+    const float slotStartX = RenderPopupRowLabel(rowLabel, cfg.icon, cfg.iconSize, cfg.iconSpacing,
+            cfg.valueWidth, cfg.valueRightPadding);
 
     // Get current display string
     const char* currentStr = "";
@@ -2732,10 +2745,7 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
     if (cfg.disabled && cfg.disabledPrefix && cfg.disabledPrefix[0] != '\0')
         displayValue.insert(0, cfg.disabledPrefix);
 
-    const float valueWidth = uiScaled(cfg.valueWidth);
-    const float valueRightPadding = uiScaled(cfg.valueRightPadding);
     const float rowRightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    const float slotStartX = rowRightX - valueWidth - valueRightPadding;
     const float toggleCenterX = rowRightX - uiScaled(28.0f) - uiScaled(50.0f) * 0.5f;
     const float minRightMargin = uiScaled(16.0f);
     ImGui::SameLine(slotStartX);
@@ -2756,29 +2766,23 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
         return x;
     };
 
-    ImFont* valueFont = SettingsRightValueFont();
-    auto renderValueText = [&](const char* text, bool disabledText) {
-        const char* safeText = text != nullptr ? text : "";
-        const float textWidth = valueFont->CalcTextSizeA(valueFont->LegacySize, FLT_MAX, -1.f, safeText).x;
-        ImGui::SetCursorPosX(centeredValueX(textWidth));
-        ImGui::PushFont(valueFont);
-        if (disabledText)
-            ImGui::TextDisabled("%s", safeText);
-        else
-            ImGui::TextUnformatted(safeText);
-        ImGui::PopFont();
-    };
-
+    ImGui::PushFont(SettingsRightValueFont());
+    const float valueWidth = std::max(0.0f, rowRightX - slotStartX - minRightMargin);
+    const std::string clippedValue = middleEllipsis(displayValue, valueWidth);
     if (!cfg.disabled && cfg.valueClickable) {
-        ImGui::PushFont(valueFont);
-        if (ImGui::Selectable(displayValue.c_str(), false, ImGuiSelectableFlags_None, ImVec2(valueWidth, 0.0f)))
+        // Keep the selectable's ID stable when resizing changes its visible text.
+        const std::string label = clippedValue + "###" + displayValue;
+        if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_None,
+                ImVec2(std::min(uiScaled(cfg.valueWidth), valueWidth), 0.0f)))
             ImGui::OpenPopup(cfg.popupID);
-        ImGui::PopFont();
-    } else if (cfg.disabled) {
-        renderValueText(displayValue.c_str(), true);
     } else {
-        renderValueText(displayValue.c_str(), false);
+        ImGui::SetCursorPosX(centeredValueX(ImGui::CalcTextSize(clippedValue.c_str()).x));
+        if (cfg.disabled)
+            ImGui::TextDisabled("%s", clippedValue.c_str());
+        else
+            ImGui::TextUnformatted(clippedValue.c_str());
     }
+    ImGui::PopFont();
 
     // Render popup
     bool valueChanged = false;
@@ -3007,19 +3011,10 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
         }
     };
 
-    // Icon and label
-    SettingIcon(cfg.icon, ImVec2(uiScaled(cfg.iconSize), uiScaled(cfg.iconSize)));
-    ImGui::SameLine(0, uiScaled(cfg.iconSpacing));
     const char* rowLabel = cfg.label ? cfg.label : "";
-    ImGui::PushFont(largeFont);
-    ImGui::TextUnformatted(rowLabel);
-    ImGui::PopFont();
-
-    // Current value display (centered toward toggle column)
-    const float valueWidth = uiScaled(cfg.valueWidth);
-    const float valueRightPadding = uiScaled(Layout::POPUP_VALUE_RIGHT_PADDING);
+    const float slotStartX = RenderPopupRowLabel(rowLabel, cfg.icon, cfg.iconSize, cfg.iconSpacing,
+            cfg.valueWidth, Layout::POPUP_VALUE_RIGHT_PADDING);
     const float rowRightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    const float slotStartX = rowRightX - valueWidth - valueRightPadding;
     const float toggleCenterX = rowRightX - uiScaled(28.0f) - uiScaled(50.0f) * 0.5f;
     const float minRightMargin = uiScaled(16.0f);
     ImGui::SameLine(slotStartX);
@@ -3032,8 +3027,9 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
     formatValueText(*cfg.currentValue, currentValue, sizeof(currentValue));
 
     // Display current value as centered text (full row handles popup opening)
-    ImFont* valueFont = SettingsRightValueFont();
-    const float currentValueWidth = valueFont->CalcTextSizeA(valueFont->LegacySize, FLT_MAX, -1.f, currentValue).x;
+    ImGui::PushFont(SettingsRightValueFont());
+    const std::string clippedValue = middleEllipsis(currentValue, rowRightX - slotStartX - minRightMargin);
+    const float currentValueWidth = ImGui::CalcTextSize(clippedValue.c_str()).x;
     const float maxX = rowRightX - minRightMargin - currentValueWidth;
     float centeredX = toggleCenterX - currentValueWidth * 0.5f;
     if (maxX <= slotStartX)
@@ -3046,8 +3042,7 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
             centeredX = maxX;
     }
     ImGui::SetCursorPosX(centeredX);
-    ImGui::PushFont(valueFont);
-    ImGui::TextUnformatted(currentValue);
+    ImGui::TextUnformatted(clippedValue.c_str());
     ImGui::PopFont();
 
     // Render popup
