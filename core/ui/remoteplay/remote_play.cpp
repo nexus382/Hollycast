@@ -119,7 +119,8 @@ struct CaptureRequest
 	int width = 0;
 	int height = 0;
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
-	std::function<bool(int, int, const std::function<void()>&)> submit;
+	Renderer::RemotePlaySurfaceSubmit submit;
+	bool surfaceUsed = false;
 #endif
 	std::promise<bool> result;
 };
@@ -807,19 +808,6 @@ bool requestCapture(const std::shared_ptr<CaptureRequest>& state)
 	return got;
 }
 
-bool captureRgb(int width, std::vector<u8>& rgb, int& w, int& h)
-{
-	auto state = std::make_shared<CaptureRequest>();
-	state->width = width;
-	if (!requestCapture(state) || state->width <= 0 || state->height <= 0
-			|| state->rgb.size() < (size_t)state->width * state->height * 3)
-		return false;
-	rgb = std::move(state->rgb);
-	w = state->width;
-	h = state->height;
-	return true;
-}
-
 bool encodeJpeg(const std::vector<u8>& rgb, int w, int h, int quality, std::string& out)
 {
 	out.clear();
@@ -848,6 +836,7 @@ void captureLoop()
 	};
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
 	std::unique_ptr<H264Encoder> surfaceEncoder;
+	bool surfaceVulkan = false;
 	int surfaceWidth = 0, surfaceHeight = 0, surfaceFps = 0, surfaceBitrate = 0;
 #endif
 	int encoderWidth = 0, encoderHeight = 0, encoderFps = 0, encoderBitrate = 0;
@@ -861,6 +850,10 @@ void captureLoop()
 		bool wantRtc = rtcAnySession();
 		if (!wantJpeg && !wantRtc)
 		{
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+			surfaceEncoder.reset();
+			surfaceWidth = 0;
+#endif
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 			continue;
 		}
@@ -870,9 +863,8 @@ void captureLoop()
 			std::lock_guard<std::mutex> lock(streamSettingsMutex);
 			settings = streamSettings;
 		}
-		std::vector<u8> rgb;
-		int w = 0, h = 0;
-		bool usedSurface = false;
+		auto request = std::make_shared<CaptureRequest>();
+		request->width = settings.width;
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
 		if (wantRtc && !wantJpeg)
 		{
@@ -881,15 +873,15 @@ void captureLoop()
 				WARN_LOG(NETWORK, "Android Remote Play surface encoder stopped; using RGB capture");
 				surfaceEncoder.reset();
 			}
-			auto request = std::make_shared<CaptureRequest>();
-			request->width = settings.width;
-			request->submit = [&](int width, int height, const std::function<void()>& draw) {
-				if (width != surfaceWidth || height != surfaceHeight || settings.fps != surfaceFps
+			request->submit = [&](int width, int height, const Renderer::RemotePlaySurfaceDraw& draw) {
+				const bool vulkan = isVulkan(config::RendererType);
+				if (vulkan != surfaceVulkan || width != surfaceWidth || height != surfaceHeight || settings.fps != surfaceFps
 						|| settings.bitrateKbps != surfaceBitrate)
 				{
 					surfaceEncoder.reset();
 					encoder.reset();
 					encoderWidth = 0;
+					surfaceVulkan = vulkan;
 					surfaceWidth = width;
 					surfaceHeight = height;
 					surfaceFps = settings.fps;
@@ -898,28 +890,13 @@ void captureLoop()
 				}
 				if (!surfaceEncoder)
 					return false;
-				if (!surfaceEncoder->submitSurfaceFrame(draw))
+				if (!draw(*surfaceEncoder))
 				{
 					surfaceEncoder.reset();
 					return false;
 				}
 				return true;
 			};
-			usedSurface = requestCapture(request);
-			if (usedSurface)
-			{
-				if (rtcTakeKeyframeRequest())
-					surfaceEncoder->requestKeyframe();
-				if (!surfaceEncoder->drain(8000))
-				{
-					WARN_LOG(NETWORK, "Android Remote Play surface encoder stopped; using RGB capture");
-					surfaceEncoder.reset();
-					usedSurface = false;
-				}
-			}
-			// A paused or skipped render can miss a capture request. Keep the
-			// established surface encoder rather than starting a second stream.
-			usedSurface = surfaceEncoder != nullptr;
 		}
 		else if (surfaceEncoder)
 		{
@@ -927,7 +904,28 @@ void captureLoop()
 			surfaceWidth = 0;
 		}
 #endif
-		bool gotFrame = !usedSurface && captureRgb(settings.width, rgb, w, h);
+		const bool captured = requestCapture(request);
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+		if (captured && request->surfaceUsed)
+		{
+			if (rtcTakeKeyframeRequest())
+				surfaceEncoder->requestKeyframe();
+			if (!surfaceEncoder->drain(8000))
+			{
+				WARN_LOG(NETWORK, "Android Remote Play surface encoder stopped; using RGB capture");
+				surfaceEncoder.reset();
+			}
+		}
+		else if (captured && surfaceEncoder)
+		{
+			surfaceEncoder.reset();
+			surfaceWidth = 0;
+		}
+#endif
+		const int w = captured ? request->width : 0;
+		const int h = captured ? request->height : 0;
+		const auto& rgb = request->rgb;
+		const bool gotFrame = w > 0 && h > 0 && rgb.size() >= static_cast<size_t>(w) * h * 3;
 		if (gotFrame)
 			haveRealFrame = true;
 		else if (!haveRealFrame && wantJpeg)
@@ -1112,7 +1110,7 @@ void updateStreamSettings()
 	setAudioStreamingEnabled(config::RemotePlaySendAudio);
 }
 
-void capturePresentedFrame()
+bool capturePresentedFrame(const std::function<void()>& beforeCapture)
 {
 	std::shared_ptr<CaptureRequest> request;
 	{
@@ -1120,22 +1118,33 @@ void capturePresentedFrame()
 		request.swap(pendingCapture);
 	}
 	if (request == nullptr)
-		return;
+		return false;
+	if (beforeCapture)
+	{
+		try {
+			beforeCapture();
+		} catch (...) {
+			request->result.set_value(false);
+			throw;
+		}
+	}
 	bool captured = false;
 	try {
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
 		if (request->submit)
 		{
-			captured = running && renderer && renderer->SubmitRemotePlaySurface(request->width, request->submit);
+			request->surfaceUsed = running && renderer && renderer->SubmitRemotePlaySurface(request->width, request->submit);
+			captured = request->surfaceUsed;
 		}
-		else
+		if (!captured)
 #endif
-		captured = running && renderer != nullptr
-			&& renderer->GetLastFrameForRemotePlay(request->rgb, request->width, request->height);
+			captured = running && renderer != nullptr
+				&& renderer->GetLastFrameForRemotePlay(request->rgb, request->width, request->height);
 	} catch (const std::exception& e) {
 		WARN_LOG(RENDERER, "Remote Play capture failed: %s", e.what());
 	}
 	request->result.set_value(captured);
+	return true;
 }
 
 static bool startServer(bool bindLan, int phonePort, PhoneController controller, std::string& error)
