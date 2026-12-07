@@ -849,7 +849,7 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 		if (progress)
 		{
 #ifdef GDB_SERVER
-			if (debugger::isRegistered() && config::GDBWaitForConnection)
+			if (config::GDB && config::GDBWaitForConnection)
 				progress->label = "Waiting for debugger...";
 			else
 #endif
@@ -962,7 +962,6 @@ void Emulator::unloadGame(bool allowAutoSave)
 		state = Init;
 #ifndef LIBRETRO
 		sharedRewind = false;
-		sharedRendering = false;
 #endif
 		EventManager::event(Event::Terminate);
 	}
@@ -1298,9 +1297,8 @@ void Emulator::start()
 	// thread can observe Running on a resume from the UI thread.
 	if (rewind_state::requiresSharedThread())
 		config::ThreadedRendering.override(false);
-	const bool shared = !config::ThreadedRendering && !settings.platform.isHikaru();
-	sharedRewind = shared && config::RewindEnable && !config::GGPOEnable && !debugger::isRegistered();
-	sharedRendering = shared;
+	sharedRewind = config::RewindEnable && !config::ThreadedRendering
+			&& !config::GGPOEnable && !settings.platform.isHikaru();
 #endif
 	state = Running;
 #ifdef USE_HIKARU
@@ -1455,7 +1453,7 @@ bool Emulator::render()
 		if (state != Running)
 			return false;
 #ifndef LIBRETRO
-		if (sharedRewind.load(std::memory_order_relaxed))
+		if (usesSharedRewind())
 		{
 			const auto action = rewind_state::beforeFrame();
 			if (action == rewind_state::FrameAction::Hold || state != Running)

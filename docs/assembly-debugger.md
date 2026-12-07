@@ -7,10 +7,10 @@ execution and selects the next SH4 instruction at the program counter (PC).
 
 - **Resume** runs the game with a small debugger control window. Select **Pause**
   there to stop and inspect the current instruction again.
-- **Step** executes one instruction, or a taken delayed branch and its delay
-  slot together, even when the slot has a breakpoint. An untaken conditional
-  branch steps to the following instruction. During **Resume**, a breakpoint
-  in a taken branch's delay slot stops execution before the branch.
+- **Step** executes one instruction. A taken delayed branch and its delay slot
+  execute together. A breakpoint on that slot stops before its branch, before
+  either instruction changes CPU state. An untaken conditional branch steps to
+  the following instruction, where a breakpoint can stop normally.
 - **Current Instruction** returns to the PC, highlighted in yellow and marked `>`.
 - **Go to Address** accepts an even hexadecimal address, with an optional `0x`
   prefix. Browsing changes neither PC nor game memory.
@@ -32,6 +32,4 @@ The browser shows memory disassembly, not execution history. Unmapped addresses
 and device registers are shown as unavailable; inspecting them never performs
 device reads or changes the guest TLB. Register values are inspected only while
 execution is paused. The built-in debugger is unavailable during network play,
-including Battle Cable, multiboard emulation, achievement hardcore mode, or while
-the GDB server is enabled. If an active session becomes restricted, the debugger
-closes and the game returns to the pause menu.
+multiboard emulation, achievement hardcore mode, or while the GDB server is enabled.

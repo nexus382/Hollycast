@@ -305,20 +305,17 @@ void renderOnScreenDisplayTab()
 #ifdef HAVE_MOVABLE_VMUS
 		ImGui::PushID("MovableVMUs");
 		const bool moveRowActivated = BeginTwoLineSettingRow("##row",
-			T("Turn off to lock VMU screens in place."),
 			T("Enable to move VMU screens. Turn off to lock them in place. Use reset to restore their default positions."));
 		const ImVec2 moveLineStart = BeginTwoLineSettingRowContent();
-		const float resetWidth = SettingsLayoutScaled(26.0f);
-		const float resetHeight = SettingsLayoutScaled(22.0f);
-		const float toggleWidth = SettingsLayoutScaled(50.0f);
-		const float toggleX = RightColumnX(toggleWidth + resetWidth + SettingsLayoutScaled(8.0f));
 		SettingIcon(ICON_FA_GAMEPAD, SettingsLayoutSize(20.0f, 20.0f));
 		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
 		ImGui::PushFont(largeFont);
-		const float labelWidth = toggleX - ImGui::GetCursorPosX() - ImGui::GetStyle().ItemSpacing.x;
-		ImGui::TextUnformatted(middleEllipsis(T("Move VMU"), labelWidth).c_str());
+		ImGui::TextUnformatted(T("Move VMU"));
 		ImGui::PopFont();
-		ImGui::SameLine(toggleX);
+		const float resetWidth = SettingsLayoutScaled(26.0f);
+		const float resetHeight = SettingsLayoutScaled(22.0f);
+		const float toggleWidth = SettingsLayoutScaled(50.0f);
+		ImGui::SameLine(RightColumnX(toggleWidth + resetWidth + SettingsLayoutScaled(8.0f)));
 		const ImVec2 togglePos = ImGui::GetCursorPos();
 		ImGui::SetCursorPos(ImVec2(togglePos.x,
 			togglePos.y + (TwoLineSettingContentHeight() - SettingsLayoutScaled(24.0f)) * 0.5f));
@@ -339,6 +336,7 @@ void renderOnScreenDisplayTab()
 		}
 		if (resetPressed)
 			vmu_window::resetPositions();
+		RenderTwoLineSettingDescription(moveLineStart, T("Turn off to lock VMU screens in place."));
 		EndTwoLineSettingRow();
 		ImGui::PopID();
 		if ((config::MovableVMUs || config::VmuLayoutEnabled) && config::FloatVMUs)

@@ -1,7 +1,6 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "cfg/option.h"
-#include "debug/gdb_server.h"
 #include "emulator.h"
 #include "hw/flashrom/flashrom.h"
 #include "hw/maple/maple_if.h"
@@ -432,28 +431,6 @@ TEST_F(RewindTest, GgpoReportsUnavailable)
 	config::GGPOEnable = true;
 	EXPECT_STREQ("Rewind is unavailable during network or linked-cabinet play.", rewind_state::unavailableReason());
 }
-
-#ifdef GDB_SERVER
-TEST_F(RewindTest, RegisteredGdbBlocksSharedThreadAndRestore)
-{
-	ASSERT_FALSE(debugger::isRegistered());
-	const bool previousGdb = config::GDB;
-	config::GDB = true;
-	EXPECT_TRUE(rewind_state::requiresSharedThread());
-
-	debugger::init(debugger::DEFAULT_PORT);
-	config::GDB = false;
-	EXPECT_FALSE(rewind_state::requiresSharedThread());
-	EXPECT_STREQ("Rewind is unavailable while the GDB server is enabled.", rewind_state::unavailableReason());
-	int source = 0;
-	rewind_state::setRequested(&source, true);
-	EXPECT_EQ(rewind_state::FrameAction::Run, rewind_state::beforeFrame());
-	EXPECT_FALSE(rewind_state::requested());
-	debugger::term();
-	config::GDB = previousGdb;
-	EXPECT_TRUE(rewind_state::requiresSharedThread());
-}
-#endif
 
 TEST_F(RewindTest, BattleCableBlocksRewindUntilTheHandshakeEnds)
 {

@@ -106,7 +106,7 @@ bool os_IsRenderThread()
 
 static bool usesFrontendThread()
 {
-	return emu.usesSharedRendering() || hikaruGuestLoaded.load();
+	return emu.usesSharedRewind() || hikaruGuestLoaded.load();
 }
 
 void os_DispatchInputAction(void (*action)())
@@ -354,8 +354,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_pause(JN
 	const bool autosave = config::AutoSaveState;
 	if (config::GGPOEnable)
 	{
-		if (stopEmu())
-			gui_stop_game();
+		stopEmu();
+		gui_stop_game();
 	}
 	else if ((game_started || usesFrontendThread())
 			&& stopEmu(&wasRunning, autosave ? &thumbnail : nullptr) && wasRunning)

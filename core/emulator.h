@@ -175,8 +175,8 @@ public:
 	// Soft-reset the loaded title from the frontend between render frames.
 	bool resetGame();
 #ifndef LIBRETRO
-	// Keep the render-thread owner while a loaded guest is temporarily stopped.
-	bool usesSharedRendering() const { return sharedRendering.load(std::memory_order_relaxed); }
+	// Android controls must use the render thread even during a save-state's temporary stop.
+	bool usesSharedRewind() const { return sharedRewind.load(std::memory_order_relaxed); }
 #endif
 	/**
 	 * Execute a single instruction.
@@ -295,7 +295,6 @@ private:
 	std::atomic<bool> ggpoGuestGame{false};
 #ifndef LIBRETRO
 	std::atomic<bool> sharedRewind{false};
-	std::atomic<bool> sharedRendering{false};
 #endif
 #ifdef USE_HIKARU
 	bool hikaruAudioActive = false; // Android render thread only

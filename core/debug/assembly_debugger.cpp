@@ -1,6 +1,5 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "assembly_debugger.h"
-#include "gdb_server.h"
 #include "cfg/option.h"
 #include "emulator.h"
 #include "hw/flashrom/nvmem.h"
@@ -8,7 +7,6 @@
 #include "hw/sh4/sh4_opcode_list.h"
 #include "hw/sh4/dyna/ngen.h"
 #include "hw/sh4/modules/mmu.h"
-#include "network/net_handshake.h"
 #include <charconv>
 #include <cfenv>
 #include <cstring>
@@ -25,13 +23,14 @@ bool available()
 {
     // Two debugger controllers must not race over CPU state. Network sessions
     // and achievement hardcore mode also require uninterrupted execution.
-    if (debugger::isRegistered())
+#ifdef GDB_SERVER
+    if (config::GDB)
         return false;
+#endif
     // Hikaru runs its two SH-4s outside the Dreamcast execution and memory APIs.
-    // Battle Cable keeps its serial link through the handshake without setting online.
     return EventManager::isGameRunning() && !settings.platform.isHikaru() && !settings.network.online
             && !settings.naomi.multiboard && !settings.raHardcoreMode
-            && !config::GGPOEnable && !config::BattleCableEnable && NetworkHandshake::instance == nullptr;
+            && !config::GGPOEnable;
 }
 
 bool open()
