@@ -82,7 +82,7 @@
 #include "vgamepad.h"
 #include "rend/vmu_window.h"
 #include "network/phone_vmu_backup.h"
-#ifdef HAVE_PHONE_VMU
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
 #include "deps/qrcodegen/qrcodegen.hpp"
 #endif
 #include <algorithm>
@@ -118,6 +118,35 @@ extern ImFont *settingsIconFont;
 extern ImFont *aboutAsciiFont;
 
 namespace SettingsNew {
+
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+void RenderPairingQrCode(const std::string& url)
+{
+	static std::string cachedUrl;
+	static std::optional<qrcodegen::QrCode> qr;
+	if (!qr || cachedUrl != url)
+	{
+		qr = qrcodegen::QrCode::encodeText(url.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+		cachedUrl = url;
+	}
+	// Integral module sizes and a four-module quiet zone keep the code scannable
+	// at every UI scale, without creating a renderer-specific texture.
+	const int modules = qr->getSize() + 8;
+	const float cell = std::max(1.f, std::floor(std::min(ImGui::GetContentRegionAvail().x, SettingsLayoutScaled(260.f)) / modules));
+	const ImVec2 origin = ImGui::GetCursorScreenPos();
+	const ImVec2 size(modules * cell, modules * cell);
+	auto *draw = ImGui::GetWindowDrawList();
+	draw->AddRectFilled(origin, origin + size, IM_COL32(255, 255, 255, 255));
+	for (int y = 0; y < qr->getSize(); ++y)
+		for (int x = 0; x < qr->getSize(); ++x)
+			if (qr->getModule(x, y))
+			{
+				const ImVec2 pos = origin + ImVec2((x + 4) * cell, (y + 4) * cell);
+				draw->AddRectFilled(pos, pos + ImVec2(cell, cell), IM_COL32(0, 0, 0, 255));
+			}
+	ImGui::Dummy(size);
+}
+#endif
 
 #ifdef HAVE_PHONE_VMU
 void renderPhoneVmuSettings()
@@ -215,29 +244,7 @@ void renderPhoneVmuSettings()
 		ImGui::TextWrapped("%s", T("If the phone cannot connect, choose the address for your Wi-Fi or Ethernet network."));
 	}
 	const std::string& url = connection.urls[selectedAddress];
-	static std::string cachedUrl;
-	static std::unique_ptr<qrcodegen::QrCode> qr;
-	if (cachedUrl != url)
-	{
-		qr = std::make_unique<qrcodegen::QrCode>(qrcodegen::QrCode::encodeText(url.c_str(), qrcodegen::QrCode::Ecc::MEDIUM));
-		cachedUrl = url;
-	}
-	// Integral module sizes and a four-module quiet zone keep the code scannable
-	// at every UI scale, without creating a renderer-specific texture.
-	const int modules = qr->getSize() + 8;
-	const float cell = std::max(1.f, std::floor(std::min(ImGui::GetContentRegionAvail().x, SettingsLayoutScaled(260.f)) / modules));
-	const ImVec2 origin = ImGui::GetCursorScreenPos();
-	const ImVec2 size(modules * cell, modules * cell);
-	auto *draw = ImGui::GetWindowDrawList();
-	draw->AddRectFilled(origin, origin + size, IM_COL32(255, 255, 255, 255));
-	for (int y = 0; y < qr->getSize(); ++y)
-		for (int x = 0; x < qr->getSize(); ++x)
-			if (qr->getModule(x, y))
-			{
-				const ImVec2 pos = origin + ImVec2((x + 4) * cell, (y + 4) * cell);
-				draw->AddRectFilled(pos, pos + ImVec2(cell, cell), IM_COL32(0, 0, 0, 255));
-			}
-	ImGui::Dummy(size);
+	RenderPairingQrCode(url);
 	const char *copyLabels[] = { T("COPY A1 URL"), T("COPY A2 URL") };
 	for (int i = 0; i < 2; ++i)
 	{
@@ -278,6 +285,15 @@ void renderOnScreenDisplayTab()
 
 	if (RenderCollapsingHeader("OsdInGameSection", ICON_FA_DISPLAY, T("In-Game Display"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
+		RenderGeneralToggleSettingRow(
+			"ShowBootGameFeatures",
+			ICON_FA_BELL,
+			T("Show Widescreen and 60 FPS at Boot"),
+			T("Show widescreen and 60 FPS support when a game starts."),
+			static_cast<bool>(config::ShowBootGameFeatures),
+			[](bool enabled) { config::ShowBootGameFeatures.set(enabled); },
+			T("Shows Yes, No, or Native for widescreen and 60 FPS when a game starts."));
+
 		RenderGeneralToggleSettingRow(
 			"ShowVMU",
 			ICON_FA_GAMEPAD,

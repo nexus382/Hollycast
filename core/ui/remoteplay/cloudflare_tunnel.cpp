@@ -19,10 +19,12 @@
 #include "cloudflare_tunnel.h"
 #include "cfg/option.h"
 #include "stdclass.h"
+#include "oslib/http_client.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -36,6 +38,7 @@
 #include <csignal>
 #include <ctime>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -48,6 +51,8 @@ namespace {
 std::mutex tunnelMutex;
 TunnelStatus status_;
 std::thread readerThread;
+std::thread startupThread;
+std::atomic<bool> startupCancelled { false };
 std::atomic<bool> readerStop { false };
 #ifdef __ANDROID__
 std::string androidCloudflared;
@@ -139,8 +144,9 @@ void consumeOutput(const std::string& chunk)
 	if (url.empty())
 		return;
 	std::lock_guard<std::mutex> lock(tunnelMutex);
+	if (status_.state != TunnelState::Starting)
+		return;
 	status_.publicUrl = url;
-	status_.state = TunnelState::Running;
 	status_.error.clear();
 }
 
@@ -230,9 +236,8 @@ bool cloudflaredAvailable()
 	return !findCloudflared().empty();
 }
 
-bool tunnelStart(int localPort, std::string& error)
+static bool launchTunnel(int localPort, std::string& error)
 {
-	tunnelStop();
 	std::string binary;
 #ifdef _WIN32
 	if (const HRSRC resource = embeddedCloudflared())
@@ -256,8 +261,6 @@ bool tunnelStart(int localPort, std::string& error)
 	}
 	{
 		std::lock_guard<std::mutex> lock(tunnelMutex);
-		status_ = TunnelStatus{};
-		status_.state = TunnelState::Starting;
 		status_.binaryPath = binary;
 	}
 	readerStop = false;
@@ -283,18 +286,39 @@ bool tunnelStart(int localPort, std::string& error)
 		setState(TunnelState::Failed, error);
 		return false;
 	}
-	STARTUPINFOW si {};
-	si.cb = sizeof(si);
-	si.hStdOutput = writePipe;
-	si.hStdError = writePipe;
-	si.dwFlags = STARTF_USESTDHANDLES;
+	STARTUPINFOEXW si {};
+	si.StartupInfo.cb = sizeof(si);
+	si.StartupInfo.hStdOutput = writePipe;
+	si.StartupInfo.hStdError = writePipe;
+	si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+	SIZE_T attributesSize = 0;
+	InitializeProcThreadAttributeList(nullptr, 1, 0, &attributesSize);
+	std::vector<u8> attributes(attributesSize);
+	si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+	if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attributesSize))
+	{
+		CloseHandle(readPipe);
+		readPipe = nullptr;
+		CloseHandle(writePipe);
+		CloseHandle(job);
+		error = "Could not configure cloudflared handle inheritance.";
+		setState(TunnelState::Failed, error);
+		return false;
+	}
+	// Inherit only the log pipe. Inheriting Hollycast's listening socket
+	// keeps accept() alive after shutdown and can hang a controller restart.
+	const bool attributesReady = UpdateProcThreadAttribute(si.lpAttributeList, 0,
+			PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &writePipe, sizeof(writePipe), nullptr, nullptr);
 	PROCESS_INFORMATION pi {};
 	const auto executable = std::filesystem::u8path(binary).wstring();
 	std::wstring cmd = L"\"" + executable + L"\" tunnel --url "
 			+ std::wstring(url.begin(), url.end()) + L" --no-autoupdate";
-	if (!SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0)
-			|| !CreateProcessW(executable.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
-					nullptr, nullptr, &si, &pi))
+	const bool started = attributesReady && SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0)
+			&& CreateProcessW(executable.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+					CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+					nullptr, nullptr, &si.StartupInfo, &pi);
+	DeleteProcThreadAttributeList(si.lpAttributeList);
+	if (!started)
 	{
 		CloseHandle(readPipe);
 		readPipe = nullptr;
@@ -323,8 +347,15 @@ bool tunnelStart(int localPort, std::string& error)
 	readerThread = std::thread([] {
 		char buf[1024];
 		DWORD read = 0;
+		std::string pending;
 		while (!readerStop && ReadFile(readPipe, buf, sizeof(buf), &read, nullptr) && read > 0)
-			consumeOutput(std::string(buf, read));
+		{
+			// A URL may straddle pipe reads.
+			static constexpr size_t outputLimit = 65536;
+			pending.append(buf, read);
+			consumeOutput(pending);
+			if (pending.size() > outputLimit) pending.clear();
+		}
 		if (!readerStop)
 			setState(TunnelState::Failed, "cloudflared exited. Check that it is installed and up to date.");
 	});
@@ -338,9 +369,24 @@ bool tunnelStart(int localPort, std::string& error)
 	}
 	fcntl(pipeFds[0], F_SETFD, FD_CLOEXEC);
 	fcntl(pipeFds[1], F_SETFD, FD_CLOEXEC);
+	// Keep cancellation pending until the supervisor can terminate its child.
+	sigset_t terminationSignals, previousSignals;
+	sigemptyset(&terminationSignals);
+	sigaddset(&terminationSignals, SIGTERM);
+	sigaddset(&terminationSignals, SIGINT);
+	const int maskError = pthread_sigmask(SIG_BLOCK, &terminationSignals, &previousSignals);
+	if (maskError != 0)
+	{
+		close(pipeFds[0]);
+		close(pipeFds[1]);
+		error = "Could not prepare cloudflared process supervision.";
+		setState(TunnelState::Failed, error);
+		return false;
+	}
 	pid_t pid = fork();
 	if (pid < 0)
 	{
+		pthread_sigmask(SIG_SETMASK, &previousSignals, nullptr);
 		close(pipeFds[0]);
 		close(pipeFds[1]);
 		error = "Could not start cloudflared.";
@@ -356,6 +402,7 @@ bool tunnelStart(int localPort, std::string& error)
 		pid_t cf = fork();
 		if (cf == 0)
 		{
+			pthread_sigmask(SIG_SETMASK, &previousSignals, nullptr);
 			dup2(pipeFds[1], STDOUT_FILENO);
 			dup2(pipeFds[1], STDERR_FILENO);
 			close(pipeFds[0]);
@@ -374,6 +421,7 @@ bool tunnelStart(int localPort, std::string& error)
 		static volatile sig_atomic_t stopFlag = 0;
 		signal(SIGTERM, [](int) { stopFlag = 1; });
 		signal(SIGINT, [](int) { stopFlag = 1; });
+		pthread_sigmask(SIG_SETMASK, &previousSignals, nullptr);
 		while (true)
 		{
 			int wstatus = 0;
@@ -389,6 +437,7 @@ bool tunnelStart(int localPort, std::string& error)
 			nanosleep(&ts, nullptr);
 		}
 	}
+	pthread_sigmask(SIG_SETMASK, &previousSignals, nullptr);
 	close(pipeFds[1]);
 	childPid = pid;
 	readFd = pipeFds[0];
@@ -410,7 +459,97 @@ bool tunnelStart(int localPort, std::string& error)
 	return true;
 }
 
+static void stopTunnelProcess();
+
+bool tunnelStart(int localPort, std::string& error, const std::string& readinessPath)
+{
+	tunnelStop();
+	error.clear();
+	{
+		std::lock_guard<std::mutex> lock(tunnelMutex);
+		status_ = TunnelStatus{};
+		status_.state = TunnelState::Starting;
+	}
+	startupCancelled = false;
+	try
+	{
+		startupThread = std::thread([localPort, readinessPath] {
+			try
+			{
+				std::string error;
+				if (!launchTunnel(localPort, error))
+				{
+					stopTunnelProcess();
+					return;
+				}
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+				const http::Headers headers {{ "Cache-Control", "no-cache" }};
+				while (!startupCancelled && std::chrono::steady_clock::now() < deadline)
+				{
+					std::string url;
+					bool failed;
+					{
+						std::lock_guard<std::mutex> lock(tunnelMutex);
+						failed = status_.state != TunnelState::Starting;
+						url = status_.publicUrl;
+					}
+					if (failed)
+						break;
+					if (!url.empty())
+					{
+						std::vector<u8> body;
+						const int code = http::get(url + readinessPath, body, &headers, nullptr,
+								3000, &startupCancelled, 256 * 1024);
+						// A tunnel URL is announced before its DNS and route are ready.
+						// Verify the actual page before allowing the UI to advertise it.
+						if (code == 200 && std::string(body.begin(), body.end()).find("Hollycast") != std::string::npos)
+						{
+							std::lock_guard<std::mutex> lock(tunnelMutex);
+							if (!startupCancelled && status_.state == TunnelState::Starting)
+								status_.state = TunnelState::Running;
+							return;
+						}
+					}
+					for (int i = 0; i < 10 && !startupCancelled; ++i)
+						std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				}
+				if (!startupCancelled)
+				{
+					std::lock_guard<std::mutex> lock(tunnelMutex);
+					if (status_.state == TunnelState::Starting)
+					{
+						status_.state = TunnelState::Failed;
+						status_.publicUrl.clear();
+						status_.error = "The phone page is taking too long to become reachable. Please retry.";
+					}
+				}
+			}
+			catch (...)
+			{
+				if (!startupCancelled)
+					setState(TunnelState::Failed, "Could not prepare the phone connection. Please retry.");
+			}
+			stopTunnelProcess();
+		});
+	}
+	catch (...)
+	{
+		error = "Could not start the phone connection worker.";
+		setState(TunnelState::Failed, error);
+		return false;
+	}
+	return true;
+}
+
 void tunnelStop()
+{
+	startupCancelled = true;
+	if (startupThread.joinable())
+		startupThread.join();
+	stopTunnelProcess();
+}
+
+static void stopTunnelProcess()
 {
 	readerStop = true;
 #ifdef _WIN32
@@ -454,10 +593,7 @@ void tunnelStop()
 TunnelStatus tunnelStatus()
 {
 	std::lock_guard<std::mutex> lock(tunnelMutex);
-	TunnelStatus copy = status_;
-	if (copy.binaryPath.empty())
-		copy.binaryPath = findCloudflared();
-	return copy;
+	return status_;
 }
 
 } // namespace remoteplay

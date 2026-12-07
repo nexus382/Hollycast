@@ -22,6 +22,7 @@
 #if defined(USE_SDL)
 #include "sdl.h"
 #include "ui/gui.h"
+#include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 #include "sdl/sdl.h"
 #include "cfg/option.h"
@@ -108,13 +109,16 @@ bool SDLGLGraphicsContext::init()
 
 	SDL_GL_MakeCurrent(sdlWindow, glcontext);
 #ifdef USE_HIKARU
-	if (settings.platform.isHikaru())
+	const bool useGameSwapInterval = settings.platform.isHikaru() || config::VariableRefreshRate;
+#else
+	const bool useGameSwapInterval = config::VariableRefreshRate;
+#endif
+	if (useGameSwapInterval)
 	{
 		gameSwapIntervalChanged = true;
 		changeGLSwapInterval();
 	}
 	else
-#endif
 	{
 		// Preserve Dreamcast's initial swap policy independently of Hikaru.
 		swapOnVSync = config::VSync;
@@ -170,22 +174,28 @@ void SDLGLGraphicsContext::swap()
 
 void SDLGLGraphicsContext::changeGLSwapInterval()
 {
-	const bool onVSync = !settings.input.fastForwardMode && config::VSync;
+	const bool useVariableRefresh = !settings.input.fastForwardMode && config::VariableRefreshRate;
+	const bool onVSync = !settings.input.fastForwardMode && (config::VSync || useVariableRefresh);
+	const bool useSingleRefresh = useVariableRefresh || (onVSync && mainui_frame_pacing_active());
 #ifdef USE_HIKARU
 	const bool forHikaru = settings.platform.isHikaru() && config::LimitFPS
 		&& AudioOutputQueuedFrames() != std::numeric_limits<u32>::max();
-	if (!gameSwapIntervalChanged && swapOnVSync == onVSync && swapForHikaru == forHikaru)
+	if (!gameSwapIntervalChanged && swapOnVSync == onVSync && singleRefresh == useSingleRefresh
+			&& swapForHikaru == forHikaru)
 #else
-	if (!gameSwapIntervalChanged && swapOnVSync == onVSync)
+	if (!gameSwapIntervalChanged && swapOnVSync == onVSync && singleRefresh == useSingleRefresh)
 #endif
 		return;
 	swapOnVSync = onVSync;
+	singleRefresh = useSingleRefresh;
 #ifdef USE_HIKARU
 	swapForHikaru = forHikaru;
 #endif
 	gameSwapIntervalChanged = false;
 	int swapInterval = 0;
-	if (swapOnVSync)
+	if (singleRefresh)
+		swapInterval = 1;
+	else if (swapOnVSync)
 	{
 #ifdef USE_HIKARU
 		// Hikaru runs both CPUs and draws every frame on this thread. Adaptive

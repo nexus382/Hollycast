@@ -2,6 +2,7 @@
     Created on: Sep 23, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -21,6 +22,7 @@
 #pragma once
 #include "types.h"
 
+#include <atomic>
 #include <vector>
 
 struct WidescreenCheat
@@ -82,16 +84,30 @@ public:
 	void saveCheatFile(const std::string& filename);
 	// Returns true if using 16:9 anamorphic screen ratio
 	bool isWidescreen() const { return widescreen_cheat != nullptr; }
+	std::string availabilityMessage() const;
 	void addGameSharkCheat(const std::string& name, const std::string& s);
 
 private:
+	struct GameFrameRateCheat;
+	enum class Support : u8 { No, Yes, Native };
+	struct Availability
+	{
+		Support widescreen = Support::No;
+		Support frameRate = Support::No;
+	};
+
 	u32 readRam(u32 addr, u32 bits);
 	void writeRam(u32 addr, u32 value, u32 bits);
 	void setActive(bool active);
+	void applyFrameRateCheat();
 
 	static const WidescreenCheat widescreen_cheats[];
 	static const WidescreenCheat naomi_widescreen_cheats[];
+	static const GameFrameRateCheat frameRateCheats[];
 	const WidescreenCheat *widescreen_cheat = nullptr;
+	const GameFrameRateCheat *frameRateCheat = nullptr;
+	std::atomic<Availability> cheatAvailability{Availability{}};
+	bool frameRateCheatApplied = false;
 	bool active = false;
 	std::vector<Cheat> cheats;
 	std::string gameId;

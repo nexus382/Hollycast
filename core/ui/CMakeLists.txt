@@ -156,8 +156,8 @@ if(HOLLYCAST_HAVE_REMOTE_PLAY)
     # Android uses MediaCodec, macOS uses VideoToolbox and Windows uses Media Foundation.
     option(HOLLYCAST_REMOTEPLAY_WEBRTC "Enable WebRTC for Remote Play" ON)
     option(HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC "Enable the Windows Remote Play encoder and its OpenSSL dependency" OFF)
-    if(HOLLYCAST_REMOTEPLAY_WEBRTC AND ((APPLE AND NOT IOS)
-            OR (WIN32 AND NOT WINDOWS_STORE AND (MSVC OR MINGW) AND HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC)
+    if(HOLLYCAST_REMOTEPLAY_WEBRTC AND (MINGW OR (APPLE AND NOT IOS)
+            OR (WIN32 AND NOT WINDOWS_STORE AND MSVC AND HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC)
             OR (ANDROID AND HOLLYCAST_ANDROID_WEBRTC_OPENSSL))
             AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/libdatachannel/CMakeLists.txt")
         if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/opus/CMakeLists.txt")
@@ -190,6 +190,10 @@ if(HOLLYCAST_HAVE_REMOTE_PLAY)
             set(OPENSSL_SSL_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libssl.a")
             set(OPENSSL_CRYPTO_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libcrypto.a")
             find_package(OpenSSL 3 REQUIRED)
+        elseif(MINGW AND NOT HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC)
+            # MinGW supports direct controller data channels without a media encoder.
+            target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_stub.cpp)
+            set(OPENSSL_USE_STATIC_LIBS TRUE)
         elseif(APPLE)
             target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_vt.mm)
             target_link_libraries(${PROJECT_NAME} PRIVATE
@@ -230,7 +234,8 @@ if(HOLLYCAST_HAVE_REMOTE_PLAY)
             endif()
         endif()
         if(APPLE OR MINGW)
-            # Keep warnings visible for the pinned libSRTP on these toolchains.
+            # Keep warnings visible for the pinned libSRTP, whose diagnostics
+            # also trigger MinGW printf format warnings.
             set(ENABLE_WARNINGS_AS_ERRORS OFF)
         endif()
         add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/libdatachannel"

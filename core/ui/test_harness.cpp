@@ -39,6 +39,8 @@ static fs::path root;
 static std::string session;
 static bool announced;
 static std::atomic<bool> ownsControllerInput{false};
+static std::atomic<bool> allowPhoneRodInput{false};
+static std::atomic<bool> allowPhoneWheelInput{false};
 static Clock::time_point nextPoll;
 struct Pending {
 	std::string id, op;
@@ -82,16 +84,23 @@ static void reply(const std::string& id, const Json& value, bool ok = true)
 
 bool controllerInputOwned() { return ownsControllerInput.load(std::memory_order_relaxed); }
 
-bool acceptsGamepadInput(std::string_view apiName)
+bool acceptsControllerInput(std::string_view api, std::string_view id)
 {
-	if (!controllerInputOwned() || apiName == ControllerApiName)
+	constexpr std::string_view phoneRodPrefix = "phone_fishing_rod_uid";
+	constexpr std::string_view phoneWheelPrefix = "phone_steering_wheel_uid";
+	if (!controllerInputOwned() || api == ControllerApiName)
 		return true;
 	// Explicit opt-in for testing the real browser-to-guest input path.
 	static const bool allowRemotePlay = [] {
 		const char *value = std::getenv("HOLLYCAST_HARNESS_ALLOW_REMOTE_PLAY");
 		return value != nullptr && std::string_view(value) == "1";
 	}();
-	return allowRemotePlay && apiName == "remoteplay";
+	return (allowRemotePlay && api == "remoteplay")
+			|| (api == "remoteplay"
+				&& ((allowPhoneRodInput.load(std::memory_order_relaxed)
+					&& id.substr(0, phoneRodPrefix.size()) == phoneRodPrefix)
+					|| (allowPhoneWheelInput.load(std::memory_order_relaxed)
+						&& id.substr(0, phoneWheelPrefix.size()) == phoneWheelPrefix)));
 }
 
 class HarnessGamepad final : public GamepadDevice {
@@ -549,6 +558,7 @@ static Json state()
 		{"settings", {{"renderer", static_cast<int>(config::RendererType.get())},
 			{"host_renderer", static_cast<int>(config::RendererType.get())},
 			{"render_resolution", config::RenderResolution.get()}, {"vsync", config::VSync.get()},
+			{"smooth_frame_pacing", bool(config::SmoothFramePacing)}, {"variable_refresh_rate", bool(config::VariableRefreshRate)},
 			{"threaded_rendering", config::ThreadedRendering.get()}, {"frame_skip", config::SkipFrame.get()},
 			{"auto_frame_skip", config::AutoSkipFrame.get()}, {"show_fps", config::ShowFPS.get()},
 			{"dsp", config::DSPEnabled.get()}, {"osd", osd}}},
@@ -687,6 +697,10 @@ void prepareStorage()
 	session = token;
 	// Raw-input devices may have their own polling threads. Ownership is
 	// published atomically before they can affect this disposable session.
+	const char *phoneRod = std::getenv("HOLLYCAST_HARNESS_ALLOW_PHONE_ROD");
+	allowPhoneRodInput.store(phoneRod && std::string_view(phoneRod) == "1", std::memory_order_relaxed);
+	const char *phoneWheel = std::getenv("HOLLYCAST_HARNESS_ALLOW_PHONE_WHEEL");
+	allowPhoneWheelInput.store(phoneWheel && std::string_view(phoneWheel) == "1", std::memory_order_relaxed);
 	ownsControllerInput.store(true, std::memory_order_relaxed);
 	set_user_config_dir(utf8(root / "home"));
 	set_user_data_dir(utf8(root / "home" / "data"));

@@ -67,7 +67,7 @@ protected:
 		tempFramebuffers[1].reset();
 		depthAttachments[0].reset();
 		depthAttachments[1].reset();
-		mainBuffers.clear();
+		mainBuffers.reset();
 		descriptorSets.term();
 		maxWidth = 0;
 		maxHeight = 0;

@@ -46,6 +46,10 @@
 #define VERTEX_UV1_ARRAY 6
 // Naomi2
 #define VERTEX_NORM_ARRAY 7
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+// These inputs belong to different shader programs. Reuse the slot on legacy GL.
+#define VERTEX_BACKGROUND_ARRAY VERTEX_COL_BASE1_ARRAY
+#endif
 
 struct PipelineShader
 {
@@ -60,6 +64,9 @@ struct PipelineShader
 	GLint trilinear_alpha;
 	GLint fog_clamp_min, fog_clamp_max;
 	GLint ndcMat;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	GLint stereoParams;
+#endif
 	GLint palette_index;
 	GLint ditherDivisor;
 	GLint texSize;
@@ -250,6 +257,9 @@ struct gl_ctx
 		GLint depth_scale;
 		GLint sp_ShaderColor;
 		GLint ndcMat;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		GLint stereoParams;
+#endif
 	} modvol_shader;
 
 	struct
@@ -273,6 +283,10 @@ struct gl_ctx
 		std::unique_ptr<GlBuffer> geometry;
 		std::unique_ptr<GlBuffer> modvols;
 		std::unique_ptr<GlBuffer> idxs;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		std::unique_ptr<GlBuffer> backgroundVertices;
+		std::size_t backgroundVertexCapacity = 0;
+#endif
 	} vbo;
 
 	struct
@@ -437,6 +451,9 @@ extern struct ShaderUniforms_t
 	float fog_clamp_min[4];
 	float fog_clamp_max[4];
 	glm::mat4 ndcMat;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	glm::vec4 stereoParams { 0.f };
+#endif
 	struct {
 		bool enabled;
 		int x;
@@ -472,6 +489,10 @@ extern struct ShaderUniforms_t
 		if (s->ndcMat != -1)
 			glUniformMatrix4fv(s->ndcMat, 1, GL_FALSE, &ndcMat[0][0]);
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		if (s->stereoParams != -1)
+			glUniform4fv(s->stereoParams, 1, &stereoParams[0]);
+#endif
 		if (s->ditherDivisor != -1)
 			glUniform4fv(s->ditherDivisor, 1, ditherDivisor);
 	}
@@ -544,6 +565,8 @@ struct OpenGLRenderer : Renderer
 	bool Render() override;
 
 	void RenderFramebuffer(const FramebufferInfo& info) override;
+	bool CanPresentStereoSbs() const override;
+	bool HasStereoSbsFrame() const override;
 
 	bool RenderLastFrame() override
 	{
@@ -626,9 +649,13 @@ protected:
 
 	GlFramebuffer *getSecondaryAccum()
 	{
-		std::unique_ptr<GlFramebuffer>& secAccum = gl.secondaryBuffer;
 		GlFramebuffer *primaryFB = getPrimaryFB();
 		verify(primaryFB != nullptr);
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		auto& secAccum = primaryFB == stereoRightFramebuffer.get() ? stereoRightSecondary : gl.secondaryBuffer;
+#else
+		auto& secAccum = gl.secondaryBuffer;
+#endif
 		if (secAccum == nullptr || secAccum->getWidth() != primaryFB->getWidth()
 				|| secAccum->getHeight() != primaryFB->getHeight()
 				|| secAccum->getDepthBuffer() != primaryFB->getDepthBuffer()
@@ -658,6 +685,15 @@ private:
 	bool gpuTimingAvailable = false;
 	bool gpuTimingActive = false;
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	// Each eye keeps its own color, depth, stencil and secondary accumulation history.
+	std::unique_ptr<GlFramebuffer> stereoRightFramebuffer;
+	std::unique_ptr<GlFramebuffer> stereoRightSecondary;
+	glm::ivec2 failedStereoTargetSize { 0 };
+	bool stereoFrameReady = false;
+	bool stereoSbsRequested() const;
+	bool presentStereoFrame(const GlFramebuffer& left, const GlFramebuffer& right, int topInset);
+#endif
 	bool renderFrame(int width, int height);
 	void drawStrips();
 	template <u32 Type, bool SortingEnabled>
@@ -713,7 +749,7 @@ public:
 	}
 };
 
-void drawVmusAndCrosshairs(int width, int height);
+void drawVmusAndCrosshairs(int width, int height, bool stereo);
 void termVmuLightgun();
 
 #ifdef LIBRETRO

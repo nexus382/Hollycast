@@ -21,6 +21,16 @@ void rend_start_render();
 int rend_end_render(int tag, int cycles, int jitter, void *arg);
 void rend_cancel_emu_wait();
 bool rend_single_frame(const bool& enabled);
+#ifndef LIBRETRO
+struct PvrFrameTiming
+{
+	u64 cycles = 0;
+	u32 fieldCycles = 0;
+};
+
+// Consumed by the graphics thread at the actual swap, after the PVR handoff.
+PvrFrameTiming rend_take_frame_timing();
+#endif
 void rend_swap_frame(u32 fb_r_sof1);
 void rend_set_fb_write_addr(u32 fb_w_sof1);
 void rend_reset();
@@ -78,6 +88,8 @@ struct Renderer
 	virtual bool Render() = 0;
 	virtual void RenderFramebuffer(const FramebufferInfo& info) = 0;
 	virtual bool RenderLastFrame() { return false; }
+	virtual bool CanPresentStereoSbs() const { return false; }
+	virtual bool HasStereoSbsFrame() const { return false; }
 	// Get the last rendered frame pixel data in RGB format
 	// The returned image is rotated and scaled (upward orientation and square pixels)
 	// If both width and height are zero, the internal render resolution will be used.

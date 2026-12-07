@@ -32,6 +32,49 @@ When a guest connects, Hollycast automatically adds a Sega Controller to that
 player's port if it was set to "None" (the default for Players 2–4), so games
 can detect every guest.
 
+## Use a phone as a Dreamcast fishing rod
+
+In **Settings → Controls**, select **Fishing Controller** on the Dreamcast port the game uses.
+Enable **Use Phone As Fishing Rod Controller** and scan the QR code with an iPhone or Android phone.
+The code pairs the browser to that port. Keep it private.
+
+For motion controls, choose the temporary HTTPS connection via Cloudflare.
+Tap **Enable motion** on the phone and allow motion access when prompted.
+Hold the phone upright with the screen facing you and use **Recenter** to reset its resting position.
+Move the phone to cast and move your thumb around the reel to wind the line.
+Local Wi-Fi mode works with the **Cast**, **Hook** and reel controls on the page.
+The phone displays game vibration feedback and vibrates when the browser supports it.
+
+One phone rod session can run at a time. Stop ordinary Remote Play before using the rod.
+Turning off the fishing rod toggle disconnects the phone and closes the pairing link.
+
+## Use a phone as a Dreamcast steering wheel
+
+In **Settings → Controls**, select **Controller** on the port the game uses.
+Choose **Motion via Cloudflare**, enable **Use Phone as Steering Wheel**, and
+scan the private QR code. Use **Racing Controller** for games that support the
+Dreamcast wheel's input layout. Watch the game on the host display.
+
+Hold the phone upright in landscape, tap **Enable tilt**, and tap **Center
+wheel** whenever you want to set a new neutral position. **Wheel settings**
+shows your steering input while you adjust the dead zone and full-lock angle.
+Use the on-screen stick if motion access is unavailable or you pair over local HTTP.
+
+Touch the left half for brake (LT) or the right half for gas (RT). Pressure
+starts at zero where you touch. Drag up or down by 50% of the screen height to
+apply full pressure, slide back to reduce it, and lift to release. Both pedals
+can be held together. **Move buttons** lets you place A, B, X and Y, and
+**Hide buttons** enters selection mode. Tap individual buttons to highlight them,
+then tap **Hide buttons** again to hide the selections. Reopen selection mode
+to reveal hidden buttons and change the selection. LT and RT buttons are also available.
+Adjust **Pedal travel** in **Wheel settings** from 10% to 90% of screen height.
+
+The wheel negotiates a direct WebRTC input channel using local network
+candidates. **Direct Wi-Fi** confirms that controller inputs use that connection.
+Cloudflare still serves the HTTPS page and carries connection setup and heartbeat
+messages. If direct input cannot connect, **Cloudflare fallback** indicates that
+inputs use the HTTPS tunnel. The direct wheel connection uses no TURN relay.
+
 ## Stream settings and connection quality
 
 Open **Stream settings** in the Remote Play panel. Frame rate, stream width,
