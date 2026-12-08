@@ -588,6 +588,10 @@ static const char* GetTabHelpText(SettingsTab tab)
 		return T("Controller devices, mappings, sensitivity, and input behavior. Highlight or select a setting to see setup tips and tradeoffs.");
 	case SettingsTab::Network:
 		return T("Online play, server, match code, and link features. Highlight or select a setting for connection details and recommendations.");
+#ifdef USE_RACHIEVEMENTS
+	case SettingsTab::RetroAchievements:
+		return T("Manage your RetroAchievements account, Hardcore Mode, sounds, and on-screen notifications.");
+#endif
 	case SettingsTab::Advanced:
 		return T("Power-user options, debugging, underclocking, overlays, and developer tools. Highlight or select a setting for deeper explanations.");
 	case SettingsTab::About:
@@ -1602,9 +1606,15 @@ static const SettingsTabInfo kSettingsTabs[] = {
 	{ "Audio", ICON_FA_VOLUME_HIGH, "Sound output, mixing and latency." },
 	{ "Controls", ICON_FA_GAMEPAD, "Controllers, mappings and input behavior." },
 	{ "Network", ICON_FA_SHARE_NODES, "Online play, servers and link features." },
+#ifdef USE_RACHIEVEMENTS
+	{ "RetroAchievements", ICON_FA_TROPHY, "Achievement tracking, sounds, and notifications." },
+#endif
 	{ "Advanced", ICON_FA_SLIDERS, "Power-user and developer options." },
 	{ "About", ICON_FA_CIRCLE_INFO, "Version, credits and project information." },
 };
+#ifdef USE_RACHIEVEMENTS
+static void renderRetroAchievementsTab();
+#endif
 static const SettingsTabInfo& GetTabInfo(SettingsTab tab)
 {
 	static const SettingsTabInfo unknown{ "Unknown", ICON_FA_GEAR, "" };
@@ -1848,6 +1858,9 @@ static const char* kSettingsTabKeywords[] = {
 	"audio sound volume latency mixing output speakers",
 	"controls controller gamepad mapping keyboard buttons sensitivity input",
 	"network online server netplay match link dcnet",
+#ifdef USE_RACHIEVEMENTS
+	"retro achievements trophies account hardcore notifications popups toasts leaderboards",
+#endif
 	"advanced debug underclock developer experimental power rewind",
 	"about version credits license links",
 };
@@ -2188,6 +2201,11 @@ static void renderContentArea()
 	case SettingsTab::Network:
 		renderNetworkTab();
 		break;
+#ifdef USE_RACHIEVEMENTS
+	case SettingsTab::RetroAchievements:
+		renderRetroAchievementsTab();
+		break;
+#endif
 	case SettingsTab::Advanced:
 		renderAdvancedTab();
 		break;
@@ -4332,175 +4350,6 @@ static void renderSettingsContentTab(SettingsTab tab)
 	}
 
 	// ========================================
-	// RetroAchievements Section
-	// ========================================
-#ifdef USE_RACHIEVEMENTS
-	if (RenderCollapsingHeader("RetroAchievementsSection", ICON_FA_TROPHY, T("Retro Achievements"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		RenderGeneralToggleSettingRow(
-			"EnableAchievements",
-			ICON_FA_TROPHY,
-			T("Enable RetroAchievements"),
-			T("Track your game achievements using RetroAchievements.org"),
-			static_cast<bool>(config::EnableAchievements),
-			[](bool enabled) { config::EnableAchievements = enabled; },
-			T(
-				"Enable RetroAchievements\n"
-				"Enables RetroAchievements support and achievement tracking.\n"
-				"Requires a RetroAchievements account and a supported title."
-			)
-		);
-
-		if (config::EnableAchievements)
-		{
-			ImGui::Indent();
-
-			RenderGeneralToggleSettingRow(
-				"ShowAchievementPopups",
-				ICON_FA_BELL,
-				T("Show Achievement Popups"),
-				T("Show on-screen RetroAchievements notifications while playing."),
-				static_cast<bool>(config::ShowAchievementPopups),
-				[](bool enabled) { config::ShowAchievementPopups = enabled; },
-				T(
-					"Show Achievement Popups\n"
-					"Controls achievement, progress, challenge, and leaderboard notifications shown over gameplay."
-				)
-			);
-
-			RenderGeneralToggleSettingRow(
-				"AchievementsSoundEffects",
-				ICON_FA_VOLUME_HIGH,
-				T("Achievement Sounds"),
-				T("Choose which RetroAchievements events play a sound."),
-				static_cast<bool>(config::AchievementsSoundEffects),
-				[](bool enabled) { config::AchievementsSoundEffects = enabled; },
-				T("Replace individual sounds with 44.1 kHz, 16-bit PCM WAV files in the RetroAchievements sound folder. Restart Hollycast after changing files.")
-			);
-			if (config::AchievementsSoundEffects)
-			{
-				const struct {
-					const char* id;
-					const char* label;
-					const char* description;
-					config::Option<bool>* option;
-				} soundOptions[] = {
-					{"AchievementsLoginSound", T("Sign-in Sound"), T("Play a tone after a successful RetroAchievements sign-in."), &config::AchievementsLoginSound},
-					{"AchievementsGameSetSound", T("Achievement Set Loaded Sound"), T("Play a tone when a game with a RetroAchievements set loads."), &config::AchievementsGameSetSound},
-					{"AchievementsUnlockSound", T("Achievement Unlock Sound"), T("Play a tone when you unlock an achievement."), &config::AchievementsUnlockSound},
-					{"AchievementsLeaderboardSound", T("Leaderboard Submission Sound"), T("Play a tone when RetroAchievements returns a scoreboard for your submission."), &config::AchievementsLeaderboardSound},
-					{"AchievementsGameCompleteSound", T("Game Completion Sound"), T("Play a tone when you complete or master an achievement set."), &config::AchievementsGameCompleteSound},
-					{"AchievementsLeaderboardCancelSound", T("Leaderboard Cancellation Sound"), T("Play a tone when an active leaderboard attempt is canceled or fails."), &config::AchievementsLeaderboardCancelSound},
-				};
-				for (const auto& sound : soundOptions)
-					RenderGeneralToggleSettingRow(sound.id, ICON_FA_VOLUME_HIGH, sound.label, sound.description,
-							static_cast<bool>(*sound.option), [option = sound.option](bool enabled) { *option = enabled; },
-							sound.description);
-#ifdef _WIN32
-				ImGui::TextWrapped("%s: data/sounds/", T("Custom achievement sounds folder"));
-#else
-				ImGui::TextWrapped("%s: %s", T("Custom achievement sounds folder"), get_writable_data_path("sounds/").c_str());
-#endif
-			}
-
-			ImGui::Spacing();
-
-			RenderGeneralToggleSettingRow(
-				"AchievementsHardcoreMode",
-				ICON_FA_FIRE,
-				T("Hardcore Mode"),
-				T("Enable RetroAchievements hardcore mode. Using cheats and loading a state are not allowed."),
-				static_cast<bool>(config::AchievementsHardcoreMode),
-				[](bool enabled) { config::AchievementsHardcoreMode = enabled; },
-				T(
-					"Hardcore Mode\n"
-					"RetroAchievements Hardcore Mode disables features that can invalidate achievements.\n"
-					"Using cheats and loading a state are not allowed."
-				)
-			);
-
-			ImGui::Spacing();
-
-			// Username display and login/logout
-			if (achievements::isLoggedOn())
-			{
-				ImGui::Text(T("User: %s"), config::AchievementsUserName.get().c_str());
-				const std::string logoutText = std::string(T("Logout")) + "##RA";
-				ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(logoutText.c_str()).x - ImGui::GetStyle().FramePadding.x * 2);
-				if (ImGui::Button(logoutText.c_str()))
-					achievements::logout();
-			}
-			else
-			{
-				static char password[256];
-				static std::future<void> futureLogin;
-
-				RenderGeneralTextInputSettingRow(
-					"RAUsernameRow",
-					ICON_FA_USER,
-					T("Username"),
-					T("RetroAchievements account username"),
-					[]() {
-						InputText("##UsernameInput", &config::AchievementsUserName.get(), ImGuiInputTextFlags_None);
-					},
-					T(
-						"RetroAchievements Username\n"
-						"Enter your RetroAchievements account username used for login."
-					)
-				);
-
-				RenderGeneralTextInputSettingRow(
-					"RAPasswordRow",
-					ICON_FA_LOCK,
-					T("Password"),
-					T("RetroAchievements account password"),
-					[&]() {
-						InputText("##PasswordInput", password, sizeof(password), ImGuiInputTextFlags_Password);
-					},
-					T(
-						"RetroAchievements Password\n"
-						"Enter your RetroAchievements account password used for login."
-					)
-				);
-
-				if (futureLogin.valid())
-				{
-					if (futureLogin.wait_for(std::chrono::seconds::zero()) == std::future_status::timeout)
-					{
-						ImGui::Text("%s", T("Authenticating..."));
-					}
-					else
-					{
-						try
-						{
-							futureLogin.get();
-						}
-						catch (const FlycastException& e)
-						{
-							gui_error(e.what());
-						}
-					}
-				}
-
-				{
-					DisabledScope _(config::AchievementsUserName.get().empty() || password[0] == '\0');
-					const std::string loginText = std::string(T("Login")) + "##RA";
-					if (ImGui::Button(loginText.c_str()) && !futureLogin.valid())
-					{
-						achievements::init();
-						futureLogin = achievements::login(config::AchievementsUserName.get().c_str(), password);
-						memset(password, 0, sizeof(password));
-					}
-				}
-			}
-
-			ImGui::Unindent();
-		}
-	}
-	ImGui::Spacing();
-#endif
-
-	// ========================================
 	// Custom Paths Section
 	// ========================================
 #if !defined(TARGET_IPHONE)
@@ -4603,6 +4452,242 @@ static void renderSettingsContentTab(SettingsTab tab)
 #endif  // !IPHONE
 	}
 }
+
+#ifdef USE_RACHIEVEMENTS
+
+static void RenderAchievementToggle(const char* id, const char* icon, const char* label, const char* description,
+		config::Option<bool>& option)
+{
+	RenderGeneralToggleSettingRow(id, icon, label, description, option.get(),
+			[&option](bool enabled) { option = enabled; }, description);
+}
+
+static void RenderAchievementSlider(const char* id, const char* icon, const char* label, const char* description,
+		config::Option<int>& option, int min, int max, int defaultValue, const char* format)
+{
+	SettingsUI::PopupConfig popup {};
+	popup.type = SettingsUI::PopupType::Slider;
+	popup.slider.label = label;
+	popup.slider.icon = icon;
+	popup.slider.popupID = "##Value";
+	popup.slider.description = description;
+	popup.slider.currentValue = &option.get();
+	popup.slider.minValue = min;
+	popup.slider.maxValue = max;
+	popup.slider.defaultValue = defaultValue;
+	popup.slider.format = format;
+	popup.slider.valueWidth = 220.f;
+	popup.slider.sliderWidth = 320.f;
+	RenderGeneralPopupSettingRow(id, description, popup);
+}
+
+static void RenderAchievementCorner(const char* id, const char* label, const char* description, config::Option<int>& option)
+{
+	const char* locations[] = { T("Bottom Left"), T("Bottom Right"), T("Top Left"), T("Top Right") };
+	SettingsUI::PopupConfig popup {};
+	popup.type = SettingsUI::PopupType::Options;
+	popup.options.label = label;
+	popup.options.icon = ICON_FA_LOCATION_DOT;
+	popup.options.popupID = "##Corner";
+	popup.options.options = locations;
+	popup.options.optionCount = IM_ARRAYSIZE(locations);
+	popup.options.currentValue = &option.get();
+	popup.options.valueWidth = 220.f;
+	RenderGeneralPopupSettingRow(id, description, popup);
+}
+
+static void renderRetroAchievementsTab()
+{
+	ScopedTwoLineRowStyle rowStyle(12.0f, true, 0.5f);
+	RenderGeneralToggleSettingRow(
+		"EnableAchievements",
+		ICON_FA_TROPHY,
+		T("Enable RetroAchievements"),
+		T("Track your game achievements using RetroAchievements.org"),
+		static_cast<bool>(config::EnableAchievements),
+		[](bool enabled) { config::EnableAchievements = enabled; },
+		T(
+			"Enable RetroAchievements\n"
+			"Enables RetroAchievements support and achievement tracking.\n"
+			"Requires a RetroAchievements account and a supported title."
+		)
+	);
+
+	if (!config::EnableAchievements)
+		return;
+
+	ImGui::Spacing();
+	if (RenderCollapsingHeader("AchievementAccountSection", ICON_FA_USER, T("Account and Tracking"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		RenderGeneralToggleSettingRow(
+			"AchievementsHardcoreMode",
+			ICON_FA_FIRE,
+			T("Hardcore Mode"),
+			T("Enable RetroAchievements hardcore mode. Using cheats and loading a state are not allowed."),
+			static_cast<bool>(config::AchievementsHardcoreMode),
+			[](bool enabled) { config::AchievementsHardcoreMode = enabled; },
+			T(
+				"Hardcore Mode\n"
+				"RetroAchievements Hardcore Mode disables features that can invalidate achievements.\n"
+				"Using cheats and loading a state are not allowed."
+			)
+		);
+
+		ImGui::Spacing();
+
+		// Username display and login/logout
+		if (achievements::isLoggedOn())
+		{
+			ImGui::Text(T("User: %s"), config::AchievementsUserName.get().c_str());
+			const std::string logoutText = std::string(T("Logout")) + "##RA";
+			ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(logoutText.c_str()).x - ImGui::GetStyle().FramePadding.x * 2);
+			if (ImGui::Button(logoutText.c_str()))
+				achievements::logout();
+		}
+		else
+		{
+			static char password[256];
+			static std::future<void> futureLogin;
+
+			RenderGeneralTextInputSettingRow(
+				"RAUsernameRow",
+				ICON_FA_USER,
+				T("Username"),
+				T("RetroAchievements account username"),
+				[]() {
+					InputText("##UsernameInput", &config::AchievementsUserName.get(), ImGuiInputTextFlags_None);
+				},
+				T(
+					"RetroAchievements Username\n"
+					"Enter your RetroAchievements account username used for login."
+				)
+			);
+
+			RenderGeneralTextInputSettingRow(
+				"RAPasswordRow",
+				ICON_FA_LOCK,
+				T("Password"),
+				T("RetroAchievements account password"),
+				[&]() {
+					InputText("##PasswordInput", password, sizeof(password), ImGuiInputTextFlags_Password);
+				},
+				T(
+					"RetroAchievements Password\n"
+					"Enter your RetroAchievements account password used for login."
+				)
+			);
+
+			if (futureLogin.valid())
+			{
+				if (futureLogin.wait_for(std::chrono::seconds::zero()) == std::future_status::timeout)
+				{
+					ImGui::Text("%s", T("Authenticating..."));
+				}
+				else
+				{
+					try
+					{
+						futureLogin.get();
+					}
+					catch (const FlycastException& e)
+					{
+						gui_error(e.what());
+					}
+				}
+			}
+
+			{
+				DisabledScope _(config::AchievementsUserName.get().empty() || password[0] == '\0');
+				const std::string loginText = std::string(T("Login")) + "##RA";
+				if (ImGui::Button(loginText.c_str()) && !futureLogin.valid())
+				{
+					achievements::init();
+					futureLogin = achievements::login(config::AchievementsUserName.get().c_str(), password);
+					memset(password, 0, sizeof(password));
+				}
+			}
+		}
+	}
+
+	ImGui::Spacing();
+	if (RenderCollapsingHeader("AchievementNotificationSection", ICON_FA_BELL, T("Notifications"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		RenderAchievementToggle("ShowAchievementPopups", ICON_FA_BELL, T("Show Achievement Popups"),
+				T("Show RetroAchievements notifications and indicators over the game."), config::ShowAchievementPopups);
+		DisabledScope disabled(!config::ShowAchievementPopups);
+		RenderAchievementToggle("ShowAchievementNotifications", ICON_FA_TROPHY, T("Show Achievement Notifications"),
+				T("Show game-set, unlock, and completion notifications."), config::ShowAchievementNotifications);
+		RenderAchievementSlider("AchievementNotificationDuration", ICON_FA_CLOCK, T("Achievement Notification Duration"),
+				T("Set how long achievement notifications stay on screen."), config::AchievementNotificationDuration, 1, 15, 5, "%d s");
+		RenderAchievementToggle("ShowLeaderboardNotifications", ICON_FA_FLAG_CHECKERED, T("Show Leaderboard Notifications"),
+				T("Show leaderboard starts, cancellations, and results."), config::ShowLeaderboardNotifications);
+		RenderAchievementSlider("LeaderboardNotificationDuration", ICON_FA_CLOCK, T("Leaderboard Notification Duration"),
+				T("Set how long leaderboard notifications stay on screen."), config::LeaderboardNotificationDuration, 1, 15, 5, "%d s");
+		RenderAchievementCorner("AchievementNotificationCorner", T("Notification Location"),
+				T("Choose which corner displays RetroAchievements toasts."), config::AchievementNotificationCorner);
+		RenderAchievementSlider("AchievementNotificationOpacity", ICON_FA_CIRCLE_HALF_STROKE, T("Notification Opacity"),
+				T("Adjust the opacity of RetroAchievements toasts."), config::AchievementNotificationOpacity, 20, 100, 100, "%d%%");
+		RenderAchievementSlider("AchievementNotificationSize", ICON_FA_EXPAND, T("Notification Size"),
+				T("Scale toast text, artwork, and spacing."), config::AchievementNotificationSize, 50, 150, 100, "%d%%");
+	}
+
+	ImGui::Spacing();
+	if (RenderCollapsingHeader("AchievementIndicatorSection", ICON_FA_CHART_LINE, T("Progress Tracking"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		DisabledScope disabled(!config::ShowAchievementPopups);
+		RenderAchievementToggle("ShowAchievementChallengeIndicators", ICON_FA_BULLSEYE, T("Show Challenge Indicators"),
+				T("Display badges for active achievement challenges."), config::ShowAchievementChallengeIndicators);
+		RenderAchievementToggle("ShowAchievementProgressIndicators", ICON_FA_CHART_LINE, T("Show Progress Indicators"),
+				T("Display the achievement badge and progress while a goal updates."), config::ShowAchievementProgressIndicators);
+		RenderAchievementCorner("AchievementIndicatorCorner", T("Indicator Location"),
+				T("Choose which corner displays challenge, progress, and leaderboard tracking indicators."), config::AchievementIndicatorCorner);
+		RenderAchievementSlider("AchievementIndicatorSize", ICON_FA_EXPAND, T("Indicator Size"),
+				T("Scale challenge, progress, and leaderboard tracking indicators."), config::AchievementIndicatorSize, 50, 150, 100, "%d%%");
+	}
+
+	ImGui::Spacing();
+	if (RenderCollapsingHeader("AchievementSoundSection", ICON_FA_VOLUME_HIGH, T("Sounds"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		RenderGeneralToggleSettingRow(
+			"AchievementsSoundEffects",
+			ICON_FA_VOLUME_HIGH,
+			T("Achievement Sounds"),
+			T("Choose which RetroAchievements events play a sound."),
+			static_cast<bool>(config::AchievementsSoundEffects),
+			[](bool enabled) { config::AchievementsSoundEffects = enabled; },
+			T("Replace individual sounds with 44.1 kHz, 16-bit PCM WAV files in the RetroAchievements sound folder. Restart Hollycast after changing files.")
+		);
+		if (config::AchievementsSoundEffects)
+		{
+			const struct {
+				const char* id;
+				const char* label;
+				const char* description;
+				config::Option<bool>* option;
+			} soundOptions[] = {
+				{"AchievementsLoginSound", T("Sign-in Sound"), T("Play a tone after a successful RetroAchievements sign-in."), &config::AchievementsLoginSound},
+				{"AchievementsGameSetSound", T("Achievement Set Loaded Sound"), T("Play a tone when a game with a RetroAchievements set loads."), &config::AchievementsGameSetSound},
+				{"AchievementsUnlockSound", T("Achievement Unlock Sound"), T("Play a tone when you unlock an achievement."), &config::AchievementsUnlockSound},
+				{"AchievementsLeaderboardSound", T("Leaderboard Submission Sound"), T("Play a tone when RetroAchievements returns a scoreboard for your submission."), &config::AchievementsLeaderboardSound},
+				{"AchievementsGameCompleteSound", T("Game Completion Sound"), T("Play a tone when you complete or master an achievement set."), &config::AchievementsGameCompleteSound},
+				{"AchievementsLeaderboardCancelSound", T("Leaderboard Cancellation Sound"), T("Play a tone when an active leaderboard attempt is canceled or fails."), &config::AchievementsLeaderboardCancelSound},
+			};
+			for (const auto& sound : soundOptions)
+				RenderGeneralToggleSettingRow(sound.id, ICON_FA_VOLUME_HIGH, sound.label, sound.description,
+						static_cast<bool>(*sound.option), [option = sound.option](bool enabled) { *option = enabled; },
+						sound.description);
+#ifdef _WIN32
+			ImGui::TextWrapped("%s: data/sounds/", T("Custom achievement sounds folder"));
+#else
+			ImGui::TextWrapped("%s: %s", T("Custom achievement sounds folder"), get_writable_data_path("sounds/").c_str());
+#endif
+		}
+
+		ImGui::Spacing();
+	}
+}
+
+#endif
 
 void renderGeneralTab()
 {
