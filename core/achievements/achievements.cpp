@@ -638,7 +638,7 @@ void Achievements::handleUnlockEvent(const rc_client_event_t *event)
 		asyncTask([this, url, title, description]() {
 			std::string image = getOrDownloadImage(url.c_str());
 			std::string text = strprintf(i18n::T("Achievement %s unlocked!"), title.c_str());
-			notifier.notify(Notification::Login, image, text, description, {}, AchievementSound::Unlock);
+			notifier.notify(Notification::Unlocked, image, text, description, {}, AchievementSound::Unlock);
 		});
 	}
 }
@@ -678,21 +678,21 @@ void Achievements::handleLeaderboardStarted(const rc_client_event_t *event)
 	const rc_client_leaderboard_t *leaderboard = event->leaderboard;
 	INFO_LOG(COMMON, "RA: Leaderboard started: %s", leaderboard->title);
 	std::string text = strprintf(i18n::T("Leaderboard %s started"), leaderboard->title);
-	notifier.notify(Notification::Unlocked, "", text, leaderboard->description);
+	notifier.notify(Notification::LeaderboardToast, "", text, leaderboard->description);
 }
 void Achievements::handleLeaderboardFailed(const rc_client_event_t *event)
 {
 	const rc_client_leaderboard_t *leaderboard = event->leaderboard;
 	INFO_LOG(COMMON, "RA: Leaderboard failed: %s", leaderboard->title);
 	std::string text = strprintf(i18n::T("Leaderboard %s failed"), leaderboard->title);
-	notifier.notify(Notification::Unlocked, "", text, leaderboard->description, {}, AchievementSound::LeaderboardCancel);
+	notifier.notify(Notification::LeaderboardToast, "", text, leaderboard->description, {}, AchievementSound::LeaderboardCancel);
 }
 void Achievements::handleLeaderboardSubmitted(const rc_client_event_t *event)
 {
 	const rc_client_leaderboard_t *leaderboard = event->leaderboard;
 	INFO_LOG(COMMON, "RA: Leaderboard submitted: %s", leaderboard->title);
 	std::string text = strprintf(i18n::T("Leaderboard %s submitted"), leaderboard->title);
-	notifier.notify(Notification::Unlocked, "", text, leaderboard->description, {}, AchievementSound::Leaderboard);
+	notifier.notify(Notification::LeaderboardToast, "", text, leaderboard->description, {}, AchievementSound::Leaderboard);
 }
 void Achievements::handleShowLeaderboardTracker(const rc_client_event_t *event)
 {
