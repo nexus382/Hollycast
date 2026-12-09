@@ -32,7 +32,6 @@ struct Canvas
 	ImVec2 origin;
 	ImVec2 size;
 	ImVec2 max;
-	float textScale = 1.f;
 };
 
 ImRect normalizedRect(const Canvas& canvas, const Rect& rect)
@@ -40,6 +39,20 @@ ImRect normalizedRect(const Canvas& canvas, const Rect& rect)
 	return ImRect(ImVec2(canvas.origin.x + rect.x * canvas.size.x, canvas.origin.y + rect.y * canvas.size.y),
 			ImVec2(canvas.origin.x + (rect.x + rect.w) * canvas.size.x,
 					canvas.origin.y + (rect.y + rect.h) * canvas.size.y));
+}
+
+template<typename Fits>
+float fitThemeFontSize(float preferred, Fits fits)
+{
+	if (fits(preferred)) return preferred;
+	float low = 1.f, high = preferred;
+	for (int step = 0; step < 10; ++step)
+	{
+		const float candidate = (low + high) * 0.5f;
+		if (fits(candidate)) low = candidate;
+		else high = candidate;
+	}
+	return low;
 }
 
 std::string artworkPath(const LibraryItem& item, const std::string& source, const std::string& fallback = "default")
@@ -455,8 +468,32 @@ void drawElement(const Element& element, const Canvas& canvas, const std::string
 		if (text.empty())
 			return;
 		// Small label rectangles must still show a whole line on shorter windows.
-		const float fontSize = std::min(visible.GetHeight(),
-				std::clamp(element.fontSize * canvas.size.y * canvas.textScale, 1.f, 96.f));
+		float fontSize = std::min(visible.GetHeight(),
+				std::clamp(element.fontSize * canvas.size.y, 1.f, 96.f));
+		if (element.type == "metadata" && element.wrap && element.marqueeSeconds == 0 && fontSize > 1.f)
+		{
+			// A synopsis and other wrapped game info must fit the authored rectangle.
+			ImFont* font = element.bold && boldFont ? boldFont : ImGui::GetFont();
+			const ImVec2 size = visible.GetSize();
+			const ImGuiID key = ImGui::GetID(&element);
+			ImGuiID hash = ImHashStr(text.c_str(), text.size());
+			hash = ImHashData(&size, sizeof(size), hash);
+			hash = ImHashData(&fontSize, sizeof(fontSize), hash);
+			hash = ImHashData(&font, sizeof(font), hash);
+			ImGuiStorage* storage = ImGui::GetStateStorage();
+			const ImGuiID hashKey = ImHashStr("metadataFit", 0, key);
+			const float cached = storage->GetFloat(key);
+			if (cached > 0.f && storage->GetInt(hashKey) == static_cast<int>(hash))
+				fontSize = cached;
+			else
+			{
+				fontSize = fitThemeFontSize(fontSize, [&](float candidate) {
+					return font->CalcTextSizeA(candidate, FLT_MAX, size.x, text.c_str()).y <= size.y;
+				});
+				storage->SetInt(hashKey, static_cast<int>(hash));
+				storage->SetFloat(key, fontSize);
+			}
+		}
 		ImGui::PushFont(element.bold ? boldFont : nullptr, fontSize);
 		ImVec2 textPos = visible.Min;
 		float wrapWidth = visible.GetWidth();
@@ -507,7 +544,7 @@ void drawElement(const Element& element, const Canvas& canvas, const std::string
 enum class ElementLayer { BehindBrowser, OverBrowser, OverEverything };
 
 void drawElements(const Layout& layout, const Canvas& canvas, const Canvas& content, const std::string& themeDirectory,
-		const LibraryItem* item, ImDrawList* drawList, ElementLayer layer, const Rect& details, bool detailsOnly,
+		const LibraryItem* item, ImDrawList* drawList, ElementLayer layer,
 		const std::string& previewSource, const LibraryState& state)
 {
 	std::vector<const Element*> sorted;
@@ -517,11 +554,7 @@ void drawElements(const Layout& layout, const Canvas& canvas, const Canvas& cont
 		// A launch plays over the whole library, including its buttons, which draw in their own windows.
 		const ElementLayer elementLayer = element.zIndex < 0 ? ElementLayer::BehindBrowser
 				: element.when == "launching" ? ElementLayer::OverEverything : ElementLayer::OverBrowser;
-		// A launch and bleeding elements span the library, so they can not scroll with the details column.
-		const bool inDetails = elementLayer != ElementLayer::OverEverything && !element.bleed && element.anchor.empty()
-				&& details.w > 0.f && element.rect.x >= details.x - 0.0001f
-				&& element.rect.x + element.rect.w <= details.x + details.w + 0.0001f;
-		if (elementLayer == layer && inDetails == detailsOnly)
+		if (elementLayer == layer)
 			sorted.push_back(&element);
 	}
 	std::stable_sort(sorted.begin(), sorted.end(), [](const Element* a, const Element* b) {
@@ -640,7 +673,8 @@ void drawFittedDetails(const Element& element, const LibraryItem& item, float pr
 	std::vector<std::pair<const char*, const std::string*>> fields;
 	fields.reserve(element.fields.size());
 	const std::string* description = nullptr;
-	const ImVec2 available = ImGui::GetContentRegionAvail();
+	const ImRect rect = ImGui::GetCurrentWindow()->InnerClipRect;
+	const ImVec2 available = rect.GetSize();
 	ImFont* font = ImGui::GetFont();
 	ImGuiID hash = ImHashData(&available, sizeof(available));
 	hash = ImHashData(&preferredSize, sizeof(preferredSize), hash);
@@ -658,7 +692,7 @@ void drawFittedDetails(const Element& element, const LibraryItem& item, float pr
 	}
 	const char* empty = element.text.empty() ? i18n::T("No game details available.") : element.text.c_str();
 	hash = ImHashStr(empty, 0, hash);
-	const ImVec2 origin = ImGui::GetCursorScreenPos();
+	const ImVec2 origin = rect.Min;
 	ImDrawList* draw = ImGui::GetWindowDrawList();
 	const auto content = [&](float size, bool render) {
 		const float gap = size * 0.5f, rowGap = size * 0.2f;
@@ -703,18 +737,13 @@ void drawFittedDetails(const Element& element, const LibraryItem& item, float pr
 	{
 		// Reflow only when the game, scraped metadata, font or viewport changes.
 		// Rendering still uses the same measured widths, so no lines are discarded.
-		float low = 1.f, high = preferredSize;
-		for (int step = 0; step < 10; ++step)
-		{
-			const float candidate = (low + high) * 0.5f;
-			if (content(candidate, false) <= std::max(1.f, available.y - 1.f)) low = candidate;
-			else high = candidate;
-		}
-		size = low;
+		size = fitThemeFontSize(preferredSize, [&](float candidate) {
+			return content(candidate, false) <= available.y - 1.f;
+		});
 		state->SetInt(hashKey, static_cast<int>(hash));
 		state->SetFloat(sizeKey, size);
 	}
-	ImGui::Dummy(ImVec2(std::max(1.f, available.x), content(size, true)));
+	content(size, true);
 }
 
 void drawDetails(const Layout& layout, const Canvas& canvas, const LibraryItem* item)
@@ -722,63 +751,17 @@ void drawDetails(const Layout& layout, const Canvas& canvas, const LibraryItem* 
 	for (size_t i = 0; i < layout.elements.size(); ++i)
 	{
 		const Element& element = layout.elements[i];
-		if (element.type != "details") continue;
-		const ImRect rect = normalizedRect(canvas, element.rect);
+		if (element.type != "details" || item == nullptr) continue;
+		const ImRect authored = normalizedRect(canvas, element.rect);
+		const ImRect rect(ImMax(authored.Min, canvas.origin), ImMin(authored.Max, canvas.max));
+		if (rect.GetWidth() < 2.f || rect.GetHeight() < 2.f) continue;
 		ImGui::SetCursorScreenPos(rect.Min);
 		ImguiID id("theme-details-" + std::to_string(i));
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-		if (element.autoFit) ImGui::SetNextWindowScroll(ImVec2(0, 0));
-		const bool visible = ImGui::BeginChild("##details", rect.GetSize(), ImGuiChildFlags_None,
-				ImGuiWindowFlags_NoBackground | (element.autoFit
-						? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse : ImGuiWindowFlags_DragScrolling));
-		if (!element.autoFit) scrollWindowFromTouch();
-		if (visible && item && element.autoFit)
-			drawFittedDetails(element, *item, std::clamp(element.fontSize * canvas.size.y * canvas.textScale, 10.f, 96.f));
-		else if (visible && item)
-		{
-			ImGui::PushFont(nullptr, std::clamp(element.fontSize * canvas.size.y, 10.f, 96.f));
-			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(color(element.color)));
-			ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(uiScaled(5), uiScaled(6)));
-			const ImGuiID itemId = ImGui::GetID(item->id.c_str());
-			ImGuiStorage* state = ImGui::GetStateStorage();
-			if (state->GetInt(ImGui::GetID("selectedItem")) != static_cast<int>(itemId))
-			{
-				ImGui::SetScrollY(0);
-				state->SetInt(ImGui::GetID("selectedItem"), static_cast<int>(itemId));
-			}
-			bool hasData = false;
-			std::string description;
-			if (ImGui::BeginTable("##metadata", element.columns * 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings))
-			{
-				for (int col = 0; col < element.columns; ++col)
-				{
-					ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch, 0.36f);
-					ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch, 0.64f);
-				}
-				for (const std::string& field : element.fields)
-				{
-					const auto value = item->metadata.find(field);
-					if (value == item->metadata.end() || value->second.empty()) continue;
-					if (field == "description") { description = value->second; continue; }
-					ImGui::TableNextColumn();
-					ImGui::TextDisabled("%s", metadataLabel(field));
-					ImGui::TableNextColumn();
-					ImGui::TextWrapped("%s", value->second.c_str());
-					hasData = true;
-				}
-				ImGui::EndTable();
-			}
-			if (!description.empty())
-			{
-				if (hasData) ImGui::Separator();
-				ImGui::TextWrapped("%s", description.c_str());
-			}
-			else if (!hasData)
-				ImGui::TextDisabled("%s", element.text.empty() ? i18n::T("No game details available.") : element.text.c_str());
-			ImGui::PopStyleVar();
-			ImGui::PopStyleColor();
-			ImGui::PopFont();
-		}
+		if (ImGui::BeginChild("##details", rect.GetSize(), ImGuiChildFlags_None,
+				ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs
+						| ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+			drawFittedDetails(element, *item, std::clamp(element.fontSize * canvas.size.y, 10.f, 96.f));
 		ImGui::EndChild();
 		ImGui::PopStyleVar();
 	}
@@ -1365,7 +1348,7 @@ struct RailState
 // sliding under a resting pointer must not change the selection. For the same reason Up and
 // Down step along the rail directly. ImGui's geometric navigation scores moving rows against
 // other controls, and can leave the rail with games still to reach.
-void drawRail(const Layout& layout, const Canvas& canvas, const std::vector<LibraryItem>& items, ImDrawList* drawList,
+void drawRail(const Layout& layout, float canvasHeight, float iconScale, const std::vector<LibraryItem>& items, ImDrawList* drawList,
 		RailState& state, int& selected, std::string& selectedId, int& activated, bool selectionMoved,
 		const std::function<void(size_t)>& afterItem)
 {
@@ -1374,7 +1357,7 @@ void drawRail(const Layout& layout, const Canvas& canvas, const std::vector<Libr
 	const ImVec2 area = ImGui::GetContentRegionAvail();
 	const float centerY = origin.y + area.y * rail.center;
 	const float rowHeight = std::max(ImGui::GetFontSize() + uiScaled(8.f),
-			layout.rowHeight > 0 ? layout.rowHeight * canvas.size.y * canvas.textScale : area.y / (rail.visible * 2 + 1));
+			(layout.rowHeight > 0 ? layout.rowHeight * canvasHeight : area.y / (rail.visible * 2 + 1)) * iconScale);
 	const float rowStep = rowHeight * 1.04f;
 	const int count = static_cast<int>(items.size());
 
@@ -1995,7 +1978,6 @@ int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 		selectedId = itemKey(items.front(), 0);
 		railState.position = 0;
 	}
-	const std::string selectionBeforeBrowsing = selectedId;
 	int launchingIndex = -1;
 	if (drawContent) launchingId.clear();
 	// Leaving the library abandons a launch, so it can not fire when the player comes back.
@@ -2068,6 +2050,8 @@ int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 
 	const ImVec2 contentOrigin = ImGui::GetCursorScreenPos();
 	const ImVec2 contentSize = ImGui::GetContentRegionAvail();
+	if (contentSize.x < 1.f || contentSize.y < 1.f)
+		return -1;
 	ImVec2 canvasOrigin = contentOrigin, canvasSize = contentSize;
 	if (layout.canvasAspect > 0 && canvasSize.x > 0 && canvasSize.y > 0)
 	{
@@ -2075,8 +2059,8 @@ int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 		canvasSize.y = canvasSize.x / layout.canvasAspect;
 		canvasOrigin = canvasOrigin + (contentSize - canvasSize) * 0.5f;
 	}
-	const Canvas canvas{canvasOrigin, canvasSize, ImVec2(canvasOrigin.x + canvasSize.x, canvasOrigin.y + canvasSize.y), iconScale};
-	const Canvas content{contentOrigin, contentSize, ImVec2(contentOrigin.x + contentSize.x, contentOrigin.y + contentSize.y), iconScale};
+	const Canvas canvas{canvasOrigin, canvasSize, canvasOrigin + canvasSize};
+	const Canvas content{contentOrigin, contentSize, contentOrigin + contentSize};
 	ImDrawList* drawList = ImGui::GetWindowDrawList();
 	drawList->AddRectFilled(contentOrigin, contentOrigin + contentSize, color(layout.background));
 
@@ -2084,6 +2068,9 @@ int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 	const ImVec2 browserPos(ImMax(browser.Min.x, canvas.origin.x), ImMax(browser.Min.y, canvas.origin.y));
 	const ImVec2 browserMax(ImMin(browser.Max.x, canvas.max.x), ImMin(browser.Max.y, canvas.max.y));
 	const ImVec2 browserSize(std::max(0.0f, browserMax.x - browserPos.x), std::max(0.0f, browserMax.y - browserPos.y));
+	// ImGui interprets a zero child size as the remaining window space.
+	if (browserSize.x < 1.f || browserSize.y < 1.f)
+		return -1;
 	ImGui::SetCursorScreenPos(browserPos);
 	// Nothing else can be chosen once a game is on its way, but it should not look dimmed either.
 	ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, launching ? 1.f : ImGui::GetStyle().DisabledAlpha);
@@ -2101,8 +2088,11 @@ int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 		scrollWindowFromTouch();
 	}
 	if (childVisible && drawContent) drawContent();
+	const bool scaleInheritedFont = layout.fontSize == 0 && !drawContent && iconScale != 1.f;
 	if (layout.fontSize > 0)
 		ImGui::PushFont(nullptr, std::clamp(layout.fontSize * canvas.size.y * iconScale, 10.f, 96.f));
+	else if (scaleInheritedFont)
+		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * iconScale);
 	const ImVec2 previousItemSpacing = ImGui::GetStyle().ItemSpacing;
 	// Selectable expands its hit area by half ItemSpacing. Narrow spines need exact
 	// bounds; their gap is already supplied by the rack's explicit column spacing.
@@ -2131,7 +2121,7 @@ int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 		else if (railMode)
 		{
 			scrollSelection = false;
-			drawRail(layout, canvas, items, browserDrawList, railState, selected, selectedId, activated, selectionMoved, observeItem);
+			drawRail(layout, canvas.size.y, iconScale, items, browserDrawList, railState, selected, selectedId, activated, selectionMoved, observeItem);
 		}
 		else if (layout.mode == "list")
 		{
@@ -2330,7 +2320,7 @@ int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 		else ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(browserTextColor(layout, false)), "%s", i18n::T("No games found"));
 	}
 	ImGui::PopStyleVar();
-	if (layout.fontSize > 0)
+	if (layout.fontSize > 0 || scaleInheritedFont)
 		ImGui::PopFont();
 	ImGui::EndChild();
 	if (drawContent) ImGui::PopStyleVar();
@@ -2349,45 +2339,15 @@ int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 				return element.type == "artwork" && element.source == "savestate";
 			}))
 		libraryState.saveThumbnail = saveThumbnail(static_cast<size_t>(selected));
-	// Theme details sit opposite the browser. Keep full-canvas backdrops fixed,
-	// while the cover and metadata share a vertically scrollable scaled column.
-	const bool detailsOnRight = layout.browser.x + layout.browser.w * 0.5f <= 0.5f;
-	const float split = detailsOnRight ? layout.browser.x + layout.browser.w : layout.browser.x;
-	const bool authoredDetails = std::any_of(layout.elements.begin(), layout.elements.end(), [](const Element& element) { return element.type == "details"; });
-	const Rect details{detailsOnRight ? split : 0.f, 0.f, (authoredDetails || orbitMode || carouselMode || layout.hidesToolbar()) ? 0.f : detailsOnRight ? 1.f - split : split, 1.f};
 	// Resolve background media after hover/navigation so both layers show the same game.
 	// The parent draw list is rendered beneath the browser child, regardless of submission order.
-	drawElements(layout, canvas, content, themeDirectory, current, drawList, ElementLayer::BehindBrowser, details, false, previewSource, libraryState);
+	drawElements(layout, canvas, content, themeDirectory, current, drawList, ElementLayer::BehindBrowser, previewSource, libraryState);
 	ImGui::SetCursorScreenPos(content.origin);
 	ImGui::BeginChild("##themeLibraryOverlay", content.size, ImGuiChildFlags_None,
 			ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBringToFrontOnFocus
 					| ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-	drawElements(layout, canvas, content, themeDirectory, current, ImGui::GetWindowDrawList(), ElementLayer::OverBrowser, details, false, previewSource, libraryState);
+	drawElements(layout, canvas, content, themeDirectory, current, ImGui::GetWindowDrawList(), ElementLayer::OverBrowser, previewSource, libraryState);
 	ImGui::EndChild();
-	if (details.w > 0.f && canvasSize.y > 0.f)
-	{
-		const ImRect pane = normalizedRect(canvas, details);
-		ImGui::SetCursorScreenPos(pane.Min);
-		if (layoutChanged || selectedId != selectionBeforeBrowsing)
-			ImGui::SetNextWindowScroll(ImVec2(0, 0));
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-		const bool visible = ImGui::BeginChild("##themeLibraryDetails", pane.GetSize(), ImGuiChildFlags_None,
-				ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_DragScrolling);
-		scrollWindowFromTouch();
-		if (visible)
-		{
-			const ImVec2 origin = ImGui::GetCursorScreenPos();
-			const float width = std::max(1.f, ImGui::GetContentRegionAvail().x);
-			const ImVec2 size(width / details.w, canvasSize.y * iconScale);
-			const ImVec2 offset(origin.x - details.x * size.x, origin.y);
-			const Canvas detailCanvas{offset, size, offset + size};
-			drawElements(layout, detailCanvas, detailCanvas, themeDirectory, current, ImGui::GetWindowDrawList(), ElementLayer::BehindBrowser, details, true, previewSource, libraryState);
-			drawElements(layout, detailCanvas, detailCanvas, themeDirectory, current, ImGui::GetWindowDrawList(), ElementLayer::OverBrowser, details, true, previewSource, libraryState);
-			ImGui::Dummy(ImVec2(width, size.y));
-		}
-		ImGui::EndChild();
-		ImGui::PopStyleVar();
-	}
 	drawDetails(layout, canvas, current);
 	drawButtons(layout, canvas, items, browserColumns, selected, previewSource, scrollSelection, activated, toggleFavourite, railState.focusButtons, requestedLaunch, actions);
 	ImGui::EndDisabled();
@@ -2400,7 +2360,7 @@ int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 		ImGui::SetCursorScreenPos(content.origin);
 		ImGui::BeginChild("##themeLibraryLaunch", content.size, ImGuiChildFlags_None,
 				ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-		drawElements(layout, canvas, content, themeDirectory, current, ImGui::GetWindowDrawList(), ElementLayer::OverEverything, details, false, previewSource, libraryState);
+		drawElements(layout, canvas, content, themeDirectory, current, ImGui::GetWindowDrawList(), ElementLayer::OverEverything, previewSource, libraryState);
 		ImGui::EndChild();
 		launchLastFrame = ImGui::GetFrameCount();
 		// Any press skips what remains: the sequence must never stand between the player and the game.

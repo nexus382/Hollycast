@@ -76,27 +76,17 @@ protected:
 			browserMesh.assign(browserVertices.begin(), browserVertices.end());
 			itemIds[index] = ImGui::GetItemID();
 			browserWindow = ImGui::GetCurrentWindow();
+			browserFontSize = ImGui::GetFontSize();
 			const ImRect viewport = ImGui::GetCurrentWindow()->InnerRect;
 			browserViewport = ImVec4(viewport.Min.x, viewport.Min.y, viewport.Max.x, viewport.Max.y);
 		}, std::nullopt, iconScale, stateLayoutId, favouriteHandler, {}, pulledItemId, emptyBrowser, &launchMode, saveThumbnailHandler, libraryActions, pageContent);
 		const auto& vertices = ImGui::GetWindowDrawList()->VtxBuffer;
 		backgroundMesh.assign(vertices.begin(), vertices.end());
-		detailsMesh.clear();
 		overlayMesh.clear();
-		detailsWindow = nullptr;
-		const ImGuiID detailsId = ImGui::GetCurrentWindow()->GetID("##themeLibraryDetails");
 		const ImGuiID overlayId = ImGui::GetCurrentWindow()->GetID("##themeLibraryOverlay");
 		for (ImGuiWindow* child : ImGui::GetCurrentWindow()->DC.ChildWindows)
-		{
 			if (child->ChildId == overlayId)
 				overlayMesh.assign(child->DrawList->VtxBuffer.begin(), child->DrawList->VtxBuffer.end());
-			if (child->ChildId == detailsId)
-			{
-				detailsWindow = child;
-				detailsMesh.assign(child->DrawList->VtxBuffer.begin(), child->DrawList->VtxBuffer.end());
-				backgroundMesh.insert(backgroundMesh.end(), detailsMesh.begin(), detailsMesh.end());
-			}
-		}
 		backgroundVertices = std::count_if(backgroundMesh.begin(), backgroundMesh.end(), [](const ImDrawVert& vertex) {
 			return vertex.col == IM_COL32(0xe1, 0x5a, 0x77, 0xff);
 		});
@@ -114,6 +104,7 @@ protected:
 	std::vector<ImDrawVert> backgroundMesh, browserMesh;
 	std::vector<ImDrawVert> overlayMesh;
 	float iconScale = 1.f;
+	float browserFontSize = 0.f;
 	std::string pulledItemId;
 	std::filesystem::path artworkRoot;
 	bool useLibraryUi = false;
@@ -121,10 +112,8 @@ protected:
 	int previousGeneralScale;
 	ImGuiStyle baselineStyle;
 	ImVec4 browserViewport;
-	ImGuiWindow* detailsWindow = nullptr;
 	ImGuiWindow* browserWindow = nullptr;
 	ImVec2 windowSize{500, 400};
-	std::vector<ImDrawVert> detailsMesh;
 	ImVec2 canvasOrigin, canvasSize;
 	std::string stateLayoutId;
 	std::function<void(size_t)> favouriteHandler;
@@ -311,7 +300,7 @@ TEST_F(ThemeLibraryTest, ClickSelectedListDoesNotUndoKeyboardNavigationUnderARes
 	renderFrame(pointer, false);
 	renderFrame(pointer, true);
 	renderFrame(pointer, false);
-	const size_t firstPreviewVertices = detailsMesh.size();
+	const size_t firstPreviewVertices = overlayMesh.size();
 	ASSERT_GT(firstPreviewVertices, 0u);
 	ImGui::GetIO().AddKeyEvent(ImGuiKey_DownArrow, true);
 	renderFrame(pointer, false);
@@ -319,7 +308,7 @@ TEST_F(ThemeLibraryTest, ClickSelectedListDoesNotUndoKeyboardNavigationUnderARes
 	renderFrame(pointer, false);
 	renderFrame(pointer, false);
 	EXPECT_EQ(GImGui->NavId, itemIds[1]);
-	EXPECT_GT(detailsMesh.size(), firstPreviewVertices) << "Keyboard focus must update the active preview before confirmation";
+	EXPECT_GT(overlayMesh.size(), firstPreviewVertices) << "Keyboard focus must update the active preview before confirmation";
 	// Confirm must activate the item reached by keyboard, not the hovered old row.
 	ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true);
 	EXPECT_EQ(renderFrame(pointer, false), 1);
@@ -403,7 +392,7 @@ TEST_F(ThemeLibraryTest, GeneralUiScaleDoesNotChangeLibraryMetricsOrLeakStyle)
 		if (expectedBounds.empty())
 		{
 			expectedBounds = bounds;
-			expectedDetails = detailsMesh;
+			expectedDetails = overlayMesh;
 			ASSERT_FALSE(expectedDetails.empty());
 		}
 		else
@@ -415,11 +404,11 @@ TEST_F(ThemeLibraryTest, GeneralUiScaleDoesNotChangeLibraryMetricsOrLeakStyle)
 				EXPECT_FLOAT_EQ(bounds[i].z, expectedBounds[i].z);
 				EXPECT_FLOAT_EQ(bounds[i].w, expectedBounds[i].w);
 			}
-			ASSERT_EQ(detailsMesh.size(), expectedDetails.size());
-			for (size_t i = 0; i < detailsMesh.size(); ++i)
+			ASSERT_EQ(overlayMesh.size(), expectedDetails.size());
+			for (size_t i = 0; i < overlayMesh.size(); ++i)
 			{
-				EXPECT_FLOAT_EQ(detailsMesh[i].pos.x, expectedDetails[i].pos.x);
-				EXPECT_FLOAT_EQ(detailsMesh[i].pos.y, expectedDetails[i].pos.y);
+				EXPECT_FLOAT_EQ(overlayMesh[i].pos.x, expectedDetails[i].pos.x);
+				EXPECT_FLOAT_EQ(overlayMesh[i].pos.y, expectedDetails[i].pos.y);
 			}
 		}
 		EXPECT_FLOAT_EQ(settings.display.uiScale, generalScale / 100.f);
@@ -430,7 +419,7 @@ TEST_F(ThemeLibraryTest, GeneralUiScaleDoesNotChangeLibraryMetricsOrLeakStyle)
 	}
 }
 
-TEST_F(ThemeLibraryTest, LibraryScaleResizesCoverAndInfoInEitherColumnAndKeepsThemScrollable)
+TEST_F(ThemeLibraryTest, LibraryScaleChangesBrowserRowsWithoutMovingSelectedGameArtOrText)
 {
 	useLibraryUi = true;
 	layout.mode = "list";
@@ -444,46 +433,31 @@ TEST_F(ThemeLibraryTest, LibraryScaleResizesCoverAndInfoInEitherColumnAndKeepsTh
 			{"panel", {x, 0.02f, 0.35f, 0.3f}, {}, {}, 0xe15a77ff, 0, 0},
 			{"metadata", {x, 0.36f, 0.35f, 0.3f}, "title", {}, 0x18bc6fff, 0.04f, 0}
 		};
-		items[0].metadata["title"] = "A";
-		float coverHeight = 0, textHeight = 0;
-		for (float scale : {1.f, 2.f})
+		items[0].metadata["title"] = "First game";
+		for (auto size : {ImVec2(280, 220), ImVec2(800, 450)})
 		{
-			iconScale = scale;
+			windowSize = ImGui::GetIO().DisplaySize = size;
+			iconScale = 0.5f;
 			renderFrame(ImVec2(-1, -1), false);
-			renderFrame(ImVec2(-1, -1), false);
-			ASSERT_NE(detailsWindow, nullptr);
-			auto heightOf = [&](ImU32 color) {
-				float top = FLT_MAX, bottom = -FLT_MAX;
-				for (const ImDrawVert& vertex : detailsMesh)
-					if (vertex.col == color)
-					{
-						top = std::min(top, vertex.pos.y);
-						bottom = std::max(bottom, vertex.pos.y);
-					}
-				return bottom - top;
-			};
-			const float cover = heightOf(IM_COL32(0xe1, 0x5a, 0x77, 0xff));
-			const float text = heightOf(IM_COL32(0x18, 0xbc, 0x6f, 0xff));
-			ASSERT_GT(cover, 0.f);
-			ASSERT_GT(text, 0.f);
-			if (scale == 1.f)
+			const auto expected = overlayMesh;
+			ASSERT_FALSE(expected.empty());
+			const float rowHeight = bounds[0].w - bounds[0].y;
+			const float smallFontSize = browserFontSize;
+			iconScale = 2.f;
+			const ImVec2 point(x * canvasSize.x + canvasOrigin.x + 4, canvasOrigin.y + 20);
+			renderFrame(point, false);
+			ImGui::GetIO().AddMouseWheelEvent(0, -5);
+			renderFrame(point, false);
+			EXPECT_GT(bounds[0].w - bounds[0].y, rowHeight);
+			EXPECT_GT(browserFontSize, smallFontSize);
+			ASSERT_EQ(overlayMesh.size(), expected.size());
+			for (size_t i = 0; i < expected.size(); ++i)
 			{
-				coverHeight = cover;
-				textHeight = text;
-			}
-			else
-			{
-				EXPECT_NEAR(cover, coverHeight * 2.f, 1.f);
-				EXPECT_GT(text, textHeight * 1.7f);
-				EXPECT_GT(detailsWindow->ScrollMax.y, 0.f);
+				EXPECT_FLOAT_EQ(overlayMesh[i].pos.x, expected[i].pos.x);
+				EXPECT_FLOAT_EQ(overlayMesh[i].pos.y, expected[i].pos.y);
+				EXPECT_LE(overlayMesh[i].pos.y, canvasOrigin.y + canvasSize.y);
 			}
 		}
-		const ImVec2 hover = detailsWindow->InnerRect.GetCenter();
-		renderFrame(hover, false);
-		ImGui::GetIO().AddMouseWheelEvent(0, -5);
-		renderFrame(hover, false);
-		renderFrame(hover, false);
-		EXPECT_GT(detailsWindow->Scroll.y, 0.f);
 	}
 }
 
@@ -667,9 +641,9 @@ TEST_F(ThemeLibraryTest, ResponsiveFallbackPreservesTheSelectedGame)
 	EXPECT_EQ(renderFrame(playCenter, false), 1);
 }
 
-TEST_F(ThemeLibraryTest, LongGameDetailsScrollWithoutBlockingTilesAndResetForTheNextGame)
+TEST_F(ThemeLibraryTest, LongGameDetailsFitWithoutBlockingTiles)
 {
-	layout.id = "scrollable-details";
+	layout.id = "fixed-details";
 	layout.activation = "doubleClick";
 	layout.browser = {0, 0, 0.45f, 1};
 	themes::Element details;
@@ -685,20 +659,21 @@ TEST_F(ThemeLibraryTest, LongGameDetailsScrollWithoutBlockingTilesAndResetForThe
 	for (auto* window : ImGui::GetCurrentContext()->Windows)
 		if (std::string(window->Name).find("##details_") != std::string::npos) detailWindow = window;
 	ASSERT_NE(detailWindow, nullptr);
-	ASSERT_GT(detailWindow->ScrollMax.y, 0);
+	EXPECT_EQ(detailWindow->Flags & ImGuiWindowFlags_NoInputs, ImGuiWindowFlags_NoInputs);
+	EXPECT_FLOAT_EQ(detailWindow->ScrollMax.y, 0.f);
 	const ImVec2 detailCenter(detailWindow->Pos.x + detailWindow->Size.x / 2, detailWindow->Pos.y + detailWindow->Size.y / 2);
 	renderFrame(detailCenter, false);
 	ImGui::GetIO().AddMouseWheelEvent(0, -3);
 	renderFrame(detailCenter, false);
 	renderFrame(detailCenter, false);
-	EXPECT_GT(detailWindow->Scroll.y, 0);
+	EXPECT_FLOAT_EQ(detailWindow->Scroll.y, 0.f);
 	const auto second = bounds[1];
 	const ImVec2 tile((second.x + second.z) / 2, (second.y + second.w) / 2);
 	renderFrame(tile, false);
 	renderFrame(tile, true);
 	renderFrame(tile, false);
 	renderFrame(away, false);
-	EXPECT_FLOAT_EQ(detailWindow->Scroll.y, 0);
+	EXPECT_FLOAT_EQ(detailWindow->Scroll.y, 0.f);
 }
 
 class ThemeRailTest : public ThemeLibraryTest
@@ -2200,7 +2175,7 @@ TEST_F(ThemeLibraryTest, FingerSwipesScrollEveryContinuousBrowserWithoutActivati
 	}
 }
 
-TEST_F(ThemeLibraryTest, FingerSwipesScrollAuthoredAndScaledDetailsIndependently)
+TEST_F(ThemeLibraryTest, FingerSwipesLeaveSelectedGameDetailsInPlace)
 {
 	ImGui::GetIO().MouseSource = ImGuiMouseSource_TouchScreen;
 	for (bool authored : {false, true})
@@ -2219,21 +2194,24 @@ TEST_F(ThemeLibraryTest, FingerSwipesScrollAuthoredAndScaledDetailsIndependently
 		items[0].metadata["description"] = std::string(10000, 'A');
 		renderFrame(ImVec2(-1, -1), false);
 		renderFrame(ImVec2(-1, -1), false);
-		ImGuiWindow* pane = detailsWindow;
+		ImGuiWindow* pane = nullptr;
 		if (authored)
 			for (ImGuiWindow* window : GImGui->Windows)
 				if (window->Active && std::string(window->Name).find("##details_") != std::string::npos)
 					pane = window;
-		ASSERT_NE(pane, nullptr);
-		ASSERT_GT(pane->ScrollMax.y, 0.f);
-		const ImVec2 start(pane->InnerRect.GetCenter().x, pane->InnerRect.Max.y - 20);
+		if (authored) { ASSERT_NE(pane, nullptr); }
+		const ImVec2 start = canvasOrigin + ImVec2(canvasSize.x * 0.75f, canvasSize.y * 0.7f);
+		const auto fixedText = overlayMesh;
 		renderFrame(start, false);
 		renderFrame(start, true);
 		renderFrame(start - ImVec2(0, 40), true);
 		renderFrame(start - ImVec2(0, 80), true);
 		renderFrame(start - ImVec2(0, 80), false);
 		renderFrame(ImVec2(-1, -1), false);
-		EXPECT_GT(pane->Scroll.y, 30.f);
+		if (pane) { EXPECT_FLOAT_EQ(pane->ScrollMax.y, 0.f); }
+		ASSERT_EQ(overlayMesh.size(), fixedText.size());
+		for (size_t i = 0; i < fixedText.size(); ++i)
+			EXPECT_FLOAT_EQ(overlayMesh[i].pos.y, fixedText[i].pos.y);
 		EXPECT_FLOAT_EQ(browserWindow->Scroll.y, 0.f);
 	}
 }
@@ -2297,7 +2275,6 @@ TEST_F(ThemeLibraryTest, CarouselCentersTheSelectionAndMovesWithWheelAndTouchFli
 	settle(away);
 	const ImVec2 center = browserWindow->InnerRect.GetCenter();
 	EXPECT_NEAR(centerX(0), center.x, 1.f);
-	EXPECT_EQ(detailsWindow, nullptr);
 
 	ImGui::GetIO().AddMouseWheelEvent(0, -1);
 	settle(center);
@@ -2308,7 +2285,6 @@ TEST_F(ThemeLibraryTest, CarouselCentersTheSelectionAndMovesWithWheelAndTouchFli
 	EXPECT_EQ(frame(center - ImVec2(120.f, 0.f), false), -1);
 	settle(away);
 	EXPECT_NEAR(centerX(6), center.x, 1.f);
-	EXPECT_EQ(detailsWindow, nullptr);
 	const auto expectInViewport = [&](size_t index) {
 		EXPECT_NE(itemIds[index], 0u);
 		EXPECT_GE(bounds[index].x, browserViewport.x - 1.f);
@@ -2629,37 +2605,6 @@ TEST_F(ThemeLibraryTest, GamepadConfirmsTheExplicitPlayButtonInEveryBundledLayou
 	}
 }
 
-TEST_F(ThemeLibraryTest, ControllerCanScrollDetailsAndCancelBackToTheBrowser)
-{
-	auto& io = ImGui::GetIO();
-	io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-	io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
-	layout.id = "controller-details-scroll";
-	layout.browser = {0, 0, 0.45f, 1};
-	layout.elements = {{"details", {0.5f, 0, 0.5f, 0.8f}}};
-	layout.elements[0].fields = {"description"};
-	items[0].metadata["description"] = std::string(10000, 'A');
-	const ImVec2 away(-1, -1);
-	renderFrame(away, false);
-	renderFrame(away, false);
-	ImGuiWindow* pane = nullptr;
-	for (ImGuiWindow* window : GImGui->Windows)
-		if (window->Active && std::string(window->Name).find("##details_") != std::string::npos) pane = window;
-	ASSERT_NE(pane, nullptr);
-	ImGui::FocusWindow(pane);
-	GImGui->NavId = 0;
-	io.AddKeyEvent(ImGuiKey_GamepadDpadDown, true);
-	for (int i = 0; i < 10; ++i) renderFrame(away, false);
-	io.AddKeyEvent(ImGuiKey_GamepadDpadDown, false);
-	renderFrame(away, false);
-	EXPECT_GT(pane->Scroll.y, 0.f);
-	io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true);
-	EXPECT_EQ(renderFrame(away, false), -1);
-	EXPECT_NE(GImGui->NavWindow, pane);
-	io.AddKeyEvent(ImGuiKey_GamepadFaceRight, false);
-	renderFrame(away, false);
-}
-
 TEST_F(ThemeLibraryTest, PocketAndDemoFitCompleteGameInformationWithoutScrollbarsInBothOrientations)
 {
 	items[0].metadata = {{"system", "Dreamcast"}, {"developer", "Sonic Team"}, {"publisher", "Sega"},
@@ -2687,7 +2632,6 @@ TEST_F(ThemeLibraryTest, PocketAndDemoFitCompleteGameInformationWithoutScrollbar
 			for (const auto& element : layout.elements)
 				if (element.type == "details")
 				{
-					EXPECT_TRUE(element.autoFit);
 					EXPECT_NE(std::find(element.fields.begin(), element.fields.end(), "description"), element.fields.end());
 				}
 			renderFrame(ImVec2(-1, -1), false);
@@ -2704,7 +2648,7 @@ TEST_F(ThemeLibraryTest, PocketAndDemoFitCompleteGameInformationWithoutScrollbar
 	}
 }
 
-TEST_F(ThemeLibraryTest, DiscOrbitSynopsisScrollsByFingerAndResetsForAnotherGame)
+TEST_F(ThemeLibraryTest, DiscOrbitSynopsisStaysFixedAndPlayRemainsReachable)
 {
 	const auto theme = themes::load(std::string(FLYCAST_TEST_FILES) + "/../../themes/disc-orbit");
 	layout = theme.layouts[0];
@@ -2722,7 +2666,7 @@ TEST_F(ThemeLibraryTest, DiscOrbitSynopsisScrollsByFingerAndResetsForAnotherGame
 	for (auto* window : GImGui->Windows)
 		if (window->Active && std::string(window->Name).find("##details_") != std::string::npos) pane = window;
 	ASSERT_NE(pane, nullptr);
-	ASSERT_GT(pane->ScrollMax.y, 0.f);
+	EXPECT_FLOAT_EQ(pane->ScrollMax.y, 0.f);
 	const ImVec2 point = pane->InnerRect.GetCenter();
 	renderFrame(point, false);
 	renderFrame(point, true);
@@ -2730,17 +2674,7 @@ TEST_F(ThemeLibraryTest, DiscOrbitSynopsisScrollsByFingerAndResetsForAnotherGame
 	renderFrame(point - ImVec2(0, 50), true);
 	renderFrame(point - ImVec2(0, 50), false);
 	renderFrame(ImVec2(-1, -1), false);
-	EXPECT_GT(pane->Scroll.y, 0.f);
-	auto& io = ImGui::GetIO();
-	io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-	io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
-	ImGui::FocusWindow(pane);
-	GImGui->NavId = 0;
-	ImGui::SetNavCursorVisible(true);
-	io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, true);
-	EXPECT_EQ(renderFrame(ImVec2(-1, -1), false), -1);
-	io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, false);
-	renderFrame(ImVec2(-1, -1), false);
+	EXPECT_FLOAT_EQ(pane->Scroll.y, 0.f);
 	const ImVec2 play = canvasOrigin + ImVec2(canvasSize.x * 0.5f, canvasSize.y * 0.96f);
 	renderFrame(play, false);
 	renderFrame(play, true);
@@ -2848,6 +2782,85 @@ TEST_F(ThemeLibraryTest, EveryBundledLayoutDrawsTheMatchingBiosArtwork)
 	}
 	EXPECT_EQ(themesChecked, 8);
 	EXPECT_EQ(layoutsChecked, 11);
+}
+
+TEST_F(ThemeLibraryTest, EveryBundledLibraryFitsSmallAndLargeViewportsAtAllLibraryScales)
+{
+	const std::filesystem::path themeRoot = std::filesystem::path(FLYCAST_TEST_FILES) / "../../themes";
+	const auto biosArt = (themeRoot / "../resources/picture/dreamcast_logo_grey.jpg").lexically_normal().string();
+	ASSERT_TRUE(std::filesystem::is_regular_file(biosArt));
+	class MatrixArtworkDriver : public ImGuiDriver
+	{
+	public:
+		MatrixArtworkDriver() : ImGuiDriver(false) { updateAspectRatio(1, 1.f); }
+		void newFrame() override {}
+		void renderDrawData(ImDrawData*, bool) override {}
+		void present() override {}
+		ImTextureID getTexture(const std::string&) override { return 1; }
+		ImTextureID updateTexture(const std::string&, const u8*, int, int, bool) override { return 1; }
+		void deleteTexture(const std::string&) override {}
+	};
+	struct RestoreDriver
+	{
+		std::unique_ptr<ImGuiDriver> previous;
+		~RestoreDriver() { imguiDriver = std::move(previous); }
+	} restoreDriver{std::move(imguiDriver)};
+	imguiDriver = std::make_unique<MatrixArtworkDriver>();
+	items[0].image = biosArt;
+	const std::array<ImVec2, 4> sizes{{{360, 260}, {420, 780}, {960, 360}, {1280, 720}}};
+	items[0].metadata = {{"title", "A long game title with multiple words"}, {"developer", "A development studio"},
+			{"publisher", "A publisher"}, {"genre", "Action and adventure"}, {"players", "1–4 players"}};
+	for (int i = 0; i < 12; ++i)
+		items[0].metadata["description"] += "An adventurer travels across the world and meets new characters. ";
+	for (const auto& directory : std::filesystem::directory_iterator(themeRoot))
+	{
+		if (!std::filesystem::is_regular_file(directory.path() / "theme.json")) continue;
+		const auto theme = themes::load(directory.path().string());
+		for (const auto& authored : theme.layouts)
+		{
+			if (authored.screen != "library") continue;
+			for (const ImVec2 size : sizes)
+			{
+				SCOPED_TRACE(theme.id + "/" + authored.id + " at " + std::to_string(size.x) + "x" + std::to_string(size.y));
+				windowSize = ImGui::GetIO().DisplaySize = size;
+				layout = themes::responsiveLayout(theme, authored, size.x / size.y);
+				layout.attract.idleSeconds = 0;
+				stateLayoutId = "fixed-viewport-" + theme.id + "/" + layout.id;
+				const ImVec2 away(-1, -1);
+				for (float scale : {0.5f, 1.f, 2.f})
+				{
+					iconScale = scale;
+					renderFrame(away, false);
+					ImGuiWindow* root = ImGui::FindWindowByName("Theme Library");
+					ASSERT_NE(root, nullptr);
+					const ImGuiID formerPaneId = root->GetID("##themeLibraryDetails");
+					const auto checkArtwork = [&](const ImGuiWindow& window) {
+						for (const ImDrawCmd& command : window.DrawList->CmdBuffer)
+							if (command.ElemCount && command.TexRef._TexData == nullptr && command.GetTexID() == 1)
+							{
+								EXPECT_GE(command.ClipRect.x, 0.f);
+								EXPECT_GE(command.ClipRect.y, 0.f);
+								EXPECT_LE(command.ClipRect.z, size.x);
+								EXPECT_LE(command.ClipRect.w, size.y);
+							}
+					};
+					checkArtwork(*root);
+					for (const ImGuiWindow* pane : root->DC.ChildWindows)
+					{
+						EXPECT_NE(pane->ChildId, formerPaneId);
+						checkArtwork(*pane);
+						if (std::string(pane->Name).find("##details_") == std::string::npos) continue;
+						EXPECT_EQ(pane->Flags & ImGuiWindowFlags_NoInputs, ImGuiWindowFlags_NoInputs);
+						EXPECT_FLOAT_EQ(pane->ScrollMax.y, 0.f);
+						EXPECT_GE(pane->Pos.x + 1.f, canvasOrigin.x);
+						EXPECT_GE(pane->Pos.y + 1.f, canvasOrigin.y);
+						EXPECT_LE(pane->Pos.x + pane->Size.x, canvasOrigin.x + canvasSize.x + 1.f);
+						EXPECT_LE(pane->Pos.y + pane->Size.y, canvasOrigin.y + canvasSize.y + 1.f);
+					}
+				}
+			}
+		}
+	}
 }
 
 TEST_F(ThemeLibraryTest, EmptyFolderPromptIsCenteredInsideEveryBundledGameBrowserWithoutAPanel)

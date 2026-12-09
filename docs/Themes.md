@@ -106,9 +106,9 @@ Each layout is an object. Unknown fields are errors. Required fields are `id`, `
 
 The library uses a General UI Scaling baseline of 100%, retaining platform/DPI
 scaling. Library Scale (also labelled Icon Size in the toolbar) controls browser
-artwork and the opposite cover/information column. That column scrolls when
-enlarged content exceeds the viewport; full-canvas backgrounds stay fixed.
-Rack cases remain bounded to fit a complete case and shelf on screen.
+items. The theme canvas, selected game artwork and information are sized
+from the available window. Rack cases remain bounded to fit a complete case
+and shelf on screen.
 
 | Field | Meaning and bounds |
 | --- | --- |
@@ -220,7 +220,7 @@ Every element is an object with required `type` and `rect`. Element rectangles u
 | `rounding` | For panels/images/artwork: logical-pixel corner radius, `0`–`48`, default `0`. For buttons: optional fraction of the smaller dimension, `0`–`0.5`; omit to inherit the app style. |
 | `fields` | Required for `details`: a nonempty array of unique supported metadata field names, in display order. Absent or empty game values are hidden. Description wraps below the other fields. Only valid on `details`. |
 | `columns` | Optional number of label/value pairs per `details` row, integer `1`–`3`; default `1`. Only valid on `details`. |
-| `autoFit` | Details only. `true` compacts label/value spacing and fits the complete metadata and description into the rectangle without scrolling. Reflow is cached until the text, font or viewport changes. Default `false` keeps normal scrolling, including finger dragging and controller scrolling. |
+| `autoFit` | Legacy details option. Existing boolean values are accepted. Details always fit within their rectangle, and Library Scale applies only to browser entries. |
 
 Element types:
 
