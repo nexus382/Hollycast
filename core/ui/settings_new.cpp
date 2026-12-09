@@ -3784,7 +3784,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 			iconSizeCfg.slider.maxValue = 200;
 			iconSizeCfg.slider.defaultValue = 100;
 			iconSizeCfg.slider.onApply = [] { config::LibraryIconScale.save(); };
-			RenderGeneralPopupSettingRow("ThemeIconSizeSetting", T("Set the library scale, including cover art and game information."), iconSizeCfg);
+			RenderGeneralPopupSettingRow("ThemeIconSizeSetting", T("Change the size of entries in the game list or grid."), iconSizeCfg);
 		}
 
 		if (const std::string& error = themes::error(); !error.empty())
