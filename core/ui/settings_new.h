@@ -33,6 +33,9 @@ enum class SettingsTab
 	Audio,
 	Controls,
 	Network,
+#ifdef USE_RACHIEVEMENTS
+	RetroAchievements,
+#endif
 	Advanced,
 	About,
 	Count  // Sentinel value for iteration
