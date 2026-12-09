@@ -5973,6 +5973,14 @@ static void rebuildLibraryMedia(u32 automaticMedia, const std::string& label,
 	boxart.startFetch();
 }
 
+void gui_cancel_library_media_downloads()
+{
+	libraryMediaBatch = {};
+	libraryMediaRefreshPending = false;
+	libraryMediaRetryPending = false;
+	boxart.cancelArtworkDownloads();
+}
+
 void gui_download_library_media(u32 requestedMedia, bool retryUnavailable, const std::string& label)
 {
 	rebuildLibraryMedia(requiredLibraryMedia(themes::current(), themes::currentLayout()),

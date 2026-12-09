@@ -413,8 +413,11 @@ void Session::login()
 		const auto response = requestJson(account.personalAccount ? "ssuserInfos.php" : "ssinfraInfos.php", "");
 		if (account.personalAccount)
 		{
-			if (!response.contains("ssuser") || !number(response["ssuser"], "maxthreads")
-					|| lowerCase(text(response["ssuser"], "id")) != lowerCase(credentials.username))
+			// The account endpoint may omit maxthreads. Keep one worker until
+			// ScreenScraper reports a limit, but still verify the account identity.
+			const auto user = response.find("ssuser");
+			if (user == response.end() || !user->is_object()
+					|| lowerCase(text(*user, "id")) != lowerCase(credentials.username))
 				fail(401, RequestType::Login); // Reject silent anonymous fallback; it must not borrow guest limits.
 		}
 		else
