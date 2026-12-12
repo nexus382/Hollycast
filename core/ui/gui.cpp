@@ -2961,24 +2961,13 @@ public:
 		}
 
 		Entry entry { path, modified, {} };
-		std::vector<u8> pngData;
-		dc_getStateScreenshotForPath(path, pngData);
-		int width = 0, height = 0, channels = 0;
-		if (!pngData.empty() && pngData.size() <= 64 * 1024 * 1024
-				&& stbi_info_from_memory(pngData.data(), static_cast<int>(pngData.size()), &width, &height, &channels)
-				&& width > 0 && height > 0 && width <= 2048 && height <= 2048
-				&& static_cast<u64>(width) * height <= 4'000'000)
+		StateScreenshot image(path);
+		if (image.pixels)
 		{
-			stbi_set_flip_vertically_on_load_thread(0);
-			u8 *pixels = stbi_load_from_memory(pngData.data(), static_cast<int>(pngData.size()), &width, &height, &channels, STBI_rgb_alpha);
-			if (pixels != nullptr)
-			{
-				try {
-					entry.id = imguiDriver->updateTextureAndAspectRatio(textureName, pixels, width, height, false);
-				} catch (...) {
-					// Keep artwork visible if the renderer cannot upload the preview.
-				}
-				stbi_image_free(pixels);
+			try {
+				entry.id = imguiDriver->updateTextureAndAspectRatio(textureName, image.pixels.get(), image.width, image.height, false);
+			} catch (...) {
+				// Keep artwork visible if the renderer cannot upload the preview.
 			}
 		}
 		cache.push_back(entry);
@@ -6019,108 +6008,62 @@ void gui_takeScreenshot()
 	});
 }
 
-// Cache for save state thumbnails
-struct ThumbnailEntry {
-    ImTextureID id;
-};
-static std::map<int, ThumbnailEntry> thumbnailCache;
-
-struct SaveStateMenuSlot {
-	time_t timestamp = 0;
-	std::string backupPath;
-	time_t backupTimestamp = 0;
-};
-static std::array<SaveStateMenuSlot, NUM_SAVE_SLOTS> stateMenuSlots;
-static int stateMenuFrame = -2;
-static u64 stateMenuGeneration = 0;
-
-static ImTextureID loadSaveStateThumbnail(int slot, const std::string& backupPath)
+struct SaveMenuSlot
 {
-	const int key = backupPath.empty() ? slot : slot + NUM_SAVE_SLOTS;
-	// Check cache first
-	auto cached = thumbnailCache.find(key);
-	if (cached != thumbnailCache.end())
-		return cached->second.id;
+	std::string path;
+	std::string label;
+	std::string texture;
+	bool missing = false;
 
-	// Load screenshot from save state
-	std::vector<u8> pngData;
-	if (backupPath.empty())
-		dc_getStateScreenshot(slot, pngData);
-	else
-		dc_getStateScreenshotForPath(backupPath, pngData);
-	int width, height, channels;
-	if (pngData.empty() || !stbi_info_from_memory(pngData.data(), pngData.size(), &width, &height, &channels)
-			|| width <= 0 || height <= 0 || width > 2048 || height > 2048)
+	ImTextureID thumbnail(int width, int height)
 	{
-		thumbnailCache[key] = {ImTextureID_Invalid};
-		return ImTextureID_Invalid;
+		if (texture.empty() || missing || !imguiDriver)
+			return {};
+		if (const auto id = imguiDriver->getTexture(texture))
+			return id;
+
+		StateScreenshot image(path);
+		if (!image.pixels)
+		{
+			missing = true;
+			return {};
+		}
+		const float aspect = static_cast<float>(image.width) / image.height;
+		image.downsample(width, height);
+		try {
+			const auto id = imguiDriver->updateTexture(texture, image.pixels.get(), image.width, image.height, false);
+			imguiDriver->updateAspectRatio(id, aspect);
+			return id;
+		} catch (...) {
+			// Retry on the next frame if the renderer is resizing.
+			return {};
+		}
 	}
+};
 
-	// Decode PNG using stb_image
-	stbi_set_flip_vertically_on_load_thread(0);
-	u8* imgData = stbi_load_from_memory(
-		pngData.data(), pngData.size(),
-		&width, &height, &channels, 4);
-
-	if (!imgData)
-	{
-		thumbnailCache[key] = {ImTextureID_Invalid};
-		return ImTextureID_Invalid;
-	}
-
-	// Create texture using imguiDriver abstraction (works with all renderers)
-	std::string texName = "savestate_" + std::to_string(key);
-	ImTextureID textureId{};
-	try {
-		textureId = imguiDriver->updateTextureAndAspectRatio(texName, imgData, width, height, false);
-	} catch (...) {
-		// Renderer might throw during resize
-		stbi_image_free(imgData);
-		return ImTextureID_Invalid;
-	}
-
-	stbi_image_free(imgData);
-
-	// Cache texture
-	thumbnailCache[key] = {textureId};
-
-	return textureId;
-}
-
-static void draw_save_state_menu_thumbnail(ImTextureID thumbnail, bool outline)
+static struct
 {
-	const ImVec2 box(uiScaled(36.0f), uiScaled(24.0f));
-	ImGui::Dummy(box);
-	const ImVec2 origin = ImGui::GetItemRectMin();
-	if (thumbnail != ImTextureID_Invalid)
-	{
-		const float aspect = std::max(0.01f, imguiDriver->getAspectRatio(thumbnail));
-		const float width = std::min(box.x, box.y * aspect);
-		const float height = width / aspect;
-		const ImVec2 start(origin.x + (box.x - width) / 2, origin.y + (box.y - height) / 2);
-		ImGui::GetWindowDrawList()->AddImage(thumbnail, start, ImVec2(start.x + width, start.y + height));
-	}
-	else if (outline)
-		ImGui::GetWindowDrawList()->AddRect(origin, ImGui::GetItemRectMax(), ImGui::GetColorU32(ImGuiCol_Border));
-}
+	std::array<SaveMenuSlot, 2 * NUM_SAVE_SLOTS> slots;
+	std::string game;
+	u64 revision = 0;
+	int lastFrame = -1;
+	int width = 0, height = 0;
+	bool saving = false;
+} saveMenu;
 
 static void clearThumbnailCache()
 {
-	// Delete textures before clearing cache
-	for (auto& entry : thumbnailCache)
-	{
-		if (entry.second.id == ImTextureID_Invalid)
-			continue;
-		std::string texName = "savestate_" + std::to_string(entry.first);
-		try {
-			imguiDriver->deleteTextureAndAspectRatio(texName);
-		} catch (...) {
-			// Ignore errors during shutdown/cleanup
-		}
-	}
-
-	thumbnailCache.clear();
-	stateMenuFrame = -2;
+	if (imguiDriver)
+		for (const auto& slot : saveMenu.slots)
+			if (!slot.texture.empty())
+			{
+				try {
+					imguiDriver->deleteTextureAndAspectRatio(slot.texture);
+				} catch (...) {
+					// The renderer may already be shutting down.
+				}
+			}
+	saveMenu = {};
 }
 
 static std::string format_save_state_menu_time(time_t timestamp)
@@ -6144,61 +6087,99 @@ static std::string format_save_state_menu_time(time_t timestamp)
 	return timeStr;
 }
 
+static void draw_save_state_menu_thumbnail(ImTextureID thumbnail, bool outline)
+{
+	const ImVec2 box(uiScaled(36.0f), uiScaled(24.0f));
+	ImGui::Dummy(box);
+	const ImVec2 origin = ImGui::GetItemRectMin();
+	if (thumbnail != ImTextureID_Invalid)
+	{
+		const float aspect = std::max(0.01f, imguiDriver->getAspectRatio(thumbnail));
+		const float width = std::min(box.x, box.y * aspect);
+		const float height = width / aspect;
+		const ImVec2 start(origin.x + (box.x - width) / 2, origin.y + (box.y - height) / 2);
+		ImGui::GetWindowDrawList()->AddImage(thumbnail, start, ImVec2(start.x + width, start.y + height));
+	}
+	else if (outline)
+		ImGui::GetWindowDrawList()->AddRect(origin, ImGui::GetItemRectMax(), ImGui::GetColorU32(ImGuiCol_Border));
+}
+
 void render_save_state_slots(bool isSaving)
 {
-    const int frame = ImGui::GetFrameCount();
-    const u64 generation = dc_getSavestateGeneration();
-    // Reopening refreshes files changed outside the emulator. A publish refreshes an open menu.
-    if (stateMenuFrame != frame && (stateMenuFrame != frame - 1 || stateMenuGeneration != generation)) {
-        clearThumbnailCache();
-        for (int slot = 0; slot < NUM_SAVE_SLOTS; ++slot) {
-            auto& entry = stateMenuSlots[slot];
-            entry.timestamp = dc_getStateCreationDate(slot);
-            entry.backupPath = hostfs::getSavestatePath(slot, false, true);
-            entry.backupTimestamp = dc_getStateCreationDateForPath(entry.backupPath);
-        }
-        stateMenuGeneration = generation;
-    }
-    stateMenuFrame = frame;
+	const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
+	const int width = std::max(1, static_cast<int>(std::ceil(uiScaled(36.f) * scale.x)));
+	const int height = std::max(1, static_cast<int>(std::ceil(uiScaled(24.f) * scale.y)));
+	const int frame = ImGui::GetFrameCount();
+	const u64 revision = dc_getSavestateGeneration();
+	// Resolve files and format labels once per open menu. Reopening also
+	// picks up external saves and deletes without polling the filesystem.
+	if ((saveMenu.lastFrame != frame && (ImGui::IsWindowAppearing() || saveMenu.lastFrame != frame - 1))
+			|| saveMenu.game != settings.content.fileName || saveMenu.revision != revision
+			|| saveMenu.saving != isSaving || saveMenu.width != width || saveMenu.height != height)
+	{
+		clearThumbnailCache();
+		saveMenu.game = settings.content.fileName;
+		saveMenu.revision = revision;
+		saveMenu.saving = isSaving;
+		saveMenu.width = width;
+		saveMenu.height = height;
+		for (int i = 0; i < NUM_SAVE_SLOTS; ++i)
+		{
+			auto& slot = saveMenu.slots[i];
+			slot.path = hostfs::getSavestatePath(i, false);
+			const time_t timestamp = dc_getStateCreationDateForPath(slot.path);
+			if (timestamp > 0)
+				slot.texture = "savestate_" + std::to_string(i);
+			const std::string date = timestamp > 0 ? format_save_state_menu_time(timestamp) : T("Empty");
+			slot.label = isSaving ? strprintf(T("Save Slot %d (%s)"), i + 1, date.c_str())
+					: strprintf(T("Load Slot %d (%s)"), i + 1, date.c_str());
+			if (!isSaving)
+			{
+				auto& backup = saveMenu.slots[NUM_SAVE_SLOTS + i];
+				backup.path = hostfs::getSavestatePath(i, false, true);
+				const time_t backupDate = dc_getStateCreationDateForPath(backup.path);
+				if (backupDate > 0)
+				{
+					backup.texture = "savestate_" + std::to_string(NUM_SAVE_SLOTS + i);
+					backup.label = strprintf(T("Load Slot %d (BKP, %s)"), i + 1,
+							format_save_state_menu_time(backupDate).c_str());
+				}
+			}
+		}
+	}
+	saveMenu.lastFrame = frame;
 
-    const bool allowed = dc_savestateAllowed()
-            && (isSaving ? !emu.isGgpoGuestGame() : !settings.raHardcoreMode);
-
-    for (int slot = 0; slot < NUM_SAVE_SLOTS; slot++)
-    {
-        const auto& entry = stateMenuSlots[slot];
-        const time_t timestamp = entry.timestamp;
-        const bool isEmpty = (timestamp <= 0);
-
-        const std::string dateStr = isEmpty ? T("Empty") : format_save_state_menu_time(timestamp);
-        const std::string label = isSaving
-                                ? strprintf(T("Save Slot %d (%s)"), slot + 1, dateStr.c_str())
-                                : strprintf(T("Load Slot %d (%s)"), slot + 1, dateStr.c_str());
-
-        draw_save_state_menu_thumbnail(isEmpty ? ImTextureID_Invalid : loadSaveStateThumbnail(slot, {}), !isSaving);
-        ImGui::SameLine(0, uiScaled(6.0f));
-
-        if (ImGui::MenuItem(label.c_str(), nullptr, false, allowed && (isSaving || !isEmpty))) {
-            config::SavestateSlot = slot;
-            if (isSaving)
-                gui_saveState(slot, emu.running());
-            else
-                gui_loadState();
-            return;
-        }
-
-        if (!isSaving && entry.backupTimestamp > 0) {
-            const std::string backupDate = format_save_state_menu_time(entry.backupTimestamp);
-            const std::string backupLabel = strprintf(T("Load Slot %d (BKP, %s)"), slot + 1, backupDate.c_str());
-            draw_save_state_menu_thumbnail(loadSaveStateThumbnail(slot, entry.backupPath), true);
-            ImGui::SameLine(0, uiScaled(6.0f));
-            if (ImGui::MenuItem(backupLabel.c_str(), nullptr, false, allowed)) {
-                config::SavestateSlot = slot;
-                gui_loadState(slot, entry.backupPath);
-                return;
-            }
-        }
-    }
+	const bool allowed = dc_savestateAllowed()
+			&& (isSaving ? !emu.isGgpoGuestGame() : !settings.raHardcoreMode);
+	for (int i = 0; i < NUM_SAVE_SLOTS; ++i)
+	{
+		auto& slot = saveMenu.slots[i];
+		draw_save_state_menu_thumbnail(slot.thumbnail(width, height), !isSaving);
+		ImGui::SameLine(0, uiScaled(6.f));
+		if (ImGui::MenuItem(slot.label.c_str(), nullptr, false, allowed && (isSaving || !slot.texture.empty())))
+		{
+			config::SavestateSlot = i;
+			if (isSaving)
+				gui_saveState(i, emu.running());
+			else
+				gui_loadState();
+			return;
+		}
+		auto& backup = saveMenu.slots[NUM_SAVE_SLOTS + i];
+		if (!backup.label.empty())
+		{
+			draw_save_state_menu_thumbnail(backup.thumbnail(width, height), true);
+			ImGui::SameLine(0, uiScaled(6.f));
+			if (ImGui::MenuItem(backup.label.c_str(), nullptr, false, allowed))
+			{
+				config::SavestateSlot = i;
+				// Closing the menu in gui_loadState clears the slot cache.
+				const std::string path = backup.path;
+				gui_loadState(i, path);
+				return;
+			}
+		}
+	}
 }
 
 #ifdef TARGET_MAC

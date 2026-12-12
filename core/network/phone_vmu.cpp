@@ -19,6 +19,7 @@
 #include <chrono>
 #include <ctime>
 #include <cctype>
+#include <cstring>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -53,6 +54,32 @@ std::string sessionToken()
 	return token;
 }
 
+
+// The versioned wire format mirrors PhoneVmuSync.changes. A patch can only
+// replace sorted, disjoint ranges in an already acknowledged 128 KiB image.
+constexpr std::size_t MaxPatchSize = 16 * 1024;
+
+bool applyChanges(const std::string& patch, std::vector<std::uint8_t>& image)
+{
+	if (image.size() != CardSize || patch.empty() || patch[0] != 1 || patch.size() > MaxPatchSize)
+		return false;
+	const auto bytes = reinterpret_cast<const std::uint8_t *>(patch.data());
+	std::size_t end = 0;
+	for (std::size_t i = 1; i < patch.size();)
+	{
+		if (patch.size() - i < 4)
+			return false;
+		const std::size_t offset = bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16);
+		const std::size_t length = bytes[i + 3] + 1;
+		i += 4;
+		if (offset < end || offset + length > image.size() || length > patch.size() - i)
+			return false;
+		std::memcpy(image.data() + offset, bytes + i, length);
+		i += length;
+		end = offset + length;
+	}
+	return true;
+}
 
 class CardStore
 {
@@ -114,6 +141,8 @@ public:
 			return Reply::conflict;
 		card.lease = lease;
 		card.operation.clear();
+		card.patch.clear();
+		card.base.clear();
 		card.returning = false;
 		card.detached = true;
 		card.disconnectObserved = false;
@@ -132,6 +161,8 @@ public:
 			return Reply::conflict;
 		card.pending.clear();
 		card.operation.clear();
+		card.patch.clear();
+		card.base.clear();
 		card.lease.clear();
 		card.detached = false;
 		card.disconnectObserved = false;
@@ -141,7 +172,8 @@ public:
 		return Reply::ok;
 	}
 
-	Reply::status_type queue(int index, const std::string& lease, const std::string& operation, const std::string& data, bool returning)
+	Reply::status_type queue(int index, const std::string& lease, const std::string& operation,
+			const std::string& data, bool returning, const std::string& base)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		auto& card = cards[index];
@@ -149,8 +181,12 @@ public:
 			return Reply::conflict;
 		if (card.operation == operation)
 		{
+			if (card.returning != returning)
+				return Reply::conflict;
+			if (!base.empty())
+				return base == card.base && data == card.patch ? card.state : Reply::conflict;
 			const auto& expected = card.state == Reply::ok ? card.data : card.pending;
-			return std::string(expected.begin(), expected.end()) == data && card.returning == returning
+			return expected.size() == data.size() && std::memcmp(expected.data(), data.data(), data.size()) == 0
 					? card.state : Reply::conflict;
 		}
 		// Fixed-width hexadecimal sequence numbers reject delayed requests from
@@ -161,7 +197,23 @@ public:
 			return Reply::conflict;
 		if (card.state == Reply::accepted)
 			return Reply::conflict;
-		card.pending.assign(data.begin(), data.end());
+		if (!base.empty())
+		{
+			if (card.state != Reply::ok || base != card.operation)
+				return Reply::conflict;
+			// The live card is checked again by process() before persisting
+			// anything. A malformed body must never become a queued write.
+			card.pending = card.data;
+			if (!applyChanges(data, card.pending))
+				return Reply::bad_request;
+			card.patch = data;
+		}
+		else
+		{
+			card.pending.assign(data.begin(), data.end());
+			card.patch.clear();
+		}
+		card.base = base;
 		card.operation = operation;
 		card.returning = returning;
 		card.state = Reply::accepted;
@@ -262,6 +314,7 @@ private:
 		std::string revision;
 		std::string lease;
 		std::string operation;
+		std::string base, patch; // Exact duplicate check even after a lost acknowledgement.
 		Reply::status_type state = Reply::ok;
 		bool writable = false;
 		bool detached = false;
@@ -276,6 +329,8 @@ private:
 		card.lease.clear();
 		card.operation.clear();
 		card.pending.clear();
+		card.patch.clear();
+		card.base.clear();
 		card.detached = false;
 		card.state = Reply::conflict;
 	}
@@ -446,6 +501,8 @@ public:
 				// third-party webpage from submitting writes through a paired browser.
 				const std::string lease = header("x-vmu-lease");
 				const std::string operation = header("x-vmu-operation");
+				bool hasBase = false;
+				const std::string base = sync ? header("x-vmu-base", &hasBase) : std::string();
 				bool hasPreviousLease = false;
 				const std::string previousLease = checkout ? header("x-vmu-previous-lease", &hasPreviousLease) : std::string();
 				const std::string origin = header("origin");
@@ -454,12 +511,14 @@ public:
 				if (!validToken(lease) || !sameOrigin || (sync && !validToken(operation))
 						|| (hasPreviousLease && !validToken(previousLease)))
 					result = Reply::forbidden;
+				else if (hasBase && (!validToken(base) || req.method != "POST" || req.content.size() > MaxPatchSize))
+					result = Reply::bad_request;
 				else if (sync && req.method == "GET")
 					result = cards.syncStatus(req.uri.back() - '0', lease, operation);
 				else if (req.method != "POST")
 					result = Reply::method_not_allowed;
 				else if (header("content-type") != "application/octet-stream"
-						|| req.content.size() != (sync ? CardSize : 1))
+						|| (!hasBase && req.content.size() != (sync ? CardSize : 1)))
 					result = Reply::bad_request;
 				else if (checkout)
 					result = cards.checkout(req.uri.back() - '0', header("if-match"), lease,
@@ -467,7 +526,9 @@ public:
 				else if (release)
 					result = cards.release(req.uri.back() - '0', lease);
 				else
-					result = cards.queue(req.uri.back() - '0', lease, operation, req.content, header("x-vmu-return") == "1");
+					result = cards.queue(req.uri.back() - '0', lease, operation, req.content, header("x-vmu-return") == "1", base);
+				if (sync && result == Reply::ok)
+					rep.addHeader("X-VMU-Delta", "1");
 				rep.setContent(result == Reply::ok ? "saved" : result == Reply::accepted ? "pending" : "VMU sync unavailable");
 				rep.status = result;
 			}

@@ -43,16 +43,19 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/rend/OpenGLShaderChainTest.cpp
         src/rend/DirectXShaderChainTest.cpp
 		src/rend/SlangFrontendTest.cpp
+        src/hw/aica/MixerTest.cpp
         src/hw/modem/v42Test.cpp
         src/hw/modem/v42bisTest.cpp
         src/network/NetworkServiceTest.cpp
         src/network/DnsParserTest.cpp
+        src/hw/sh4/DynarecBranchTest.cpp
         src/hw/sh4/modules/TimerTest.cpp
         src/hw/NaomiRomReadTest.cpp
         src/imgread/ChdTest.cpp
         src/imgread/CueTest.cpp
         src/imgread/GdiTest.cpp
         src/imgread/IsoFsTest.cpp
+        src/imgread/RawTrackTest.cpp
         src/input/ButtonComboTest.cpp
         src/input/GamepadInputHandlingTest.cpp
         src/input/HikaruGamepadPresetTest.cpp

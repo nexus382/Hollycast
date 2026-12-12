@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Portions Copyright 2026 The Hollycast Authors
 #include "util/rewind_buffer.h"
+#include "util/state_compression.h"
 
 #include <algorithm>
-#include <limits>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 #include <vector>
-
-#include <zlib.h>
 
 void RewindBuffer::configure(std::size_t maxBytes, std::size_t maxStates, int compressionLevel)
 {
@@ -23,60 +22,197 @@ void RewindBuffer::configure(std::size_t maxBytes, std::size_t maxStates, int co
 
 std::vector<std::uint8_t> RewindBuffer::compress(const std::uint8_t* data, std::size_t size, int compressionLevel)
 {
-	if (data == nullptr || size == 0 || size > MaxStateSize
-			|| size > static_cast<std::size_t>(std::numeric_limits<uLong>::max()))
+	if (data == nullptr || size == 0 || size > MaxStateSize)
 		throw std::invalid_argument("Invalid rewind state size");
 
-	const uLong sourceSize = static_cast<uLong>(size);
-	const uLong bound = compressBound(sourceSize);
-	if (bound == 0 || bound > static_cast<uLong>(std::numeric_limits<std::size_t>::max())
-			|| bound > static_cast<uLong>(std::numeric_limits<uLongf>::max()))
-		throw std::runtime_error("Invalid compressed rewind state bound");
+	return state_compression::compress(data, size, compressionLevel);
+}
 
-	std::vector<Bytef> compressed(static_cast<std::size_t>(bound));
-	uLongf compressedSize = static_cast<uLongf>(bound);
-	const int result = compress2(compressed.data(), &compressedSize, reinterpret_cast<const Bytef*>(data), sourceSize,
-								 compressionLevel);
-	if (result != Z_OK)
-		throw std::runtime_error("Failed to compress rewind state");
-	if (compressedSize == 0 || compressedSize > bound)
-		throw std::runtime_error("Invalid compressed rewind state size");
+namespace
+{
+// Compare large unchanged spans first. Within a changed page, keep the old
+// bytes of each changed block, including a possible short final block.
+constexpr std::size_t ChunkSize = 1024 * 1024;
+constexpr std::size_t PageSize = 4096;
+constexpr std::size_t BlockSize = 128;
+using Bytes = std::vector<std::uint8_t>;
 
-	// Keep only the produced bytes; the bound-sized tail is temporary.
-	compressed.resize(static_cast<std::size_t>(compressedSize));
-	return std::vector<std::uint8_t>(compressed.begin(), compressed.end());
+bool makeDelta(const Bytes& older, const std::uint8_t *newer, Bytes& delta)
+{
+	for (std::size_t page = 0; page < older.size(); page += PageSize)
+	{
+		const std::size_t end = std::min(page + PageSize, older.size());
+		if (std::memcmp(&older[page], &newer[page], end - page) == 0)
+			continue;
+		for (std::size_t pos = page; pos < end; pos += BlockSize)
+		{
+			const auto length = std::min(BlockSize, end - pos);
+			if (std::memcmp(&older[pos], &newer[pos], length) == 0)
+				continue;
+			const std::uint32_t offset = static_cast<std::uint32_t>(pos);
+			const auto start = delta.size();
+			// Large scene changes are better stored as independent full states.
+			if (start + sizeof(offset) + length > older.size() / 8)
+				return false;
+			delta.resize(start + sizeof(offset) + length);
+			std::memcpy(&delta[start], &offset, sizeof(offset));
+			std::memcpy(&delta[start + sizeof(offset)], &older[pos], length);
+		}
+	}
+	return true;
+}
+
+void inflatePayload(const Bytes& payload, Bytes& output, std::size_t size)
+{
+	if (size > RewindBuffer::MaxStateSize)
+		throw std::runtime_error("Invalid rewind state size");
+	output.resize(size);
+	state_compression::decompress(payload, output.data(), size);
+}
+}
+
+RewindBuffer::Capture RewindBuffer::beginCapture(std::size_t size) const
+{
+	if (size == 0 || size > MaxStateSize)
+		throw std::invalid_argument("Invalid rewind state size");
+	Capture capture;
+	capture.generation = generation_;
+	capture.level = compressionLevel_;
+	// For small inputs or tight budgets, keep independent compressed snapshots.
+	capture.storeRaw = size >= PageSize && size <= maxBytes_ / 2 && maxStates_ > 1;
+	if (capture.storeRaw && !states_.empty())
+		capture.previous = states_.back().raw;
+	return capture;
+}
+
+RewindBuffer::Capture RewindBuffer::prepare(Bytes&& workspace) const
+{
+	auto capture = beginCapture(workspace.size());
+	capture.workspace = std::move(workspace);
+	return capture;
+}
+
+std::size_t RewindBuffer::State::bytes() const
+{
+	if (raw)
+		return raw->size();
+	std::size_t total = payload.size();
+	for (const auto& chunk : chunks)
+		total += chunk.size();
+	return total;
+}
+
+void RewindBuffer::State::compressFull(const std::uint8_t *data, std::size_t size, int level)
+{
+	// Limit scratch space for abrupt scene changes and large full snapshots.
+	if (size <= ChunkSize)
+		payload = compress(data, size, level);
+	else
+		for (std::size_t i = 0; i < size; i += ChunkSize)
+			chunks.push_back(compress(data + i, std::min(ChunkSize, size - i), level));
+}
+
+void RewindBuffer::Capture::encode(const std::uint8_t* data, std::size_t size)
+{
+	if (size == 0 || newest.uncompressedSize != 0)
+		throw std::logic_error("Invalid rewind capture");
+	if (previous)
+	{
+		encoded.uncompressedSize = previous->size();
+		Bytes delta;
+		if (size == previous->size() && makeDelta(*previous, data, delta))
+		{
+			encoded.delta = true;
+			if (!delta.empty() && (level > 1 || delta.size() >= PageSize))
+			{
+				encoded.payload = compress(delta.data(), delta.size(), level);
+				if (encoded.payload.size() < delta.size())
+					encoded.inflatedDeltaSize = delta.size();
+			}
+			if (!encoded.inflatedDeltaSize)
+				encoded.payload.assign(delta.begin(), delta.end());
+		}
+		else
+		{
+			// Release the partial delta before allocating compression buffers.
+			Bytes().swap(delta);
+			// A scene change ends the chain. Compress both independent ends
+			// so a sequence of unrelated states cannot accumulate raw bases.
+			encoded.compressFull(previous->data(), previous->size(), level);
+			storeRaw = false;
+		}
+	}
+	if (!storeRaw)
+		newest.compressFull(data, size, level);
+	else if (workspace.empty())
+		workspace.assign(data, data + size);
+	newest.uncompressedSize = size;
+}
+
+bool RewindBuffer::commit(Capture&& capture, std::uint64_t timestamp, Bytes& workspace)
+{
+	// A clear, restore or another commit abandons this job, including a
+	// first capture that had no previous raw snapshot to pin.
+	if (capture.newest.uncompressedSize == 0 || maxStates_ == 0 || capture.generation != generation_
+			|| (capture.previous && (states_.empty() || states_.back().raw != capture.previous)))
+		return false;
+
+	if (capture.storeRaw)
+	{
+		if (capture.workspace.size() != capture.newest.uncompressedSize)
+			return false;
+		capture.newest.raw = std::make_shared<Bytes>(std::move(capture.workspace));
+	}
+	if (!append(std::move(capture.newest), timestamp, capture.previous ? &capture.encoded : nullptr))
+		return false;
+	if (!capture.storeRaw)
+		workspace = std::move(capture.workspace);
+	else if (capture.previous.use_count() == 1)
+		workspace = std::move(*capture.previous);
+	return true;
 }
 
 bool RewindBuffer::push(const std::uint8_t* data, std::size_t size, std::uint64_t timestamp)
 {
 	if (data == nullptr || size == 0 || size > MaxStateSize || maxBytes_ == 0 || maxStates_ == 0)
 		return false;
-	return pushCompressed(compress(data, size, compressionLevel_), size, timestamp);
+	// A synchronous push can compress borrowed input directly.
+	auto capture = beginCapture(size);
+	capture.encode(data, size);
+	Bytes workspace;
+	return commit(std::move(capture), timestamp, workspace);
 }
 
-bool RewindBuffer::pushCompressed(std::vector<std::uint8_t>&& compressed, std::size_t uncompressedSize, std::uint64_t timestamp)
+bool RewindBuffer::pushCompressed(Bytes&& compressed, std::size_t uncompressedSize, std::uint64_t timestamp)
 {
-	if (compressed.empty() || uncompressedSize == 0 || uncompressedSize > MaxStateSize
-			|| maxBytes_ == 0 || maxStates_ == 0)
+	if (compressed.empty() || uncompressedSize == 0 || uncompressedSize > MaxStateSize)
 		return false;
-
-	const std::size_t payloadSize = compressed.size();
-	if (payloadSize > maxBytes_)
-		return false;
-
 	State state;
-	state.compressedData = std::move(compressed);
+	state.payload = std::move(compressed);
 	state.uncompressedSize = uncompressedSize;
+	return append(std::move(state), timestamp);
+}
+
+bool RewindBuffer::append(State&& state, std::uint64_t timestamp, State *replacement)
+{
+	const std::size_t payloadSize = state.bytes();
+	if (maxStates_ == 0 || payloadSize > maxBytes_)
+		return false;
 	state.timestamp = states_.empty() ? timestamp : std::max(timestamp, states_.back().timestamp);
-
-	while (!states_.empty() &&
-		   (states_.size() >= maxStates_ || memoryUsed_ > maxBytes_ - payloadSize))
-	{
-		evictOldest();
-	}
-
+	// Allocate the new slot before making the old one depend on it.
 	states_.push_back(std::move(state));
+	if (replacement != nullptr)
+	{
+		State& older = states_[states_.size() - 2];
+		memoryUsed_ -= older.bytes();
+		replacement->timestamp = older.timestamp;
+		older = std::move(*replacement);
+		memoryUsed_ += older.bytes();
+	}
+	while (states_.size() > maxStates_ || memoryUsed_ > maxBytes_ - payloadSize)
+		evictOldest();
 	memoryUsed_ += payloadSize;
+	++generation_;
 	return true;
 }
 
@@ -85,7 +221,44 @@ bool RewindBuffer::hasSnapshotBefore(std::uint64_t timestamp) const
 	return !states_.empty() && states_.front().timestamp < timestamp;
 }
 
-bool RewindBuffer::pop(std::vector<std::uint8_t>& output, std::optional<std::uint64_t> currentTimestamp)
+void RewindBuffer::State::decode(Bytes& output) const
+{
+	if (raw)
+		output = *raw;
+	else if (!chunks.empty())
+	{
+		output.resize(uncompressedSize);
+		state_compression::decompress(chunks, output.data(), uncompressedSize, ChunkSize);
+	}
+	else if (!delta)
+		inflatePayload(payload, output, uncompressedSize);
+	else
+	{
+		if (output.size() != uncompressedSize)
+			throw std::runtime_error("Invalid rewind delta base");
+		Bytes inflated;
+		if (inflatedDeltaSize)
+			inflatePayload(payload, inflated, inflatedDeltaSize);
+		const Bytes& changes = inflatedDeltaSize ? inflated : payload;
+		for (std::size_t pos = 0; pos < changes.size();)
+		{
+			std::uint32_t offset;
+			if (changes.size() - pos < sizeof(offset))
+				throw std::runtime_error("Truncated rewind delta");
+			std::memcpy(&offset, &changes[pos], sizeof(offset));
+			pos += sizeof(offset);
+			if (offset >= output.size())
+				throw std::runtime_error("Invalid rewind delta offset");
+			const auto length = std::min(BlockSize, output.size() - offset);
+			if (changes.size() - pos < length)
+				throw std::runtime_error("Truncated rewind delta");
+			std::memcpy(&output[offset], &changes[pos], length);
+			pos += length;
+		}
+	}
+}
+
+bool RewindBuffer::pop(Bytes& output, std::optional<std::uint64_t> currentTimestamp)
 {
 	auto end = states_.end();
 	if (currentTimestamp)
@@ -94,30 +267,47 @@ bool RewindBuffer::pop(std::vector<std::uint8_t>& output, std::optional<std::uin
 	if (end == states_.begin())
 		return false;
 
-	const std::size_t targetIndex = (end - states_.begin()) - 1;
-	const State& state = states_[targetIndex];
-	if (state.uncompressedSize > MaxStateSize
-			|| state.uncompressedSize > static_cast<std::size_t>(std::numeric_limits<uLongf>::max())
-			|| state.compressedData.size() > static_cast<std::size_t>(std::numeric_limits<uLong>::max()))
+	const std::size_t target = (end - states_.begin()) - 1;
+	std::size_t anchor = target;
+	while (states_[anchor].delta)
+		++anchor;
+	states_[anchor].decode(output);
+	while (anchor > target)
+		states_[--anchor].decode(output);
+
+	// Keep the next older state independently decodable when the user
+	// releases rewind and starts a different timeline from the selected state.
+	if (target != 0 && states_[target - 1].delta)
 	{
-		throw std::runtime_error("Invalid rewind state size");
+		State& older = states_[target - 1];
+		State restored;
+		auto& current = states_[target].raw;
+		if (current.use_count() == 1)
+		{
+			// Recycle the two full buffers without mutating a worker's view.
+			older.decode(output);
+			output.swap(*current);
+			restored.raw = current;
+		}
+		else
+		{
+			restored.raw = std::make_shared<Bytes>(output);
+			older.decode(*restored.raw);
+		}
+		restored.timestamp = older.timestamp;
+		restored.uncompressedSize = older.uncompressedSize;
+		memoryUsed_ -= older.bytes();
+		older = std::move(restored);
+		memoryUsed_ += older.bytes();
 	}
-
-	output.resize(state.uncompressedSize);
-	uLongf outputSize = static_cast<uLongf>(state.uncompressedSize);
-	const int result = uncompress(reinterpret_cast<Bytef*>(output.data()), &outputSize,
-								  reinterpret_cast<const Bytef*>(state.compressedData.data()),
-								  static_cast<uLong>(state.compressedData.size()));
-	if (result != Z_OK)
-		throw std::runtime_error("Failed to decompress rewind state");
-	if (outputSize != state.uncompressedSize)
-		throw std::runtime_error("Rewind state size mismatch");
-
-	while (states_.size() > targetIndex)
+	while (states_.size() > target)
 	{
-		memoryUsed_ -= states_.back().compressedData.size();
+		memoryUsed_ -= states_.back().bytes();
 		states_.pop_back();
 	}
+	while (memoryUsed_ > maxBytes_)
+		evictOldest();
+	++generation_;
 	return true;
 }
 
@@ -125,6 +315,7 @@ void RewindBuffer::clear()
 {
 	states_.clear();
 	memoryUsed_ = 0;
+	++generation_;
 }
 
 void RewindBuffer::discardOlderThan(std::uint64_t timestamp)
@@ -145,6 +336,6 @@ std::size_t RewindBuffer::memoryUsed() const
 
 void RewindBuffer::evictOldest()
 {
-	memoryUsed_ -= states_.front().compressedData.size();
+	memoryUsed_ -= states_.front().bytes();
 	states_.pop_front();
 }

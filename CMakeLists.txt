@@ -1248,7 +1248,11 @@ target_sources(${PROJECT_NAME} PRIVATE
 		core/debug/gdb_server.h)
 
 if(NOT LIBRETRO)
-	target_sources(${PROJECT_NAME} PRIVATE core/rewind.cpp core/util/rewind_buffer.cpp)
+	target_sources(${PROJECT_NAME} PRIVATE core/rewind.cpp core/util/rewind_buffer.cpp core/util/state_compression.cpp)
+	# Only the bundled libchdr build guarantees an already linked Zstandard.
+	if(TARGET libzstd_static)
+		set_property(SOURCE core/util/state_compression.cpp APPEND PROPERTY COMPILE_DEFINITIONS HOLLYCAST_STATE_ZSTD)
+	endif()
 endif()
 
 set(IMGUI_BACKENDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/core/deps/imgui/backends")

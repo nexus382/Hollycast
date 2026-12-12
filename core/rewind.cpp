@@ -79,18 +79,11 @@ int compressionLevel()
 u64 lastCapture = 0;
 std::chrono::steady_clock::time_point nextRestore;
 
-// The worker borrows no machine state. It owns the serialized buffer until
-// compression finishes, then returns the workspace for the next capture.
-struct CompressionResult
-{
-	std::vector<u8> compressed;
-	std::vector<u8> workspace;
-};
+// The worker only sees owned serializations, never live machine state.
 enum class CompressionUse { Snapshot, Workspace, Discard };
 struct PendingCompression
 {
-	std::future<CompressionResult> result;
-	std::size_t rawSize = 0;
+	std::future<RewindBuffer::Capture> result;
 	u64 timestamp = 0;
 	CompressionUse use = CompressionUse::Snapshot;
 };
@@ -129,11 +122,13 @@ void harvestCompression()
 	{
 		if (pending.use == CompressionUse::Discard)
 			return;
-		CompressionResult result = pending.result.get();
-		scratch = std::move(result.workspace);
+		auto result = pending.result.get();
 		if (pending.use == CompressionUse::Workspace)
+		{
+			scratch = result.takeWorkspace();
 			return;
-		if (!history.pushCompressed(std::move(result.compressed), pending.rawSize, pending.timestamp))
+		}
+		if (!history.commit(std::move(result), pending.timestamp, scratch))
 			throw std::runtime_error("The rewind memory limit cannot hold this game's state.");
 		const u64 historyTicks = u64(duration) * SH4_MAIN_CLOCK;
 		history.discardOlderThan(pending.timestamp > historyTicks ? pending.timestamp - historyTicks : 0);
@@ -162,8 +157,7 @@ void syncHistory()
 	harvestCompression();
 }
 
-// Measure only the first or growing snapshot. Subsequent frames serialize
-// directly into the workspace returned by the compression worker.
+// After the first two captures, the previous serialization becomes scratch.
 std::size_t captureSnapshot()
 {
 	if (!scratch.empty())
@@ -474,12 +468,12 @@ void afterFrame()
 		const std::size_t stateSize = captureSnapshot();
 		if (!compressWorker)
 			compressWorker = std::make_unique<WorkerThread>("RewindCompress");
-		const int level = compression;
+		scratch.resize(stateSize);
 		pendingCompression = PendingCompression{
-			compressWorker->runFuture([workspace = std::move(scratch), stateSize, level]() mutable {
-				auto compressed = RewindBuffer::compress(workspace.data(), stateSize, level);
-				return CompressionResult{std::move(compressed), std::move(workspace)};
-			}), stateSize, now};
+			compressWorker->runFuture([capture = history.prepare(std::move(scratch))]() mutable {
+				capture.encode();
+				return std::move(capture);
+			}), now};
 		lastCapture = now;
 	}
 	catch (const std::exception& error)

@@ -10,16 +10,77 @@ class PhoneVmuSync {
  constructor(core,report,storage,key){
   this.core=core;this.report=report;this.storage=storage;this.key=key;
   this.owner=null;this.pending=null;this.saved=null;this.inFlight=null;this.resolution=null;this.returning=false;this.returned=false;this.blocked=false;
-  this.needsRecoveryLease=false;
+  this.needsRecoveryLease=false;this.baseOperation=null;
  }
  static token(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');}
- static encode(bytes){let text='';for(const b of bytes)text+=String.fromCharCode(b);return btoa(text);}
- static decode(text){return Uint8Array.from(atob(text),c=>c.charCodeAt(0));}
+ static equal(a,b){
+  if(a.length!==b.length)return false;
+  // Flash and its snapshots are aligned 128 KiB byte arrays.
+  if(((a.byteOffset|b.byteOffset|a.length)&3)===0){
+   a=new Uint32Array(a.buffer,a.byteOffset,a.length/4);
+   b=new Uint32Array(b.buffer,b.byteOffset,b.length/4);
+  }
+  for(let i=0;i<a.length;++i)if(a[i]!==b[i])return false;
+  return true;
+ }
+ // Version 1: sorted runs of up to 256 changed bytes. Each starts with a
+ // 24-bit little-endian offset and length minus one. Fall back on dense data.
+ static changes(data,base,limit){
+  if(((data.byteOffset|data.length|base?.byteOffset)&3)!==0)return null;
+  const patch=[1];
+  const words=new Uint32Array(data.buffer,data.byteOffset,data.length/4);
+  const previous=base&&new Uint32Array(base.buffer,base.byteOffset,base.length/4);
+  for(let i=0;i<data.length;){
+   if((i&3)===0){
+    let j=i>>2;
+    while(j<words.length&&words[j]===(previous?previous[j]:0))++j;
+    i=j*4;
+    if(i===data.length)break;
+   }
+   if(data[i]===(base?base[i]:0)){++i;continue;}
+   const start=i++;
+   while(i<data.length&&i-start<256&&data[i]!==(base?base[i]:0))++i;
+   if(patch.length+4+i-start>limit)return null;
+   patch.push(start&255,(start>>8)&255,start>>16,i-start-1);
+   for(let j=start;j<i;++j)patch.push(data[j]);
+  }
+  return new Uint8Array(patch);
+ }
+ static base64(bytes){
+  if(bytes.toBase64)return bytes.toBase64();
+  let text='';
+  for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));
+  return btoa(text);
+ }
+ static encode(bytes){
+  // Recovery is independent of the server and of any other storage key.
+  const sparse=PhoneVmuSync.changes(bytes,null,16384);
+  return sparse?'s1:'+PhoneVmuSync.base64(sparse):PhoneVmuSync.base64(bytes);
+ }
+ static decode(text){
+  const sparse=text.startsWith('s1:');
+  const binary=atob(sparse?text.slice(3):text);
+  const data=new Uint8Array(binary.length);
+  for(let i=0;i<data.length;++i)data[i]=binary.charCodeAt(i);
+  if(!sparse)return data; // Includes recovery records saved by older builds.
+  if(data[0]!==1||data.length>16384)throw new Error('Invalid VMU recovery data');
+  const result=new Uint8Array(131072);
+  let end=0;
+  for(let i=1;i<data.length;){
+   if(data.length-i<4)throw new Error('Truncated VMU recovery range');
+   const offset=data[i]|(data[i+1]<<8)|(data[i+2]<<16),size=data[i+3]+1;
+   i+=4;
+   if(offset<end||offset+size>result.length||size>data.length-i)throw new Error('Invalid VMU recovery range');
+   result.set(data.subarray(i,i+size),offset);
+   i+=size;end=offset+size;
+  }
+  return result;
+ }
  remember(){
   if(!this.owner)return;
   try{
    this.storage?.setItem(this.key,JSON.stringify({savedAt:Date.now(),owner:this.owner,card:PhoneVmuSync.encode(this.core.flash),
-    pending:this.pending?{...this.pending,data:PhoneVmuSync.encode(this.pending.data)}:null}));
+    pending:this.pending?{...this.pending,data:PhoneVmuSync.equal(this.pending.data,this.core.flash)?'=':PhoneVmuSync.encode(this.pending.data)}:null}));
   }catch(_){this.report('Browser storage unavailable. Keep this tab open until progress is synced.');}
  }
  restore(){
@@ -29,12 +90,12 @@ class PhoneVmuSync {
    if(bytes.length!==131072||!saved.owner||!/^[0-7]$/.test(saved.owner.slot)||!/^[0-9a-f]{32}$/.test(saved.owner.lease)||typeof saved.owner.revision!=='string'||!Number.isSafeInteger(saved.owner.sequence)||saved.owner.sequence<0)return null;
    if(saved.owner.previousLease!==undefined&&(!/^[0-9a-f]{32}$/.test(saved.owner.previousLease)||saved.owner.previousLease===saved.owner.lease||saved.owner.ready))return null;
    if(saved.pending){
-    const data=PhoneVmuSync.decode(saved.pending.data);
+    const data=saved.pending.data==='='?bytes.slice():PhoneVmuSync.decode(saved.pending.data);
     if(data.length!==131072||!/^[0-9a-f]{32}$/.test(saved.pending.operation))return null;
     this.pending={...saved.pending,data};
     this.returning=!!this.pending.returning;
    }
-   this.owner=saved.owner;this.needsRecoveryLease=true;return bytes;
+   this.owner=saved.owner;this.needsRecoveryLease=true;this.baseOperation=null;this.saved=null;return bytes;
   }catch(_){return null;}
  }
  async request(path,options={}){
@@ -43,7 +104,7 @@ class PhoneVmuSync {
   finally{clearTimeout(timeout);}
  }
  async checkout(slot,revision,lease){
-  this.owner={slot,revision,lease,ready:false,sequence:0};this.saved=null;this.pending=null;this.returned=false;this.blocked=false;this.needsRecoveryLease=false;this.remember();
+  this.owner={slot,revision,lease,ready:false,sequence:0};this.saved=null;this.pending=null;this.returned=false;this.blocked=false;this.needsRecoveryLease=false;this.baseOperation=null;this.remember();
   try{await this.claim();}catch(error){
    if(error.conflict){this.owner=null;try{this.storage?.removeItem(this.key);}catch(_){}this.report('Automatic sync unavailable. Download this local copy to keep its progress.');}
    throw error;
@@ -158,10 +219,10 @@ class PhoneVmuSync {
    // have reached disk even when the phone lost the response or reloaded.
    if(this.pending){this.remember();await this.sendPending();}
    if(!this.owner)return true;
+   if(!returning&&this.saved&&PhoneVmuSync.equal(this.core.flash,this.saved))return true;
    const data=new Uint8Array(this.core.flash);
-   if(!returning&&this.saved&&data.every((b,i)=>b===this.saved[i]))return true;
    this.pending={operation:(++this.owner.sequence).toString(16).padStart(32,'0'),data,returning};this.remember();
-   await this.sendPending();return true;
+   await this.sendPending(true);return true;
   }catch(error){
    if(error.conflict)this.blocked=true;
    this.report(error.conflict?'Sync stopped because the desktop card changed or sharing ended. Your phone copy is preserved; download it to keep it.':
@@ -170,10 +231,15 @@ class PhoneVmuSync {
    return false;
   }
  }
- async sendPending(){
+ async sendPending(allowDelta=false){
   const operation=this.pending,owner=this.owner;
   const headers={'Content-Type':'application/octet-stream','X-VMU-Lease':owner.lease,'X-VMU-Operation':operation.operation,'X-VMU-Return':operation.returning?'1':'0'};
-  let response=await this.request('sync/'+owner.slot,{method:'POST',headers,body:operation.data});
+  // Only the previous confirmed operation is a valid base. Retries, reloads,
+  // force takeovers and older desktops always receive a full snapshot.
+  const patch=allowDelta&&this.saved&&this.baseOperation&&PhoneVmuSync.changes(operation.data,this.saved,16384);
+  const postHeaders=patch?{...headers,'X-VMU-Base':this.baseOperation}:headers;
+  this.baseOperation=null; // A failed write retires the desktop's previous operation too.
+  let response=await this.request('sync/'+owner.slot,{method:'POST',headers:postHeaders,body:patch||operation.data});
   for(let attempt=0;response.status===202&&attempt<20;++attempt){
    await new Promise(resolve=>setTimeout(resolve,100));
    response=await this.request('sync/'+owner.slot,{headers});
@@ -185,6 +251,7 @@ class PhoneVmuSync {
     if(error.disk){this.pending=null;this.remember();}
    throw error;
   }
+  this.baseOperation=response.headers?.get('X-VMU-Delta')==='1'?operation.operation:null;
   this.saved=operation.data;this.pending=null;
   if(operation.returning){
    this.owner=null;this.saved=null;this.returned=true;
