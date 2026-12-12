@@ -208,9 +208,21 @@ if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
 		OUTPUT_VARIABLE GIT_HASH
 		OUTPUT_STRIP_TRAILING_WHITESPACE
 	)
+	# Use the same numeric RetroAchievements version for a commit on every platform,
+	# even when CI checks out a detached head, omits tags, or uses shallow history.
+	execute_process(
+		COMMAND ${CMAKE_COMMAND} -E env TZ=UTC0 ${GIT_EXECUTABLE} show -s
+			"--format=%cd" "--date=format-local:%Y.%m.%d.%H%M%S" HEAD
+		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+		OUTPUT_VARIABLE HOLLYCAST_RA_VERSION
+		OUTPUT_STRIP_TRAILING_WHITESPACE
+	)
 else()
 	set(GIT_VERSION "v0.0.0-0-g000000000")
 	set(GIT_HASH "000000000")
+endif()
+if(NOT HOLLYCAST_RA_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$")
+	set(HOLLYCAST_RA_VERSION "0.0.0")
 endif()
 
 if(WINDOWS_STORE)
@@ -1226,16 +1238,24 @@ if(NOT LIBRETRO)
 			core/deps/rcheevos/src/rhash/aes.c
 			core/deps/rcheevos/src/rhash/cdreader.c
 			core/deps/rcheevos/src/rhash/hash.c
-			core/deps/rcheevos/src/rhash/md5.c
-			core/deps/rcheevos/src/rurl/url.c)
+			core/deps/rcheevos/src/rhash/hash_disc.c
+			core/deps/rcheevos/src/rhash/hash_encrypted.c
+			core/deps/rcheevos/src/rhash/hash_rom.c
+			core/deps/rcheevos/src/rhash/hash_zip.c
+			core/deps/rcheevos/src/rhash/md5.c)
 	target_include_directories(${PROJECT_NAME} PRIVATE core/deps/rcheevos/include)
-	target_compile_definitions(${PROJECT_NAME} PRIVATE USE_RACHIEVEMENTS RC_DISABLE_LUA)
+	target_compile_definitions(${PROJECT_NAME} PRIVATE USE_RACHIEVEMENTS)
+	if(WIN32 AND NOT WINDOWS_STORE)
+		target_sources(${PROJECT_NAME} PRIVATE core/deps/rcheevos/src/rc_client_external.c)
+		target_compile_definitions(${PROJECT_NAME} PRIVATE RC_CLIENT_SUPPORTS_RAINTEGRATION RC_CLIENT_SUPPORTS_EXTERNAL)
+	endif()
 endif()
 
 target_sources(${PROJECT_NAME} PRIVATE
 		core/build.h
 		core/chd.h
 		core/cheats.cpp
+		core/community_cheats.cpp
 		core/cheats.h
 		core/emulator.h
 		core/nullDC.cpp

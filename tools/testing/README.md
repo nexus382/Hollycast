@@ -305,6 +305,101 @@ To prove time moved backwards, compare the sampled `sh4_cycles` string in
 boundary, never read live). A falling snapshot count alone, or the monotonic
 completed-frame counter, does not prove a restore.
 
+### Dreamcast cheat research without desktop control
+
+Build the standalone Windows app with `HOLLYCAST_TEST_HARNESS=ON`. Launch a fresh
+isolated run with `--research true --background true`, a game from your own
+library, and the exact build revision. Background mode creates a hidden SDL
+window for the renderer. It requires a working graphics session, and no mouse,
+keyboard, desktop inspection, or window focus is needed. Use native controller
+commands, playtest plans, and native screenshots to get to and capture scenes.
+For an SH-4 store watch, pass a profile with
+`{"config":{"Dynarec.Enabled":false}}` at launch.
+
+```powershell
+node tools/testing/hollytest.mjs launch --exe <exe> --game <disc> --out <new-run> --revision <source> --research true --background true
+node tools/testing/hollytest.mjs research --run <run> --input '{"action":"pause"}'
+node tools/testing/hollytest.mjs research --run <run> --input '{"action":"pattern","address":2348810240,"length":16777216,"pattern":"4B 89 ?? D1 12 62","limit":16}' --scene gameplay
+node tools/testing/hollytest.mjs research --run <run> --input '{"action":"resume"}'
+```
+
+PowerShell callers can use `--file` with a UTF-8 JSON file in place of inline
+`--input`. Commands emit bounded JSON on stdout. Keep paired results with the
+scene label, disc release and fingerprint (when available), executable/media
+SHA-256, commit, and runtime settings. The manifest and protocol responses stay
+in the isolated run directory. `status` reports whether the game is running,
+paused, using the interpreter, and whether the SDL window is hidden.
+
+| Action | Fields and use |
+| --- | --- |
+| `scan_start` | Guest `address`, byte `length`, `width` 1/2/4, `mode` `unknown` or `exact`, and `value` for exact. Scan range uses canonical guest main RAM at `0x8C000000–0x8CFFFFFF`. Float hunts supply their unsigned 32-bit bit pattern. |
+| `scan_refine` | Compare with the last scan using `mode` `changed`, `unchanged`, `equal`, `increased` or `decreased`. `equal`, `increased_by`, and `decreased_by` take `value`. Use `scan_results` with `skip` and `limit` to page the newest candidate set without filtering it. Pause before each scan. Resume and use controller commands for each deliberate scene change. Numeric scans use the Memory Inspector engine with a separate command-line result set. |
+| `pattern` | Search `address` and `length` for whitespace-delimited hex bytes and `??` wildcards. Optional `skip`, `limit` and `context` control the returned matches and original neighboring bytes. Match counts help compare releases. |
+| `write`, `bookmark` | Choose `address` and `width` 1/2/4. `write` compares `expected` first and applies `value` once. Reverse a test by issuing a new checked write or restoring a checkpoint. `bookmark` takes optional `name` and creates a regular Memory Inspector bookmark. |
+| `disassemble` | Inspect `count` (1–64, default 8) aligned SH-4 instructions at guest `address` while paused. |
+| `checkpoint_save`, `checkpoint_load` | Save a fresh numbered `slot` (0–9) or restore it with the game paused. A load invalidates old search baselines and cancels traces. |
+| `cheat_import`, `cheat_enable` | Import a CodeBreaker/GameShark sequence with `name` and `code`, then use the returned `first` and `count` with `enabled`. An incomplete import stays disabled. Use a clean boot or checkpoint to undo bytes a cheat already wrote. |
+| `watch_start`, `watch_result` | Arm a guest `address` and byte `length` (1–256), resume and reproduce the scene, then collect the first overlapping store. Evidence includes SH-4 PC, effective address, width, scheduler tick and original/resulting bytes. Coverage is direct interpreter main-RAM stores. It excludes DMA, devices, cache/SQ writeback and translated MMU sessions. A no-hit result applies to this capture only. |
+| `frame_start`, `frame_result` | Start a bounded capture with optional `limit` (1–512). Collect modeled PowerVR render starts/completions, RTT status, framebuffer selections and SPG vblank/refresh events. Use guest scheduler ticks, event order and matching framebuffer evidence to investigate pacing. This measures emulated events. Native captures and timing checks are still needed for displayed cadence and playability. |
+| `trace_cancel` | Clear all armed traces. |
+
+To port a find, run the exact old-byte pattern on the related release first.
+Disassemble its surviving matches, then use checked writes for a reversible A/B.
+For a scene-dependent value, arm a store watch, reproduce the transition with
+native inputs, and disassemble the reported writer. For an FPS unlock, capture
+the same gameplay twice and compare both render events and gameplay speed before
+keeping the code.
+
+#### Read back timing and video settings during the hunt
+
+Launch with a JSON `--profile` and verify the loaded settings in `live`. This
+baseline turns on the OSD collectors and holds key rendering controls fixed.
+
+```json
+{
+  "config": {
+    "rend.Resolution": 480,
+    "Sh4Clock": 200,
+    "rend.DupeFrames": false,
+    "ta.skip": 0,
+    "pvr.AutoSkipFrame": 0,
+    "rend.WideScreen": false,
+    "rend.WidescreenGameHacks": false,
+    "rend.ScreenStretching": 100
+  },
+  "rend": {
+    "ResourceMonitorMode": 2,
+    "OverlayShowFPS": true,
+    "OverlayShowOutputFPS": true,
+    "OverlayShowFrameTimes": true,
+    "OverlayShowEmulationSpeed": true,
+    "OverlayShowResolution": true
+  }
+}
+```
+
+- `live` and `watch` report guest render FPS, host output FPS, vblank rate,
+  emulation-speed percentage, and host frame times in milliseconds. With the
+  resolution collector active, `telemetry.osd` also reports `render_size`,
+  `guest_framebuffer_size`, and `viewport_size` as width/height pairs.
+  `state.display` gives the output surface size, and
+  `state.settings.render_resolution` gives the configured vertical target.
+  A null metric means the collector had no valid value. Allow playback time for
+  a fresh OSD sample after changing modes.
+- Use `record` for raw host presentation intervals and percentiles.
+  Use `frame_start`/`frame_result` for guest PowerVR/scanout timing. Duplicate
+  presentation and interlaced fields can make those counts differ from unique
+  game pictures. Measure the same moving scene on both runs.
+- For in-game speed, compare a title-specific timer or movement against equal
+  elapsed wall time with the same input. Add confirmed RAM fields to a
+  content-bound watch profile, or read bookmarked values at each endpoint.
+  The OSD speed percentage measures emulation timing, so it can still read
+  near 100% when a cheat doubles gameplay speed.
+- Use native `screenshot` before and after the quiet timing window to compare
+  the projected view, HUD and clipping. Match output dimensions and camera
+  position. The configured internal resolution alone cannot confirm 16:9
+  geometry or extra visible scene content.
+
 ## Native UI inspection and Windows settings
 
 The native UI inspector is the primary way to inspect settings and widget state.

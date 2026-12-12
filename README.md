@@ -62,6 +62,7 @@ Releases tagged `-dev` are built from the `dev` branch and contain the newest, l
 Everything Flycast offers is still included: the full Dreamcast, Naomi, Naomi 2 and Atomiswave core, RetroAchievements, upscaling and widescreen options, and the libretro core.
 
 Standalone Hollycast includes [customizable RetroAchievements sounds](docs/retroachievements-sounds.md).
+For the official Windows Memory Inspector and achievement editor, see [RetroAchievements developer tools](docs/retroachievements-development.md).
 
 Experimental **Sega Hikaru** support is enabled by default in eligible
 standalone builds for Windows, Android, Linux and macOS. Building with Hikaru

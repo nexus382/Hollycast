@@ -22,6 +22,7 @@
 #include "achievements.h"
 #include "serialize.h"
 #ifdef USE_RACHIEVEMENTS
+#include "cfg/cfg.h"
 #include "audio/ui_sound.h"
 #include "oslib/directory.h"
 #include "oslib/http_client.h"
@@ -33,14 +34,27 @@
 #include "emulator.h"
 #include "stdclass.h"
 #include "oslib/i18n.h"
+#include "version.h"
+#if defined(_WIN32) && !defined(TARGET_UWP)
+#include "ui/gui.h"
+#include <rc_client_raintegration.h>
+#include <windows.h>
+HWND getNativeHwnd();
+#endif
 #include <cassert>
 #include <chrono>
+#include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <rc_api_editor.h>
+#include <rc_api_runtime.h>
 #include <rc_client.h>
 #include <rc_hash.h>
 #include <unordered_map>
 #include <sstream>
 #include <atomic>
+#include <cstring>
 #include <utility>
 #include <xxhash.h>
 #include <functional>
@@ -49,6 +63,10 @@
 
 namespace achievements
 {
+
+// The DLL may request a reset from inside a menu command or a frame callback.
+// Never tear down the live client on either stack.
+static std::atomic_bool hardcoreRestart {};
 
 class Achievements
 {
@@ -71,24 +89,41 @@ public:
 	}
 	void serialize(Serializer& ser);
 	void deserialize(Deserializer& deser);
+	bool isDevToolsLoaded() const { return raintegrationInitialized; }
+	bool confirmUnload() const;
+	void updateWindow();
+	void cancelHardcoreRestart();
+	std::vector<DevToolsMenuItem> getDevToolsMenu();
+	bool activateDevToolsMenuItem(u32 id);
 
 	static Achievements& Instance();
 	void setHostOverride(const std::string& host);
 
 private:
 	bool createClient();
+	bool shouldUseRAIntegration() const;
 	std::string getGameHash();
 	void loadGame();
 	void gameLoaded(int result, const char *errorMessage);
 	void unloadGame();
 	void pauseGame();
 	void resumeGame();
+	void beginLoginWithStoredToken();
+	void beginLoginWithPassword();
 	void loadCache();
 	std::string getOrDownloadImage(const char *url);
 	std::pair<std::string, bool> getCachedImage(const char *url);
 	void diskChange();
+	bool mediaReady();
 	void asyncTask(std::function<void()>&& f);
 	void stopThreads();
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	void ensureRAIntegrationLoaded();
+	static void raintegrationLoadCallback(int result, const char *error_message, rc_client_t *client, void *userdata);
+	static void raintegrationWriteMemory(u32 address, u8 *buffer, u32 num_bytes, rc_client_t *client);
+	static void raintegrationGetGameName(char *buffer, u32 buffer_size, rc_client_t *client);
+	static void raintegrationEventHandler(const rc_client_raintegration_event_t *event, rc_client_t *client);
+#endif
 
 	static void clientLoginWithTokenCallback(int result, const char *error_message, rc_client_t *client, void *userdata);
 	static void clientLoginWithPasswordCallback(int result, const char *error_message, rc_client_t *client, void *userdata);
@@ -119,7 +154,10 @@ private:
 	// A filename is available before per-game settings (including Hardcore) are final.
 	std::atomic_bool gameReady {};
 	std::atomic_bool loadingGame {};
-	bool active = false;
+	std::atomic_bool active {};
+	enum class MediaState { Ready, Checking, Invalid };
+	std::atomic<MediaState> mediaState { MediaState::Ready };
+	std::optional<std::string> nextMediaHash;
 	bool paused = false;
 	std::string lastError;
 	mutable std::mutex richPresenceMutex;
@@ -134,6 +172,19 @@ private:
 		if (active)
 			rc_client_idle(rc_client);
 	}};
+	// SDK calls can complete inline or on the HTTP worker. Keep credentials alive
+	// for the entire async request and serialize only the login state transitions.
+	struct PasswordLogin
+	{
+		std::string username;
+		std::string password;
+		std::promise<void> result;
+	};
+	std::recursive_mutex loginMutex;
+	std::optional<PasswordLogin> passwordLogin;
+	bool tokenLogin = false;
+	bool raintegrationLoading = false;
+	std::atomic_bool raintegrationInitialized {};
 };
 
 bool init() {
@@ -168,6 +219,34 @@ std::vector<Achievement> getAchievementList() {
 	return Achievements::Instance().getAchievementList();
 }
 
+bool hardcoreRestartPending() {
+	return hardcoreRestart;
+}
+
+void cancelHardcoreRestart() {
+	Achievements::Instance().cancelHardcoreRestart();
+}
+
+bool confirmUnload() {
+	return Achievements::Instance().confirmUnload();
+}
+
+void updateWindow() {
+	Achievements::Instance().updateWindow();
+}
+
+bool areDevToolsLoaded() {
+	return Achievements::Instance().isDevToolsLoaded();
+}
+
+std::vector<DevToolsMenuItem> getDevToolsMenu() {
+	return Achievements::Instance().getDevToolsMenu();
+}
+
+bool activateDevToolsMenuItem(u32 id) {
+	return Achievements::Instance().activateDevToolsMenuItem(id);
+}
+
 bool canPause() {
 	return Achievements::Instance().canPause();
 }
@@ -197,17 +276,21 @@ Achievements::Achievements()
 	EventManager::listen(Event::Pause, emuEventCallback, this);
 	EventManager::listen(Event::Resume, emuEventCallback, this);
 	EventManager::listen(Event::DiskChange, emuEventCallback, this);
+	EventManager::listen(Event::Reset, emuEventCallback, this);
+	EventManager::listen(Event::VBlank, emuEventCallback, this);
 	idleThread.setPeriod(1000);
 }
 
 Achievements::~Achievements()
 {
+	term();
 	EventManager::unlisten(Event::Start, emuEventCallback, this);
 	EventManager::unlisten(Event::Terminate, emuEventCallback, this);
 	EventManager::unlisten(Event::Pause, emuEventCallback, this);
 	EventManager::unlisten(Event::Resume, emuEventCallback, this);
 	EventManager::unlisten(Event::DiskChange, emuEventCallback, this);
-	term();
+	EventManager::unlisten(Event::Reset, emuEventCallback, this);
+	EventManager::unlisten(Event::VBlank, emuEventCallback, this);
 }
 
 void Achievements::asyncTask(std::function<void()>&& f) {
@@ -219,8 +302,18 @@ void Achievements::stopThreads() {
 	taskThread.stop();
 }
 
+bool Achievements::shouldUseRAIntegration() const
+{
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	return config::AchievementsUseRAIntegration.get();
+#else
+	return false;
+#endif
+}
+
 bool Achievements::init()
 {
+	std::lock_guard<std::recursive_mutex> lock(loginMutex);
 	if (rc_client != nullptr)
 		return true;
 
@@ -229,19 +322,15 @@ bool Achievements::init()
 
 	rc_client_set_event_handler(rc_client, clientEventHandler);
 	rc_client_set_hardcore_enabled(rc_client, 0);
-	// TODO Expose these settings?
-	//rc_client_set_encore_mode_enabled(rc_client, 0);
-	//rc_client_set_unofficial_enabled(rc_client, 0);
-	//rc_client_set_spectator_mode_enabled(rc_client, 0);
 	loadCache();
-
-	if (!config::AchievementsUserName.get().empty() && !config::AchievementsToken.get().empty())
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	if (shouldUseRAIntegration())
 	{
-		INFO_LOG(COMMON, "RA: Attempting login with user '%s'...", config::AchievementsUserName.get().c_str());
-		rc_client_begin_login_with_token(rc_client, config::AchievementsUserName.get().c_str(),
-				config::AchievementsToken.get().c_str(), clientLoginWithTokenCallback, nullptr);
+		ensureRAIntegrationLoaded();
+		return true;
 	}
-
+#endif
+	beginLoginWithStoredToken();
 	return true;
 }
 
@@ -270,33 +359,35 @@ bool Achievements::createClient()
 	return true;
 }
 
+void Achievements::beginLoginWithStoredToken()
+{
+	if (loggedOn || tokenLogin || passwordLogin || raintegrationLoading
+			|| config::AchievementsUserName.get().empty() || config::AchievementsToken.get().empty())
+		return;
+	tokenLogin = true;
+	rc_client_begin_login_with_token(rc_client, config::AchievementsUserName.get().c_str(),
+			config::AchievementsToken.get().c_str(), clientLoginWithTokenCallback, this);
+}
+
+void Achievements::beginLoginWithPassword()
+{
+	rc_client_begin_login_with_password(rc_client, passwordLogin->username.c_str(),
+			passwordLogin->password.c_str(), clientLoginWithPasswordCallback, this);
+}
+
 void Achievements::setHostOverride(const std::string& host)
 {
+	std::lock_guard<std::recursive_mutex> lock(loginMutex);
 	config::AchievementsHostUrl.set(host);
-	// rc_client_set_host sets the global URL even when rc_client is null
-	rc_client_set_host(rc_client, host.empty() ? nullptr : host.c_str());
-	if (rc_client != nullptr)
+	if (rc_client == nullptr)
+		return;
+	rc_client_set_host(rc_client, host.c_str());
+	// A host change must never promote a running Casual session to Hardcore.
+	if (!host.empty())
 	{
-		if (!host.empty())
-		{
-			rc_client_set_hardcore_enabled(rc_client, 0);
-			if (!loggedOn
-				&& !config::AchievementsUserName.get().empty()
-				&& !config::AchievementsToken.get().empty())
-			{
-				INFO_LOG(COMMON, "RA: Retrying login via proxy host '%s'", host.c_str());
-				rc_client_begin_login_with_token(rc_client,
-					config::AchievementsUserName.get().c_str(),
-					config::AchievementsToken.get().c_str(),
-					clientLoginWithTokenCallback, nullptr);
-			}
-		}
-		else
-		{
-			bool restoredHardcore = config::AchievementsHardcoreMode.get();
-			rc_client_set_hardcore_enabled(rc_client, (int)restoredHardcore);
-			settings.raHardcoreMode = restoredHardcore;
-		}
+		rc_client_set_hardcore_enabled(rc_client, 0);
+		settings.raHardcoreMode = false;
+		beginLoginWithStoredToken();
 	}
 }
 
@@ -384,7 +475,16 @@ void Achievements::term()
 	if (rc_client == nullptr)
 		return;
 	unloadGame();
-	stopThreads();
+	std::lock_guard<std::recursive_mutex> lock(loginMutex);
+	if (passwordLogin)
+	{
+		passwordLogin->result.set_exception(std::make_exception_ptr(FlycastException(i18n::Ts("Login cancelled"))));
+		passwordLogin.reset();
+	}
+	tokenLogin = false;
+	raintegrationLoading = false;
+	raintegrationInitialized = false;
+	// The SDK owns the external client and unloads RAIntegration on destruction.
 	rc_client_destroy(rc_client);
 	rc_client = nullptr;
 	loggedOn = false;
@@ -404,7 +504,6 @@ void Achievements::authenticationSuccess(const rc_client_user_t *user)
 			notifier.notify(Notification::Login, image, text, {}, {}, AchievementSound::Login);
 		});
 	}
-	loggedOn = true;
 	if (gameReady)
 		loadGame();
 }
@@ -412,56 +511,67 @@ void Achievements::authenticationSuccess(const rc_client_user_t *user)
 void Achievements::clientLoginWithTokenCallback(int result, const char *error_message, rc_client_t *client,
                                                 void *userdata)
 {
-	Achievements *achievements = (Achievements *)rc_client_get_userdata(client);
+	auto& self = *static_cast<Achievements *>(userdata);
+	{
+		std::lock_guard<std::recursive_mutex> lock(self.loginMutex);
+		self.tokenLogin = false;
+		if (result == RC_OK)
+			self.loggedOn = true;
+	}
 	if (result != RC_OK)
 	{
-		WARN_LOG(COMMON, "RA Login failed: %s", error_message);
-		notifier.notify(Notification::Login, "", i18n::Ts("RetroAchievements authentication failed"), error_message);
+		const char *error = error_message ? error_message : rc_error_str(result);
+		WARN_LOG(COMMON, "RA Login failed: %s", error);
+		notifier.notify(Notification::Login, "", i18n::Ts("RetroAchievements authentication failed"), error);
 		return;
 	}
-	achievements->authenticationSuccess(rc_client_get_user_info(client));
+	self.authenticationSuccess(rc_client_get_user_info(client));
 }
 
-std::future<void> Achievements::login(const char* username, const char* password)
+std::future<void> Achievements::login(const char *username, const char *password)
 {
-	init();
-	std::promise<void> *promise = new std::promise<void>();
-	auto future = promise->get_future();
-	rc_client_begin_login_with_password(rc_client, username, password, clientLoginWithPasswordCallback, promise);
+	std::lock_guard<std::recursive_mutex> lock(loginMutex);
+	if (!init() || loggedOn || tokenLogin || passwordLogin)
+	{
+		std::promise<void> rejected;
+		rejected.set_exception(std::make_exception_ptr(FlycastException(i18n::Ts("RetroAchievements login is unavailable or already in progress."))));
+		return rejected.get_future();
+	}
+	auto& login = passwordLogin.emplace();
+	login.username = username;
+	login.password = password;
+	auto future = login.result.get_future();
+	if (!raintegrationLoading)
+		beginLoginWithPassword();
 	return future;
 }
 
 void Achievements::clientLoginWithPasswordCallback(int result, const char *error_message, rc_client_t *client,
                                                    void *userdata)
 {
-	Achievements *achievements = (Achievements *)rc_client_get_userdata(client);
-	std::promise<void> *promise = (std::promise<void> *)userdata;
-	if (result != RC_OK)
+	auto& self = *static_cast<Achievements *>(userdata);
+	const auto *user = result == RC_OK ? rc_client_get_user_info(client) : nullptr;
 	{
-		std::string errorMsg = rc_error_str(result);
-		if (error_message != nullptr)
-			errorMsg += ": " + std::string(error_message);
-		promise->set_exception(std::make_exception_ptr(FlycastException(errorMsg)));
-		delete promise;
-		WARN_LOG(COMMON, "RA Login failed: %s", errorMsg.c_str());
-		return;
+		std::lock_guard<std::recursive_mutex> lock(self.loginMutex);
+		if (!self.passwordLogin)
+			return;
+		auto& promise = self.passwordLogin->result;
+		if (!user || !user->token)
+		{
+			const char *message = result == RC_OK ? i18n::T("No user token returned")
+					: (error_message ? error_message : rc_error_str(result));
+			promise.set_exception(std::make_exception_ptr(FlycastException(message)));
+			self.passwordLogin.reset();
+			return;
+		}
+		config::AchievementsUserName = self.passwordLogin->username;
+		config::AchievementsToken = user->token;
+		SaveSettings();
+		self.loggedOn = true;
+		promise.set_value();
+		self.passwordLogin.reset();
 	}
-
-	const rc_client_user_t* user = rc_client_get_user_info(client);
-	if (!user || !user->token)
-	{
-		WARN_LOG(COMMON, "RA: rc_client_get_user_info() returned NULL");
-		promise->set_exception(std::make_exception_ptr(FlycastException(i18n::Ts("No user token returned"))));
-		delete promise;
-		return;
-	}
-
-	// Store token in config
-	config::AchievementsToken = user->token;
-	SaveSettings();
-	achievements->authenticationSuccess(user);
-	promise->set_value();
-	delete promise;
+	self.authenticationSuccess(user);
 }
 
 void Achievements::logout()
@@ -485,8 +595,13 @@ void Achievements::clientMessageCallback(const char* message, const rc_client_t*
 
 u32 Achievements::clientReadMemory(u32 address, u8* buffer, u32 num_bytes, rc_client_t* client)
 {
-	if (address + num_bytes > RAM_SIZE)
+	if (buffer == nullptr || num_bytes > RAM_SIZE || address > RAM_SIZE - num_bytes)
 		return 0;
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	// The native inspector can outlive a game and continue polling addresses.
+	if (!static_cast<Achievements *>(rc_client_get_userdata(client))->gameReady)
+		return 0;
+#endif
 	address += 0x0C000000;
 	switch (num_bytes)
 	{
@@ -494,13 +609,21 @@ u32 Achievements::clientReadMemory(u32 address, u8* buffer, u32 num_bytes, rc_cl
     	*buffer = ReadMem8_nommu(address);
     	break;
 	case 2:
-		*(u16 *)buffer = ReadMem16_nommu(address);
+		{
+			const u16 value = ReadMem16_nommu(address);
+			memcpy(buffer, &value, sizeof(value));
+		}
 		break;
 	case 4:
-		*(u32 *)buffer = ReadMem32_nommu(address);
+		{
+			const u32 value = ReadMem32_nommu(address);
+			memcpy(buffer, &value, sizeof(value));
+		}
 		break;
 	default:
-		return 0;
+		for (u32 i = 0; i < num_bytes; i++)
+			buffer[i] = ReadMem8_nommu(address + i);
+		break;
 	}
 	return num_bytes;
 }
@@ -520,11 +643,18 @@ void Achievements::clientServerCall(const rc_api_request_t *request, rc_client_s
 		int rc;
 		std::vector<u8> reply;
 		if (!payload.empty())
-			rc = http::post(url, payload.c_str(), contentType.empty() ? nullptr : contentType.c_str(), reply);
+		{
+			// RAIntegration can issue normal form POSTs without explicitly tagging the content type.
+			// The RA server may ignore the body without this and report missing request parameters.
+			const char *effectiveContentType = contentType.empty() ? "application/x-www-form-urlencoded" : contentType.c_str();
+			rc = http::post(url, payload.c_str(), effectiveContentType, reply);
+		}
 		else
 			rc = http::get(url, reply);
 		rc_api_server_response_t rr;
-		rr.http_status_code = rc;	// TODO RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR if connection fails?
+		// No response means a transport failure. Let the SDK queue and retry the award.
+		rr.http_status_code = reply.empty() && (rc <= 0 || rc == 408 || rc >= 500)
+				? RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR : rc;
 		rr.body_length = reply.size();
 		rr.body = (const char *)reply.data();
 		callback(&rr, callback_data);
@@ -618,9 +748,20 @@ void Achievements::clientEventHandler(const rc_client_event_t* event, rc_client_
 
 void Achievements::handleResetEvent(const rc_client_event_t *event)
 {
-	// This never seems to be called, probably because hardcore mode is enabled before starting the game.
-	INFO_LOG(COMMON, "RA: Resetting runtime due to reset event");
+	// rc_client_reset only acknowledges a reset. Keep evaluation suspended
+	// until the UI has unloaded this game and started a fresh session.
+	hardcoreRestart = true;
+}
+
+void Achievements::cancelHardcoreRestart()
+{
+	config::AchievementsHardcoreMode = false;
+	settings.raHardcoreMode = false;
+	rc_client_set_hardcore_enabled(rc_client, 0);
+	// Resume the existing session only after switching back to Casual.
 	rc_client_reset(rc_client);
+	hardcoreRestart = false;
+	SaveSettings();
 }
 
 void Achievements::handleUnlockEvent(const rc_client_event_t *event)
@@ -629,18 +770,35 @@ void Achievements::handleUnlockEvent(const rc_client_event_t *event)
 	assert(cheevo != nullptr);
 
 	NOTICE_LOG(COMMON, "RA: Achievement %s (%u) for game %s unlocked", cheevo->title, cheevo->id, settings.content.title.c_str());
-	std::string title(cheevo->title);
+	const char *format = i18n::T("Achievement %s unlocked!");
+	if (cheevo->category == RC_CLIENT_ACHIEVEMENT_CATEGORY_UNOFFICIAL)
+		format = i18n::T("Unofficial achievement %s unlocked!");
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	if (isDevToolsLoaded())
+	{
+		switch (rc_client_raintegration_get_achievement_state(rc_client, cheevo->id))
+		{
+		case RC_CLIENT_RAINTEGRATION_ACHIEVEMENT_STATE_LOCAL:
+			format = i18n::T("Local achievement %s unlocked!");
+			break;
+		case RC_CLIENT_RAINTEGRATION_ACHIEVEMENT_STATE_MODIFIED:
+			format = i18n::T("Modified achievement %s unlocked locally");
+			break;
+		case RC_CLIENT_RAINTEGRATION_ACHIEVEMENT_STATE_INSECURE:
+			format = i18n::T("Achievement %s unlocked locally");
+			break;
+		}
+	}
+#endif
+	std::string text = strprintf(format, cheevo->title);
 	std::string description(cheevo->description);
 	std::string url(512, '\0');
-	int rc = rc_client_achievement_get_image_url(cheevo, cheevo->state, url.data(), url.size());
-	if (rc == RC_OK)
-	{
-		asyncTask([this, url, title, description]() {
-			std::string image = getOrDownloadImage(url.c_str());
-			std::string text = strprintf(i18n::T("Achievement %s unlocked!"), title.c_str());
-			notifier.notify(Notification::Unlocked, image, text, description, {}, AchievementSound::Unlock);
-		});
-	}
+	if (rc_client_achievement_get_image_url(cheevo, cheevo->state, url.data(), url.size()) != RC_OK)
+		url.clear();
+	asyncTask([this, url, text, description]() {
+		std::string image = url.empty() ? std::string{} : getOrDownloadImage(url.c_str());
+		notifier.notify(Notification::Unlocked, image, text, description, {}, AchievementSound::Unlock);
+	});
 }
 
 void Achievements::handleAchievementChallengeIndicatorShowEvent(const rc_client_event_t *event)
@@ -757,89 +915,187 @@ void Achievements::handleUpdateAchievementProgress(const rc_client_event_t *even
 	});
 }
 
-static Disc *hashDisk;
-static bool add150;
+struct DreamcastHashReader
+{
+	std::unique_ptr<Disc> disc;
+	u32 firstTrackSector = 0;
+	bool readFromLba = false;
+	bool readError = false;
+};
 
-static void *cdreader_open_track(const char* path, u32 track)
+static void *cdreader_open_track(const char *path, u32 track, const rc_hash_iterator_t *iterator)
 {
 	DEBUG_LOG(COMMON, "RA: cdreader_open_track %s track %d", path, track);
+	auto& reader = *static_cast<DreamcastHashReader *>(iterator->userdata);
+	const auto& tracks = reader.disc->tracks;
+	const Track *selected = nullptr;
 	if (track == RC_HASH_CDTRACK_FIRST_DATA)
 	{
-		for (const Track& track : hashDisk->tracks)
-			if (track.isDataTrack())
-				return const_cast<Track *>(&track);
-		return nullptr;
+		for (const Track& candidate : tracks)
+			if (candidate.isDataTrack())
+			{
+				selected = &candidate;
+				break;
+			}
 	}
-	if (track <= hashDisk->tracks.size())
-		return const_cast<Track *>(&hashDisk->tracks[track - 1]);
-	else
+	else if (track == RC_HASH_CDTRACK_LAST && !tracks.empty())
+		selected = &tracks.back();
+	else if (track != 0 && track <= tracks.size())
+		selected = &tracks[track - 1];
+
+	if (selected == nullptr)
 		return nullptr;
+
+	// rcheevos opens one Dreamcast track at a time.
+	reader.firstTrackSector = selected->StartFAD;
+	return &reader;
 }
 
-static size_t cdreader_read_sector(void* track_handle, u32 sector, void* buffer, size_t requested_bytes)
+static size_t cdreader_read_sector(void *track_handle, u32 sector, void *buffer, size_t requested_bytes)
 {
+	if (track_handle == nullptr)
+		return 0;
+	auto& reader = *static_cast<DreamcastHashReader *>(track_handle);
+	// rcheevos uses FAD for the track header and volume descriptor, then
+	// passes ISO logical block addresses starting with the full directory sector.
 	if (requested_bytes == 2048)
-		// add 150 sectors to FAD corresponding to files
-		// FIXME get rid of this
-		add150 = true;
-	//DEBUG_LOG(COMMON, "RA: cdreader_read_sector track %p sec %d+%d num %zd", track_handle, sector, add150 ? 150 : 0, requested_bytes);
-	if (add150)
+		reader.readFromLba = true;
+	if (reader.readFromLba)
+	{
+		if (sector > std::numeric_limits<u32>::max() - 150)
+		{
+			reader.readError = true;
+			return 0;
+		}
 		sector += 150;
-	u8 locbuf[2048];
-	hashDisk->ReadSectors(sector, 1, locbuf, 2048);
+	}
+	u8 locbuf[2048] {};
+	bool readError;
+	reader.disc->ReadSectors(sector, 1, locbuf, 2048, false, nullptr, &readError, false);
+	reader.readError |= readError && reader.readFromLba;
 	requested_bytes = std::min<size_t>(requested_bytes, 2048);
 	memcpy(buffer, locbuf, requested_bytes);
 
 	return requested_bytes;
 }
 
-static void cdreader_close_track(void* track_handle)
+static u32 cdreader_first_track_sector(void *track_handle)
 {
+	const auto& reader = *static_cast<DreamcastHashReader *>(track_handle);
+	DEBUG_LOG(COMMON, "RA: cdreader_first_track_sector -> %u", reader.firstTrackSector);
+	return reader.firstTrackSector;
 }
 
-static u32 cdreader_first_track_sector(void* track_handle)
+static std::string hashGameMedia(const std::string& path, const char *hashPath, bool dreamcast, bool verifyReads = false)
 {
-	Track& track = *static_cast<Track *>(track_handle);
-	DEBUG_LOG(COMMON, "RA: cdreader_first_track_sector track %p -> %d", track_handle, track.StartFAD);
-	return track.StartFAD;
+	DreamcastHashReader reader;
+	if (dreamcast)
+	{
+		// Keep the CHD handle and track file positions independent of the drive.
+		try {
+			reader.disc.reset(OpenDisc(path));
+		} catch (const FlycastException&) {
+			return {};
+		}
+		if (reader.disc == nullptr)
+			return {};
+	}
+
+	rc_hash_iterator_t iterator;
+	rc_hash_initialize_iterator(&iterator, hashPath, nullptr, 0);
+	if (dreamcast)
+	{
+		iterator.userdata = &reader;
+		iterator.callbacks.cdreader.open_track_iterator = cdreader_open_track;
+		iterator.callbacks.cdreader.read_sector = cdreader_read_sector;
+		iterator.callbacks.cdreader.close_track = [](void *) {};
+		iterator.callbacks.cdreader.first_track_sector = cdreader_first_track_sector;
+		iterator.callbacks.error_message = [](const char *msg, const rc_hash_iterator_t *) {
+			WARN_LOG(COMMON, "cdreader: %s", msg);
+		};
+#if !defined(NDEBUG) || defined(DEBUGFAST)
+		iterator.callbacks.verbose_message = [](const char *msg, const rc_hash_iterator_t *) {
+			DEBUG_LOG(COMMON, "cdreader: %s", msg);
+		};
+#endif
+	}
+	char hash[33] {};
+	const bool hashed = rc_hash_generate(hash, dreamcast ? RC_CONSOLE_DREAMCAST : RC_CONSOLE_ARCADE, &iterator);
+	rc_hash_destroy_iterator(&iterator);
+
+	if (verifyReads && (!hashed || reader.readError))
+		return {};
+	return hash;
 }
 
 std::string Achievements::getGameHash()
 {
-	if (settings.platform.isConsole())
-	{
-		if (!gdr::isLoaded())
-			return {};
-		// Reopen the disk locally to avoid threading issues (CHD)
-		try {
-			hashDisk = OpenDisc(settings.content.path);
-		} catch (const FlycastException& e) {
-			return {};
-		}
-		add150 = false;
-		rc_hash_cdreader hooks = {
-				cdreader_open_track,
-				cdreader_read_sector,
-				cdreader_close_track,
-				cdreader_first_track_sector
-		};
-		rc_hash_init_custom_cdreader(&hooks);
-		rc_hash_init_error_message_callback([](const char *msg) {
-			WARN_LOG(COMMON, "cdreader: %s", msg);
-		});
-#if !defined(NDEBUG) || defined(DEBUGFAST)
-		rc_hash_init_verbose_message_callback([](const char *msg) {
-			DEBUG_LOG(COMMON, "cdreader: %s", msg);
-		});
-#endif
-	}
-	char hash[33] {};
-	rc_hash_generate_from_file(hash, settings.platform.isConsole() ? RC_CONSOLE_DREAMCAST : RC_CONSOLE_ARCADE,
-			settings.content.fileName.c_str());	// fileName is only used for arcade
-	delete hashDisk;
-	hashDisk = nullptr;
+	const bool dreamcast = settings.platform.isConsole();
+	if (dreamcast && !gdr::isLoaded())
+		return {};
+	return hashGameMedia(settings.content.path, settings.content.fileName.c_str(), dreamcast);
+}
 
-	return hash;
+CodeNoteResult fetchCodeNotes(const std::string& mediaPath, bool dreamcast)
+{
+	// rcheevos has no standard main-RAM mapping for Arcade.
+	if (!dreamcast)
+		return { {}, "RetroAchievements Code Notes are available for Dreamcast disc images." };
+
+	const std::string extension = get_file_extension(mediaPath);
+	if (extension != "chd" && extension != "gdi" && extension != "cdi" && extension != "cue")
+		return { {}, "Select a Dreamcast disc image to load RetroAchievements Code Notes." };
+	const std::string hash = hashGameMedia(mediaPath, mediaPath.c_str(), true, true);
+	if (hash.empty())
+		return { {}, "Could not identify this Dreamcast disc for RetroAchievements." };
+
+	// Guest notes use the public endpoint and only the hash or returned game ID.
+	constexpr char endpoint[] = "https://retroachievements.org/dorequest.php";
+	constexpr char contentType[] = "application/x-www-form-urlencoded";
+	constexpr int timeoutMs = 10000;
+	constexpr size_t maxResponseBytes = 8 * 1024 * 1024;
+	std::vector<u8> reply;
+	const std::string resolveRequest = "r=gameid&m=" + hash;
+	int status = http::postAnonymous(endpoint, resolveRequest.c_str(), contentType, reply, timeoutMs, 16 * 1024);
+	if (!http::success(status) || reply.empty())
+		return { {}, "Could not look up this game on RetroAchievements." };
+
+	rc_api_server_response_t serverResponse { reinterpret_cast<const char *>(reply.data()), reply.size(), status };
+	rc_api_resolve_hash_response_t resolved {};
+	const int resolveStatus = rc_api_process_resolve_hash_server_response(&resolved, &serverResponse);
+	const bool resolvedGame = resolveStatus == RC_OK && resolved.response.succeeded;
+	const u32 gameId = resolved.game_id;
+	rc_api_destroy_resolve_hash_response(&resolved);
+	if (!resolvedGame)
+		return { {}, "Could not look up this game on RetroAchievements." };
+	if (gameId == 0)
+		return { {}, "RetroAchievements does not recognize this Dreamcast disc." };
+
+	reply.clear();
+	const std::string notesRequest = "r=codenotes2&g=" + std::to_string(gameId);
+	status = http::postAnonymous(endpoint, notesRequest.c_str(), contentType, reply, timeoutMs, maxResponseBytes);
+	if (!http::success(status) || reply.empty())
+		return { {}, "Could not load RetroAchievements Code Notes.", gameId };
+
+	serverResponse = { reinterpret_cast<const char *>(reply.data()), reply.size(), status };
+	rc_api_fetch_code_notes_response_t notes {};
+	const int notesStatus = rc_api_process_fetch_code_notes_server_response(&notes, &serverResponse);
+	const std::unique_ptr<rc_api_fetch_code_notes_response_t, decltype(&rc_api_destroy_fetch_code_notes_response)>
+			notesStorage(&notes, rc_api_destroy_fetch_code_notes_response);
+	if (notesStatus != RC_OK || !notes.response.succeeded)
+		return { {}, "Could not read the RetroAchievements Code Notes response.", gameId };
+
+	// Dreamcast notes are offsets in the 16 MiB system RAM at 0x0C000000.
+	const rc_memory_region_t& ram = rc_console_memory_regions(RC_CONSOLE_DREAMCAST)->region[0];
+	CodeNoteResult result { {}, {}, gameId };
+	result.notes.reserve(notes.num_notes);
+	for (u32 i = 0; i < notes.num_notes; ++i)
+	{
+		const rc_api_code_note_t& note = notes.notes[i];
+		if (note.address >= ram.start_address && note.address <= ram.end_address)
+			result.notes.push_back({ note.address - ram.start_address, note.author, note.note });
+	}
+	return result;
 }
 
 void Achievements::pauseGame()
@@ -884,8 +1140,14 @@ void Achievements::emuEventCallback(Event event, void *arg)
 		instance->gameReady = false;
 		instance->unloadGame();
 		break;
+	case Event::Reset:
+		if (instance->active && !hardcoreRestart)
+			rc_client_reset(instance->rc_client);
+		break;
 	case Event::VBlank:
 	{
+		if (!instance->active || hardcoreRestart || !instance->mediaReady())
+			break;
 		rc_client_do_frame(instance->rc_client);
 		// Adapted from https://github.com/flyinghead/flycast/pull/2625.
 		// Keep live status responsive without formatting it on every emulated frame.
@@ -919,7 +1181,7 @@ void Achievements::emuEventCallback(Event event, void *arg)
 
 void Achievements::loadGame()
 {
-	if (loadingGame.exchange(true))
+	if (!gameReady || loadingGame.exchange(true))
 		// already loading
 		return;
 	if (active)
@@ -931,6 +1193,10 @@ void Achievements::loadGame()
 	std::string gameHash = getGameHash();
 	if (!gameHash.empty())
 	{
+#if defined(_WIN32) && !defined(TARGET_UWP)
+		if (raintegrationInitialized)
+			rc_client_raintegration_set_console_id(rc_client, settings.platform.isConsole() ? RC_CONSOLE_DREAMCAST : RC_CONSOLE_ARCADE);
+#endif
 		// settings.raHardcoreMode is set before enabling cheats and loading the initial savestate
 		// Hardcore is disabled when routing through a custom host (e.g. RAOfflineProxy).
 		bool effectiveHardcore = settings.raHardcoreMode && config::AchievementsHostUrl.get().empty();
@@ -945,6 +1211,227 @@ void Achievements::loadGame()
 		settings.raHardcoreMode = false;
 	}
 }
+
+bool Achievements::confirmUnload() const
+{
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	if (isDevToolsLoaded() && rc_client_raintegration_has_modifications(rc_client))
+		return MessageBoxW(getNativeHwnd(),
+				L"Unsaved RetroAchievements changes will be lost. Continue?",
+				L"HollyCast", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES;
+#endif
+	return true;
+}
+
+void Achievements::updateWindow()
+{
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	if (isDevToolsLoaded())
+		rc_client_raintegration_update_main_window_handle(rc_client, getNativeHwnd());
+#endif
+}
+
+#if defined(_WIN32) && !defined(TARGET_UWP)
+static std::string sanitizeRAIntegrationLabel(const char *label)
+{
+	if (label == nullptr)
+		return {};
+	std::string sanitized;
+	for (const char *p = label; *p != '\0'; ++p)
+	{
+		if (*p == '&')
+		{
+			if (*(p + 1) == '&')
+			{
+				sanitized += '&';
+				++p;
+			}
+			continue;
+		}
+		sanitized += *p;
+	}
+	return sanitized;
+}
+#endif
+
+std::vector<DevToolsMenuItem> Achievements::getDevToolsMenu()
+{
+	std::vector<DevToolsMenuItem> items;
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	if (!config::EnableAchievements.get() || !shouldUseRAIntegration())
+		return items;
+	init();
+	if (!raintegrationInitialized)
+		return items;
+	const rc_client_raintegration_menu_t *menu = rc_client_raintegration_get_menu(rc_client);
+	if (menu == nullptr)
+		return items;
+	items.reserve(menu->num_items);
+	for (u32 i = 0; i < menu->num_items; ++i)
+	{
+		const rc_client_raintegration_menu_item_t& item = menu->items[i];
+		items.push_back(DevToolsMenuItem{
+			sanitizeRAIntegrationLabel(item.label),
+			item.id,
+			item.checked != 0,
+			item.enabled != 0
+		});
+	}
+#endif
+	return items;
+}
+
+bool Achievements::activateDevToolsMenuItem(u32 id)
+{
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	if (!config::EnableAchievements.get() || !shouldUseRAIntegration())
+		return false;
+	init();
+	if (!raintegrationInitialized)
+		return false;
+	return rc_client_raintegration_activate_menu_item(rc_client, id) != 0;
+#else
+	(void)id;
+	return false;
+#endif
+}
+
+#if defined(_WIN32) && !defined(TARGET_UWP)
+void Achievements::ensureRAIntegrationLoaded()
+{
+	// Never resolve executable code through the game or user data search paths.
+	wchar_t executable[MAX_PATH];
+	const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+	const wchar_t *slash = length && length < MAX_PATH ? wcsrchr(executable, L'\\') : nullptr;
+	if (slash == nullptr || slash - executable > MAX_PATH - 23)
+	{
+		notifier.notify(Notification::Error, "", i18n::Ts("Cannot locate the RAIntegration installation directory"));
+		beginLoginWithStoredToken();
+		return;
+	}
+	std::wstring directory(executable, slash - executable);
+#ifdef _WIN64
+	const std::wstring toolkit = directory + L"\\RAIntegration";
+	if (toolkit.size() <= MAX_PATH - 23
+			&& GetFileAttributesW((toolkit + L"\\RA_Integration-x64.dll").c_str()) != INVALID_FILE_ATTRIBUTES)
+		directory = toolkit;
+#endif
+	raintegrationLoading = true;
+	rc_client_begin_load_raintegration(rc_client, directory.c_str(), getNativeHwnd(),
+			"Hollycast", HOLLYCAST_RA_VERSION, raintegrationLoadCallback, this);
+}
+
+void Achievements::raintegrationLoadCallback(int result, const char *error_message, rc_client_t *client, void *userdata)
+{
+	auto& self = *static_cast<Achievements *>(userdata);
+	std::lock_guard<std::recursive_mutex> lock(self.loginMutex);
+	self.raintegrationLoading = false;
+	if (result == RC_OK)
+	{
+		// Attaching an external client doesn't copy the parent host. Clear
+		// the cached value so the SDK forwards the override before login.
+		if (!config::AchievementsHostUrl.get().empty())
+		{
+			rc_client_set_host(client, "");
+			rc_client_set_host(client, config::AchievementsHostUrl.get().c_str());
+		}
+		rc_client_raintegration_set_write_memory_function(client, raintegrationWriteMemory);
+		rc_client_raintegration_set_get_game_name_function(client, raintegrationGetGameName);
+		rc_client_raintegration_set_event_handler(client, raintegrationEventHandler);
+		rc_client_raintegration_set_console_id(client, settings.platform.isConsole() ? RC_CONSOLE_DREAMCAST : RC_CONSOLE_ARCADE);
+		self.raintegrationInitialized = true;
+		gui_runOnUiThread([]() { Achievements::Instance().updateWindow(); });
+	}
+	else
+	{
+		const char *error = error_message ? error_message : rc_error_str(result);
+		WARN_LOG(COMMON, "RAIntegration load failed: %s", error);
+		notifier.notify(Notification::Error, "", i18n::Ts("RetroAchievements dev tools unavailable"), error);
+	}
+	// The standard client remains available without the optional toolkit.
+	if (self.passwordLogin)
+		self.beginLoginWithPassword();
+	else
+		self.beginLoginWithStoredToken();
+}
+
+void Achievements::raintegrationWriteMemory(u32 address, u8 *buffer, u32 num_bytes, rc_client_t *client)
+{
+	auto& self = *static_cast<Achievements *>(rc_client_get_userdata(client));
+	if (!self.gameReady || settings.raHardcoreMode || settings.network.online
+			|| config::GGPOEnable || config::BattleCableEnable || settings.naomi.multiboard
+			|| buffer == nullptr || num_bytes > RAM_SIZE || address > RAM_SIZE - num_bytes)
+		return;
+	address += 0x0C000000;
+	switch (num_bytes)
+	{
+	case 1:
+		WriteMem8_nommu(address, *buffer);
+		break;
+	case 2:
+		{
+			u16 value;
+			memcpy(&value, buffer, sizeof(value));
+			WriteMem16_nommu(address, value);
+		}
+		break;
+	case 4:
+		{
+			u32 value;
+			memcpy(&value, buffer, sizeof(value));
+			WriteMem32_nommu(address, value);
+		}
+		break;
+	default:
+		for (u32 i = 0; i < num_bytes; i++)
+			WriteMem8_nommu(address + i, buffer[i]);
+		break;
+	}
+}
+
+void Achievements::raintegrationGetGameName(char *buffer, u32 buffer_size, rc_client_t *client)
+{
+	(void)client;
+	if (buffer == nullptr || buffer_size == 0)
+		return;
+	const std::string& title = settings.content.title.empty() ? settings.content.fileName : settings.content.title;
+	snprintf(buffer, buffer_size, "%s", title.c_str());
+}
+
+void Achievements::raintegrationEventHandler(const rc_client_raintegration_event_t *event, rc_client_t *client)
+{
+	if (event == nullptr)
+		return;
+	switch (event->type)
+	{
+	case RC_CLIENT_RAINTEGRATION_EVENT_HARDCORE_CHANGED:
+	{
+		const bool enabled = rc_client_get_hardcore_enabled(client) != 0;
+		if (enabled && EventManager::isGameRunning() && !settings.raHardcoreMode)
+		{
+			hardcoreRestart = true;
+			break;
+		}
+		config::AchievementsHardcoreMode = enabled;
+		if (!enabled)
+			settings.raHardcoreMode = false;
+		SaveSettings();
+		break;
+	}
+	case RC_CLIENT_RAINTEGRATION_EVENT_PAUSE:
+		gui_runOnUiThread([]() {
+			if (gui_state == GuiState::Closed)
+				gui_togglePause();
+		});
+		break;
+	case RC_CLIENT_RAINTEGRATION_EVENT_MENUITEM_CHECKED_CHANGED:
+	case RC_CLIENT_RAINTEGRATION_EVENT_MENU_CHANGED:
+	case RC_CLIENT_RAINTEGRATION_EVENT_TYPE_NONE:
+	default:
+		break;
+	}
+}
+#endif
 
 void Achievements::gameLoaded(int result, const char *errorMessage)
 {
@@ -971,15 +1458,13 @@ void Achievements::gameLoaded(int result, const char *errorMessage)
 		loadingGame = false;
 		return;
 	}
-	active = true;
-	loadingGame = false;
-	EventManager::listen(Event::VBlank, emuEventCallback, this);
 	NOTICE_LOG(COMMON, "RA: game %d loaded: %s, achievements %d leaderboards %d rich presence %d", info->id, info->title,
 			rc_client_has_achievements(rc_client), rc_client_has_leaderboards(rc_client), rc_client_has_rich_presence(rc_client));
-	if (!rc_client_is_processing_required(rc_client))
-		settings.raHardcoreMode = false;
-	else
-		settings.raHardcoreMode = (bool)rc_client_get_hardcore_enabled(rc_client);
+	// Only a clean boot can grant Hardcore. A late login cannot upgrade
+	// a session that started with cheats, a debugger or a restored state.
+	if (!settings.raHardcoreMode || !rc_client_is_processing_required(rc_client))
+		rc_client_set_hardcore_enabled(rc_client, 0);
+	settings.raHardcoreMode = rc_client_get_hardcore_enabled(rc_client) != 0;
 	std::string url(512, '\0');
 	if (rc_client_game_get_image_url(info, url.data(), url.size()) != RC_OK)
 		url.clear();
@@ -999,17 +1484,22 @@ void Achievements::gameLoaded(int result, const char *errorMessage)
 		std::string text3 = settings.raHardcoreMode ? i18n::T("Hardcore Mode") : "";
 		notifier.notify(Notification::GameLoaded, image, text1, text2, text3, sound);
 	});
+	active = true;
+	loadingGame = false;
 }
 
 void Achievements::unloadGame()
 {
-	if (!active)
-		return;
-	active = false;
-	paused = false;
-	EventManager::unlisten(Event::VBlank, emuEventCallback, this);
-	// wait for all async tasks before unloading the game
+	// A stored login or game lookup may still be completing when the user exits.
+	gameReady = false;
 	stopThreads();
+	nextMediaHash.reset();
+	mediaState = MediaState::Ready;
+	hardcoreRestart = false;
+	if (!active.exchange(false) && !loadingGame)
+		return;
+	loadingGame = false;
+	paused = false;
 	rc_client_unload_game(rc_client);
 	settings.raHardcoreMode = false;
 	NOTICE_LOG(COMMON, "RA: game unloaded");
@@ -1026,27 +1516,52 @@ void Achievements::unloadGame()
 
 void Achievements::diskChange()
 {
-	if (!active || settings.content.path.empty())
-		// Don't unload the game when the lid is open while swapping disks
-		return;
-	std::string hash = getGameHash();
-	if (hash == "") {
-		unloadGame();
-		return;
+	// The drive changes while emulation is stopped or on the emulation thread.
+	// Ignore an open lid and retain the most recent disc, even during game load.
+	if ((loadingGame || active) && !settings.content.path.empty())
+		nextMediaHash = getGameHash();
+}
+
+bool Achievements::mediaReady()
+{
+	// Serialize lookups at frame boundaries. An old response must never
+	// authorize a frame on a newer disc while its hash is still unverified.
+	const auto state = mediaState.load();
+	if (state == MediaState::Checking)
+		return false;
+	if (!nextMediaHash)
+		return state == MediaState::Ready;
+
+	auto hash = std::move(*nextMediaHash);
+	nextMediaHash.reset();
+	if (hash.empty())
+	{
+		// Keep unsaved toolkit edits alive even if the disc cannot be hashed.
+		mediaState = MediaState::Invalid;
+		rc_client_set_hardcore_enabled(rc_client, 0);
+		settings.raHardcoreMode = false;
+		notifier.notify(Notification::Error, "", i18n::Ts("Media change failed"), i18n::Ts("Unrecognized media inserted"));
+		return false;
 	}
-	rc_client_begin_change_media_from_hash(rc_client, hash.c_str(), [](int result, const char *errorMessage, rc_client_t *client, void *userdata) {
-			if (result == RC_HARDCORE_DISABLED) {
-				settings.raHardcoreMode = false;
-				notifier.notify(Notification::Login, "", i18n::Ts("Hardcore mode disabled"), i18n::Ts("Unrecognized media inserted"));
-			}
-			else if (result != RC_OK)
-			{
-				settings.raHardcoreMode = false;
-				if (errorMessage == nullptr)
-					errorMessage = rc_error_str(result);
-				notifier.notify(Notification::Login, "", i18n::Ts("Media change failed"), errorMessage);
-			}
-		}, this);
+	mediaState = MediaState::Checking;
+	rc_client_begin_change_media(rc_client, hash.c_str(), [](int result, const char *errorMessage, rc_client_t *client, void *userdata) {
+		auto& self = *static_cast<Achievements *>(userdata);
+		if (result == RC_HARDCORE_DISABLED)
+		{
+			settings.raHardcoreMode = false;
+			notifier.notify(Notification::Login, "", i18n::Ts("Hardcore mode disabled"), i18n::Ts("Unrecognized media inserted"));
+		}
+		else if (result != RC_OK)
+		{
+			rc_client_set_hardcore_enabled(client, 0);
+			settings.raHardcoreMode = false;
+			notifier.notify(Notification::Login, "", i18n::Ts("Media change failed"), errorMessage ? errorMessage : rc_error_str(result));
+			self.mediaState = MediaState::Invalid;
+			return;
+		}
+		self.mediaState = MediaState::Ready;
+	}, this);
+	return mediaState == MediaState::Ready;
 }
 
 Game Achievements::getCurrentGame()
@@ -1079,6 +1594,8 @@ std::vector<Achievement> Achievements::getAchievementList()
 	rc_client_achievement_list_t *list = rc_client_create_achievement_list(rc_client,
 		RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE_AND_UNOFFICIAL,
 		RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_PROGRESS);
+	if (list == nullptr)
+		return achievements;
 	std::vector<std::string> uncachedImages;
 	for (u32 i = 0; i < list->num_buckets; i++)
 	{
@@ -1095,10 +1612,7 @@ std::vector<Achievement> Achievements::getAchievementList()
 				if (!cached)
 					uncachedImages.push_back(url);
 			}
-			std::string status;
-			if (achievement->measured_percent)
-				status = achievement->measured_progress;
-			achievements.emplace_back(image, achievement->title, achievement->description, label, status);
+			achievements.emplace_back(image, achievement->title, achievement->description, label, achievement->measured_progress);
 		}
 	}
 	rc_client_destroy_achievement_list(list);
@@ -1170,6 +1684,11 @@ std::string getRichPresence()
 
 namespace achievements
 {
+
+CodeNoteResult fetchCodeNotes(const std::string&, bool)
+{
+	return { {}, "This build does not include RetroAchievements Code Notes." };
+}
 
 // Maintain savestate compatiblity with RA-enabled builds
 void serialize(Serializer& ser)

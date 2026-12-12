@@ -43,6 +43,7 @@ cmrc_add_resources(Hollycast-resources
         fonts/printer_kanji24x24.bin.zip)
 
 if(NOT LIBRETRO)
+    cmrc_add_resources(Hollycast-resources WHENCE resources resources/cheats/catalog.json)
     cmrc_add_resources(Hollycast-resources
             WHENCE resources
             resources/sounds/retroachievements/login.wav

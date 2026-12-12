@@ -5,6 +5,7 @@ enable_testing()
 find_package(libzip CONFIG REQUIRED)
 
 set(core "${CMAKE_CURRENT_SOURCE_DIR}/../../core")
+set(HOLLYCAST_RA_VERSION "0.0.0")
 configure_file("${core}/version.h.in" "${CMAKE_CURRENT_BINARY_DIR}/version.h" @ONLY)
 add_executable(theme_repository_http http_initialization.cpp "${core}/ui/theme_repository.cpp")
 target_compile_features(theme_repository_http PRIVATE cxx_std_17)

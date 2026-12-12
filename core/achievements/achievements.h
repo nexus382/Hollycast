@@ -19,10 +19,36 @@
 #pragma once
 #include "types.h"
 #include <future>
+#include <string>
 #include <vector>
 
 namespace achievements
 {
+struct DevToolsMenuItem
+{
+	std::string label;
+	u32 id = 0;
+	bool checked = false;
+	bool enabled = false;
+};
+
+struct CodeNote
+{
+	u32 address; // Offset into the game's main RAM.
+	std::string author;
+	std::string text;
+};
+
+struct CodeNoteResult
+{
+	std::vector<CodeNote> notes;
+	std::string error;
+	u32 gameId = 0;
+};
+
+// Initialize HTTP before starting a background lookup.
+CodeNoteResult fetchCodeNotes(const std::string& mediaPath, bool dreamcast);
+
 #ifdef USE_RACHIEVEMENTS
 
 struct Game
@@ -55,6 +81,13 @@ bool isLoggedOn();
 bool isActive();
 Game getCurrentGame();
 std::vector<Achievement> getAchievementList();
+bool hardcoreRestartPending();
+void cancelHardcoreRestart();
+bool confirmUnload();
+void updateWindow();
+bool areDevToolsLoaded();
+std::vector<DevToolsMenuItem> getDevToolsMenu();
+bool activateDevToolsMenuItem(u32 id);
 bool canPause();
 std::string getRichPresence();
 void setHostOverride(const std::string& host);
@@ -66,6 +99,21 @@ static inline bool isActive() {
 }
 static inline bool canPause() {
 	return true;
+}
+static inline bool hardcoreRestartPending() { return false; }
+static inline void cancelHardcoreRestart() {}
+static inline bool confirmUnload() {
+	return true;
+}
+static inline void updateWindow() {}
+static inline bool areDevToolsLoaded() {
+	return false;
+}
+static inline std::vector<DevToolsMenuItem> getDevToolsMenu() {
+	return {};
+}
+static inline bool activateDevToolsMenuItem(u32) {
+	return false;
 }
 
 static inline std::string getRichPresence() {

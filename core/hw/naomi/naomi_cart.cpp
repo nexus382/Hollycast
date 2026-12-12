@@ -1,4 +1,5 @@
 /*
+	Portions Copyright 2026 The Hollycast Authors
 	This file is part of reicast.
 	Portions Copyright 2026 The Hollycast Authors
 
@@ -737,6 +738,12 @@ void naomi_cart_LoadRom(const std::string& path, const std::string& fileName, Lo
 					|| !memcmp(bootId.boardName, "SystemSP", 8)))	 // System SP
 	{
 		bool systemSP = memcmp(bootId.boardName, "SystemSP", 8) == 0;
+		// Capture the cartridge header at load time. Reading it again would move the DMA cursor.
+		settings.content.arcadeRegionMask = bootId.country;
+		if (bootId.year >= 1980 && bootId.year <= 2099 && bootId.month >= 1 && bootId.month <= 12
+				&& bootId.day >= 1 && bootId.day <= 31)
+			settings.content.arcadeReleaseDate = strprintf("%04u-%02u-%02u", unsigned(bootId.year),
+					unsigned(bootId.month), unsigned(bootId.day));
 		std::string gameId = trim_trailing_ws(std::string(bootId.gameTitle[systemSP ? 1 : 0], &bootId.gameTitle[systemSP ? 1 : 0][32]));
 		std::string romName;
 		if (CurrentCartridge->game != nullptr) {

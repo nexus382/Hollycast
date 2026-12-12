@@ -416,6 +416,7 @@ Option<bool> AchievementsGameCompleteSound("GameCompleteSound", false, "achievem
 Option<bool> AchievementsGameSetSound("GameSetSound", false, "achievements");
 Option<bool> AchievementsLeaderboardCancelSound("LeaderboardCancelSound", false, "achievements");
 Option<bool> AchievementsHardcoreMode("HardcoreMode", false, "achievements");
+Option<bool, false> AchievementsUseRAIntegration("UseRAIntegration", false, "achievements");
 OptionString AchievementsUserName("UserName", "", "achievements");
 OptionString AchievementsToken("Token", "", "achievements");
 OptionString AchievementsHostUrl("HostUrl", "", "achievements");

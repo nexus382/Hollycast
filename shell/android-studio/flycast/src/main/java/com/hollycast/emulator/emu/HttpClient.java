@@ -43,18 +43,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Timer;
+import java.util.TimerTask;
 import java.util.concurrent.TimeUnit;
 
 public class HttpClient {
     private CloseableHttpClient httpClient;
-    private String userAgent = "Flycast/1.0";
+    private final String userAgent = getNativeUserAgent();
 
     static { System.loadLibrary("Hollycast"); }
 
-    // Called from native code
-    public void init(String userAgent) {
-        this.userAgent = userAgent;
-    }
+    private static native String getNativeUserAgent();
 
     public int openUrl(String url_string, byte[][] content, String[] reqHeaderNames, String[] reqHeaderValues,
                        String[][] respHeaderNames, String[][] respHeaderValues, int timeoutMs, long cancellationToken, long bodyLimit)
@@ -206,6 +205,65 @@ public class HttpClient {
         }
         return 500;
     }
+    public int postAnonymous(String urlString, String payload, String contentType, byte[][] reply,
+                             int timeoutMs, long bodyLimit) {
+        HttpPost request = new HttpPost(urlString);
+        request.setEntity(new StringEntity(payload, ContentType.create(contentType)));
+        request.setHeader("User-Agent", userAgent);
+        request.setConfig(RequestConfig.custom()
+                .setAuthenticationEnabled(false)
+                .setConnectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .setResponseTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build());
+
+        // The socket timeout limits idle waits. Cancel the request at the deadline
+        // even if the server sends data slowly enough to keep the socket active.
+        Timer deadline = new Timer(true);
+        deadline.schedule(new TimerTask() {
+            @Override public void run() { request.cancel(); }
+        }, timeoutMs);
+        int abortedStatus = 0;
+        try (CloseableHttpClient client = HttpClientBuilder.create()
+                    .disableCookieManagement().disableAuthCaching().disableRedirectHandling().disableAutomaticRetries().build();
+             CloseableHttpResponse response = client.execute(request)) {
+            int status = response.getCode();
+            HttpEntity entity = response.getEntity();
+            if (status < 200 || status >= 300 || entity == null) {
+                abortedStatus = status;
+                request.cancel();
+                return status;
+            }
+            if (entity.getContentLength() > bodyLimit) {
+                abortedStatus = -2;
+                request.cancel();
+                return -2;
+            }
+            InputStream input = entity.getContent();
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int read;
+            while ((read = input.read(buffer)) > 0) {
+                if (read > bodyLimit - bytes.size()) {
+                    abortedStatus = -2;
+                    request.cancel();
+                    return -2;
+                }
+                bytes.write(buffer, 0, read);
+            }
+            reply[0] = bytes.toByteArray();
+            return status;
+        } catch (IOException e) {
+            if (abortedStatus != 0)
+                return abortedStatus;
+            if (request.isCancelled())
+                return 408;
+            Log.e("hollycast", "I/O error", e);
+            return 500;
+        } finally {
+            deadline.cancel();
+        }
+    }
+
     public int post(String urlString, String[] fieldNames, String[] fieldValues, String[] contentTypes)
     {
         try {

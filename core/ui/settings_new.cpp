@@ -4518,7 +4518,10 @@ static void renderRetroAchievementsTab()
 		T("Enable RetroAchievements"),
 		T("Track your game achievements using RetroAchievements.org"),
 		static_cast<bool>(config::EnableAchievements),
-		[](bool enabled) { config::EnableAchievements = enabled; },
+		[](bool enabled) {
+			if (enabled || achievements::confirmUnload())
+				config::EnableAchievements = enabled;
+		},
 		T(
 			"Enable RetroAchievements\n"
 			"Enables RetroAchievements support and achievement tracking.\n"
@@ -4542,11 +4545,31 @@ static void renderRetroAchievementsTab()
 			T(
 				"Hardcore Mode\n"
 				"RetroAchievements Hardcore Mode disables features that can invalidate achievements.\n"
-				"Using cheats and loading a state are not allowed."
+				"Enabling Hardcore takes effect on a fresh game start. Cheats and loading a state are unavailable."
 			)
 		);
 
 		ImGui::Spacing();
+
+#if defined(_WIN32) && !defined(TARGET_UWP)
+		RenderGeneralToggleSettingRow(
+			"AchievementsUseRAIntegration",
+			ICON_FA_SCREWDRIVER_WRENCH,
+			T("Windows Developer Tools"),
+			T("Use the official RetroAchievements Memory Inspector and achievement editor. Restart HollyCast after changing this setting."),
+			static_cast<bool>(config::AchievementsUseRAIntegration),
+			[](bool enabled) { config::AchievementsUseRAIntegration = enabled; },
+			T("Download RA_Integration-x64.dll from RetroAchievements and place it beside Hollycast.exe. "
+				"After restarting, choose Tools > RetroAchievements Dev Tools > Memory Inspector.")
+		);
+		if (config::AchievementsUseRAIntegration)
+		{
+			if (ImGui::Button(T("Download RAIntegration")))
+				GuiMenu::openUrlInShell("https://retroachievements.org/bin/RA_Integration-x64.dll");
+			ImGui::SameLine();
+			ImGui::TextDisabled("%s", achievements::areDevToolsLoaded() ? T("Loaded") : T("Not loaded"));
+		}
+#endif
 
 		// Username display and login/logout
 		if (achievements::isLoggedOn())
@@ -4554,7 +4577,7 @@ static void renderRetroAchievementsTab()
 			ImGui::Text(T("User: %s"), config::AchievementsUserName.get().c_str());
 			const std::string logoutText = std::string(T("Logout")) + "##RA";
 			ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(logoutText.c_str()).x - ImGui::GetStyle().FramePadding.x * 2);
-			if (ImGui::Button(logoutText.c_str()))
+			if (ImGui::Button(logoutText.c_str()) && achievements::confirmUnload())
 				achievements::logout();
 		}
 		else
@@ -4614,7 +4637,6 @@ static void renderRetroAchievementsTab()
 				const std::string loginText = std::string(T("Login")) + "##RA";
 				if (ImGui::Button(loginText.c_str()) && !futureLogin.valid())
 				{
-					achievements::init();
 					futureLogin = achievements::login(config::AchievementsUserName.get().c_str(), password);
 					memset(password, 0, sizeof(password));
 				}

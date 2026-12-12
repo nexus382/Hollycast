@@ -678,7 +678,7 @@ static void resetFastForward()
 #endif
 }
 
-void Emulator::loadGame(const char *path, LoadProgress *progress)
+void Emulator::loadGame(const char *path, LoadProgress *progress, bool resumeState)
 {
 	rewind_state::invalidate();
 	rewind_state::releaseRequests();
@@ -823,8 +823,9 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 		if (config::GGPOEnable)
 			config::EnableAchievements.override(false);
 		// Hardcore mode disables all cheats, under/overclocking, load state, lua and forces dynarec on
-		settings.raHardcoreMode = config::EnableAchievements && config::AchievementsHardcoreMode
-			&& !naomiNetworkSupported();
+		// Decide before the SDK starts a session. Explicit Resume is Casual for this boot only.
+		settings.raHardcoreMode = !resumeState && config::EnableAchievements && config::AchievementsHardcoreMode
+			&& !naomiNetworkSupported() && !debugger::isRegistered() && config::AchievementsHostUrl.get().empty();
 #endif
 		cheatManager.reset(settings.content.gameId);
 		if (cheatManager.isWidescreen())
@@ -898,6 +899,7 @@ void Emulator::runInternal()
 				{
 					nvmem::saveFiles();
 					dc_reset(false);
+					EventManager::event(Event::Reset);
 					if (!restartCpu())
 						resetRequested = false;
 				}
@@ -1077,6 +1079,7 @@ bool Emulator::resetGame()
 	// The CPU has stopped and joined. Drop frames queued before the reset.
 	rend_reset();
 	dc_reset(false);
+	EventManager::event(Event::Reset);
 	return true;
 }
 
@@ -1560,6 +1563,8 @@ void Emulator::diskChange()
 	if (!settings.content.path.empty())
 	{
 		hostfs::FileInfo info = hostfs::storage().getFileInfo(settings.content.path);
+		if (settings.content.fileName != info.name)
+			settings.content.title = get_file_basename(info.name);
 		settings.content.fileName = info.name;
 		loadGameSpecificSettings();
 	}

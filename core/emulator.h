@@ -80,7 +80,8 @@ enum class Event {
 	DiskChange,
 	LocaleChange,
 	RichPresence,
-	max = RichPresence
+	Reset,
+	max = Reset
 };
 
 class EventManager
@@ -151,7 +152,7 @@ public:
 	 * May throw if the game cannot be loaded.
 	 * If a game is already loaded, or the emulator is in the error state, unloadGame() must be called first.
 	 */
-	void loadGame(const char *path, LoadProgress *progress = nullptr);
+	void loadGame(const char *path, LoadProgress *progress = nullptr, bool resumeState = false);
 	/**
 	 * Reset the emulator in order to load another game. After calling this method, only loadGame() and term() can be called.
 	 * Does nothing if no game is loaded.
@@ -191,6 +192,9 @@ public:
 	 */
 	bool running() const {
 		return state == Running && !partialRestoreFailed;
+	}
+	bool paused() const {
+		return state == Loaded;
 	}
 	/**
 	 * Wait for the next frame and render it. If in single-thread mode, it will run the emulator until a frame is rendered.

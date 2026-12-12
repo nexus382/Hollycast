@@ -35,6 +35,7 @@
 #include "cfg/cfg.h"
 #include "log/LogManager.h"
 #include "sdl/sdl.h"
+#include "audio/audiostream.h"
 #include "emulator.h"
 #include "ui/mainui.h"
 #include "oslib/directory.h"
@@ -406,6 +407,13 @@ int main(int argc, char* argv[])
 	setupPath();
 	findKeyboardLayout();
 
+#if defined(USE_SDL_AUDIO) && !defined(TARGET_UWP)
+	// WASAPI device notifications use thread-local COM initialization. Keep
+	// SDL audio on the frontend thread across game pauses and worker restarts.
+	const bool audioInitialized = SDL_InitSubSystem(SDL_INIT_AUDIO) == 0;
+	if (!audioInitialized)
+		ERROR_LOG(AUDIO, "SDL2 error initializing audio subsystem: %s", SDL_GetError());
+#endif
 	if (flycast_init(argc, argv) != 0)
 		die("Flycast initialization failed");
 
@@ -429,6 +437,11 @@ int main(int argc, char* argv[])
 	}
 
 	flycast_term();
+#if defined(USE_SDL_AUDIO) && !defined(TARGET_UWP)
+	StopUiAudio();
+	if (audioInitialized)
+		SDL_QuitSubSystem(SDL_INIT_AUDIO);
+#endif
 	os_UninstallFaultHandler();
 	WSACleanup();
 
