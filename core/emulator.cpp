@@ -52,6 +52,7 @@
 #include "hw/hikaru/roms.h"
 #endif
 #ifndef LIBRETRO
+#include "input/gamepad_device.h"
 #include "ui/gui.h"
 #include "ui/performance_overlay.h"
 #endif
@@ -668,6 +669,15 @@ int getGamePlatform(const std::string& filename, bool *multiboard)
 	return DC_PLATFORM_DREAMCAST;
 }
 
+static void resetFastForward()
+{
+#ifndef LIBRETRO
+	GamepadDevice::ResetFastForward();
+#else
+	settings.input.fastForwardMode = false;
+#endif
+}
+
 void Emulator::loadGame(const char *path, LoadProgress *progress)
 {
 	rewind_state::invalidate();
@@ -712,7 +722,7 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 			settings.input.keyboardGame = false;
 			settings.input.mouseGame = false;
 			settings.input.fourPlayerGames = false;
-			settings.input.fastForwardMode = false;
+			resetFastForward();
 			settings.aica.muteAudio = false;
 			settings.raHardcoreMode = false;
 			setNetworkState(false);
@@ -814,18 +824,15 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 			config::EnableAchievements.override(false);
 		// Hardcore mode disables all cheats, under/overclocking, load state, lua and forces dynarec on
 		settings.raHardcoreMode = config::EnableAchievements && config::AchievementsHardcoreMode
-			&& !naomiNetworkSupported();
+			&& !naomiNetworkSupported() && !debugger::isRegistered() && config::AchievementsHostUrl.get().empty();
 #endif
 		cheatManager.reset(settings.content.gameId);
 		if (cheatManager.isWidescreen())
-		{
-			os_notify(i18n::T("Widescreen cheat activated"), 2000);
 			config::ScreenStretching.override(134);	// 4:3 -> 16:9
-		}
 		// reload settings so that all settings can be overridden
 		loadGameSpecificSettings();
 		NetworkHandshake::init();
-		settings.input.fastForwardMode = false;
+		resetFastForward();
 		EventManager::event(Event::Start);
 		if (!settings.content.path.empty())
 		{
@@ -842,7 +849,7 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 		if (progress)
 		{
 #ifdef GDB_SERVER
-			if (config::GDB && config::GDBWaitForConnection)
+			if (debugger::isRegistered() && config::GDBWaitForConnection)
 				progress->label = "Waiting for debugger...";
 			else
 #endif
@@ -956,6 +963,7 @@ void Emulator::unloadGame(bool allowAutoSave)
 		state = Init;
 #ifndef LIBRETRO
 		sharedRewind = false;
+		sharedRendering = false;
 #endif
 		EventManager::event(Event::Terminate);
 	}
@@ -992,9 +1000,13 @@ void Emulator::term()
 	addrspace::release();
 }
 
-void Emulator::stop()
+void Emulator::stop([[maybe_unused]] bool preserveFastForwardHold)
 {
 	rewind_state::releaseRequests();
+#ifndef LIBRETRO
+	if (!preserveFastForwardHold)
+		GamepadDevice::ClearFastForwardHold();
+#endif
 	if (state != Running)
 		return;
 #ifdef USE_HIKARU
@@ -1198,7 +1210,8 @@ void Emulator::setNetworkState(bool online)
 		}
 		EventManager::event(Event::Network);
 	}
-	settings.input.fastForwardMode &= !online;
+	if (online)
+		resetFastForward();
 }
 
 void EventManager::registerEvent(Event event, Callback callback, void *param)
@@ -1286,8 +1299,9 @@ void Emulator::start()
 	// thread can observe Running on a resume from the UI thread.
 	if (rewind_state::requiresSharedThread())
 		config::ThreadedRendering.override(false);
-	sharedRewind = config::RewindEnable && !config::ThreadedRendering
-			&& !config::GGPOEnable && !settings.platform.isHikaru();
+	const bool shared = !config::ThreadedRendering && !settings.platform.isHikaru();
+	sharedRewind = shared && config::RewindEnable && !config::GGPOEnable && !debugger::isRegistered();
+	sharedRendering = shared;
 #endif
 	state = Running;
 #ifdef USE_HIKARU
@@ -1442,7 +1456,7 @@ bool Emulator::render()
 		if (state != Running)
 			return false;
 #ifndef LIBRETRO
-		if (usesSharedRewind())
+		if (sharedRewind.load(std::memory_order_relaxed))
 		{
 			const auto action = rewind_state::beforeFrame();
 			if (action == rewind_state::FrameAction::Hold || state != Running)

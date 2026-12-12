@@ -336,7 +336,7 @@ bool createUwpJournal(const std::string& destination, const std::string& stage, 
 	return false;
 }
 
-bool recoverUwpTransaction(const std::string& destination, bool writeOperation)
+bool recoverUwpTransaction(const std::string& destination, bool writeOperation, bool keepStage = false)
 {
 	const std::string journalPath = destination + uwpJournalSuffix;
 	nowide::wstackstring journalName, destinationName;
@@ -396,7 +396,7 @@ bool recoverUwpTransaction(const std::string& destination, bool writeOperation)
 			return !writeOperation;
 		}
 	}
-	if (stageExists && !deleteUwpFile(stagePath))
+	if (stageExists && !keepStage && !deleteUwpFile(stagePath))
 		cleanupComplete = false;
 	if (!deleteUwpFile(journalPath))
 		cleanupComplete = false;
@@ -429,46 +429,43 @@ bool preserveNativeFileAccess(const std::string& destination, const std::string&
 	if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
 		return false;
 
-	DWORD information = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+	const DWORD sourceInformation = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 	DWORD descriptorSize = 0;
-	GetFileSecurityW(sourceName.get(), information, nullptr, 0, &descriptorSize);
+	GetFileSecurityW(sourceName.get(), sourceInformation, nullptr, 0, &descriptorSize);
 	DWORD error = GetLastError();
 	if (error != ERROR_INSUFFICIENT_BUFFER || descriptorSize == 0)
 		return windowsAclUnsupported(error);
 	std::vector<u8> descriptor(descriptorSize);
-	if (!GetFileSecurityW(sourceName.get(), information,
+	if (!GetFileSecurityW(sourceName.get(), sourceInformation,
 			reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()), descriptorSize, &descriptorSize))
 		return windowsAclUnsupported(GetLastError());
 
 	SECURITY_DESCRIPTOR_CONTROL control;
 	DWORD revision;
-	if (!GetSecurityDescriptorControl(reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()), &control, &revision))
+	PSID sourceOwner = nullptr;
+	PACL sourceDacl = nullptr;
+	BOOL defaulted, daclPresent;
+	auto* sourceDescriptor = reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data());
+	if (!GetSecurityDescriptorControl(sourceDescriptor, &control, &revision)
+			|| !GetSecurityDescriptorOwner(sourceDescriptor, &sourceOwner, &defaulted)
+			|| !GetSecurityDescriptorDacl(sourceDescriptor, &daclPresent, &sourceDacl, &defaulted))
 		return false;
-	if (control & SE_DACL_PROTECTED)
-		information |= PROTECTED_DACL_SECURITY_INFORMATION;
-	else
-		information |= UNPROTECTED_DACL_SECURITY_INFORMATION;
-	if (SetFileSecurityW(temporaryName.get(), information,
-			reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data())))
-		return true;
-	error = GetLastError();
-	if (error != ERROR_ACCESS_DENIED)
-		return windowsAclUnsupported(error);
 
-	// A normal user can set the DACL but may lack WRITE_OWNER even when
-	// both files already have the same owner. Verify it before retrying.
-	PSID sourceOwner = nullptr, stageOwner = nullptr;
-	BOOL defaulted;
-	if (!GetSecurityDescriptorOwner(descriptor.data(), &sourceOwner, &defaulted) || sourceOwner == nullptr)
-		return false;
-	PSECURITY_DESCRIPTOR stageSecurity = nullptr;
-	const HANDLE stageHandle = reinterpret_cast<HANDLE>(_get_osfhandle(temporaryFd));
-	if (GetSecurityInfo(stageHandle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-			&stageOwner, nullptr, nullptr, nullptr, &stageSecurity) != ERROR_SUCCESS)
-		return false;
-	const bool sameOwner = stageOwner != nullptr && EqualSid(sourceOwner, stageOwner);
-	LocalFree(stageSecurity);
-	return sameOwner && SetFileSecurityW(temporaryName.get(), information & ~OWNER_SECURITY_INFORMATION, descriptor.data());
+	PSID temporaryOwner = nullptr;
+	PSECURITY_DESCRIPTOR temporaryDescriptor = nullptr;
+	error = GetSecurityInfo(reinterpret_cast<HANDLE>(_get_osfhandle(temporaryFd)), SE_FILE_OBJECT,
+			OWNER_SECURITY_INFORMATION, &temporaryOwner, nullptr, nullptr, nullptr, &temporaryDescriptor);
+	if (error != ERROR_SUCCESS)
+		return windowsAclUnsupported(error);
+	// Avoid requesting WRITE_OWNER when the stage already has the right owner.
+	const bool changeOwner = sourceOwner != nullptr && !EqualSid(sourceOwner, temporaryOwner);
+	LocalFree(temporaryDescriptor);
+	const DWORD information = DACL_SECURITY_INFORMATION
+			| ((control & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION)
+			| (changeOwner ? OWNER_SECURITY_INFORMATION : 0);
+	error = SetNamedSecurityInfoW(temporaryName.get(), SE_FILE_OBJECT, information,
+			changeOwner ? sourceOwner : nullptr, nullptr, sourceDacl, nullptr);
+	return error == ERROR_SUCCESS || windowsAclUnsupported(error);
 #endif // TARGET_UWP
 #else
 #if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
@@ -734,7 +731,7 @@ public:
 			nowide::wstackstring stageName;
 			if (!stageName.convert(temporaryPath.c_str()))
 				break;
-			const int fd = _wopen(stageName.get(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY | _O_NOINHERIT,
+			const int fd = _wopen(stageName.get(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT,
 					_S_IREAD | _S_IWRITE);
 			if (fd >= 0)
 			{
@@ -824,7 +821,8 @@ public:
 		journal.close();
 		// State-based recovery handles 1176 (both names retained) and 1177 (the
 		// old target is at the backup path) both now and after a later restart.
-		if (!recoverUwpTransaction(destination, true))
+		// The caller still owns its staged file and can use it to undo a related publication.
+		if (!recoverUwpTransaction(destination, true, true))
 			WARN_LOG(COMMON, "Save replacement recovery pending for '%s' (error 0x%x)", destination.c_str(), error);
 		return false;
 #elif defined(_WIN32)

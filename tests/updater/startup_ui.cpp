@@ -4,8 +4,11 @@
 #include "types.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "version.h"
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <stdexcept>
@@ -19,6 +22,9 @@ std::atomic<bool> checked{false};
 std::atomic<bool> completed{false}, sawCancellation{false};
 bool startupEnabled = true;
 bool installSeen = false, installDisabled = true;
+std::string restartAttempts, restartStaging;
+std::string publishedCommit = "published";
+int installs = 0, exits = 0;
 int playInstalls = 0;
 int snapshotReads = 0;
 bool snapshotDirty = true;
@@ -68,14 +74,21 @@ bool androidAppUpdatesChanged() {
 }
 std::string get_writable_data_path(const std::string&) { return "unused-test-data"; }
 namespace config {
-std::string loadStr(const std::string&, const std::string&, const std::string& fallback) { return fallback; }
+std::string loadStr(const std::string&, const std::string& key, const std::string& fallback) {
+    return key == "dev_restart_attempts" ? restartAttempts : fallback;
+}
 bool loadBool(const std::string&, const std::string&, bool) { return startupEnabled; }
-void saveStr(const std::string&, const std::string&, const std::string&) {}
+void saveStr(const std::string&, const std::string& key, const std::string& value) {
+    if (key == "dev_restart_attempts") restartAttempts = value;
+}
 void saveBool(const std::string&, const std::string&, bool) {}
 }
 namespace i18n { const char* T(const char* text) { return text; } }
 void SaveSettings() {}
-void dc_exit() { throw std::runtime_error("Unexpected installation during startup UI test"); }
+void dc_exit() {
+    if (restartStaging.empty()) throw std::runtime_error("Unexpected installation during startup UI test");
+    ++exits;
+}
 void scrollWindowFromTouch() {}
 namespace app_updates::detail {
 void cleanupDownloads(const std::string&, const std::string&) {}
@@ -87,6 +100,8 @@ Check check(const std::string&, const std::string&, bool, const std::atomic<bool
     result.available = true;
     result.package.version = "dev-test";
     result.package.date = "2026-11-11";
+    result.package.commit = publishedCommit;
+    result.package.sha256 = "checksum";
     result.changelog = "A published update";
     completed = true;
     return result;
@@ -94,11 +109,28 @@ Check check(const std::string&, const std::string&, bool, const std::atomic<bool
 Check playNotes(int, int, const std::atomic<bool>& cancelled) {
     return check("", "", false, cancelled, {});
 }
-std::string install(const Package&) { throw std::runtime_error("Unexpected install"); }
+std::string install(const Package&) {
+    ++installs;
+    if (restartStaging.empty()) throw std::runtime_error("Unexpected install");
+    return restartStaging;
+}
 }
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "startup";
+        const std::string attempt = std::string(GIT_HASH) + ":published:checksum";
+        const bool helperAttempt = mode == "restart-handoff" || mode == "restart-failure";
+        if (mode.rfind("restart-", 0) == 0) {
+            restartAttempts = attempt + (helperAttempt ? ":1" : ":2");
+            if (mode == "restart-next") publishedCommit = "next";
+            if (helperAttempt) {
+                expect(argc == 3, "Missing updater helper directory");
+                restartStaging = argv[2];
+                std::filesystem::create_directories(restartStaging);
+                std::ofstream(std::filesystem::path(restartStaging) / "status", std::ios::binary | std::ios::trunc)
+                    << (mode == "restart-failure" ? "Error\nDownload failed" : "Ready");
+            }
+        }
         deferPlayCheck = mode == "play-queued";
         if (deferPlayCheck) playSnapshot = "{\"source\":\"play\",\"availableCode\":11}";
         startupEnabled = mode != "disabled" && mode != "manual-game" && mode != "play-count";
@@ -207,6 +239,20 @@ int main(int argc, char** argv) {
             return 0;
         }
         finishCheck.set_value();
+        if (mode == "restart-skipped") {
+            app_updates::stop();
+            expect(!frame(), "Update still popped up after two unchanged restarts");
+            app_updates::open();
+            app_updates::stop();
+            expect(frame() && installSeen && !installDisabled, "Manual retry of a skipped update was blocked");
+            frame();
+            io.AddMousePosEvent(installPosition.x, installPosition.y); frame();
+            io.AddMouseButtonEvent(0, true); frame();
+            io.AddMouseButtonEvent(0, false); frame();
+            expect(installs == 1 && restartAttempts == attempt + ":2", "Failed manual retry did not preserve suppression");
+            ImGui::DestroyContext();
+            return 0;
+        }
         bool opened = false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (!opened && std::chrono::steady_clock::now() < deadline) {
@@ -228,6 +274,19 @@ int main(int argc, char** argv) {
             opened = frame(true);
         }
         expect(opened, "Available startup update was silently dismissed before it opened");
+        if (helperAttempt) {
+            frame(); // Let the modal settle before using the button coordinates.
+            expect(installSeen && !installDisabled, "Update retry was blocked after only one attempt");
+            io.AddMousePosEvent(installPosition.x, installPosition.y);
+            frame();
+            io.AddMouseButtonEvent(0, true); frame();
+            io.AddMouseButtonEvent(0, false); frame();
+            frame();
+            frame();
+            expect(installs == 1, "Install button did not start the updater helper");
+            expect(restartAttempts == attempt + ":2" && exits == (mode == "restart-handoff" ? 1 : 0),
+                "Updater did not record the second attempt or requested an unexpected exit");
+        }
         if (manualGame) expect(installSeen && installDisabled, "Updater allowed installation during a loaded game");
         app_updates::stop();
         ImGui::DestroyContext();

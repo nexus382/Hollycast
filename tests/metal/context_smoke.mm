@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Integration smoke test for the actual MetalContext implementation.
@@ -14,6 +15,7 @@
 #include "rend/metal/metal_overlay.h"
 #include "ui/imgui_driver.h"
 #include "ui/gui.h"
+#include "ui/mainui.h"
 #include "cfg/option.h"
 #include "hw/pvr/Renderer_if.h"
 #include <SDL.h>
@@ -32,6 +34,10 @@
 #include <thread>
 #include <chrono>
 
+static bool smoothFramePacing;
+static int frameWaits;
+bool mainui_frame_pacing_active() { return smoothFramePacing; }
+void mainui_wait_for_frame() { ++frameWaits; }
 settings_t settings{};
 GuiState gui_state = GuiState::Closed;
 Renderer *renderer = nullptr;
@@ -47,6 +53,7 @@ Option<bool> MetalFXUpscaling("fx", false);
 Option<bool> MetalFXTemporal("temporal", false);
 Option<bool> LinearInterpolation("linear", false);
 Option<bool> VSync("vsync", true);
+Option<bool, false> VariableRefreshRate("rend.VariableRefreshRate", false);
 Option<bool> Rotate90("rotate", false);
 Option<bool> FloatVMUs("vmus", false);
 } // namespace config
@@ -413,6 +420,16 @@ int main()
 		require(scheduledTime >= afterMenuStart + 10.0 / 60.0
 				&& scheduledTime <= CACurrentMediaTime() + 10.0 / 60.0,
 				"closing settings starts a fresh guest timeline");
+		smoothFramePacing = true;
+		const int beforeSmoothWaits = frameWaits;
+		const int beforeSmoothPresents = presents;
+		scheduledTime = 0;
+		context->PresentFrame(texture, 1.f);
+		context->PresentLastFrame();
+		require(frameWaits == beforeSmoothWaits + 1 && presents == beforeSmoothPresents + 1
+				&& scheduledTime == 0 && minimumDuration == 0 && layer.displaySyncEnabled,
+				"shared pacing presents once with VSync and no second Metal deadline");
+		smoothFramePacing = false;
 		context->setSwapInterval(1);
 		context->PresentFrame(texture, 1.f);
 		context->PresentLastFrame();

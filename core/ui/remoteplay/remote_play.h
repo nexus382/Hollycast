@@ -18,6 +18,7 @@
 */
 #pragma once
 #include <array>
+#include <functional>
 #include <string>
 
 namespace remoteplay {
@@ -29,12 +30,15 @@ inline constexpr int maxVideoBitrateKbps = 16000;
 inline constexpr int minJpegQuality = 30;
 inline constexpr int maxJpegQuality = 95;
 
+enum class PhoneController { None, FishingRod, SteeringWheel };
 enum class PlayerState { Available, Joining, Connected };
 
 struct ServerStatus
 {
 	bool running = false;
 	int port = 0;
+	PhoneController phoneController = PhoneController::None;
+	int phonePort = -1;	// Fixed Maple port for a dedicated phone controller
 	std::string pin;		// current session PIN (host display only)
 	std::string error;
 	std::array<PlayerState, 4> players = {};
@@ -45,11 +49,15 @@ bool serverStart(bool bindLan, std::string& error);
 void serverStop();
 bool serverIsRunning();
 ServerStatus serverStatus();
+PhoneController phoneControllerForPort(int maplePort);
+bool phoneServerStart(bool bindLan, int maplePort, PhoneController controller, std::string& error);
+void phoneServerStop();
+ServerStatus phoneServerStatus();
 // Publish the saved settings from the host UI to the streaming workers.
 void updateStreamSettings();
 
-// Called on the render thread after presentation, outside renderer/OSD
-// callbacks. Services at most one pending video capture.
-void capturePresentedFrame();
+// Returns true if a request was serviced. Vulkan submits its source frame
+// before capture and fences it afterwards to protect the sampled image.
+bool capturePresentedFrame(const std::function<void()>& beforeCapture = {});
 
 } // namespace remoteplay

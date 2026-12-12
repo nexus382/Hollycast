@@ -7,9 +7,11 @@
 #include "test_harness_research_memory.h"
 #include "test_harness_research_trace.h"
 #include "cheats.h"
+#include "achievements/achievements.h"
 #include "debug/assembly_debugger.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_opcode_list.h"
+#include "inspector_bookmarks.h"
 #include "inspector_notes.h"
 #include "oslib/oslib.h"
 #include "cfg/cfg.h"
@@ -50,6 +52,8 @@ static bool researchEnabled;
 static bool hiddenWindow;
 static std::atomic<bool> clearResearch{false};
 static std::atomic<bool> ownsControllerInput{false};
+static std::atomic<bool> allowPhoneRodInput{false};
+static std::atomic<bool> allowPhoneWheelInput{false};
 static Clock::time_point nextPoll;
 struct Pending {
 	std::string id, op;
@@ -93,6 +97,25 @@ static void reply(const std::string& id, const Json& value, bool ok = true)
 
 bool controllerInputOwned() { return ownsControllerInput.load(std::memory_order_relaxed); }
 bool backgroundWindow() { return hiddenWindow; }
+
+bool acceptsControllerInput(std::string_view api, std::string_view id)
+{
+	constexpr std::string_view phoneRodPrefix = "phone_fishing_rod_uid";
+	constexpr std::string_view phoneWheelPrefix = "phone_steering_wheel_uid";
+	if (!controllerInputOwned() || api == ControllerApiName)
+		return true;
+	// Explicit opt-in for testing the real browser-to-guest input path.
+	static const bool allowRemotePlay = [] {
+		const char *value = std::getenv("HOLLYCAST_HARNESS_ALLOW_REMOTE_PLAY");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return (allowRemotePlay && api == "remoteplay")
+			|| (api == "remoteplay"
+				&& ((allowPhoneRodInput.load(std::memory_order_relaxed)
+					&& id.substr(0, phoneRodPrefix.size()) == phoneRodPrefix)
+					|| (allowPhoneWheelInput.load(std::memory_order_relaxed)
+						&& id.substr(0, phoneWheelPrefix.size()) == phoneWheelPrefix)));
+}
 
 class HarnessGamepad final : public GamepadDevice {
 public:
@@ -541,6 +564,7 @@ static Json state()
 	return {{"wall_ms", wallMs()}, {"ui_frame_count", MainFrameCount}, {"gui_state", static_cast<int>(gui_state)},
 		{"settings_page", page == nullptr ? Json(nullptr) : Json(page)},
 		{"menu_open", ui::open()}, {"running", emu.running()}, {"input_restricted", restricted()},
+		{"ra_hardcore", settings.raHardcoreMode.load()}, {"ra_developer_tools", achievements::areDevToolsLoaded()},
 		{"exclusive_controller_input", controllerInputOwned()},
 		{"exclusive_ui_input", controllerInputOwned()},
 		{"game_id", settings.content.gameId}, {"media", settings.content.path},
@@ -550,6 +574,7 @@ static Json state()
 			{"host_renderer", static_cast<int>(config::RendererType.get())},
 			{"render_resolution", config::RenderResolution.get()}, {"vsync", config::VSync.get()},
 			{"duplicate_frames", config::DupeFrames.get()}, {"fast_forward", settings.input.fastForwardMode},
+			{"smooth_frame_pacing", bool(config::SmoothFramePacing)}, {"variable_refresh_rate", bool(config::VariableRefreshRate)},
 			{"threaded_rendering", config::ThreadedRendering.get()}, {"frame_skip", config::SkipFrame.get()},
 			{"auto_frame_skip", config::AutoSkipFrame.get()}, {"show_fps", config::ShowFPS.get()},
 			{"dsp", config::DSPEnabled.get()}, {"osd", osd}}},
@@ -565,7 +590,7 @@ static void researchEvent(Event, void *)
 static Json researchOperation(const Json& args)
 {
 	require(researchEnabled, "Launch this isolated session with --research true");
-	require(settings.platform.isConsole() && !config::GGPOEnable && (emu.running() || emu.paused()),
+	require(settings.platform.isConsole() && inspectorMemoryAllowed() && (emu.running() || emu.paused()),
 		"Research requires a loaded offline Dreamcast game");
 #ifdef GDB_SERVER
 	require(!config::GDB.get(), "Disable external GDB for research commands");
@@ -820,6 +845,10 @@ void prepareStorage()
 	session = token;
 	// Raw-input devices may have their own polling threads. Ownership is
 	// published atomically before they can affect this disposable session.
+	const char *phoneRod = std::getenv("HOLLYCAST_HARNESS_ALLOW_PHONE_ROD");
+	allowPhoneRodInput.store(phoneRod && std::string_view(phoneRod) == "1", std::memory_order_relaxed);
+	const char *phoneWheel = std::getenv("HOLLYCAST_HARNESS_ALLOW_PHONE_WHEEL");
+	allowPhoneWheelInput.store(phoneWheel && std::string_view(phoneWheel) == "1", std::memory_order_relaxed);
 	ownsControllerInput.store(true, std::memory_order_relaxed);
 	set_user_config_dir(utf8(root / "home"));
 	set_user_data_dir(utf8(root / "home" / "data"));

@@ -214,6 +214,15 @@ static void renderGgpoInternetAddress()
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 static void renderRemotePlaySettings()
 {
+	const auto phone = remoteplay::phoneServerStatus();
+	if (phone.running)
+	{
+		ImGui::TextWrapped("%s", phone.phoneController == remoteplay::PhoneController::FishingRod
+				? T("The phone fishing rod is using the Remote Play port. Turn it off in Controls before starting Remote Play.")
+				: T("The phone steering wheel is using the Remote Play port. Turn it off in Controls before starting Remote Play."));
+		return;
+	}
+
 	static bool internet = false;
 	static std::string tunnelError;
 	const auto session = remoteplay::serverStatus();
@@ -243,9 +252,19 @@ static void renderRemotePlaySettings()
 
 	if (!session.running)
 	{
-		const bool openGL = isOpenGL(config::RendererType);
-		if (!openGL)
+#if defined(USE_OPENGL) && defined(USE_VULKAN)
+		const bool supportedRenderer = isOpenGL(config::RendererType) || isVulkan(config::RendererType);
+		if (!supportedRenderer)
+			ImGui::TextWrapped("%s", T("Select OpenGL or Vulkan in Video settings to stream gameplay."));
+#elif defined(USE_VULKAN)
+		const bool supportedRenderer = isVulkan(config::RendererType);
+		if (!supportedRenderer)
+			ImGui::TextWrapped("%s", T("Select Vulkan in Video settings to stream gameplay."));
+#else
+		const bool supportedRenderer = isOpenGL(config::RendererType);
+		if (!supportedRenderer)
 			ImGui::TextWrapped("%s", T("Select OpenGL in Video settings to stream gameplay."));
+#endif
 		const bool needsCloudflared = internet && !remoteplay::cloudflaredAvailable();
 		if (needsCloudflared)
 #ifdef __ANDROID__
@@ -261,7 +280,7 @@ static void renderRemotePlaySettings()
 			ImGui::TextWrapped(T("After starting, join on this PC at http://127.0.0.1:%d. Home-network addresses will also appear here."),
 					std::clamp(port, 1, 65535));
 		{
-			DisabledScope disabled(!openGL || needsCloudflared);
+			DisabledScope disabled(!supportedRenderer || needsCloudflared);
 			if (ImGui::Button(internet ? T("Start Internet Remote Play") : T("Start Local Remote Play")))
 			{
 				tunnelError.clear();
@@ -289,7 +308,7 @@ static void renderRemotePlaySettings()
 			ImGui::TextUnformatted(T("Internet join link"));
 			const auto tunnel = remoteplay::tunnelStatus();
 			if (tunnel.state == remoteplay::TunnelState::Starting)
-				ImGui::TextWrapped("%s", T("Opening Cloudflare tunnel..."));
+				ImGui::TextWrapped("%s", T("Please wait... Preparing the phone connection."));
 			else if (tunnel.state == remoteplay::TunnelState::Failed)
 				ImGui::TextWrapped("%s", tunnel.error.c_str());
 			else if (tunnel.state == remoteplay::TunnelState::Running && !tunnel.publicUrl.empty())
@@ -579,13 +598,14 @@ void renderNetworkTab()
 								ImGui::PushID("GGPOChatTimeoutRow");
 								const bool rowActivated = BeginTwoLineSettingRow(
 									"##row",
+									T("Sets duration that chat window stays open after new message is received"),
 									T(
 										"Chat Window Timeout\n"
 										"Controls how long the chat window stays open after receiving a new message.\n\n"
 										"Increase this if you want more time to read messages.\n"
 										"Decrease it if you only want brief notifications without the overlay staying on screen."
 									));
-								const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+								BeginTwoLineSettingRowContent();
 
 								SettingIcon(ICON_FA_HOURGLASS, SettingsLayoutSize(20.0f, 20.0f));
 								ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -603,7 +623,6 @@ void renderNetworkTab()
 								if (InputText("##ChatTimeoutInput", chatTimeout, sizeof(chatTimeout), ImGuiInputTextFlags_CharsDecimal))
 									config::GGPOChatTimeout.set(atoi(chatTimeout));
 
-								RenderTwoLineSettingDescription(line1Start, T("Sets duration that chat window stays open after new message is received"));
 								EndTwoLineSettingRow();
 								ImGui::PopID();
 							}
@@ -705,13 +724,14 @@ void renderNetworkTab()
 						ImGui::PushID("NaomiLocalPortRow");
 						const bool rowActivated = BeginTwoLineSettingRow(
 							"##row",
+							T("The local UDP port to use"),
 							T(
 								"Local Port\n"
 								"Sets the local UDP port used for Naomi netplay / Battle Cable connections.\n\n"
 								"If you cannot connect, make sure both players are using compatible settings and that your firewall/router is not blocking this port.\n"
 								"Only change this if you have a port conflict or you need to match a specific setup."
 							));
-						const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+						BeginTwoLineSettingRowContent();
 
 						SettingIcon(ICON_FA_KEY, SettingsLayoutSize(20.0f, 20.0f));
 						ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -729,7 +749,6 @@ void renderNetworkTab()
 						if (InputText("##LocalPortInput", localPort, sizeof(localPort), ImGuiInputTextFlags_CharsDecimal))
 							config::LocalPort.set(atoi(localPort));
 
-						RenderTwoLineSettingDescription(line1Start, T("The local UDP port to use"));
 						EndTwoLineSettingRow();
 						ImGui::PopID();
 					}
@@ -831,13 +850,14 @@ void renderNetworkTab()
 						ImGui::PushID("BattleLocalPortRow");
 						const bool rowActivated = BeginTwoLineSettingRow(
 							"##row",
+							T("The local UDP port to use"),
 							T(
 								"Local Port\n"
 								"Sets the local UDP port used for Battle Cable sessions.\n\n"
 								"If you cannot connect, verify firewall/router rules and ensure both peers are using the same port.\n"
 								"Leave this at the default unless you have a reason to change it."
 							));
-						const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+						BeginTwoLineSettingRowContent();
 
 						SettingIcon(ICON_FA_KEY, SettingsLayoutSize(20.0f, 20.0f));
 						ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -855,7 +875,6 @@ void renderNetworkTab()
 						if (InputText("##BattleLocalPortInput", localPort, sizeof(localPort), ImGuiInputTextFlags_CharsDecimal))
 							config::LocalPort.set(atoi(localPort));
 
-						RenderTwoLineSettingDescription(line1Start, T("The local UDP port to use"));
 						EndTwoLineSettingRow();
 						ImGui::PopID();
 					}

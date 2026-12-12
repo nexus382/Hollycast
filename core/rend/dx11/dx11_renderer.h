@@ -56,6 +56,8 @@ struct DX11Renderer : public Renderer
 	}
 
 	bool RenderLastFrame() override;
+	bool CanPresentStereoSbs() const override;
+	bool HasStereoSbsFrame() const override;
 	void processCustomTexturePreloads() override;
 	bool supportsGpuTexturePreload() const override { return true; }
 	BaseTextureCacheData *GetTexture(TSP tsp, TCW tcw, int area) override;
@@ -75,6 +77,7 @@ protected:
 	    float topPlane[4];
 	    float rightPlane[4];
 	    float bottomPlane[4];
+	    glm::vec4 stereoParams;
 	};
 
 	struct PixelConstants
@@ -100,7 +103,7 @@ protected:
 	bool ensureBufferSize(ComPtr<ID3D11Buffer>& buffer, D3D11_BIND_FLAG bind, u32& currentSize, u32 minSize);
 	void createDepthTexAndView(ComPtr<ID3D11Texture2D>& texture, ComPtr<ID3D11DepthStencilView>& view, int width, int height, DXGI_FORMAT format = DXGI_FORMAT_D24_UNORM_S8_UINT, UINT bindFlags = 0);
 	void createTexAndRenderTarget(ComPtr<ID3D11Texture2D>& texture, ComPtr<ID3D11RenderTargetView>& renderTarget, int width, int height);
-	void configVertexShader();
+	void configVertexShader(const glm::vec4& stereoParams = glm::vec4(0.f), float displayAspect = 0.f);
 	void uploadGeometryBuffers();
 	void setupPixelShaderConstants();
 	void updateFogTexture();
@@ -115,6 +118,7 @@ protected:
 	void drawOSD();
 	TileClipping setTileClip(u32 val, Rect& rect);
 	void makeSecondAccumFB();
+	void discardMismatchedSecondAccum(u32 width, u32 height);
 
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> deviceContext;
@@ -156,15 +160,39 @@ protected:
 	bool renderingToSecAccum = false;
 
 private:
+	void uploadVertexConstants(const glm::vec4& stereoParams);
+	void bindSceneTarget(bool clearColor);
+#ifndef LIBRETRO
+	bool stereoSbsRequested() const;
+	bool updateStereoSbs();
+	bool prepareRightEye();
+	void swapEyeTargets();
+	void displayStereoFramebuffer();
+	bool stereoSceneValid = false;
+	enum class FrameSource { Scene, Direct, DirectUpload };
+	FrameSource frameSource = FrameSource::Scene;
+	u32 directFramebufferWidth = 0;
+	u32 directFramebufferHeight = 0;
+	struct
+	{
+		ComPtr<ID3D11Texture2D> texture;
+		ComPtr<ID3D11RenderTargetView> target;
+		ComPtr<ID3D11ShaderResourceView> view;
+		ComPtr<ID3D11Texture2D> secondAccumTex;
+		ComPtr<ID3D11RenderTargetView> secondAccum;
+		ComPtr<ID3D11ShaderResourceView> secondAccumView;
+		bool allocationFailed = false;
+	} rightEye;
+#endif
 	void prepareRttRenderTarget(u32 texAddress);
 	void setBaseScissor();
-	void drawStrips();
+	void drawStrips(bool stereo);
 	template <u32 Type, bool SortingEnabled>
 	void drawList(const std::vector<PolyParam>& gply, int first, int count);
 	template <u32 Type, bool SortingEnabled>
 	void setRenderState(const PolyParam *gp);
 	void drawSorted(int first, int count, bool multipass);
-	void drawModVols(int first, int count);
+	void drawModVols(int first, int count, bool stereo);
 
 	u32 vertexBufferSize = 0;
 	u32 modvolBufferSize = 0;

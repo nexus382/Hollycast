@@ -38,7 +38,8 @@ void SaveSettings();
 int flycast_init(int argc, char* argv[]);
 void flycast_term();
 void dc_exit();
-void dc_savestate(int index = 0, const u8 *pngData = nullptr, u32 pngSize = 0);
+bool dc_savestate(int index = 0, const u8 *pngData = nullptr, u32 pngSize = 0);
+u64 dc_getSavestateGeneration();
 enum class StateLoadResult
 {
 	Loaded,
@@ -171,12 +172,12 @@ public:
 	 * Stops the execution thread if in multi-thread mode. The game can be restarted by calling start().
 	 * Does nothing if the game isn't running.
 	 */
-	void stop();
+	void stop(bool preserveFastForwardHold = false);
 	// Soft-reset the loaded title from the frontend between render frames.
 	bool resetGame();
 #ifndef LIBRETRO
-	// Android controls must use the render thread even during a save-state's temporary stop.
-	bool usesSharedRewind() const { return sharedRewind.load(std::memory_order_relaxed); }
+	// Keep the render-thread owner while a loaded guest is temporarily stopped.
+	bool usesSharedRendering() const { return sharedRendering.load(std::memory_order_relaxed); }
 #endif
 	/**
 	 * Execute a single instruction.
@@ -298,6 +299,7 @@ private:
 	std::atomic<bool> ggpoGuestGame{false};
 #ifndef LIBRETRO
 	std::atomic<bool> sharedRewind{false};
+	std::atomic<bool> sharedRendering{false};
 #endif
 #ifdef USE_HIKARU
 	bool hikaruAudioActive = false; // Android render thread only

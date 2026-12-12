@@ -7,7 +7,7 @@ netplay, each player runs the same compatible game in Hollycast.
 
 ## Quick start
 
-1. Use OpenGL in Hollycast's Video settings.
+1. Use OpenGL or Vulkan in Hollycast's Video settings.
 2. Open **Settings → Network → Remote Play (browser)**. Choose **Local (this PC or home network)**
    and start the session on a trusted local network. This mode uses HTTP.
 3. To invite someone on another network, choose **Internet via Cloudflare (experimental)**.
@@ -31,6 +31,49 @@ A controller paired to the guest device can also work in a compatible browser.
 When a guest connects, Hollycast automatically adds a Sega Controller to that
 player's port if it was set to "None" (the default for Players 2–4), so games
 can detect every guest.
+
+## Use a phone as a Dreamcast fishing rod
+
+In **Settings → Controls**, select **Fishing Controller** on the Dreamcast port the game uses.
+Enable **Use Phone As Fishing Rod Controller** and scan the QR code with an iPhone or Android phone.
+The code pairs the browser to that port. Keep it private.
+
+For motion controls, choose the temporary HTTPS connection via Cloudflare.
+Tap **Enable motion** on the phone and allow motion access when prompted.
+Hold the phone upright with the screen facing you and use **Recenter** to reset its resting position.
+Move the phone to cast and move your thumb around the reel to wind the line.
+Local Wi-Fi mode works with the **Cast**, **Hook** and reel controls on the page.
+The phone displays game vibration feedback and vibrates when the browser supports it.
+
+One phone rod session can run at a time. Stop ordinary Remote Play before using the rod.
+Turning off the fishing rod toggle disconnects the phone and closes the pairing link.
+
+## Use a phone as a Dreamcast steering wheel
+
+In **Settings → Controls**, select **Controller** on the port the game uses.
+Choose **Motion via Cloudflare**, enable **Use Phone as Steering Wheel**, and
+scan the private QR code. Use **Racing Controller** for games that support the
+Dreamcast wheel's input layout. Watch the game on the host display.
+
+Hold the phone upright in landscape, tap **Enable tilt**, and tap **Center
+wheel** whenever you want to set a new neutral position. **Wheel settings**
+shows your steering input while you adjust the dead zone and full-lock angle.
+Use the on-screen stick if motion access is unavailable or you pair over local HTTP.
+
+Touch the left half for brake (LT) or the right half for gas (RT). Pressure
+starts at zero where you touch. Drag up or down by 50% of the screen height to
+apply full pressure, slide back to reduce it, and lift to release. Both pedals
+can be held together. **Move buttons** lets you place A, B, X and Y, and
+**Hide buttons** enters selection mode. Tap individual buttons to highlight them,
+then tap **Hide buttons** again to hide the selections. Reopen selection mode
+to reveal hidden buttons and change the selection. LT and RT buttons are also available.
+Adjust **Pedal travel** in **Wheel settings** from 10% to 90% of screen height.
+
+The wheel negotiates a direct WebRTC input channel using local network
+candidates. **Direct Wi-Fi** confirms that controller inputs use that connection.
+Cloudflare still serves the HTTPS page and carries connection setup and heartbeat
+messages. If direct input cannot connect, **Cloudflare fallback** indicates that
+inputs use the HTTPS tunnel. The direct wheel connection uses no TURN relay.
 
 ## Stream settings and connection quality
 
@@ -59,8 +102,11 @@ sound button controls its own playback. JPEG fallback has no game audio.
   video capture, decoding and the game's own processing add further delay.
 - If WebRTC is unavailable, video falls back to motion JPEG and input uses
   WebSocket. This fallback has more delay and no phone audio.
-- Desktop OpenGL 3.2+ and OpenGL ES 3+ capture use bounded asynchronous GPU readback, preserving the
-  game's rendering state and dropping captures while the GPU is busy.
+- Keep the renderer that runs the game best on your device. Android WebRTC hosting
+  can send OpenGL ES or Vulkan frames directly to the H.264 encoder when the device
+  supports it. If the encoder surface is unavailable or a guest needs JPEG, Hollycast
+  captures pixels from the selected renderer. Vulkan, desktop OpenGL 3.2+ and
+  OpenGL ES 3+ support asynchronous readback.
 - Direct WebRTC may require a TURN relay on restrictive networks. Configure
   the TURN URL and credentials below if the connection repeatedly falls back.
 - The guest's sound button mutes or enables its game audio. If its browser
@@ -74,8 +120,8 @@ sound button controls its own playback. JPEG fallback has no game audio.
   if Hollycast crashes or is force-quit, `cloudflared` is killed with it
   instead of being left running.
 - Remote Play hosting is available in standalone Windows desktop, Android, macOS and
-  Linux builds with OpenGL. The standard Windows MinGW build and Linux builds
-  use the video-only fallback. The guest's browser may restrict gamepad
+  Linux builds with OpenGL or Vulkan. The Windows release builds enable WebRTC for
+  both renderers. Linux uses the video-only fallback. The guest's browser may restrict gamepad
   access over local HTTP. Touch controls remain available.
 
 ## Settings (`[remoteplay]` in the config file)
@@ -95,10 +141,14 @@ sound button controls its own playback. JPEG fallback has no game audio.
 
 ## Developer checks
 
-For a Windows desktop MSVC build with WebRTC, initialize the submodules
+For a Windows desktop MSVC or MinGW-w64 build with WebRTC, initialize the submodules
 recursively and configure with `-DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON`.
 CMake must be able to find OpenSSL for the target architecture. The Windows
-encoder uses Media Foundation, and game video capture uses OpenGL.
+encoder uses Media Foundation, and game video capture uses OpenGL or Vulkan.
+To embed the Internet hosting helper, pass `-DHOLLYCAST_CLOUDFLARED=<path-to-cloudflared.exe>`
+with `cloudflared-LICENSE.txt` beside the build input. The HTTPS invite carries the
+join page and WebRTC signaling. Once connected, WebRTC carries game video, audio
+and controller input over the negotiated peer connection.
 
 `RemotePlayCaptureTest.*` opens a hidden OpenGL context and verifies that
 repeated captures preserve rendering state and return the expected pixels.

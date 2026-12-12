@@ -561,6 +561,7 @@ extern Option<bool> UseMipmaps;
 extern Option<bool> Widescreen;
 extern Option<bool> SuperWidescreen;
 extern Option<bool> ShowFPS;
+extern Option<bool, false> ShowBootGameFeatures;
 extern Option<bool> RenderToTextureBuffer;
 extern Option<bool> TranslucentPolygonDepthMask;
 extern Option<bool> ModifierVolumes;
@@ -598,6 +599,7 @@ extern Option<bool> Rotate90;
 extern Option<bool> PerStripSorting;
 extern Option<bool> DelayFrameSwapping;	// Delay swapping frame until FB_R_SOF matches FB_W_SOF
 extern Option<bool> WidescreenGameHacks;
+extern Option<bool> FrameRateGameCheats;
 extern std::array<Option<int>, 4> CrosshairColor;
 extern Option<int> CrosshairSize;
 extern Option<int> SkipFrame;
@@ -614,6 +616,14 @@ extern Option<std::string, false> PostProcessShaderDirectory;
 extern OptionString PostProcessShaderParameters;
 extern OptionString PostProcessShaderTechnique;
 extern Option<bool> VSync;
+#ifndef LIBRETRO
+extern Option<bool> SmoothFramePacing;
+#endif
+#if !defined(LIBRETRO) && !defined(TARGET_IPHONE) && !defined(__ANDROID__) && !defined(TARGET_UWP) && !defined(__SWITCH__)
+extern Option<bool, false> VariableRefreshRate;
+#else
+constexpr bool VariableRefreshRate = false;
+#endif
 extern Option<int64_t> PixelBufferSize;
 extern Option<int> AnisotropicFiltering;
 extern Option<int> TextureFiltering; // 0: default, 1: force nearest, 2: force linear
@@ -627,6 +637,17 @@ constexpr bool VblankPacing = false;
 extern Option<bool> DupeFrames;
 extern Option<bool> NativeDepthInterpolation;
 extern Option<bool> EmulateFramebuffer;
+extern Option<bool> StereoSbs;
+extern Option<bool> StereoFullSbs;
+extern Option<bool> StereoNativeFullSbs;
+inline constexpr float DefaultStereoSeparation = 0.15f;
+extern Option<float> StereoSeparation;
+inline constexpr float DefaultStereoConvergence = 0.01f;
+extern Option<float> StereoConvergence;
+extern Option<bool> StereoNearCutoffEnabled;
+inline constexpr float DefaultStereoNearCutoff = 1.f;
+extern Option<float> StereoNearCutoff;
+extern Option<bool> StereoSwapEyes;
 extern Option<bool> FixUpscaleBleedingEdge;
 extern Option<bool> CustomGpuDriver;
 extern Option<bool> FramePacing;
@@ -713,6 +734,7 @@ extern Option<bool> VirtualGamepadEnabled;
 extern Option<bool> VirtualGamepadHapticFeedback;
 extern Option<bool> VirtualGamepadVisualFeedback;
 extern Option<bool> VirtualGamepadCircularStick;
+extern Option<bool> VirtualGamepadFastForwardHold;
 extern Option<int> VirtualGamepadVibration;
 extern Option<int> VirtualGamepadTransparency;
 extern Option<int> VirtualGamepadIdleTimeout;
@@ -753,6 +775,24 @@ extern Option<std::string, false> LuaFileName;
 
 extern Option<bool> EnableAchievements;
 extern Option<bool> ShowAchievementPopups;
+extern Option<bool> ShowAchievementNotifications;
+extern Option<bool> ShowLeaderboardNotifications;
+extern Option<int> AchievementNotificationDuration;
+extern Option<int> LeaderboardNotificationDuration;
+extern Option<int> AchievementNotificationCorner;
+extern Option<int> AchievementNotificationOpacity;
+extern Option<int> AchievementNotificationSize;
+extern Option<bool> ShowAchievementChallengeIndicators;
+extern Option<bool> ShowAchievementProgressIndicators;
+extern Option<int> AchievementIndicatorCorner;
+extern Option<int> AchievementIndicatorSize;
+extern Option<bool> AchievementsSoundEffects;
+extern Option<bool> AchievementsLoginSound;
+extern Option<bool> AchievementsUnlockSound;
+extern Option<bool> AchievementsLeaderboardSound;
+extern Option<bool> AchievementsGameCompleteSound;
+extern Option<bool> AchievementsGameSetSound;
+extern Option<bool> AchievementsLeaderboardCancelSound;
 extern Option<bool> AchievementsHardcoreMode;
 extern Option<bool, false> AchievementsUseRAIntegration;
 extern OptionString AchievementsUserName;

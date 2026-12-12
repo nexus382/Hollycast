@@ -1,26 +1,29 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include <array>
+#include <cstring>
 #include <vector>
 #include <gtest/gtest.h>
 #include "deps/ggpo/lib/ggpo/sync.h"
+#include "network/ggpo_input.h"
 
 namespace
 {
-class GgpoInputHistoryTest : public ::testing::Test
+template<std::size_t PlayerBytes>
+class GgpoInputHistory : public ::testing::Test
 {
 protected:
 	UdpMsg::connect_status players[2]{};
 	Sync sync{players};
-	using Inputs = std::array<char, 2>;
+	using Inputs = std::array<char, 2 * PlayerBytes>;
 	std::vector<Inputs> replayed;
-	inline static GgpoInputHistoryTest *active;
+	inline static GgpoInputHistory *active;
 
 	void SetUp() override
 	{
 		active = this; // GGPO's replay callback has no user-data argument.
 		Sync::Config config{};
 		config.num_players = 2;
-		config.input_size = 1;
+		config.input_size = PlayerBytes;
 		config.num_prediction_frames = GGPO_MAX_PREDICTION_FRAMES;
 		config.callbacks.save_game_state = [](unsigned char **buffer, int *len, int*, int) {
 			static unsigned char state;
@@ -57,6 +60,9 @@ protected:
 		sync.AddRemoteInput(1, input);
 	}
 };
+
+using GgpoInputHistoryTest = GgpoInputHistory<1>;
+using GgpoDreamcastInputTest = GgpoInputHistory<ggpo::DreamcastInputSize>;
 
 TEST_F(GgpoInputHistoryTest, FirstControllerReadCanFollowSeveralConfirmedFrames)
 {
@@ -126,6 +132,61 @@ TEST_F(GgpoInputHistoryTest, LateRemoteInputReplaysWithOriginalLocalInputs)
 	const std::vector<Inputs> expected{{2, 'B'}, {3, 'B'}, {4, 'B'}};
 	EXPECT_EQ(expected, replayed);
 	EXPECT_EQ(5, sync.GetFrameCount());
+}
+
+TEST_F(GgpoDreamcastInputTest, LateTriggerRampReplaysBothPlayersAtMaplePrecision)
+{
+	sync.SetFrameDelay(0, 0);
+	const std::array<std::uint16_t, 5> pressure{0, 0x3fff, 0x4000, 0x80ab, 0xffff};
+	std::array<ggpo::Inputs, pressure.size()> remote{};
+	GameInput input;
+	for (int frame = 0; frame < static_cast<int>(pressure.size()); ++frame)
+	{
+		const auto throttle = pressure[frame];
+		const auto brake = pressure[pressure.size() - 1 - frame];
+		ggpo::Inputs local{};
+		local.u.analog.x = 42;
+		local.setDreamcastTriggers(brake, throttle);
+		input.init(frame, reinterpret_cast<char*>(&local), ggpo::DreamcastInputSize);
+		ASSERT_TRUE(sync.AddLocalInput(0, input));
+
+		remote[frame].u.analog.x = 99;
+		remote[frame].setDreamcastTriggers(throttle, brake);
+		if (frame == 0)
+		{
+			input.init(frame, reinterpret_cast<char*>(&remote[frame]), ggpo::DreamcastInputSize);
+			sync.AddRemoteInput(1, input);
+		}
+		Inputs predicted{};
+		sync.SynchronizeInputs(predicted.data(), predicted.size());
+		// The peer has only reported frame zero. Local pressure keeps changing.
+		EXPECT_EQ(0, std::memcmp(predicted.data(), &local, ggpo::DreamcastInputSize));
+		EXPECT_EQ(0, std::memcmp(predicted.data() + ggpo::DreamcastInputSize, &remote[0], ggpo::DreamcastInputSize));
+		sync.IncrementFrame();
+	}
+
+	for (int frame = 1; frame < static_cast<int>(pressure.size()); ++frame)
+	{
+		input.init(frame, reinterpret_cast<char*>(&remote[frame]), ggpo::DreamcastInputSize);
+		sync.AddRemoteInput(1, input);
+	}
+	sync.CheckSimulation(0);
+	ASSERT_EQ(pressure.size() - 1, replayed.size());
+	for (std::size_t frame = 1; frame < pressure.size(); ++frame)
+	{
+		for (int player = 0; player < 2; ++player)
+		{
+			SCOPED_TRACE(::testing::Message() << "frame " << frame << ", player " << player);
+			ggpo::Inputs packet{};
+			std::memcpy(&packet, replayed[frame - 1].data() + player * ggpo::DreamcastInputSize, ggpo::DreamcastInputSize);
+			std::uint16_t left, right;
+			packet.getDreamcastTriggers(left, right);
+			const auto opposite = pressure.size() - 1 - frame;
+			EXPECT_EQ(pressure[player == 0 ? opposite : frame] >> 8, left >> 8);
+			EXPECT_EQ(pressure[player == 0 ? frame : opposite] >> 8, right >> 8);
+			EXPECT_EQ(player == 0 ? 42 : 99, packet.u.analog.x);
+		}
+	}
 }
 
 TEST(GgpoInputQueueTest, RepeatedDiscardOfAllInputsKeepsPredictionSeed)

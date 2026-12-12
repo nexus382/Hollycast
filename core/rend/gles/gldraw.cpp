@@ -1,5 +1,8 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "glcache.h"
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+#include "ui/remoteplay/h264_encoder.h"
+#endif
 #include "gles.h"
 #include "quad.h"
 #include "rend/osd.h"
@@ -9,6 +12,10 @@
 #include "naomi2.h"
 #ifndef LIBRETRO
 #include "gl_shader_chain.h"
+#include "rend/stereo_sbs.h"
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+#include "input/mouse.h"
+#endif
 #include "ui/settings_new.h"
 #include "ui/shader_preview_layout.h"
 #include "hw/pvr/Renderer_if.h"
@@ -180,10 +187,6 @@ void OpenGLRenderer::setGPState(const PolyParam *gp, u32 cflip)
 		const GlFramebuffer *sec = getSecondaryAccum();
 		glActiveTexture(GL_TEXTURE3);
 		glBindTexture(GL_TEXTURE_2D, sec->getTexture());
-		if (CurrentShader->secAccumSize != -1) {
-			float texSize[] { (float)sec->getWidth(), (float)sec->getHeight() };
-			glUniform2fv(CurrentShader->secAccumSize, 1, texSize);
-		}
 		glActiveTexture(GL_TEXTURE0);
 	}
 
@@ -223,6 +226,8 @@ void OpenGLRenderer::setGPState(const PolyParam *gp, u32 cflip)
 								  gp->tsp.SrcSelect == 1);
 	
 	glcache.UseProgram(CurrentShader->program);
+	if (CurrentShader->secAccumSize != -1)
+		glUniform2f(CurrentShader->secAccumSize, outputFB->getWidth(), outputFB->getHeight());
 	if (CurrentShader->trilinear_alpha != -1)
 		glUniform1f(CurrentShader->trilinear_alpha, trilinear_alpha);
 	if (gpuPalette != 0)
@@ -533,6 +538,17 @@ void MainVertexArray::defineVtxAttribs()
 static void bindMainVBO()
 {
 	gl.vbo.mainVAO.bind(gl.vbo.geometry.get(), gl.vbo.idxs.get());
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	if (ShaderUniforms.stereoParams.x != 0.f)
+	{
+		gl.vbo.backgroundVertices->bind();
+		glEnableVertexAttribArray(VERTEX_BACKGROUND_ARRAY);
+		glVertexAttribPointer(VERTEX_BACKGROUND_ARRAY, 1, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(u8), nullptr);
+		gl.vbo.geometry->bind();
+	}
+	else if (gl.vbo.backgroundVertices != nullptr)
+		glDisableVertexAttribArray(VERTEX_BACKGROUND_ARRAY);
+#endif
 	glCheck();
 }
 
@@ -552,6 +568,14 @@ void OpenGLRenderer::drawModVols(int first, int count)
 		return;
 
 	gl.vbo.modvolVAO.bind(gl.vbo.modvols.get());
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	if (ShaderUniforms.stereoParams.x != 0.f)
+	{
+		// Modifier volumes use a separate vertex stream with no reserved vertices.
+		glDisableVertexAttribArray(VERTEX_BACKGROUND_ARRAY);
+		glVertexAttrib1f(VERTEX_BACKGROUND_ARRAY, 0.f);
+	}
+#endif
 
 	glcache.Disable(GL_BLEND);
 	setBaseClipping();
@@ -743,9 +767,9 @@ void OpenGLRenderer::RenderFramebuffer(const FramebufferInfo& info)
 	renderLastFrame();
 #endif
 
-	drawOSD();
 	frameRendered = true;
 	clearLastFrame = false;
+	drawOSD();
 	renderVideoRouting();
 	restoreCurrentFramebuffer();
 #ifndef LIBRETRO
@@ -819,6 +843,57 @@ void writeFramebufferToVRAM()
 	glCheck();
 }
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+bool OpenGLRenderer::presentStereoFrame(const GlFramebuffer& left, const GlFramebuffer& right, int topInset)
+{
+	glBindFramebuffer(GL_FRAMEBUFFER, gl.ofbo.origFbo);
+	glcache.Disable(GL_SCISSOR_TEST);
+	glcache.Disable(GL_BLEND);
+	glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
+	glClear(GL_COLOR_BUFFER_BIT);
+
+	const int width = settings.display.width;
+	const int height = settings.display.height;
+	const bool scene = !gl.ofbo2.ready;
+	const float displayAspect = stereo_sbs::nativeFullEyeAspect(true, width, height, topInset);
+	float shiftX = gl.ofbo.shiftX;
+	float shiftY = gl.ofbo.shiftY;
+	if (displayAspect > 0.f)
+		stereo_sbs::getVideoShift(shiftX, shiftY, displayAspect, scene);
+	const float x = shiftX * 2.f / left.getWidth();
+	const float y = -shiftY * 2.f / left.getHeight();
+	const float vertices[] {
+		-1.f + x, -1.f + y, 1.f, 0.f, 1.f,
+		-1.f + x,  1.f + y, 1.f, 0.f, 0.f,
+		 1.f + x, -1.f + y, 1.f, 1.f, 1.f,
+		 1.f + x,  1.f + y, 1.f, 1.f, 0.f,
+	};
+	const GLuint textures[] { left.getTexture(), right.getTexture() };
+	const GLint filter = config::LinearInterpolation ? GL_LINEAR : GL_NEAREST;
+	const float gameAspect = displayAspect <= 0.f ? gl.ofbo.aspectRatio
+			: scene ? getOutputFramebufferAspectRatio(displayAspect) : getDCFramebufferAspectRatio(displayAspect);
+	const Rect leftEye = stereo_sbs::eyeRectangle(0, width, height, topInset, gameAspect);
+	const Rect eyeRects[] { leftEye, {leftEye.origin + glm::ivec2(width / 2, 0), leftEye.size} };
+	glActiveTexture(GL_TEXTURE0);
+	for (unsigned int eye = 0; eye < 2; ++eye)
+	{
+		const Rect& rect = eyeRects[eye];
+		if (rect.size.x <= 0 || rect.size.y <= 0)
+			continue;
+		const GLuint texture = textures[eye ^ static_cast<unsigned int>(config::StereoSwapEyes.get())];
+		glcache.BindTexture(GL_TEXTURE_2D, texture);
+		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+		glViewport(rect.origin.x, height - rect.origin.y - rect.size.y, rect.size.x, rect.size.y);
+		gl.quadDrawer->draw(texture, false, true, vertices);
+		if (eye == 0)
+			performance_overlay::recordOutputViewport(rect.size.x, rect.size.y);
+	}
+	SetMouseStereoViewport(width, height, eyeRects[0], eyeRects[1], x * 0.5f, -y * 0.5f, scene, displayAspect);
+	return true;
+}
+#endif
+
 bool OpenGLRenderer::renderLastFrame()
 {
 	GlFramebuffer *framebuffer = gl.ofbo2.ready ? gl.ofbo2.framebuffer.get() : gl.ofbo.framebuffer.get();
@@ -828,6 +903,16 @@ bool OpenGLRenderer::renderLastFrame()
 	// Adjust 'glViewport(.., height)' and 'glBlitFramebuffer(.., dstY0, ..)' arguments
 	// to avoid framebuffer overlapping with the menu bar
 	int topInset = getScaledTopInset();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	if (CanPresentStereoSbs())
+	{
+		if (gl.ofbo2.ready)
+			return presentStereoFrame(*framebuffer, *framebuffer, topInset);
+		if (stereoFrameReady && stereoRightFramebuffer != nullptr)
+			return presentStereoFrame(*framebuffer, *stereoRightFramebuffer, topInset);
+	}
+	ClearMouseStereoViewport();
+#endif
 	int outwidth = settings.display.width;
 	int outheight = settings.display.height - topInset;
 #ifndef LIBRETRO
@@ -940,7 +1025,7 @@ bool OpenGLRenderer::SubmitRemotePlaySurface(int width, const RemotePlaySurfaceS
 		return false;
 	const int height = static_cast<int>(width / gl.ofbo.aspectRatio) & ~1;
 	width &= ~1;
-	return submit(width, height, [&] {
+	auto draw = [&] {
 		GLint read, draw;
 		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
 		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
@@ -954,7 +1039,8 @@ bool OpenGLRenderer::SubmitRemotePlaySurface(int width, const RemotePlaySurfaceS
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
 		if (scissor)
 			glEnable(GL_SCISSOR_TEST);
-	});
+	};
+	return submit(width, height, [&](remoteplay::H264Encoder& encoder) { return encoder.submitSurfaceFrame(draw); });
 #else
 	return false;
 #endif
@@ -1092,7 +1178,7 @@ static void updateVmuTexture(int vmuIndex)
 	vmuLastUpdated[vmuIndex] = vmuLastChanged[vmuIndex];
 }
 
-static void drawVmuTexture(u8 vmuIndex, int width, int height)
+static void drawVmuTexture(u8 vmuIndex, int width, int height, [[maybe_unused]] int topInset)
 {
 	const float *color = nullptr;
 #ifndef LIBRETRO
@@ -1114,7 +1200,7 @@ static void drawVmuTexture(u8 vmuIndex, int width, int height)
 	}
 	else
 	{
-		y = vmu_padding + getScaledTopInset();
+		y = vmu_padding + topInset;
 		if (vmuIndex & 1)
 			y += vmu_padding + h;
 	}
@@ -1185,9 +1271,12 @@ static void updateLightGunTexture()
 	}
 }
 
-static void drawGunCrosshair(u8 port, int width, int height)
+static void drawGunCrosshair(u8 port, int width, int height, const StereoOverlayLayout* stereo)
 {
-	auto [x, y] = getCrosshairPosition(port);
+	const auto position = stereo ? stereo->crosshairPosition(port) : getCrosshairPosition(port);
+	if (!position)
+		return;
+	auto [x, y] = *position;
 #ifdef LIBRETRO
 	float halfWidth = lightgun_crosshair_size / 2.f / config::ScreenStretching * 100.f * config::RenderResolution / 480.f;
 	float halfHeight = lightgun_crosshair_size / 2.f * config::RenderResolution / 480.f;
@@ -1220,7 +1309,7 @@ static void drawGunCrosshair(u8 port, int width, int height)
 	gl.quadDrawer->draw(lightgunTextureId, false, false, vertices, color);
 }
 
-void drawVmusAndCrosshairs(int width, int height)
+void drawVmusAndCrosshairs(int width, int height, bool stereo)
 {
 #ifndef LIBRETRO
 	width = settings.display.width;
@@ -1232,16 +1321,37 @@ void drawVmusAndCrosshairs(int width, int height)
 	const bool showVmus = true;
 #endif
 
-	if (settings.platform.isConsole() && showVmus)
-	{
-		for (int i = 0; i < 8 ; i++)
-			if (vmu_lcd_status[i] && !vmu_window::ownsScreen(i))
-				drawVmuTexture(i, width, height);
-	}
+	const auto draw = [showVmus](int width, int height, const StereoOverlayLayout* stereo) {
+		if (settings.platform.isConsole() && showVmus)
+		{
+			for (int i = 0; i < 8; ++i)
+				if (vmu_lcd_status[i] && !vmu_window::ownsScreen(i))
+					drawVmuTexture(i, width, height, stereo ? stereo->topInset : getScaledTopInset());
+		}
 
-	for (int i = 0 ; i < 4 ; i++)
-		if (crosshairNeeded(i))
-			drawGunCrosshair(i, width, height);
+		for (int i = 0; i < 4; ++i)
+			if (crosshairNeeded(i))
+				drawGunCrosshair(i, width, height, stereo);
+	};
+	if (stereo)
+	{
+		for (unsigned eye = 0; eye < 2; ++eye)
+		{
+			const auto layout = getStereoOverlayLayout(eye, width, height);
+			if (!layout)
+				continue;
+			const Rect& rect = layout->eye;
+			const int y = height - rect.origin.y - rect.size.y;
+			glViewport(rect.origin.x, y, rect.size.x, rect.size.y);
+			glScissor(rect.origin.x, y, rect.size.x, rect.size.y);
+			glcache.Enable(GL_SCISSOR_TEST);
+			draw(layout->width, layout->height, &*layout);
+		}
+		glcache.Disable(GL_SCISSOR_TEST);
+		glViewport(0, 0, width, height);
+	}
+	else
+		draw(width, height, nullptr);
 	glCheck();
 }
 

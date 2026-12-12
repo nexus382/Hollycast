@@ -1,6 +1,7 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "network/session_state.h"
+#include "network/ggpo_input.h"
 #include <array>
 #include <chrono>
 #include <future>
@@ -93,7 +94,7 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 
 	using sessionstate::TransferResult;
 	using namespace std::chrono_literals;
-	constexpr u32 protocol = 10;
+	constexpr u32 protocol = ggpo::DREAMCAST_SESSION_PROTOCOL_VERSION;
 	constexpr sessionstate::GameDigest game{ 42 };
 	std::atomic<bool> stop{ false };
 	const auto fetch = [&](sock_t client, const sessionstate::GameDigest& digest, std::vector<sessionstate::Item>& items) {

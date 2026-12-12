@@ -64,15 +64,15 @@ private:
 };
 
 float SettingsLayoutScaled(float px);
+void RenderPairingQrCode(const std::string& url);
 ImVec2 SettingsLayoutSize(float width, float height);
 float SettingsPreviewFontSize(ImFont* font);
 float RightColumnX(float itemWidth, float rightPadding = 28.0f);
 float TwoLineSettingContentHeight();
 void RenderToggleSwitchVisual(bool value);
 ImVec2 BeginTwoLineSettingRowContent();
-bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip = nullptr, bool disabled = false);
+bool BeginTwoLineSettingRow(const char* rowId, const char* description, const char* tooltip = nullptr, bool disabled = false);
 void EndTwoLineSettingRow();
-void RenderTwoLineSettingDescription(const ImVec2& line1Start, const char* description);
 void SetSettingsFooterText(const char* text);
 bool RenderGeneralPopupSettingRow(const char* id, const char* description,
 		SettingsUI::PopupConfig& popupCfg, const char* tooltip = nullptr, bool disabled = false,
@@ -104,7 +104,7 @@ bool RenderGeneralToggleSettingRow(const char* id, const char* icon, const char*
 	ImGui::PushID(id);
 
 	const char* rowTooltip = tooltip != nullptr ? tooltip : description;
-	const bool rowActivated = BeginTwoLineSettingRow("##row", rowTooltip, disabled);
+	const bool rowActivated = BeginTwoLineSettingRow("##row", description, rowTooltip, disabled);
 #ifdef HOLLYCAST_TEST_HARNESS
 	const std::uint32_t rowItemId = test_harness::ui::collectingInspection() ? test_harness::ui::lastItemId() : 0;
 #endif
@@ -119,18 +119,20 @@ bool RenderGeneralToggleSettingRow(const char* id, const char* icon, const char*
 			{"kind", "toggle"}, {"value", value}});
 #endif
 
-	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+	BeginTwoLineSettingRowContent();
 
 	{
 		DisabledScope _(disabled);
+		const float toggleWidth = SettingsLayoutScaled(50.0f);
+		const float toggleX = RightColumnX(toggleWidth);
 		SettingIcon(icon, SettingsLayoutSize(20.0f, 20.0f));
 		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
 		ImGui::PushFont(largeFont);
-		ImGui::TextUnformatted(label);
+		const float labelWidth = toggleX - ImGui::GetCursorPosX() - ImGui::GetStyle().ItemSpacing.x;
+		ImGui::TextUnformatted(middleEllipsis(label, labelWidth).c_str());
 		ImGui::PopFont();
 
-		const float toggleWidth = SettingsLayoutScaled(50.0f);
-		ImGui::SameLine(RightColumnX(toggleWidth));
+		ImGui::SameLine(toggleX);
 
 		const float toggleHeight = SettingsLayoutScaled(24.0f);
 		const float verticalOffset = (TwoLineSettingContentHeight() - toggleHeight) * 0.5f;
@@ -139,7 +141,6 @@ bool RenderGeneralToggleSettingRow(const char* id, const char* icon, const char*
 		RenderToggleSwitchVisual(value);
 	}
 
-	RenderTwoLineSettingDescription(line1Start, description);
 	EndTwoLineSettingRow();
 	ImGui::PopID();
 	return rowActivated;
@@ -153,8 +154,8 @@ void RenderGeneralTextInputSettingRow(const char* id, const char* icon, const ch
 	ImGui::PushID(id);
 
 	const char* rowTooltip = tooltip != nullptr ? tooltip : description;
-	const bool rowActivated = BeginTwoLineSettingRow("##row", rowTooltip, disabled);
-	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+	const bool rowActivated = BeginTwoLineSettingRow("##row", description, rowTooltip, disabled);
+	BeginTwoLineSettingRowContent();
 
 	{
 		DisabledScope _(disabled);
@@ -177,7 +178,6 @@ void RenderGeneralTextInputSettingRow(const char* id, const char* icon, const ch
 #endif
 	}
 
-	RenderTwoLineSettingDescription(line1Start, description);
 	EndTwoLineSettingRow();
 	ImGui::PopID();
 }

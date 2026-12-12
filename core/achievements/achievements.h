@@ -81,7 +81,10 @@ bool isLoggedOn();
 bool isActive();
 Game getCurrentGame();
 std::vector<Achievement> getAchievementList();
-bool isDevToolsSupported();
+bool hardcoreRestartPending();
+void cancelHardcoreRestart();
+bool confirmUnload();
+void updateWindow();
 bool areDevToolsLoaded();
 std::vector<DevToolsMenuItem> getDevToolsMenu();
 bool activateDevToolsMenuItem(u32 id);
@@ -97,9 +100,12 @@ static inline bool isActive() {
 static inline bool canPause() {
 	return true;
 }
-static inline bool isDevToolsSupported() {
-	return false;
+static inline bool hardcoreRestartPending() { return false; }
+static inline void cancelHardcoreRestart() {}
+static inline bool confirmUnload() {
+	return true;
 }
+static inline void updateWindow() {}
 static inline bool areDevToolsLoaded() {
 	return false;
 }

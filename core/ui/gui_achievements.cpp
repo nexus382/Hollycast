@@ -32,46 +32,62 @@
 using namespace i18n;
 
 extern ImFont *boldFont;
-extern int insetLeft;
+extern int insetLeft, insetRight, insetTop, insetBottom;
 
 namespace achievements
 {
 
 Notification notifier;
 
-static constexpr u64 DISPLAY_TIME = 5000;
 static constexpr u64 START_ANIM_TIME = 500;
 static constexpr u64 END_ANIM_TIME = 1000;
 static constexpr u64 NEVER_ENDS = 1000000000000;
 
+bool Notification::notificationEnabled(Type type) const
+{
+	switch (type)
+	{
+	case Notification::GameLoaded:
+	case Notification::Unlocked:
+	case Notification::Mastery:
+		return visibility.achievements;
+	case Notification::LeaderboardToast:
+		return visibility.leaderboardToasts;
+	case Notification::Progress:
+		return visibility.progress;
+	case Notification::Challenge:
+		return visibility.challenges;
+	default:
+		return true;
+	}
+}
+
 void Notification::notify(Type type, const std::string& image, const std::string& text1,
-		const std::string& text2, const std::string& text3)
+		const std::string& text2, const std::string& text3, AchievementSound sound)
 {
 	verify(type != Challenge && type != Leaderboard);
 	std::lock_guard<std::mutex> _(mutex);
+	if (!notificationEnabled(type))
+		return;
 	u64 now = getTimeMs();
 	if (type == Progress)
 	{
-		if (!text1.empty())
+		if (text1.empty())
 		{
-			if (this->type == None)
-			{
-				// New progress
-				startTime = now;
-				endTime = NEVER_ENDS;
-			}
+			if (this->type == Progress)
+				endTime = now;
+			return;
 		}
-		else
-		{
-			// Hide progress
-			endTime = now;
-		}
+		if (this->type != Progress)
+			startTime = now;
+		endTime = NEVER_ENDS;
 	}
 	else {
 		startTime = now;
-		endTime = startTime + DISPLAY_TIME;
+		endTime = startTime + 5000;
 	}
 	this->type = type;
+	pendingSound = sound;
 	this->image = { image };
 	text[0] = text1;
 	text[1] = text2;
@@ -113,6 +129,7 @@ void Notification::showLeaderboard(u32 id, const std::string& text)
 		if (leaderboards.empty())
 		{
 			this->type = Leaderboard;
+			pendingSound = AchievementSound::Count;
 			startTime = getTimeMs();
 			endTime = NEVER_ENDS;
 		}
@@ -134,17 +151,32 @@ void Notification::hideLeaderboard(u32 id)
 		endTime = getTimeMs();
 }
 
-bool Notification::draw()
+bool Notification::draw(bool menu)
 {
-	if (!config::ShowAchievementPopups)
-		return false;
-
 	std::lock_guard<std::mutex> _(mutex);
-	if (type == None)
-		return false;
-	u64 now = getTimeMs();
-	if (now > endTime + END_ANIM_TIME)
+	visibility = {
+		config::ShowAchievementNotifications.get(),
+		config::ShowLeaderboardNotifications.get(),
+		config::ShowAchievementProgressIndicators.get(),
+		config::ShowAchievementChallengeIndicators.get(),
+	};
+	if (!config::ShowAchievementPopups)
 	{
+		pendingSound = AchievementSound::Count;
+		return false;
+	}
+
+	// Resolve durations here so the first frame uses the loaded settings, even
+	// if a background callback arrived before the UI started drawing.
+	if (type == LeaderboardToast)
+		endTime = startTime + std::clamp(config::LeaderboardNotificationDuration.get(), 1, 15) * 1000;
+	else if (type == GameLoaded || type == Unlocked || type == Mastery)
+		endTime = startTime + std::clamp(config::AchievementNotificationDuration.get(), 1, 15) * 1000;
+
+	const u64 now = getTimeMs();
+	if (type == None || !notificationEnabled(type) || now > endTime + END_ANIM_TIME)
+	{
+		pendingSound = AchievementSound::Count;
 		if (!leaderboards.empty())
 		{
 			// Show current leaderboards
@@ -152,7 +184,7 @@ bool Notification::draw()
 			startTime = getTimeMs();
 			endTime = NEVER_ENDS;
 		}
-		else if (!challenges.empty())
+		else if (visibility.challenges && !challenges.empty())
 		{
 			// Show current challenge indicators
 			type = Challenge;
@@ -166,6 +198,9 @@ bool Notification::draw()
 			return false;
 		}
 	}
+	const bool indicator = type == Challenge || type == Leaderboard || type == Progress;
+	if (menu && (type == Challenge || type == Leaderboard))
+		return false;
 	float alpha = 1.f;
 	if (now > endTime)
 		// Fade out
@@ -175,66 +210,90 @@ bool Notification::draw()
 		// Slide up
 		animY = (std::cos((now - startTime) / (float)START_ANIM_TIME * (float)M_PI) + 1.f) / 2.f;
 
-	const ImVec2 padding = ImGui::GetStyle().WindowPadding;
+	// The same anchors work for both toast windows and gameplay indicators.
+	const int corner = std::clamp(indicator ? config::AchievementIndicatorCorner.get()
+			: config::AchievementNotificationCorner.get(), 0, 3);
+	const bool right = corner == 1 || corner == 3;
+	const bool top = corner >= 2;
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	const ImVec2 safeMin(static_cast<float>(insetLeft), static_cast<float>(insetTop));
+	const ImVec2 safeMax(display.x - insetRight, display.y - insetBottom);
+	const float availableWidth = safeMax.x - safeMin.x;
+	const auto anchor = [&](ImVec2 size, float slide = 0.f)
+	{
+		return ImVec2(right ? std::max(safeMin.x, safeMax.x - size.x) : safeMin.x,
+				top ? safeMin.y - slide : safeMax.y - size.y + slide);
+	};
+	const float scale = std::clamp(indicator ? config::AchievementIndicatorSize.get()
+			: config::AchievementNotificationSize.get(), 50, 150) / 100.f;
+	if (!indicator)
+		alpha *= std::clamp(config::AchievementNotificationOpacity.get(), 20, 100) / 100.f;
+
+	const ImVec2 padding = ImGui::GetStyle().WindowPadding * scale;
 	ImDrawList *dl = ImGui::GetForegroundDrawList();
 	const ImU32 bg_col = alphaOverride(ImGui::GetColorU32(ImGuiCol_WindowBg), alpha / 2.f);
 	const ImU32 borderCol = alphaOverride(ImGui::GetColorU32(ImGuiCol_Border), alpha);
 	if (type == Challenge)
 	{
-		const ScaledVec2 size(60.f, 60.f);
-		const float hspacing = ImGui::GetStyle().ItemSpacing.x;
-		ImVec2 totalSize = padding * 2 + size;
-		totalSize.x += (size.x + hspacing) * (challenges.size() - 1);
-		ImVec2 pos(insetLeft, ImGui::GetIO().DisplaySize.y - totalSize.y * (1.f - animY));
+		if (challenges.empty())
+			return false;
+		const ImVec2 size = ScaledVec2(60.f, 60.f) * scale;
+		const float hspacing = ImGui::GetStyle().ItemSpacing.x * scale;
+		const auto visibleCount = std::min(challenges.size(), static_cast<size_t>(
+				std::max(1.f, std::floor((availableWidth - padding.x * 2 + hspacing) / (size.x + hspacing)))));
+		const ImVec2 totalSize(padding.x * 2 + size.x * visibleCount + hspacing * (visibleCount - 1),
+				padding.y * 2 + size.y);
+		ImVec2 pos = anchor(totalSize, totalSize.y * animY);
 		dl->AddRectFilled(pos, pos + totalSize, bg_col, 0.f);
 		dl->AddRect(pos, pos + totalSize, borderCol, 0.f);
 
 		pos += padding;
-		for (auto& img : challenges) {
-			img.draw(dl, pos, size, alpha);
+		for (size_t i = 0; i < visibleCount; i++) {
+			challenges[i].draw(dl, pos, size, alpha);
 			pos.x += hspacing + size.x;
 		}
 	}
 	else if (type == Leaderboard)
 	{
 		ImFont *font = ImGui::GetFont();
-		const float fontSize = ImGui::GetStyle().FontSizeBase;
-		const ImVec2 padding = ImGui::GetStyle().FramePadding;
-		// iterate from the end
-		ImVec2 pos(insetLeft + padding.x, ImGui::GetIO().DisplaySize.y - padding.y);
+		const float fontSize = ImGui::GetStyle().FontSizeBase * scale;
+		const ImVec2 padding = ImGui::GetStyle().FramePadding * scale;
+		float offset = padding.y;
 		for (auto it = leaderboards.rbegin(); it != leaderboards.rend(); ++it)
 		{
 			const std::string& text = it->second;
 			ImVec2 size = font->CalcTextSizeA(fontSize, FLT_MAX, -1.f, text.c_str());
 			ImVec2 psize = size + padding * 2;
-			pos.y -= psize.y;
+			ImVec2 pos = anchor(psize);
+			pos.x += right ? -padding.x : padding.x;
+			pos.y += top ? offset : -offset;
 			dl->AddRectFilled(pos, pos + psize, bg_col, 0.f);
 			ImVec2 tpos = pos + padding;
 			const ImU32 col = alphaOverride(0xffffff, alpha);
-			dl->AddText(font, fontSize, tpos, col, &text.front(), &text.back() + 1, FLT_MAX);
-			pos.y -= padding.y;
+			dl->AddText(font, fontSize, tpos, col, text.data(), text.data() + text.size());
+			offset += psize.y + padding.y;
 		}
 	}
 	else
 	{
-		const float hspacing = ImGui::GetStyle().ItemSpacing.x;
-		const float vspacing = ImGui::GetStyle().ItemSpacing.y;
-		const ScaledVec2 imgSize = image.getId() != ImTextureID{} ? ScaledVec2(80.f, 80.f) : ScaledVec2();
-		// text size
-		const float maxW = std::min(ImGui::GetIO().DisplaySize.x, uiScaled(640.f)) - padding.x
-				- (imgSize.x != 0.f ? imgSize.x + hspacing : padding.x);
+		const float hspacing = ImGui::GetStyle().ItemSpacing.x * scale;
+		const float vspacing = ImGui::GetStyle().ItemSpacing.y * scale;
+		const ImVec2 imgSize = image.getId() != ImTextureID{} ? ScaledVec2(80.f, 80.f) * scale : ImVec2();
+		const float horizontalSpace = padding.x + (imgSize.x != 0.f ? imgSize.x + hspacing : padding.x) + 2.f;
+		const float maxW = std::max(1.f, std::min(availableWidth, uiScaled(640.f) * scale) - horizontalSpace);
 		ImFont *regularFont = ImGui::GetFont();
-		const float regularFontSize = ImGui::GetStyle().FontSizeBase;
+		const float regularFontSize = ImGui::GetStyle().FontSizeBase * scale;
 		ImVec2 textSize[3] {};
 		ImVec2 totalSize(0.f, padding.y * 2);
 		for (size_t i = 0; i < std::size(text); i++)
 		{
 			if (text[i].empty())
 				continue;
-			float fontSize = i == 0 ? uiLargeFontSize() : regularFontSize;
-			textSize[i] = ImGui::GetFont()->CalcTextSizeA(fontSize, FLT_MAX, maxW, text[i].c_str());
+			float fontSize = i == 0 ? uiLargeFontSize() * scale : regularFontSize;
+			ImFont *font = i == 0 ? boldFont : regularFont;
+			textSize[i] = font->CalcTextSizeA(fontSize, FLT_MAX, maxW, text[i].c_str());
 			totalSize.x = std::max(totalSize.x, textSize[i].x);
-			totalSize.y += textSize[i].y;
+			totalSize.y += textSize[i].y + vspacing;
 		}
 		float topMargin = 0.f;
 		// image / left padding
@@ -253,7 +312,7 @@ bool Notification::draw()
 		// border
 		totalSize += ImVec2(2.f, 2.f);
 		// draw background, border
-		ImVec2 pos(insetLeft, ImGui::GetIO().DisplaySize.y - totalSize.y * (1.f - animY));
+		ImVec2 pos = anchor(totalSize, totalSize.y * animY);
 		dl->AddRectFilled(pos, pos + totalSize, bg_col, 0.f);
 		dl->AddRect(pos, pos + totalSize, borderCol, 0.f);
 
@@ -272,10 +331,16 @@ bool Notification::draw()
 			if (text[i].empty())
 				continue;
 			ImFont *font = i == 0 ? boldFont : regularFont;
-			float fontSize = i == 0 ? uiLargeFontSize() : regularFontSize;
+			float fontSize = i == 0 ? uiLargeFontSize() * scale : regularFontSize;
 			const ImU32 col = alphaOverride(i == 0 ? 0xffffff : 0x00ffff, alpha);
 			dl->AddText(font, fontSize, pos, col, &text[i].front(), &text[i].back() + 1, maxW);
 			pos.y += textSize[i].y + vspacing;
+		}
+		// The first visible frame owns the cue. Replaced and expired popups stay silent.
+		if (pendingSound != AchievementSound::Count && alpha > 0.f && animY < 1.f)
+		{
+			queueAchievementSound(pendingSound);
+			pendingSound = AchievementSound::Count;
 		}
 	}
 

@@ -214,7 +214,8 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 			real_times[cpu_time_idx] = now;
 
 #ifdef TEST_AUTOMATION
-			replay_input();
+			if (!settings.raHardcoreMode)
+				replay_input();
 #endif
 
 #if !defined(NDEBUG) || defined(DEBUGFAST)

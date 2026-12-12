@@ -6,6 +6,7 @@
 #include "cfg/cfg.h"
 #include "sdl/sdl.h"
 #include "ui/test_harness.h"
+#include "achievements/achievements.h"
 #ifdef _WIN32
 #include <SDL_syswm.h>
 #endif
@@ -123,7 +124,11 @@ static void updateFullscreenCursorVisibility(int mouseY)
 
 	const ImGuiContext* context = ImGui::GetCurrentContext();
 	const float revealHeight = (context != nullptr ? ImGui::GetFrameHeight() : 20.0f) * 1.75f;
-	SDL_ShowCursor(mouseY <= revealHeight || gui_mouse_captured() ? SDL_ENABLE : SDL_DISABLE);
+	bool show = mouseY <= revealHeight || gui_mouse_captured();
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	show = show && !gui_uses_stereo_pointer();
+#endif
+	SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
 }
 
 bool sdl_is_fullscreen()
@@ -526,8 +531,7 @@ void input_sdl_handle()
 		if ((event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEBUTTONDOWN
 				|| event.type == SDL_MOUSEBUTTONUP || event.type == SDL_MOUSEWHEEL) && vmu_window::blocksMouseInput())
 		{
-			for (int button = 0; button < 3; ++button)
-				gui_set_mouse_button(button, false, false);
+			gui_cancel_mouse_input();
 			if (!config::UseRawInput)
 			{
 				auto mouse = getMouse(event.button.which);
@@ -675,6 +679,7 @@ void input_sdl_handle()
 				{
 					if (event.window.windowID == SDL_GetWindowID(window))
 					{
+						gui_cancel_mouse_input();
 						// Raw Input does not receive releases made in another window.
 						for (int i = 0; i < GamepadDevice::GetGamepadCount(); ++i)
 						{
@@ -684,6 +689,7 @@ void input_sdl_handle()
 						}
 					}
 					rewind_state::releaseRequests();
+					GamepadDevice::ClearFastForwardHold();
 					if (window_fullscreen)
 						SDL_ShowCursor(SDL_ENABLE);
 				}
@@ -873,6 +879,26 @@ void input_sdl_handle()
 				break;
 		}
 	}
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	static bool stereoCursorHidden = false;
+	const bool captureActive = gameRunning && mouseCaptured;
+	const bool hideCursor = !captureActive && !keepVmuCursorVisible()
+			&& SDL_GetMouseFocus() == window && gui_uses_stereo_pointer();
+	if (hideCursor)
+		SDL_ShowCursor(SDL_DISABLE);
+	else if (stereoCursorHidden && !captureActive)
+	{
+		if (!gameRunning || SDL_GetMouseFocus() != window || !isWindowFullscreen() || keepVmuCursorVisible())
+			SDL_ShowCursor(SDL_ENABLE);
+		else
+		{
+			int mouseY;
+			SDL_GetMouseState(nullptr, &mouseY);
+			updateFullscreenCursorVisibility(mouseY);
+		}
+	}
+	stereoCursorHidden = hideCursor;
+#endif
 }
 
 void sdlReceiveSlaveKeyboardEvent(u16 scancode, bool pressed)
@@ -1188,6 +1214,9 @@ bool sdl_recreate_window(u32 flags)
 #endif
 
 	void *windowCtx = window;
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	achievements::updateWindow();
+#endif
 #ifdef _WIN32
 	if (isDirectX(config::RendererType))
 #ifdef TARGET_UWP

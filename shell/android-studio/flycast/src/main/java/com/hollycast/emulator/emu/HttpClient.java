@@ -49,14 +49,11 @@ import java.util.concurrent.TimeUnit;
 
 public class HttpClient {
     private CloseableHttpClient httpClient;
-    private String userAgent = "Flycast/1.0";
+    private final String userAgent = getNativeUserAgent();
 
     static { System.loadLibrary("Hollycast"); }
 
-    // Called from native code
-    public void init(String userAgent) {
-        this.userAgent = userAgent;
-    }
+    private static native String getNativeUserAgent();
 
     public int openUrl(String url_string, byte[][] content, String[] reqHeaderNames, String[] reqHeaderValues,
                        String[][] respHeaderNames, String[][] respHeaderValues, int timeoutMs, long cancellationToken, long bodyLimit)

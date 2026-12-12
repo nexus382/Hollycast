@@ -6,6 +6,7 @@
 #include "hw/mem/addrspace.h"
 #include "cfg/cfg.h"
 #include "cfg/option.h"
+#include "achievements/achievements.h"
 #include "log/LogManager.h"
 #include "ui/gui.h"
 #include "oslib/oslib.h"
@@ -38,8 +39,8 @@
 #include <memory>
 #include <vector>
 
-static std::string lastStateFile;
-static time_t lastStateTime;
+static std::atomic<u64> savestateGeneration{0};
+static std::mutex savestateWriteMutex;
 
 #if defined(__ANDROID__)
     #include <android/api-level.h>
@@ -128,6 +129,13 @@ int flycast_init(int argc, char* argv[])
 		os_CreateWindow();
 		os_SetupInput();
 
+#ifdef USE_RACHIEVEMENTS
+		if (config::EnableAchievements && !settings.naomi.slave
+				&& (config::AchievementsUseRAIntegration
+					|| (!config::AchievementsUserName.get().empty() && !config::AchievementsToken.get().empty())))
+			achievements::init();
+#endif
+
 		if(config::GDB)
 			debugger::init(config::GDBPort + config::loadInt("naomi", "BoardId"));
 		lua::init();
@@ -194,6 +202,9 @@ void flycast_term()
 	SaveSettings();
 	lua::term();
 	emu.term();
+#ifdef USE_RACHIEVEMENTS
+	achievements::term();
+#endif
 	os_DestroyWindow();
 	gui_term();
 	os_TermInput();
@@ -207,17 +218,44 @@ bool dc_savestateAllowed() {
 			&& !settings.naomi.multiboard;
 }
 
-void dc_savestate(int index, const u8 *pngData, u32 pngSize)
+enum class StateCopyResult { Copied, Empty, Failed };
+
+static StateCopyResult stageStateCopy(const std::string& source, hostfs::AtomicFile& destination)
+{
+	std::unique_ptr<hostfs::File> input(hostfs::storage().openFile(source, "rb"));
+	std::unique_ptr<hostfs::File> output(destination.takeFile());
+	if (!input || !output)
+		return StateCopyResult::Failed;
+
+	u8 buffer[64 * 1024];
+	size_t count = input->read(buffer, 1, sizeof(buffer));
+	if (count == 0)
+		return input->eof() && !input->error() ? StateCopyResult::Empty : StateCopyResult::Failed;
+	do {
+		if (output->write(buffer, 1, count) != count)
+			return StateCopyResult::Failed;
+		count = input->read(buffer, 1, sizeof(buffer));
+	} while (count != 0);
+	return input->eof() && !input->error() && output->flush() && output->close()
+		? StateCopyResult::Copied : StateCopyResult::Failed;
+}
+
+u64 dc_getSavestateGeneration()
+{
+	return savestateGeneration.load();
+}
+
+bool dc_savestate(int index, const u8 *pngData, u32 pngSize)
 {
 	if (!dc_savestateAllowed() || emu.isGgpoGuestGame())
-		return;
+		return false;
 
-	lastStateFile.clear();
+	std::lock_guard<std::mutex> lock(savestateWriteMutex);
 
 #ifdef USE_HIKARU
 	if (settings.platform.isHikaru() && !hikaru::frontend::stateReady()) {
 		os_notify("Hikaru save state is not ready", 5000);
-		return;
+		return false;
 	}
 #endif
 	Serializer ser;
@@ -246,7 +284,7 @@ void dc_savestate(int index, const u8 *pngData, u32 pngSize)
 	} catch (const std::exception& error) {
 		WARN_LOG(SAVESTATE, "Failed to serialize state: %s", error.what());
 		os_notify(i18n::T("Failed to save state"), 5000, error.what());
-		return;
+		return false;
 	}
 
 	hostfs::File *f = nullptr;
@@ -273,7 +311,6 @@ void dc_savestate(int index, const u8 *pngData, u32 pngSize)
 	else
 #endif
 	{
-		// regular file savestate
 		filename = hostfs::getSavestatePath(index, true);
 		atomicFile = std::make_unique<hostfs::AtomicFile>(hostfs::storage(), filename);
 		f = atomicFile->file();
@@ -283,7 +320,7 @@ void dc_savestate(int index, const u8 *pngData, u32 pngSize)
 	{
 		WARN_LOG(SAVESTATE, "Failed to save state - could not open %s for writing", filename.c_str());
 		os_notify(i18n::T("Cannot open save file"), 5000);
-    	return;
+		return false;
 	}
 
 	RZipFile zipFile;
@@ -311,15 +348,63 @@ void dc_savestate(int index, const u8 *pngData, u32 pngSize)
 		goto fail;
 	if (!zipFile.Finish())
 		goto fail;
-	if (atomicFile != nullptr && !atomicFile->publish())
-		goto fail;
+	if (atomicFile != nullptr)
+	{
+		auto& storage = hostfs::storage();
+		std::unique_ptr<hostfs::AtomicFile> backup;
+		try {
+			if (index >= 0 && index < NUM_SAVE_SLOTS)
+			{
+				const std::string previous = hostfs::getSavestatePath(index, false);
+				if (storage.exists(previous))
+				{
+					backup = std::make_unique<hostfs::AtomicFile>(storage, hostfs::getSavestatePath(index, true, true));
+					const auto copyResult = stageStateCopy(previous, *backup);
+					if (copyResult == StateCopyResult::Failed)
+						goto fail;
+					if (copyResult == StateCopyResult::Empty)
+						backup.reset();
+				}
+			}
+			// Stage both files first. A failed main replacement must leave the old backup alone.
+			if (!atomicFile->publish())
+				goto fail;
+		} catch (const std::exception& error) {
+			WARN_LOG(SAVESTATE, "Failed to publish state %s: %s", filename.c_str(), error.what());
+			goto fail;
+		}
+		if (backup != nullptr)
+		{
+			try {
+				if (backup->publish())
+					backup.reset();
+			} catch (const std::exception& error) {
+				WARN_LOG(SAVESTATE, "Failed to publish backup for %s: %s", filename.c_str(), error.what());
+			}
+		}
+		if (backup != nullptr)
+		{
+			try {
+				hostfs::AtomicFile rollback(storage, filename);
+				if (stageStateCopy(backup->temporaryPath(), rollback) == StateCopyResult::Copied && rollback.publish())
+					goto fail;
+			} catch (const std::exception& error) {
+				WARN_LOG(SAVESTATE, "Failed to restore state %s: %s", filename.c_str(), error.what());
+			}
+			// Keep the previous state available for recovery if the provider also refused rollback.
+			WARN_LOG(SAVESTATE, "Previous state retained at %s", backup->releaseTemporaryPath().c_str());
+			++savestateGeneration;
+			goto fail;
+		}
+		++savestateGeneration;
+	}
 
 #if defined(HAS_FMEMOPEN) && defined(USE_HIKARU)
 	if (index == -2 && settings.platform.isHikaru()) hikaru_quicksave_buf.swap(ramState);
 #endif
 	NOTICE_LOG(SAVESTATE, "Saved state to %s size %d", filename.c_str(), (int)ser.size());
 	os_notify(i18n::T("State saved"), 2000);
-	return;
+	return true;
 
 fail:
 	WARN_LOG(SAVESTATE, "Failed to save state - error writing %s", filename.c_str());
@@ -328,7 +413,7 @@ fail:
 		zipFile.Finish();
 	else if (atomicFile == nullptr)
 		delete f;
-	// delete failed savestate?
+	return false;
 }
 
 static StateLoadResult loadState(int index, const std::string& statePath)
@@ -540,11 +625,16 @@ StateLoadResult dc_loadstateForPathResult(const std::string& statePath)
 
 time_t dc_getStateCreationDate(int index)
 {
+	thread_local std::string lastStateFile;
+	thread_local time_t lastStateTime = 0;
+	thread_local u64 lastGeneration = 0;
+	const u64 generation = dc_getSavestateGeneration();
 	std::string filename = hostfs::getSavestatePath(index, false);
-	if (filename != lastStateFile)
+	if (filename != lastStateFile || generation != lastGeneration)
 	{
-		lastStateFile = filename;
 		lastStateTime = dc_getStateCreationDateForPath(filename);
+		lastStateFile = std::move(filename);
+		lastGeneration = generation;
 	}
 	return lastStateTime;
 }

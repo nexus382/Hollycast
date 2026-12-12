@@ -115,6 +115,7 @@ Option<bool> UseMipmaps("rend.UseMipmaps", true);
 Option<bool> Widescreen("rend.WideScreen");
 Option<bool> SuperWidescreen("rend.SuperWideScreen");
 Option<bool> ShowFPS("rend.ShowFPS");
+Option<bool, false> ShowBootGameFeatures("osd.ShowBootGameFeatures", true);
 Option<bool> RenderToTextureBuffer("rend.RenderToTextureBuffer");
 Option<bool> TranslucentPolygonDepthMask("rend.TranslucentPolygonDepthMask");
 Option<bool> ModifierVolumes("rend.ModifierVolumes", true);
@@ -146,6 +147,7 @@ Option<bool> DelayFrameSwapping("rend.DelayFrameSwapping", false);
 Option<bool> DelayFrameSwapping("rend.DelayFrameSwapping", true);
 #endif
 Option<bool> WidescreenGameHacks("rend.WidescreenGameHacks");
+Option<bool> FrameRateGameCheats("rend.FrameRateGameCheats");
 std::array<Option<int>, 4> CrosshairColor {
 	Option<int>("rend.CrossHairColor1"),
 	Option<int>("rend.CrossHairColor2"),
@@ -167,6 +169,12 @@ Option<std::string, false> PostProcessShaderDirectory("rend.PostProcessShaderDir
 OptionString PostProcessShaderParameters("rend.PostProcessShaderParameters");
 OptionString PostProcessShaderTechnique("rend.PostProcessShaderTechnique");
 Option<bool> VSync("rend.vsync", true);
+#ifndef LIBRETRO
+Option<bool> SmoothFramePacing("rend.SmoothFramePacing", true);
+#endif
+#if !defined(LIBRETRO) && !defined(TARGET_IPHONE) && !defined(__ANDROID__) && !defined(TARGET_UWP) && !defined(__SWITCH__)
+Option<bool, false> VariableRefreshRate("rend.VariableRefreshRate", false);
+#endif
 Option<int64_t> PixelBufferSize("rend.PixelBufferSize", 512_MB);
 Option<int> AnisotropicFiltering("rend.AnisotropicFiltering", 1);
 Option<int> TextureFiltering("rend.TextureFiltering", 0); // Default
@@ -180,6 +188,16 @@ Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", true);
 Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", false);
 #endif
 Option<bool> EmulateFramebuffer("rend.EmulateFramebuffer", false);
+// Keep the configuration keys used by the first Vulkan prototype.
+Option<bool> StereoSbs("rend.VulkanStereoSbs", false);
+Option<bool> StereoFullSbs("rend.VulkanStereoFullSbs", false);
+// Keep reading the old native-only selection as Full SBS.
+Option<bool> StereoNativeFullSbs("rend.StereoNativeFullSbs", false);
+Option<float> StereoSeparation("rend.StereoSeparation", DefaultStereoSeparation);
+Option<float> StereoConvergence("rend.StereoConvergence", DefaultStereoConvergence);
+Option<bool> StereoNearCutoffEnabled("rend.StereoNearCutoffEnabled", false);
+Option<float> StereoNearCutoff("rend.StereoNearCutoff", DefaultStereoNearCutoff);
+Option<bool> StereoSwapEyes("rend.StereoSwapEyes", false);
 Option<bool> FixUpscaleBleedingEdge("rend.FixUpscaleBleedingEdge", true);
 Option<bool> CustomGpuDriver("rend.CustomGpuDriver", false);
 Option<bool> FramePacing("rend.FramePacing", true);
@@ -287,6 +305,7 @@ Option<bool> VirtualGamepadHapticFeedback("VirtualGamepadHapticFeedback", true, 
 Option<bool> VirtualGamepadVisualFeedback("VirtualGamepadVisualFeedback", true, "input");
 // Preserve the original stick response for existing configurations.
 Option<bool> VirtualGamepadCircularStick("VirtualGamepadCircularStick", false, "input");
+Option<bool> VirtualGamepadFastForwardHold("VirtualGamepadFastForwardHold", false, "input");
 Option<int> VirtualGamepadVibration("VirtualGamepadVibration", 20, "input");
 Option<int> VirtualGamepadTransparency("VirtualGamepadTransparency", 37, "input");
 Option<int> VirtualGamepadIdleTimeout("VirtualGamepadIdleTimeout", 10, "input");
@@ -378,6 +397,24 @@ Option<std::string, false> LuaFileName("LuaFileName", "flycast.lua");
 
 Option<bool> EnableAchievements("Enabled", false, "achievements");
 Option<bool> ShowAchievementPopups("Show", true, "achievements");
+Option<bool> ShowAchievementNotifications("ShowNotifications", true, "achievements");
+Option<bool> ShowLeaderboardNotifications("ShowLeaderboardNotifications", true, "achievements");
+Option<int> AchievementNotificationDuration("NotificationDuration", 5, "achievements");
+Option<int> LeaderboardNotificationDuration("LeaderboardNotificationDuration", 5, "achievements");
+Option<int> AchievementNotificationCorner("NotificationCorner", 0, "achievements");
+Option<int> AchievementNotificationOpacity("NotificationOpacity", 100, "achievements");
+Option<int> AchievementNotificationSize("NotificationSize", 100, "achievements");
+Option<bool> ShowAchievementChallengeIndicators("ShowChallengeIndicators", true, "achievements");
+Option<bool> ShowAchievementProgressIndicators("ShowProgressIndicators", true, "achievements");
+Option<int> AchievementIndicatorCorner("IndicatorCorner", 0, "achievements");
+Option<int> AchievementIndicatorSize("IndicatorSize", 100, "achievements");
+Option<bool> AchievementsSoundEffects("SoundEffects", false, "achievements");
+Option<bool> AchievementsLoginSound("LoginSound", false, "achievements");
+Option<bool> AchievementsUnlockSound("UnlockSound", false, "achievements");
+Option<bool> AchievementsLeaderboardSound("LeaderboardSound", false, "achievements");
+Option<bool> AchievementsGameCompleteSound("GameCompleteSound", false, "achievements");
+Option<bool> AchievementsGameSetSound("GameSetSound", false, "achievements");
+Option<bool> AchievementsLeaderboardCancelSound("LeaderboardCancelSound", false, "achievements");
 Option<bool> AchievementsHardcoreMode("HardcoreMode", false, "achievements");
 Option<bool, false> AchievementsUseRAIntegration("UseRAIntegration", false, "achievements");
 OptionString AchievementsUserName("UserName", "", "achievements");

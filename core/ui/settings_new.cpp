@@ -92,6 +92,7 @@
 #include <cctype>
 #include <cstring>
 #include <cfloat>
+#include <string_view>
 #ifdef TARGET_MAC
 #include <cerrno>
 #include <spawn.h>
@@ -320,7 +321,6 @@ float g_twoLineRowExtraHeightPx = 0.0f;
 bool g_twoLineRowSeparatorsEnabled = false;
 float g_twoLineRowSeparatorAlpha = 0.5f;
 static float g_twoLineRowStartScreenX = 0.0f;
-static float g_twoLineRowEndScreenX = 0.0f;
 static float g_twoLineRowEndScreenY = 0.0f;
 bool g_mapleDevicesChangedInSettings = false;
 static bool g_scrollToBoxArtSection = false;
@@ -342,7 +342,7 @@ static int g_tabSlideDirection = 0;
 static bool g_tabSlideFocusContent = false;
 static constexpr double kTabSlideSeconds = 0.18;
 static std::string g_settingsFooterText;
-static constexpr float kSettingsFooterHeightPx = 42.0f;
+static constexpr int kSettingsHelpLines = 4;
 
 #if defined(__ANDROID__)
 struct SettingsAndroidScaleState
@@ -410,15 +410,6 @@ static float SettingsFixedLayoutScaled(float px)
 #endif
 }
 
-static float SettingsFixedFooterScaled(float px)
-{
-#if defined(__ANDROID__)
-	return SettingsFixedLayoutScaled(px) * 0.85f;
-#else
-	return uiScaled(px);
-#endif
-}
-
 static float SettingsFixedNavigationScaled(float px)
 {
 #if defined(__ANDROID__)
@@ -439,24 +430,28 @@ static bool UseCompactSettingsLayout()
 	return displaySize.x < SettingsLayoutScaled(960.0f) || displaySize.y < SettingsLayoutScaled(720.0f);
 }
 
+static float SettingsFooterStatusHeight()
+{
+	return SettingsPreviewFontSize(settingsTitleFont) + SettingsLayoutScaled(10.0f);
+}
+
 static float SettingsFooterHeight()
 {
-#if defined(__ANDROID__)
-	const float displayHeight = ImGui::GetIO().DisplaySize.y;
-	const float maximumHeight = displayHeight * 0.24f;
-	if (!UseCompactSettingsLayout())
-		return std::min(SettingsFixedFooterScaled(kSettingsFooterHeightPx), maximumHeight);
-
-	const float minimumHeight = displayHeight * 0.14f;
-	return std::clamp(SettingsFixedFooterScaled(kSettingsFooterHeightPx), minimumHeight, maximumHeight);
-#else
-	return SettingsFixedFooterScaled(kSettingsFooterHeightPx);
-#endif
+	const float lineHeight = SettingsPreviewFontSize(settingsTitleFont);
+	const float height = kSettingsHelpLines * lineHeight + SettingsLayoutScaled(10.0f)
+			+ SettingsFooterStatusHeight();
+	return std::min(height, ImGui::GetIO().DisplaySize.y * 0.5f);
 }
 
 static float SettingsFooterGap()
 {
 	return UseCompactSettingsLayout() ? SettingsLayoutScaled(1.0f) : SettingsLayoutScaled(2.0f);
+}
+
+static float SettingsFooterSpace(float density)
+{
+	// EndChild advances with the pane's spacing. The spacer uses the parent style.
+	return SettingsFooterHeight() + SettingsFooterGap() + ImGui::GetStyle().ItemSpacing.y * (density + 1.0f);
 }
 
 // Visual-only toggle switch rendering (no interaction)
@@ -588,6 +583,10 @@ static const char* GetTabHelpText(SettingsTab tab)
 		return T("Controller devices, mappings, sensitivity, and input behavior. Highlight or select a setting to see setup tips and tradeoffs.");
 	case SettingsTab::Network:
 		return T("Online play, server, match code, and link features. Highlight or select a setting for connection details and recommendations.");
+#ifdef USE_RACHIEVEMENTS
+	case SettingsTab::RetroAchievements:
+		return T("Manage your RetroAchievements account, Hardcore Mode, sounds, and on-screen notifications.");
+#endif
 	case SettingsTab::Advanced:
 		return T("Power-user options, debugging, underclocking, overlays, and developer tools. Highlight or select a setting for deeper explanations.");
 	case SettingsTab::About:
@@ -720,16 +719,51 @@ static ImU32 FooterTextWeightColor(const ImVec4& color, float alphaScale)
 }
 
 static void AddWeightedFooterText(ImDrawList* drawList, ImFont* font, float fontSize,
-	const ImVec2& pos, const ImVec4& color, const char* text, float wrapWidth)
+	const ImVec2& pos, const ImVec4& color, const char* text, const char* textEnd = nullptr)
 {
 	const ImU32 textColor = ImGui::ColorConvertFloat4ToU32(color);
-	drawList->AddText(font, fontSize, pos, textColor, text, nullptr, wrapWidth);
+	drawList->AddText(font, fontSize, pos, textColor, text, textEnd);
 
 	// Low-DPI and lower-quality panels can make the details footer look too thin.
 	// A 33% strength subpixel overdraw gives this box more weight without changing
 	// font metrics, wrapping, or the user's theme colors.
 	drawList->AddText(font, fontSize, ImVec2(pos.x + 0.6f, pos.y),
-		FooterTextWeightColor(color, 0.33f), text, nullptr, wrapWidth);
+		FooterTextWeightColor(color, 0.33f), text, textEnd);
+}
+
+static void RenderSettingsFooterHelp(ImDrawList* drawList, const ImVec2& pos, float width, int lineCount)
+{
+	if (width <= 0.0f || lineCount <= 0 || g_settingsFooterText.empty())
+		return;
+
+	ImFont* font = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
+	const float fontSize = SettingsPreviewFontSize(font);
+	const ImVec4 color = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+	const char* line = g_settingsFooterText.data();
+	const char* end = line + g_settingsFooterText.size();
+	drawList->PushClipRect(pos, pos + ImVec2(width, lineCount * fontSize), true);
+	for (int i = 0; i < lineCount && line < end; ++i)
+	{
+		const char* lineEnd = font->CalcWordWrapPosition(fontSize, line, end, width);
+		const char* next = ImTextCalcWordWrapNextLineStart(lineEnd, end);
+		const ImVec2 linePos(pos.x, pos.y + i * fontSize);
+		if (i == lineCount - 1 && next < end)
+		{
+			const float ellipsisWidth = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, "...").x;
+			if (width > ellipsisWidth)
+				font->CalcTextSizeA(fontSize, width - ellipsisWidth, 0.0f, line, lineEnd, &lineEnd);
+			else
+				lineEnd = line;
+			while (lineEnd > line && ImCharIsBlankA(lineEnd[-1]))
+				--lineEnd;
+			const std::string shortened = std::string(line, lineEnd) + "...";
+			AddWeightedFooterText(drawList, font, fontSize, linePos, color, shortened.c_str());
+		}
+		else
+			AddWeightedFooterText(drawList, font, fontSize, linePos, color, line, lineEnd);
+		line = next;
+	}
+	drawList->PopClipRect();
 }
 
 static void ResetGeneralPageSettings()
@@ -772,22 +806,29 @@ static void RenderSettingsFooterBar()
 	drawList->AddLine(footerMin, ImVec2(footerMin.x + footerWidth, footerMin.y),
 		ImGui::ColorConvertFloat4ToU32(border), 1.0f);
 
-	// The General page can be returned to its defaults from here.
+	const float padY = SettingsLayoutScaled(5.0f);
+	const float fontSize = SettingsPreviewFontSize(settingsTitleFont);
+	const float resetHeight = SettingsFooterStatusHeight();
+	const float statusY = footerHeight - resetHeight;
+	const int helpLines = std::min(kSettingsHelpLines,
+			static_cast<int>((statusY - padY * 2.0f) / fontSize + 0.01f));
+	RenderSettingsFooterHelp(drawList, footerMin + ImVec2(padX, padY), footerWidth - padX * 2.0f, helpLines);
+
+	// The status controls sit below the help so translations have the full width.
 	float resetWidth = 0.0f;
-	const float resetHeight = footerHeight - SettingsLayoutScaled(10.0f);
 	if (isGeneral)
 	{
 		ImFont* textFont = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
 		ImFont* iconFont = settingsIconFont != nullptr ? settingsIconFont : textFont;
-		const float fontSize = ImGui::GetFontSize();
-		resetWidth = textFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, T("Reset this page")).x
-			+ iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, ICON_FA_ROTATE_LEFT).x
+		resetWidth = textFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, T("Reset this page")).x
+			+ iconFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, ICON_FA_ROTATE_LEFT).x
 			+ SettingsLayoutScaled(26.0f);
-		ImGui::SetCursorPos(ImVec2(footerWidth - padX - resetWidth, (footerHeight - resetHeight) * 0.5f));
+		resetWidth = std::min(resetWidth, std::max(1.0f, footerWidth - padX * 2.0f));
+		ImGui::SetCursorPos(ImVec2(footerWidth - padX - resetWidth, std::max(0.0f, statusY)));
 		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
 		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
 		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_FrameBgHovered));
-		const bool resetPressed = ImGui::Button("##ResetThisPage", ImVec2(resetWidth, resetHeight));
+		const bool resetPressed = ImGui::Button("##ResetThisPage", ImVec2(resetWidth, std::min(resetHeight, footerHeight)));
 		ImGui::PopStyleColor(3);
 		const ImVec2 btnMin = ImGui::GetItemRectMin();
 		const ImVec2 btnMax = ImGui::GetItemRectMax();
@@ -795,51 +836,36 @@ static void RenderSettingsFooterBar()
 		const ImU32 color = ImGui::GetColorU32(highlighted ? ImGuiCol_Text : ImGuiCol_TextDisabled);
 		const ImVec4 clipRect(btnMin.x, btnMin.y, btnMax.x, btnMax.y);
 		float x = btnMin.x + SettingsLayoutScaled(8.0f);
-		const float y = btnMin.y + (btnMax.y - btnMin.y - ImGui::GetTextLineHeight()) * 0.5f;
+		const float y = btnMin.y + (btnMax.y - btnMin.y - fontSize) * 0.5f;
 		drawList->AddText(iconFont, fontSize, ImVec2(x, y), color, ICON_FA_ROTATE_LEFT, nullptr, 0.0f, &clipRect);
-		x += iconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, ICON_FA_ROTATE_LEFT).x + SettingsLayoutScaled(8.0f);
+		x += iconFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, ICON_FA_ROTATE_LEFT).x + SettingsLayoutScaled(8.0f);
 		drawList->AddText(textFont, fontSize, ImVec2(x, y), color, T("Reset this page"), nullptr, 0.0f, &clipRect);
 		if (resetPressed)
 			ResetGeneralPageSettings();
 	}
 
-	// Autosave note on the left.
-	const float textY = (footerHeight - ImGui::GetTextLineHeight()) * 0.5f;
-	ImGui::SetCursorPos(ImVec2(padX, textY));
-	if (settingsIconFont != nullptr)
+	const float statusMaxX = footerMin.x + footerWidth - padX - resetWidth;
+	if (statusMaxX > footerMin.x + padX)
 	{
-		ImGui::PushFont(settingsIconFont);
-		ImGui::PushStyleColor(ImGuiCol_Text, SettingsSuccessColor());
-		ImGui::TextUnformatted(ICON_FA_CIRCLE_CHECK);
-		ImGui::PopStyleColor();
-		ImGui::PopFont();
-		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-	}
-	ImGui::TextUnformatted(T("Changes save automatically"));
-
-	// Context help: the first line of the current setting's explanation.
-	std::string helpTitle = g_settingsFooterText;
-	if (const size_t newline = helpTitle.find('\n'); newline != std::string::npos)
-		helpTitle.resize(newline);
-	if (!helpTitle.empty())
-	{
-		ImFont* font = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
-		const float fontSize = SettingsPreviewFontSize(font);
-		const float autosaveWidth = (settingsIconFont != nullptr
-				? settingsIconFont->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, ICON_FA_CIRCLE_CHECK).x + SettingsLayoutScaled(8.0f)
-				: 0.0f)
-			+ font->CalcTextSizeA(fontSize, FLT_MAX, -1.0f, T("Changes save automatically")).x;
-		const float helpX = footerMin.x + padX + autosaveWidth + SettingsLayoutScaled(28.0f);
-		const float helpMaxX = footerMin.x + footerWidth - padX
-			- (isGeneral ? resetWidth + SettingsLayoutScaled(16.0f) : 0.0f);
-		if (helpMaxX > helpX)
+		const float textY = std::max(0.0f, statusY) + padY;
+		drawList->PushClipRect(footerMin + ImVec2(padX, std::max(0.0f, statusY)),
+				ImVec2(statusMaxX, footerMin.y + footerHeight), true);
+		ImGui::SetCursorPos(ImVec2(padX, textY));
+		if (settingsIconFont != nullptr)
 		{
-			drawList->PushClipRect(ImVec2(helpX, footerMin.y), ImVec2(helpMaxX, footerMin.y + footerHeight), true);
-			AddWeightedFooterText(drawList, font, fontSize,
-				ImVec2(helpX, footerMin.y + textY), ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
-				helpTitle.c_str(), 0.0f);
-			drawList->PopClipRect();
+			ImGui::PushFont(settingsIconFont, fontSize);
+			ImGui::PushStyleColor(ImGuiCol_Text, SettingsSuccessColor());
+			ImGui::TextUnformatted(ICON_FA_CIRCLE_CHECK);
+			ImGui::PopStyleColor();
+			ImGui::PopFont();
+			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
 		}
+		ImGui::PushFont(settingsTitleFont, fontSize);
+		const std::string note = middleEllipsis(T("Changes save automatically"),
+				std::max(0.0f, statusMaxX - ImGui::GetCursorScreenPos().x - padX));
+		ImGui::TextUnformatted(note.c_str());
+		ImGui::PopFont();
+		drawList->PopClipRect();
 	}
 
 	ImGui::EndChild();
@@ -854,8 +880,40 @@ ImVec2 BeginTwoLineSettingRowContent()
 	return line1Start;
 }
 
-bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip, bool disabled)
+static std::string_view CompactSettingsDescription(const char* description)
 {
+	if (description == nullptr)
+		return {};
+
+	// In "Title\nBody" help text, the first body line is the inline summary.
+	std::string_view text(description);
+	if (const size_t newline = text.find('\n'); newline != std::string_view::npos)
+	{
+		const size_t body = text.find_first_not_of(" \t\r\n", newline + 1);
+		if (body != std::string_view::npos)
+			text.remove_prefix(body);
+	}
+	text = text.substr(0, text.find('\n'));
+	const size_t end = text.find_last_not_of(" \t\r");
+	return end == std::string_view::npos ? std::string_view{} : text.substr(0, end + 1);
+}
+
+bool BeginTwoLineSettingRow(const char* rowId, const char* description, const char* tooltip, bool disabled)
+{
+	const std::string_view summary = CompactSettingsDescription(description);
+	ImFont* font = settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont();
+	const float fontSize = SettingsPreviewFontSize(font);
+	const float indent = SettingsLayoutScaled(28.0f);
+	const float width = ImGui::GetContentRegionAvail().x - indent - SettingsLayoutScaled(16.0f);
+	const bool showSummary = !summary.empty() && width > 0.0f;
+	float rowHeight = TwoLineSettingRowHeight();
+	if (showSummary)
+	{
+		const float textHeight = font->CalcTextSizeA(fontSize, FLT_MAX, width,
+				summary.data(), summary.data() + summary.size()).y;
+		rowHeight += std::max(0.0f, textHeight - fontSize);
+	}
+	const ImVec2 rowStart = ImGui::GetCursorScreenPos();
 	ImGuiSelectableFlags rowFlags = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap;
 	if (disabled)
 		rowFlags |= ImGuiSelectableFlags_Disabled;
@@ -863,12 +921,11 @@ bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip, bool disable
 	ImguiStyleVar rowRounding(ImGuiStyleVar_FrameRounding, SettingsLayoutScaled(8.0f));
 	const ImVec2 itemSpacing = ImGui::GetStyle().ItemSpacing;
 	ImguiStyleVar rowItemSpacing(ImGuiStyleVar_ItemSpacing, ImVec2(itemSpacing.x, 0.0f));
-	const bool clicked = ImGui::Selectable(rowId, false, rowFlags, ImVec2(0.0f, TwoLineSettingRowHeight()));
+	const bool clicked = ImGui::Selectable(rowId, false, rowFlags, ImVec2(0.0f, rowHeight));
 	g_twoLineRowStartScreenX = ImGui::GetItemRectMin().x;
-	g_twoLineRowEndScreenX = ImGui::GetItemRectMax().x;
 	g_twoLineRowEndScreenY = ImGui::GetItemRectMax().y;
-	if (tooltip != nullptr && (ImGui::IsItemHovered() || ImGui::IsItemFocused()))
-		SetSettingsFooterText(tooltip);
+	if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
+		SetSettingsFooterText(tooltip != nullptr ? tooltip : description);
 
 	if (g_twoLineRowSeparatorsEnabled)
 	{
@@ -885,6 +942,14 @@ bool BeginTwoLineSettingRow(const char* rowId, const char* tooltip, bool disable
 		);
 	}
 
+	if (showSummary)
+	{
+		const ImVec2 pos = rowStart + ImVec2(indent, TwoLineSettingContentOffsetY() + TwoLineSettingSecondaryLineOffsetY());
+		const ImVec4 textColor = ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_Text),
+				ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), 0.5f);
+		ImGui::GetWindowDrawList()->AddText(font, fontSize, pos, ImGui::GetColorU32(textColor),
+				summary.data(), summary.data() + summary.size(), width);
+	}
 	return clicked && !disabled;
 }
 
@@ -893,62 +958,6 @@ void EndTwoLineSettingRow()
 	ImGui::SetCursorScreenPos(ImVec2(g_twoLineRowStartScreenX, g_twoLineRowEndScreenY));
 	ImguiStyleVar rowGapSpacing(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0.0f));
 	ImGui::Dummy(ImVec2(0.0f, TwoLineSettingRowGap()));
-}
-
-void RenderTwoLineSettingDescription(const ImVec2& line1Start, const char* description)
-{
-	if (description == nullptr || description[0] == '\0')
-		return;
-
-	// Keep inline row descriptions compact: if text uses "Title\nBody",
-	// show the first body line (or title when no body exists).
-	auto compactDescriptionLine = [](const char* text) -> std::string
-	{
-		if (text == nullptr || text[0] == '\0')
-			return {};
-		const char* start = text;
-		const char* firstNewline = strchr(text, '\n');
-		if (firstNewline != nullptr)
-		{
-			start = firstNewline + 1;
-			while (*start == ' ' || *start == '\t' || *start == '\n' || *start == '\r')
-				++start;
-			if (*start == '\0')
-				start = text;
-		}
-		const char* end = strchr(start, '\n');
-		if (end == nullptr)
-			end = start + strlen(start);
-		while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
-			--end;
-		return std::string(start, end);
-	};
-	const std::string compactLine = compactDescriptionLine(description);
-	if (compactLine.empty())
-		return;
-
-	ImGui::SetCursorPos(ImVec2(
-		line1Start.x + SettingsLayoutScaled(28.0f),
-		line1Start.y + TwoLineSettingSecondaryLineOffsetY()
-	));
-	ImGui::PushFont(settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont());
-
-	const ImVec4 normalColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-	const ImVec4 disabledColor = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
-	const ImVec4 textColor((normalColor.x + disabledColor.x) * 0.5f,
-			(normalColor.y + disabledColor.y) * 0.5f,
-			(normalColor.z + disabledColor.z) * 0.5f, 1.0f);
-	ImGui::PushStyleColor(ImGuiCol_Text, textColor);
-	const float wrapWidth = std::max(SettingsLayoutScaled(80.0f),
-		g_twoLineRowEndScreenX - ImGui::GetCursorScreenPos().x - SettingsLayoutScaled(16.0f));
-	const ImVec2 textMin = ImGui::GetCursorScreenPos();
-	ImGui::PushClipRect(textMin, ImVec2(g_twoLineRowEndScreenX - SettingsLayoutScaled(8.0f), g_twoLineRowEndScreenY - SettingsLayoutScaled(2.0f)), true);
-	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapWidth);
-	ImGui::TextUnformatted(compactLine.c_str());
-	ImGui::PopTextWrapPos();
-	ImGui::PopClipRect();
-	ImGui::PopStyleColor();
-	ImGui::PopFont();
 }
 
 static const char* GetPopupId(const SettingsUI::PopupConfig& popupCfg)
@@ -1014,7 +1023,7 @@ bool RenderGeneralPopupSettingRow(const char* id, const char* description,
 		popupCfg.slider.preferTextEntry = false;
 	}
 
-	const bool rowActivated = BeginTwoLineSettingRow("##row", rowTooltip, disabled);
+	const bool rowActivated = BeginTwoLineSettingRow("##row", description, rowTooltip, disabled);
 #ifdef HOLLYCAST_TEST_HARNESS
 	const std::uint32_t rowItemId = test_harness::ui::collectingInspection() ? test_harness::ui::lastItemId() : 0;
 #endif
@@ -1122,7 +1131,6 @@ bool RenderGeneralPopupSettingRow(const char* id, const char* description,
 		ImGui::GetWindowDrawList()->AddText(settingsIconFont, iconSize, iconPos,
 			ImGui::GetColorU32(ImGuiCol_TextDisabled), ICON_FA_CIRCLE_INFO);
 	}
-	RenderTwoLineSettingDescription(line1Start, description);
 	EndTwoLineSettingRow();
 	ImGui::PopID();
 	return rowActivated;
@@ -1159,11 +1167,11 @@ static void RenderGeneralInfoRow(const char* id, const char* icon, const char* l
 {
 	ImGui::PushID(id);
 	const char* rowTooltip = tooltip != nullptr ? tooltip : description;
-	BeginTwoLineSettingRow("##row", rowTooltip, true);
+	BeginTwoLineSettingRow("##row", description, rowTooltip, true);
 #ifdef HOLLYCAST_TEST_HARNESS
 	const std::uint32_t rowItemId = test_harness::ui::collectingInspection() ? test_harness::ui::lastItemId() : 0;
 #endif
-	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+	BeginTwoLineSettingRowContent();
 
 	SettingIcon(icon, SettingsLayoutSize(20.0f, 20.0f));
 	ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -1171,7 +1179,6 @@ static void RenderGeneralInfoRow(const char* id, const char* icon, const char* l
 	ImGui::TextUnformatted(label);
 	ImGui::PopFont();
 	RenderGeneralRightValue(value, 280.0f, 0.0f, disabledValue);
-	RenderTwoLineSettingDescription(line1Start, description);
 	EndTwoLineSettingRow();
 #ifdef HOLLYCAST_TEST_HARNESS
 	if (rowItemId != 0)
@@ -1190,7 +1197,7 @@ static void manageSinglePath(const char* label, config::Option<std::string, fals
 #ifdef HOLLYCAST_TEST_HARNESS
 	const std::uint32_t rowItemId = test_harness::ui::collectingInspection() ? test_harness::ui::lastItemId() : 0;
 #endif
-	const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+	BeginTwoLineSettingRowContent();
 
 	SettingIcon(ICON_FA_FOLDER_OPEN, SettingsLayoutSize(20.0f, 20.0f));
 	ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -1231,7 +1238,6 @@ static void manageSinglePath(const char* label, config::Option<std::string, fals
 		RenderGeneralRightValue(T("Set Path"), 280.0f, 0.0f, true);
 	}
 
-	RenderTwoLineSettingDescription(line1Start, helpText);
 	EndTwoLineSettingRow();
 #ifdef HOLLYCAST_TEST_HARNESS
 	if (rowItemId != 0)
@@ -1283,8 +1289,10 @@ static void managePathList(const char* label, const std::string& singularLabel, 
 	for (u32 i = 0; i < paths.size(); i++)
 	{
 		ImGui::PushID(static_cast<int>(i));
-		const bool rowActivated = BeginTwoLineSettingRow("##row", helpText);
-		const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+		snprintf(buffer, sizeof(buffer), T("Additional %s path"), singularLabel.c_str());
+		const char* desc = (i == 0) ? helpText : buffer;
+		const bool rowActivated = BeginTwoLineSettingRow("##row", desc, helpText);
+		BeginTwoLineSettingRowContent();
 		(void)rowActivated;
 
 		SettingIcon(ICON_FA_FOLDER_OPEN, SettingsLayoutSize(20.0f, 20.0f));
@@ -1314,18 +1322,14 @@ static void managePathList(const char* label, const std::string& singularLabel, 
 		if (SettingsIconButton("##DeletePath", ICON_FA_TRASH_CAN, ImVec2(buttonWidth, buttonHeight)))
 			to_delete = static_cast<int>(i);
 
-		snprintf(buffer, sizeof(buffer), T("Additional %s path"), singularLabel.c_str());
-		const std::string additionalDesc = buffer;
-		const char* desc = (i == 0) ? helpText : additionalDesc.c_str();
-		RenderTwoLineSettingDescription(line1Start, desc);
 		EndTwoLineSettingRow();
 		ImGui::PopID();
 	}
 
 	ImGui::PushID("AddPathRow");
 	{
-		const bool addRowActivated = BeginTwoLineSettingRow("##row", helpText);
-		const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+		const bool addRowActivated = BeginTwoLineSettingRow("##row", addRowDescription.c_str(), helpText);
+		BeginTwoLineSettingRowContent();
 
 		SettingIcon(ICON_FA_PLUS, SettingsLayoutSize(20.0f, 20.0f));
 		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -1333,7 +1337,6 @@ static void managePathList(const char* label, const std::string& singularLabel, 
 		ImGui::TextUnformatted(addRowLabel.c_str());
 		ImGui::PopFont();
 		RenderGeneralRightValue(T("Select Path"), 280.0f, 0.0f, true);
-		RenderTwoLineSettingDescription(line1Start, addRowDescription.c_str());
 		EndTwoLineSettingRow();
 		openPopup = addRowActivated;
 	}
@@ -1602,9 +1605,15 @@ static const SettingsTabInfo kSettingsTabs[] = {
 	{ "Audio", ICON_FA_VOLUME_HIGH, "Sound output, mixing and latency." },
 	{ "Controls", ICON_FA_GAMEPAD, "Controllers, mappings and input behavior." },
 	{ "Network", ICON_FA_SHARE_NODES, "Online play, servers and link features." },
+#ifdef USE_RACHIEVEMENTS
+	{ "RetroAchievements", ICON_FA_TROPHY, "Achievement tracking, sounds, and notifications." },
+#endif
 	{ "Advanced", ICON_FA_SLIDERS, "Power-user and developer options." },
 	{ "About", ICON_FA_CIRCLE_INFO, "Version, credits and project information." },
 };
+#ifdef USE_RACHIEVEMENTS
+static void renderRetroAchievementsTab();
+#endif
 static const SettingsTabInfo& GetTabInfo(SettingsTab tab)
 {
 	static const SettingsTabInfo unknown{ "Unknown", ICON_FA_GEAR, "" };
@@ -1650,7 +1659,7 @@ static float SettingsNavigationWidth(const char* exitLabel)
 	const float desiredWidth = std::max(themedWidth, labelWidth + SettingsLayoutScaled(24.0f));
 	return std::clamp(desiredWidth, minWidth, maxWidth);
 #else
-	const float minWidth = uiScaled(208.0f);
+	const float minWidth = std::min(uiScaled(208.0f), displaySize.x * 0.38f);
 	const float maxWidth = std::clamp(displaySize.x * 0.22f, minWidth, uiScaled(330.0f));
 	const float layoutWidth = UseCompactSettingsLayout() ? displaySize.x * 0.16f : uiScaled(245.0f);
 
@@ -1848,6 +1857,9 @@ static const char* kSettingsTabKeywords[] = {
 	"audio sound volume latency mixing output speakers",
 	"controls controller gamepad mapping keyboard buttons sensitivity input",
 	"network online server netplay match link dcnet",
+#ifdef USE_RACHIEVEMENTS
+	"retro achievements trophies account hardcore notifications popups toasts leaderboards",
+#endif
 	"advanced debug underclock developer experimental power rewind",
 	"about version credits license links",
 };
@@ -1883,7 +1895,7 @@ static SettingsTab FindSettingsTabForQuery(const char* rawQuery)
 	return SettingsTab::Count;
 }
 
-static void RenderSettingsContentHeader()
+static void RenderSettingsContentHeader(bool focusSearch)
 {
 	const SettingsTab tab = g_state.currentTab;
 	if ((ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeySuper)
@@ -1896,15 +1908,22 @@ static void RenderSettingsContentHeader()
 
 	if (largeFont != nullptr)
 		ImGui::PushFont(largeFont, SettingsLayoutScaled(30.0f));
-	ImGui::TextUnformatted(getTabName(tab));
+	const char* title = getTabName(tab);
+	const float titleWidth = ImGui::CalcTextSize(title).x;
+	ImGui::PushTextWrapPos(0.0f);
+	ImGui::TextUnformatted(title);
+	ImGui::PopTextWrapPos();
 	if (largeFont != nullptr)
 		ImGui::PopFont();
 	const float titleBottomY = ImGui::GetCursorPosY();
 
-	// Search box on the title row. Enter jumps to the matching page.
-	const float searchWidth = std::clamp(SettingsLayoutScaled(320.0f),
-		SettingsLayoutScaled(170.0f), availWidth * 0.45f);
-	ImGui::SetCursorPos(ImVec2(startX + availWidth - searchWidth, headerTop.y + SettingsLayoutScaled(2.0f)));
+	// Stack Search below the title when both no longer fit on the same row.
+	const float inlineSearchWidth = std::min(SettingsLayoutScaled(320.0f), availWidth * 0.45f);
+	const bool inlineSearch = inlineSearchWidth >= SettingsLayoutScaled(170.0f)
+			&& titleWidth + ImGui::GetStyle().ItemSpacing.x + inlineSearchWidth <= availWidth;
+	const float searchWidth = inlineSearch ? inlineSearchWidth : std::max(1.0f, availWidth);
+	if (inlineSearch)
+		ImGui::SetCursorPos(ImVec2(startX + availWidth - searchWidth, headerTop.y + SettingsLayoutScaled(2.0f)));
 	if (g_focusSettingsSearch)
 	{
 		ImGui::SetKeyboardFocusHere();
@@ -1924,6 +1943,9 @@ static void RenderSettingsContentHeader()
 			SetSettingsFooterText(T("No settings page matches that search."));
 	}
 	ImGui::PopStyleVar(2);
+	if (focusSearch)
+		// Controller navigation highlights Search without entering text edit mode.
+		FocusCurrentSettingsItem();
 	{
 		const ImVec2 boxMin = ImGui::GetItemRectMin();
 		const ImVec2 boxMax = ImGui::GetItemRectMax();
@@ -1948,17 +1970,27 @@ static void RenderSettingsContentHeader()
 		const ImVec2 badgeMin(boxMax.x - badgeText.x - SettingsLayoutScaled(18.0f),
 			boxMin.y + SettingsLayoutScaled(5.0f));
 		const ImVec2 badgeMax(boxMax.x - SettingsLayoutScaled(6.0f), boxMax.y - SettingsLayoutScaled(5.0f));
-		drawList->AddRectFilled(badgeMin, badgeMax, ImGui::GetColorU32(ImGuiCol_FrameBgHovered),
-			SettingsLayoutScaled(5.0f));
-		drawList->AddText(badgeFont, badgeFontSize,
-			ImVec2(badgeMin.x + SettingsLayoutScaled(6.0f), badgeMin.y + (badgeMax.y - badgeMin.y - badgeText.y) * 0.5f),
-			dimColor, shortcutLabel);
+		if (inlineSearch && !ImGui::IsItemActive())
+		{
+			const float hintWidth = ImGui::CalcTextSize(g_settingsSearchBuffer[0] == '\0'
+					? T("Search settings") : g_settingsSearchBuffer).x;
+			if (badgeMin.x >= boxMin.x + SettingsLayoutScaled(40.0f) + hintWidth)
+			{
+				drawList->AddRectFilled(badgeMin, badgeMax, ImGui::GetColorU32(ImGuiCol_FrameBgHovered),
+					SettingsLayoutScaled(5.0f));
+				drawList->AddText(badgeFont, badgeFontSize,
+					ImVec2(badgeMin.x + SettingsLayoutScaled(6.0f), badgeMin.y + (badgeMax.y - badgeMin.y - badgeText.y) * 0.5f),
+					dimColor, shortcutLabel);
+			}
+		}
 		if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
 			SetSettingsFooterText(T("Search settings: type a setting name and press Enter to open its page."));
 	}
 
-	ImGui::SetCursorPos(ImVec2(startX, titleBottomY + SettingsLayoutScaled(4.0f)));
-	ImGui::TextDisabled("%s", GetTabSubtitle(tab));
+	ImGui::SetCursorPos(ImVec2(startX, std::max(titleBottomY, ImGui::GetCursorPosY()) + SettingsLayoutScaled(4.0f)));
+	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+	ImGui::TextWrapped("%s", GetTabSubtitle(tab));
+	ImGui::PopStyleColor();
 	ImGui::Spacing();
 
 	// While typing, offer the matching pages directly; Enter opens the first.
@@ -1992,15 +2024,14 @@ static void renderNavigationRail(const std::function<void()>& exitSettings, cons
 {
 	const float navWidth = SettingsNavigationWidth(exitLabel);
 	const float density = CustomTheme::activeLayout().density;
-	const float footerGap = SettingsFooterGap();
-	const float footerHeight = SettingsFooterHeight();
+	const float footerSpace = SettingsFooterSpace(density);
 	const bool focusSelectedTab = g_focusSettingsNavigation;
 
 	// Left navigation rail: 225px wide child window
 	// Match the main content column height so the shared footer sits flush below both panels.
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, ImGui::GetStyle().ItemSpacing.y * density));
 	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y * density));
-	ImGui::BeginChild("NavigationRail", ImVec2(navWidth, -(footerHeight + footerGap)),
+	ImGui::BeginChild("NavigationRail", ImVec2(navWidth, -footerSpace),
 	                  ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened,
 	                  ImGuiWindowFlags_DragScrolling);
 	ImGui::SetWindowFontScale(SettingsTextPreviewScale());
@@ -2129,15 +2160,12 @@ static void renderNavigationRail(const std::function<void()>& exitSettings, cons
 static void renderContentArea()
 {
 	const float density = CustomTheme::activeLayout().density;
-	const float footerGap = SettingsFooterGap();
-	const float footerHeight = SettingsFooterHeight();
+	const float footerSpace = SettingsFooterSpace(density);
 	const bool focusContent = g_focusSettingsContent;
 
 	// Right content area: fills remaining space
 	// ImGui::SameLine() positions this after the navigation rail
 	// No width specified means it takes all remaining space
-	if (focusContent)
-		ImGui::SetNextWindowFocus();
 	if (g_resetSettingsContentScroll)
 	{
 		ImGui::SetNextWindowScroll(ImVec2(-1.f, 0.f));
@@ -2145,16 +2173,14 @@ static void renderContentArea()
 	}
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, ImGui::GetStyle().ItemSpacing.y * density));
 	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y * density));
-	ImGui::BeginChild("ContentArea", ImVec2(0, -(footerHeight + footerGap)),
+	ImGui::BeginChild("ContentArea", ImVec2(0, -footerSpace),
 	                  ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened,
 	                  ImGuiWindowFlags_DragScrolling);
 	ImGui::SetWindowFontScale(SettingsTextPreviewScale());
 	g_focusSettingsContent = false;
 
-	if (focusContent)
-		ImGui::SetKeyboardFocusHere();
 	g_contentWindow = ImGui::GetCurrentWindow();
-	RenderSettingsContentHeader();
+	RenderSettingsContentHeader(focusContent);
 	const bool sliding = g_tabSlideStart >= 0.0;
 	const int firstVertex = g_contentWindow->DrawList->VtxBuffer.Size;
 	// Animation changes presentation only. Input is disabled until the visual
@@ -2188,6 +2214,11 @@ static void renderContentArea()
 	case SettingsTab::Network:
 		renderNetworkTab();
 		break;
+#ifdef USE_RACHIEVEMENTS
+	case SettingsTab::RetroAchievements:
+		renderRetroAchievementsTab();
+		break;
+#endif
 	case SettingsTab::Advanced:
 		renderAdvancedTab();
 		break;
@@ -2247,7 +2278,7 @@ static void renderContentArea()
 
 	ImGui::EndChild();
 	ImGui::PopStyleVar(2);
-	ImGui::Dummy(ImVec2(0.0f, footerGap));
+	ImGui::Dummy(ImVec2(0.0f, SettingsFooterGap()));
 	RenderSettingsFooterBar();
 }
 
@@ -2683,15 +2714,17 @@ static void renderSettingsContentTab(SettingsTab tab)
 		for (u32 i = 0; i < config::ContentPath.get().size(); i++)
 		{
 			ImGui::PushID(static_cast<int>(i));
+			const char* desc = (i == 0) ? T("The folders where your games are stored") : T("Additional content folder");
 				BeginTwoLineSettingRow(
 					"##row",
+					desc,
 					T(
 						"Content Paths\n"
 						"These are the folders where your games are stored.\n"
 						"Add one or more folders and use Rescan/Refresh to update the library view."
 					)
 				);
-			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+			BeginTwoLineSettingRowContent();
 
 			SettingIcon(ICON_FA_FOLDER_OPEN, SettingsLayoutSize(20.0f, 20.0f));
 			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -2722,8 +2755,6 @@ static void renderSettingsContentTab(SettingsTab tab)
 			if (SettingsIconButton("##DeleteContentPath", ICON_FA_TRASH_CAN, ImVec2(buttonWidth, buttonHeight)))
 				to_delete = static_cast<int>(i);
 
-			const char* desc = (i == 0) ? T("The folders where your games are stored") : T("Additional content folder");
-			RenderTwoLineSettingDescription(line1Start, desc);
 			EndTwoLineSettingRow();
 
 			ImGui::PopID();
@@ -2733,13 +2764,14 @@ static void renderSettingsContentTab(SettingsTab tab)
 			ImGui::PushID("ContentAddRow");
 				const bool addRowActivated = BeginTwoLineSettingRow(
 					"##row",
+					T("Add another content folder"),
 					T(
 						"Content Paths\n"
 						"Adds another folder to scan for games.\n"
 						"If you have performance issues when scanning, prefer a smaller folder or fewer subfolders."
 					)
 				);
-			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+			BeginTwoLineSettingRowContent();
 			SettingIcon(ICON_FA_PLUS, SettingsLayoutSize(20.0f, 20.0f));
 			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
 			ImGui::PushFont(largeFont);
@@ -2761,7 +2793,6 @@ static void renderSettingsContentTab(SettingsTab tab)
 			if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
 				SetSettingsFooterText(T("Refresh the current content library view."));
 
-			RenderTwoLineSettingDescription(line1Start, T("Add another content folder"));
 			EndTwoLineSettingRow();
 			addContentRequested = addRowActivated;
 			if (refreshPressed)
@@ -2869,6 +2900,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 			ImGui::PushID("IphoneRescanContentRow");
 			const bool rescanRowActivated = BeginTwoLineSettingRow(
 				"##row",
+				T("Rescan all content folders"),
 				T(
 					"Rescan Content\n"
 					"Rescans all configured content folders and rebuilds the game list.\n\n"
@@ -2876,7 +2908,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 					"If you just added/removed files and they are not showing up, this is the first thing to try."
 				)
 			);
-			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+			BeginTwoLineSettingRowContent();
 		SettingIcon(ICON_FA_ARROWS_ROTATE, SettingsLayoutSize(20.0f, 20.0f));
 		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
 		ImGui::PushFont(largeFont);
@@ -2896,7 +2928,6 @@ static void renderSettingsContentTab(SettingsTab tab)
 		if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
 			SetSettingsFooterText(T("Refresh the current content library view."));
 
-		RenderTwoLineSettingDescription(line1Start, T("Rescan all content folders"));
 		EndTwoLineSettingRow();
 		if (rescanRowActivated || refreshPressed)
 			gui_refresh_files();
@@ -3648,8 +3679,9 @@ static void renderSettingsContentTab(SettingsTab tab)
 		gui_display_library_download_progress();
 		ImGui::PushID("ThemeDownloadRow");
 		const bool downloadThemes = BeginTwoLineSettingRow("##row",
+			T("Browse and install library themes from the online catalogue."),
 			T("Download Themes\nBrowse theme previews and descriptions, then download and install one for your library."));
-		const ImVec2 downloadThemesLine1Start = BeginTwoLineSettingRowContent();
+		BeginTwoLineSettingRowContent();
 		SettingIcon(ICON_FA_DOWNLOAD, SettingsLayoutSize(20.0f, 20.0f));
 		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
 		ImGui::PushFont(largeFont);
@@ -3661,7 +3693,6 @@ static void renderSettingsContentTab(SettingsTab tab)
 				+ (TwoLineSettingContentHeight() - ImGui::GetTextLineHeight()) * 0.5f);
 		ImGui::TextUnformatted(T("Download"));
 		ImGui::PopFont();
-		RenderTwoLineSettingDescription(downloadThemesLine1Start, T("Browse and install library themes from the online catalogue."));
 		EndTwoLineSettingRow();
 		ImGui::PopID();
 		if (downloadThemes) themes::openBrowser();
@@ -3967,6 +3998,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 			ImGui::PushID("CustomBoxartFolderRow");
 			const bool rowActivated = BeginTwoLineSettingRow(
 				"##row",
+				T("Folder containing custom box art images (png/jpg). File names should match game names"),
 				T(
 					"Custom Boxart Folder\n"
 					"Choose the folder that contains your already-scraped game media.\n\n"
@@ -3975,7 +4007,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 					"Image/manual file names should match your ROM names. Use Refresh after adding or changing media files."
 				)
 			);
-			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+			BeginTwoLineSettingRowContent();
 
 			SettingIcon(ICON_FA_FOLDER_OPEN, SettingsLayoutSize(20.0f, 20.0f));
 			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -4020,7 +4052,6 @@ static void renderSettingsContentTab(SettingsTab tab)
 				RenderGeneralRightValue(T("Set Path"), 280.0f, 0.0f, true);
 			}
 
-			RenderTwoLineSettingDescription(line1Start, T("Folder containing custom box art images (png/jpg). File names should match game names"));
 			EndTwoLineSettingRow();
 			ImGui::PopID();
 
@@ -4120,12 +4151,13 @@ static void renderSettingsContentTab(SettingsTab tab)
 		ImGui::PushID("BoxartDatabaseReviewRow");
 		const bool refreshCacheRowActivated = BeginTwoLineSettingRow(
 			"##row",
+			T("Verifies every DB entry has a usable artwork file, then rebuilds from existing JSON and image files."),
 			T(
 				"Boxart Database Review\n"
 				"Checks the boxart database and artwork files without deleting your artwork."
 			)
 		);
-		const ImVec2 refreshCacheLine1Start = BeginTwoLineSettingRowContent();
+		BeginTwoLineSettingRowContent();
 
 		SettingIcon(ICON_FA_ARROWS_ROTATE, SettingsLayoutSize(20.0f, 20.0f));
 		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -4133,7 +4165,6 @@ static void renderSettingsContentTab(SettingsTab tab)
 		ImGui::TextUnformatted(T("Boxart Database Review"));
 		ImGui::PopFont();
 
-		RenderTwoLineSettingDescription(refreshCacheLine1Start, T("Verifies every DB entry has a usable artwork file, then rebuilds from existing JSON and image files."));
 		EndTwoLineSettingRow();
 		ImGui::PopID();
 
@@ -4332,162 +4363,6 @@ static void renderSettingsContentTab(SettingsTab tab)
 	}
 
 	// ========================================
-	// RetroAchievements Section
-	// ========================================
-#ifdef USE_RACHIEVEMENTS
-	if (RenderCollapsingHeader("RetroAchievementsSection", ICON_FA_TROPHY, T("Retro Achievements"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		RenderGeneralToggleSettingRow(
-			"EnableAchievements",
-			ICON_FA_TROPHY,
-			T("Enable RetroAchievements"),
-			T("Track your game achievements using RetroAchievements.org"),
-			static_cast<bool>(config::EnableAchievements),
-			[](bool enabled) { config::EnableAchievements = enabled; },
-			T(
-				"Enable RetroAchievements\n"
-				"Enables RetroAchievements support and achievement tracking.\n"
-				"Requires a RetroAchievements account and a supported title."
-			)
-		);
-
-		if (config::EnableAchievements)
-		{
-			ImGui::Indent();
-
-			RenderGeneralToggleSettingRow(
-				"ShowAchievementPopups",
-				ICON_FA_BELL,
-				T("Show Achievement Popups"),
-				T("Show on-screen RetroAchievements notifications while playing."),
-				static_cast<bool>(config::ShowAchievementPopups),
-				[](bool enabled) { config::ShowAchievementPopups = enabled; },
-				T(
-					"Show Achievement Popups\n"
-					"Controls achievement, progress, challenge, and leaderboard notifications shown over gameplay."
-				)
-			);
-
-			ImGui::Spacing();
-
-			RenderGeneralToggleSettingRow(
-				"AchievementsHardcoreMode",
-				ICON_FA_FIRE,
-				T("Hardcore Mode"),
-				T("Enable RetroAchievements hardcore mode. Using cheats and loading a state are not allowed."),
-				static_cast<bool>(config::AchievementsHardcoreMode),
-				[](bool enabled) { config::AchievementsHardcoreMode = enabled; },
-				T(
-					"Hardcore Mode\n"
-					"RetroAchievements Hardcore Mode disables features that can invalidate achievements.\n"
-					"Using cheats and loading a state are not allowed."
-				)
-			);
-
-#if defined(_WIN32) && !defined(TARGET_UWP)
-			RenderGeneralToggleSettingRow(
-				"AchievementsUseRAIntegration",
-				ICON_FA_SCREWDRIVER_WRENCH,
-				T("Windows Developer Tools"),
-				T("Enable RAIntegration-based achievement development tools on Windows."),
-				static_cast<bool>(config::AchievementsUseRAIntegration),
-				[](bool enabled) { config::AchievementsUseRAIntegration = enabled; },
-				T(
-					"Windows Developer Tools\n"
-					"How to turn this on:\n"
-					"1. Put `RA_Integration-x64.dll` next to `Flycast.exe`.\n"
-					"2. Enable RetroAchievements.\n"
-					"3. Log out of RetroAchievements if you are already logged in.\n"
-					"4. Turn this setting on, then restart Hollycast.\n"
-					"5. Log back in and open Tools > RetroAchievements Dev Tools.\n\n"
-					"This loads RAIntegration and exposes developer tools, including the memory inspector."
-				),
-				achievements::isLoggedOn()
-			);
-#endif
-
-			ImGui::Spacing();
-
-			// Username display and login/logout
-			if (achievements::isLoggedOn())
-			{
-				ImGui::Text(T("User: %s"), config::AchievementsUserName.get().c_str());
-				const std::string logoutText = std::string(T("Logout")) + "##RA";
-				ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(logoutText.c_str()).x - ImGui::GetStyle().FramePadding.x * 2);
-				if (ImGui::Button(logoutText.c_str()))
-					achievements::logout();
-			}
-			else
-			{
-				static char password[256];
-				static std::future<void> futureLogin;
-
-				RenderGeneralTextInputSettingRow(
-					"RAUsernameRow",
-					ICON_FA_USER,
-					T("Username"),
-					T("RetroAchievements account username"),
-					[]() {
-						InputText("##UsernameInput", &config::AchievementsUserName.get(), ImGuiInputTextFlags_None);
-					},
-					T(
-						"RetroAchievements Username\n"
-						"Enter your RetroAchievements account username used for login."
-					)
-				);
-
-				RenderGeneralTextInputSettingRow(
-					"RAPasswordRow",
-					ICON_FA_LOCK,
-					T("Password"),
-					T("RetroAchievements account password"),
-					[&]() {
-						InputText("##PasswordInput", password, sizeof(password), ImGuiInputTextFlags_Password);
-					},
-					T(
-						"RetroAchievements Password\n"
-						"Enter your RetroAchievements account password used for login."
-					)
-				);
-
-				if (futureLogin.valid())
-				{
-					if (futureLogin.wait_for(std::chrono::seconds::zero()) == std::future_status::timeout)
-					{
-						ImGui::Text("%s", T("Authenticating..."));
-					}
-					else
-					{
-						try
-						{
-							futureLogin.get();
-						}
-						catch (const FlycastException& e)
-						{
-							gui_error(e.what());
-						}
-					}
-				}
-
-				{
-					DisabledScope _(config::AchievementsUserName.get().empty() || password[0] == '\0');
-					const std::string loginText = std::string(T("Login")) + "##RA";
-					if (ImGui::Button(loginText.c_str()) && !futureLogin.valid())
-					{
-						achievements::init();
-						futureLogin = achievements::login(config::AchievementsUserName.get().c_str(), password);
-						memset(password, 0, sizeof(password));
-					}
-				}
-			}
-
-			ImGui::Unindent();
-		}
-	}
-	ImGui::Spacing();
-#endif
-
-	// ========================================
 	// Custom Paths Section
 	// ========================================
 #if !defined(TARGET_IPHONE)
@@ -4590,6 +4465,264 @@ static void renderSettingsContentTab(SettingsTab tab)
 #endif  // !IPHONE
 	}
 }
+
+#ifdef USE_RACHIEVEMENTS
+
+static void RenderAchievementToggle(const char* id, const char* icon, const char* label, const char* description,
+		config::Option<bool>& option)
+{
+	RenderGeneralToggleSettingRow(id, icon, label, description, option.get(),
+			[&option](bool enabled) { option = enabled; }, description);
+}
+
+static void RenderAchievementSlider(const char* id, const char* icon, const char* label, const char* description,
+		config::Option<int>& option, int min, int max, int defaultValue, const char* format)
+{
+	SettingsUI::PopupConfig popup {};
+	popup.type = SettingsUI::PopupType::Slider;
+	popup.slider.label = label;
+	popup.slider.icon = icon;
+	popup.slider.popupID = "##Value";
+	popup.slider.description = description;
+	popup.slider.currentValue = &option.get();
+	popup.slider.minValue = min;
+	popup.slider.maxValue = max;
+	popup.slider.defaultValue = defaultValue;
+	popup.slider.format = format;
+	popup.slider.valueWidth = 220.f;
+	popup.slider.sliderWidth = 320.f;
+	RenderGeneralPopupSettingRow(id, description, popup);
+}
+
+static void RenderAchievementCorner(const char* id, const char* label, const char* description, config::Option<int>& option)
+{
+	const char* locations[] = { T("Bottom Left"), T("Bottom Right"), T("Top Left"), T("Top Right") };
+	SettingsUI::PopupConfig popup {};
+	popup.type = SettingsUI::PopupType::Options;
+	popup.options.label = label;
+	popup.options.icon = ICON_FA_LOCATION_DOT;
+	popup.options.popupID = "##Corner";
+	popup.options.options = locations;
+	popup.options.optionCount = IM_ARRAYSIZE(locations);
+	popup.options.currentValue = &option.get();
+	popup.options.valueWidth = 220.f;
+	RenderGeneralPopupSettingRow(id, description, popup);
+}
+
+static void renderRetroAchievementsTab()
+{
+	ScopedTwoLineRowStyle rowStyle(12.0f, true, 0.5f);
+	RenderGeneralToggleSettingRow(
+		"EnableAchievements",
+		ICON_FA_TROPHY,
+		T("Enable RetroAchievements"),
+		T("Track your game achievements using RetroAchievements.org"),
+		static_cast<bool>(config::EnableAchievements),
+		[](bool enabled) {
+			if (enabled || achievements::confirmUnload())
+				config::EnableAchievements = enabled;
+		},
+		T(
+			"Enable RetroAchievements\n"
+			"Enables RetroAchievements support and achievement tracking.\n"
+			"Requires a RetroAchievements account and a supported title."
+		)
+	);
+
+	if (!config::EnableAchievements)
+		return;
+
+	ImGui::Spacing();
+	if (RenderCollapsingHeader("AchievementAccountSection", ICON_FA_USER, T("Account and Tracking"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		RenderGeneralToggleSettingRow(
+			"AchievementsHardcoreMode",
+			ICON_FA_FIRE,
+			T("Hardcore Mode"),
+			T("Enable RetroAchievements hardcore mode. Using cheats and loading a state are not allowed."),
+			static_cast<bool>(config::AchievementsHardcoreMode),
+			[](bool enabled) { config::AchievementsHardcoreMode = enabled; },
+			T(
+				"Hardcore Mode\n"
+				"RetroAchievements Hardcore Mode disables features that can invalidate achievements.\n"
+				"Enabling Hardcore takes effect on a fresh game start. Cheats and loading a state are unavailable."
+			)
+		);
+
+		ImGui::Spacing();
+
+#if defined(_WIN32) && !defined(TARGET_UWP)
+		RenderGeneralToggleSettingRow(
+			"AchievementsUseRAIntegration",
+			ICON_FA_SCREWDRIVER_WRENCH,
+			T("Windows Developer Tools"),
+			T("Use the official RetroAchievements Memory Inspector and achievement editor. Restart HollyCast after changing this setting."),
+			static_cast<bool>(config::AchievementsUseRAIntegration),
+			[](bool enabled) { config::AchievementsUseRAIntegration = enabled; },
+			T("Download RA_Integration-x64.dll from RetroAchievements and place it beside Hollycast.exe. "
+				"After restarting, choose Tools > RetroAchievements Dev Tools > Memory Inspector.")
+		);
+		if (config::AchievementsUseRAIntegration)
+		{
+			if (ImGui::Button(T("Download RAIntegration")))
+				GuiMenu::openUrlInShell("https://retroachievements.org/bin/RA_Integration-x64.dll");
+			ImGui::SameLine();
+			ImGui::TextDisabled("%s", achievements::areDevToolsLoaded() ? T("Loaded") : T("Not loaded"));
+		}
+#endif
+
+		// Username display and login/logout
+		if (achievements::isLoggedOn())
+		{
+			ImGui::Text(T("User: %s"), config::AchievementsUserName.get().c_str());
+			const std::string logoutText = std::string(T("Logout")) + "##RA";
+			ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(logoutText.c_str()).x - ImGui::GetStyle().FramePadding.x * 2);
+			if (ImGui::Button(logoutText.c_str()) && achievements::confirmUnload())
+				achievements::logout();
+		}
+		else
+		{
+			static char password[256];
+			static std::future<void> futureLogin;
+
+			RenderGeneralTextInputSettingRow(
+				"RAUsernameRow",
+				ICON_FA_USER,
+				T("Username"),
+				T("RetroAchievements account username"),
+				[]() {
+					InputText("##UsernameInput", &config::AchievementsUserName.get(), ImGuiInputTextFlags_None);
+				},
+				T(
+					"RetroAchievements Username\n"
+					"Enter your RetroAchievements account username used for login."
+				)
+			);
+
+			RenderGeneralTextInputSettingRow(
+				"RAPasswordRow",
+				ICON_FA_LOCK,
+				T("Password"),
+				T("RetroAchievements account password"),
+				[&]() {
+					InputText("##PasswordInput", password, sizeof(password), ImGuiInputTextFlags_Password);
+				},
+				T(
+					"RetroAchievements Password\n"
+					"Enter your RetroAchievements account password used for login."
+				)
+			);
+
+			if (futureLogin.valid())
+			{
+				if (futureLogin.wait_for(std::chrono::seconds::zero()) == std::future_status::timeout)
+				{
+					ImGui::Text("%s", T("Authenticating..."));
+				}
+				else
+				{
+					try
+					{
+						futureLogin.get();
+					}
+					catch (const FlycastException& e)
+					{
+						gui_error(e.what());
+					}
+				}
+			}
+
+			{
+				DisabledScope _(config::AchievementsUserName.get().empty() || password[0] == '\0');
+				const std::string loginText = std::string(T("Login")) + "##RA";
+				if (ImGui::Button(loginText.c_str()) && !futureLogin.valid())
+				{
+					futureLogin = achievements::login(config::AchievementsUserName.get().c_str(), password);
+					memset(password, 0, sizeof(password));
+				}
+			}
+		}
+	}
+
+	ImGui::Spacing();
+	if (RenderCollapsingHeader("AchievementNotificationSection", ICON_FA_BELL, T("Notifications"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		RenderAchievementToggle("ShowAchievementPopups", ICON_FA_BELL, T("Show Achievement Popups"),
+				T("Show RetroAchievements notifications and indicators over the game."), config::ShowAchievementPopups);
+		DisabledScope disabled(!config::ShowAchievementPopups);
+		RenderAchievementToggle("ShowAchievementNotifications", ICON_FA_TROPHY, T("Show Achievement Notifications"),
+				T("Show game-set, unlock, and completion notifications."), config::ShowAchievementNotifications);
+		RenderAchievementSlider("AchievementNotificationDuration", ICON_FA_CLOCK, T("Achievement Notification Duration"),
+				T("Set how long achievement notifications stay on screen."), config::AchievementNotificationDuration, 1, 15, 5, "%d s");
+		RenderAchievementToggle("ShowLeaderboardNotifications", ICON_FA_FLAG_CHECKERED, T("Show Leaderboard Notifications"),
+				T("Show leaderboard starts, cancellations, and results."), config::ShowLeaderboardNotifications);
+		RenderAchievementSlider("LeaderboardNotificationDuration", ICON_FA_CLOCK, T("Leaderboard Notification Duration"),
+				T("Set how long leaderboard notifications stay on screen."), config::LeaderboardNotificationDuration, 1, 15, 5, "%d s");
+		RenderAchievementCorner("AchievementNotificationCorner", T("Notification Location"),
+				T("Choose which corner displays RetroAchievements toasts."), config::AchievementNotificationCorner);
+		RenderAchievementSlider("AchievementNotificationOpacity", ICON_FA_CIRCLE_HALF_STROKE, T("Notification Opacity"),
+				T("Adjust the opacity of RetroAchievements toasts."), config::AchievementNotificationOpacity, 20, 100, 100, "%d%%");
+		RenderAchievementSlider("AchievementNotificationSize", ICON_FA_EXPAND, T("Notification Size"),
+				T("Scale toast text, artwork, and spacing."), config::AchievementNotificationSize, 50, 150, 100, "%d%%");
+	}
+
+	ImGui::Spacing();
+	if (RenderCollapsingHeader("AchievementIndicatorSection", ICON_FA_CHART_LINE, T("Progress Tracking"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		DisabledScope disabled(!config::ShowAchievementPopups);
+		RenderAchievementToggle("ShowAchievementChallengeIndicators", ICON_FA_BULLSEYE, T("Show Challenge Indicators"),
+				T("Display badges for active achievement challenges."), config::ShowAchievementChallengeIndicators);
+		RenderAchievementToggle("ShowAchievementProgressIndicators", ICON_FA_CHART_LINE, T("Show Progress Indicators"),
+				T("Display the achievement badge and progress while a goal updates."), config::ShowAchievementProgressIndicators);
+		RenderAchievementCorner("AchievementIndicatorCorner", T("Indicator Location"),
+				T("Choose which corner displays challenge, progress, and leaderboard tracking indicators."), config::AchievementIndicatorCorner);
+		RenderAchievementSlider("AchievementIndicatorSize", ICON_FA_EXPAND, T("Indicator Size"),
+				T("Scale challenge, progress, and leaderboard tracking indicators."), config::AchievementIndicatorSize, 50, 150, 100, "%d%%");
+	}
+
+	ImGui::Spacing();
+	if (RenderCollapsingHeader("AchievementSoundSection", ICON_FA_VOLUME_HIGH, T("Sounds"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		RenderGeneralToggleSettingRow(
+			"AchievementsSoundEffects",
+			ICON_FA_VOLUME_HIGH,
+			T("Achievement Sounds"),
+			T("Choose which RetroAchievements events play a sound."),
+			static_cast<bool>(config::AchievementsSoundEffects),
+			[](bool enabled) { config::AchievementsSoundEffects = enabled; },
+			T("Replace individual sounds with 44.1 kHz, 16-bit PCM WAV files in the RetroAchievements sound folder. Restart Hollycast after changing files.")
+		);
+		if (config::AchievementsSoundEffects)
+		{
+			const struct {
+				const char* id;
+				const char* label;
+				const char* description;
+				config::Option<bool>* option;
+			} soundOptions[] = {
+				{"AchievementsLoginSound", T("Sign-in Sound"), T("Play a tone after a successful RetroAchievements sign-in."), &config::AchievementsLoginSound},
+				{"AchievementsGameSetSound", T("Achievement Set Loaded Sound"), T("Play a tone when a game with a RetroAchievements set loads."), &config::AchievementsGameSetSound},
+				{"AchievementsUnlockSound", T("Achievement Unlock Sound"), T("Play a tone when you unlock an achievement."), &config::AchievementsUnlockSound},
+				{"AchievementsLeaderboardSound", T("Leaderboard Submission Sound"), T("Play a tone when RetroAchievements returns a scoreboard for your submission."), &config::AchievementsLeaderboardSound},
+				{"AchievementsGameCompleteSound", T("Game Completion Sound"), T("Play a tone when you complete or master an achievement set."), &config::AchievementsGameCompleteSound},
+				{"AchievementsLeaderboardCancelSound", T("Leaderboard Cancellation Sound"), T("Play a tone when an active leaderboard attempt is canceled or fails."), &config::AchievementsLeaderboardCancelSound},
+			};
+			for (const auto& sound : soundOptions)
+				RenderGeneralToggleSettingRow(sound.id, ICON_FA_VOLUME_HIGH, sound.label, sound.description,
+						static_cast<bool>(*sound.option), [option = sound.option](bool enabled) { *option = enabled; },
+						sound.description);
+#ifdef _WIN32
+			ImGui::TextWrapped("%s: data/sounds/", T("Custom achievement sounds folder"));
+#else
+			ImGui::TextWrapped("%s: %s", T("Custom achievement sounds folder"), get_writable_data_path("sounds/").c_str());
+#endif
+		}
+
+		ImGui::Spacing();
+	}
+}
+
+#endif
 
 void renderGeneralTab()
 {
@@ -5023,13 +5156,14 @@ void renderAdvancedTab()
 				ImGui::PushID("GDBPortRow");
 				const bool rowActivated = BeginTwoLineSettingRow(
 					"##row",
+					T("Default port is 3263"),
 					T(
 						"GDB Port\n"
 						"Sets the TCP port used by the built-in GDB debug server.\n\n"
 						"Default is 3263.\n"
 						"Only change this if you have a port conflict or you need to match your debugging tool configuration."
 					));
-				const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+				BeginTwoLineSettingRowContent();
 
 				SettingIcon(ICON_FA_LINK, SettingsLayoutSize(20.0f, 20.0f));
 				ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -5053,7 +5187,6 @@ void renderAdvancedTab()
 				if (gdbPortChanged)
 					config::GDBPort = gdbport;
 
-				RenderTwoLineSettingDescription(line1Start, T("Default port is 3263"));
 				EndTwoLineSettingRow();
 				ImGui::PopID();
 			}

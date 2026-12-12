@@ -20,6 +20,7 @@
 #include "settings_new.h"
 #include "settings_new_internal.h"
 #include "shader_preview_layout.h"
+#include "rend/stereo_sbs.h"
 #include "gui_menu.h"
 #include "app_update_package.h"
 #ifdef USE_METAL
@@ -699,6 +700,34 @@ void renderVideoTab()
 				"If you enable Integer Scaling, many users prefer disabling Linear Interpolation for a pixel-perfect look."
 			));
 
+#ifdef __ANDROID__
+		RenderGeneralToggleSettingRow(
+			"FramePacing",
+			ICON_FA_TIMELINE,
+			T("Frame Pacing (LEGACY)"),
+			T("Use Android frame pacing when the shared game pacer is inactive."),
+			static_cast<bool>(config::FramePacing),
+			[](bool enabled) { config::FramePacing.set(enabled); },
+			T("With VSync enabled, Android can pace frames during online play and other modes where Smooth Frame Pacing is inactive.")
+		);
+#endif
+
+#ifndef LIBRETRO
+		if (!hikaruPlatform)
+		{
+			RenderGeneralToggleSettingRow(
+				"SmoothFramePacing",
+				ICON_FA_TIMELINE,
+				T("Smooth Frame Pacing (BETA)"),
+				T("Space out game frames using the game's own timing."),
+				static_cast<bool>(config::SmoothFramePacing),
+				[](bool enabled) { config::SmoothFramePacing.set(enabled); },
+				T("Works with fixed-refresh and variable-refresh displays in offline gameplay. "
+				  "Early frames can wait up to one emulated refresh interval, which may add input latency.")
+			);
+		}
+#endif
+
 #ifndef TARGET_IPHONE
 		RenderGeneralToggleSettingRow(
 			"VSync",
@@ -716,17 +745,22 @@ void renderVideoTab()
 
 		ImGui::Indent();
 
-#ifdef __ANDROID__
-		RenderGeneralToggleSettingRow(
-			"FramePacing",
-			ICON_FA_TIMELINE,
-			T("Frame Pacing (Experimental)"),
-			T("Provide the GPU with presentation timing for each frame to replicate original frame pacing."),
-			static_cast<bool>(config::FramePacing),
-			[](bool enabled) { config::FramePacing.set(enabled); },
-			T("Provide the GPU with presentation timing for each frame to replicate original frame pacing.")
-		);
-#else
+#if !defined(__ANDROID__) && !defined(TARGET_UWP) && !defined(__SWITCH__)
+		if (hostRendererType(config::RendererType, settings.platform.isHikaru()) != RenderType::DirectX9)
+		{
+			RenderGeneralToggleSettingRow(
+				"VariableRefreshRate",
+				ICON_FA_DESKTOP,
+				T("Variable Refresh Rate (VRR)"),
+				T("Let a compatible display follow the game's frame timing."),
+				static_cast<bool>(config::VariableRefreshRate),
+				[](bool enabled) { config::VariableRefreshRate.set(enabled); },
+				T("Enable VRR in your display and graphics settings. VRR takes priority over VSync and Duplicate Frames. On DirectX 11, use borderless mode. If your display or driver has VRR disabled, this can cause tearing.")
+			);
+		}
+#endif
+
+#ifndef __ANDROID__
 		if (isVulkan(config::RendererType))
 		{
 			RenderGeneralToggleSettingRow(
@@ -739,9 +773,9 @@ void renderVideoTab()
 				T(
 					"Duplicate Frames\n"
 					"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-					"Only available for Vulkan, and only when VSync is disabled."
+					"Available with Vulkan when VSync is enabled and VRR and Smooth Frame Pacing are off."
 				),
-				!config::VSync
+				!config::VSync || config::VariableRefreshRate || (!hikaruPlatform && config::SmoothFramePacing)
 			);
 		}
 #endif
@@ -762,6 +796,106 @@ void renderVideoTab()
 				"Very slow, and generally incompatible with upscaling and widescreen.\n\n"
 				"Only enable if a game needs it, and be prepared to lower Internal Resolution."
 			));
+
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		if (stereo_sbs::supportsRenderer(config::RendererType.get()) && settings.platform.isConsole())
+		{
+			const bool available = !config::EmulateFramebuffer && !config::Rotate90;
+			ImGui::BeginDisabled(!available || config::StereoSbs.isReadOnly());
+			RenderGeneralToggleSettingRow(
+				"StereoSbs",
+				ICON_FA_DISPLAY,
+				T("Side-by-Side 3D"),
+				T("Show two eye views for side-by-side 3D."),
+				static_cast<bool>(config::StereoSbs),
+				[](bool enabled) { config::StereoSbs.set(enabled); },
+				T("Requires standard Vulkan, Direct3D 11, or OpenGL with per-pixel sorting, rotation, full framebuffer emulation, and display shaders off.")
+			);
+			ImGui::EndDisabled();
+
+			if (config::StereoSbs)
+			{
+				ImGui::BeginDisabled(!available || config::StereoFullSbs.isReadOnly()
+						|| config::StereoNativeFullSbs.isReadOnly());
+				const char *layouts[] = { T("Half SBS"), T("Full SBS") };
+				int layout = static_cast<int>(stereo_sbs::layout());
+				ImGui::SetNextItemWidth(uiScaled(240.f));
+				if (ImGui::Combo(T("SBS Layout"), &layout, layouts, IM_ARRAYSIZE(layouts)))
+				{
+					config::StereoFullSbs.set(static_cast<stereo_sbs::Layout>(layout) == stereo_sbs::Layout::Full);
+					config::StereoNativeFullSbs.set(false);
+				}
+				ImGui::EndDisabled();
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+					ImGui::SetTooltip("%s", T("Half SBS compresses each eye horizontally. Full SBS preserves the image proportions and fits each eye into its half of the output."));
+
+				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly());
+				// 100% matches the prototype's original separation.
+				constexpr float separationPerPercent = config::DefaultStereoSeparation / 100.f;
+				float strength = config::StereoSeparation.get() / separationPerPercent;
+				ImGui::SetNextItemWidth(uiScaled(240.f));
+				if (allowSettingsTouchDrag(ImGui::SliderFloat(T("3D Strength"), &strength, 0.f, 200.f, "%.0f%%",
+						ImGuiSliderFlags_AlwaysClamp)))
+					config::StereoSeparation.set(strength * separationPerPercent);
+				ImGui::EndDisabled();
+
+				ImGui::BeginDisabled(!available || config::StereoConvergence.isReadOnly());
+				ImGui::SetNextItemWidth(uiScaled(240.f));
+				allowSettingsTouchDrag(ImGui::SliderFloat(T("Convergence"), &config::StereoConvergence.get(), 0.f, 1.f, "%.4f",
+						ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp));
+				ImGui::EndDisabled();
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+					ImGui::SetTooltip("%s", T("Higher values bring the screen plane closer. Objects at that depth line up in both eyes."));
+
+				RenderGeneralToggleSettingRow(
+					"StereoNearCutoffEnabled",
+					ICON_FA_DISPLAY,
+					T("Near Depth Cutoff"),
+					T("If the HUD pops out too much, use this setting to make it sit flat on the screen."),
+					static_cast<bool>(config::StereoNearCutoffEnabled),
+					[](bool enabled) { config::StereoNearCutoffEnabled.set(enabled); },
+					nullptr,
+					!available || config::StereoNearCutoffEnabled.isReadOnly());
+
+				if (config::StereoNearCutoffEnabled)
+				{
+					ImGui::BeginDisabled(!available || config::StereoNearCutoff.isReadOnly());
+					ImGui::SetNextItemWidth(uiScaled(240.f));
+					float cutoff = config::StereoNearCutoff.get();
+					if (allowSettingsTouchDrag(ImGui::SliderFloat(T("Cutoff Depth"), &cutoff,
+							stereo_sbs::MinNearCutoff, stereo_sbs::MaxNearCutoff, "%.4f",
+							ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)))
+						config::StereoNearCutoff.set(cutoff);
+					ImGui::EndDisabled();
+					if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+						ImGui::SetTooltip("%s", T("Lower values flatten more of the scene, including nearby gameplay objects."));
+				}
+
+				RenderGeneralToggleSettingRow(
+					"StereoSwapEyes",
+					ICON_FA_RIGHT_LEFT,
+					T("Swap Eyes"),
+					T("Reverse the left and right eye views."),
+					static_cast<bool>(config::StereoSwapEyes),
+					[](bool enabled) { config::StereoSwapEyes.set(enabled); },
+					nullptr,
+					!available || config::StereoSwapEyes.isReadOnly());
+
+				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly()
+						|| config::StereoConvergence.isReadOnly() || config::StereoSwapEyes.isReadOnly()
+						|| config::StereoNearCutoffEnabled.isReadOnly() || config::StereoNearCutoff.isReadOnly());
+				if (ImGui::Button(T("Reset 3D Tuning")))
+				{
+					config::StereoSeparation.set(config::DefaultStereoSeparation);
+					config::StereoConvergence.set(config::DefaultStereoConvergence);
+					config::StereoSwapEyes.set(false);
+					config::StereoNearCutoffEnabled.set(false);
+					config::StereoNearCutoff.set(config::DefaultStereoNearCutoff);
+				}
+				ImGui::EndDisabled();
+			}
+		}
+#endif
 
 		RenderGeneralToggleSettingRow(
 			"CustomTextures",
@@ -867,6 +1001,15 @@ void renderVideoTab()
 				"Modifies supported games to display in a 16:9 anamorphic format (game-specific patches).\n"
 				"Only some games are supported, but when it works it can be cleaner than geometry widescreen."
 			));
+
+		RenderGeneralToggleSettingRow(
+			"FrameRateGameCheats",
+			ICON_FA_CODE,
+			T("60 FPS Game Cheats"),
+			T("Enables 60 FPS patches for supported Dreamcast game revisions. Restart the game to apply changes."),
+			static_cast<bool>(config::FrameRateGameCheats),
+			[](bool enabled) { config::FrameRateGameCheats.set(enabled); },
+			T("Some games may not function properly. Please report any games that have issues with speed, timing, or physics when 60 FPS codes are enabled."));
 
 		RenderGeneralToggleSettingRow(
 			"StretchToFill",
@@ -1564,12 +1707,13 @@ void renderVideoTab()
 			ImGui::PushID("VideoRoutingOutputTextureSize");
 				BeginTwoLineSettingRow(
 					"##row",
+					T("Calculated size of the shared output texture."),
 					T(
 						"Output Texture Size\n"
 						"Shows the calculated size of the shared output texture based on your routing settings."
 					),
 					true);
-			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+			BeginTwoLineSettingRowContent();
 
 			SettingIcon(ICON_FA_EXPAND, SettingsLayoutSize(20.0f, 20.0f));
 			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -1586,7 +1730,6 @@ void renderVideoTab()
 			ImGui::TextUnformatted(outputSizeText.c_str());
 			ImGui::PopFont();
 
-			RenderTwoLineSettingDescription(line1Start, T("Calculated size of the shared output texture."));
 			EndTwoLineSettingRow();
 			ImGui::PopID();
 		}

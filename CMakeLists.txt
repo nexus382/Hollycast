@@ -49,6 +49,11 @@ else()
 	project(Hollycast)
 endif()
 
+if(MINGW)
+	# Keep the standalone Windows controller transport free of OpenSSL DLL dependencies.
+	set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
+
 option(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS "Pre-seed stable macOS feature checks for faster Xcode generation" ON)
 if(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS)
 	include(DarwinXcodeProbeCache)
@@ -103,10 +108,9 @@ option(USE_DX9 "Build with Direct3D 9 support" ON)
 option(USE_DX11 "Build with Direct3D 11 support" ON)
 option(LIBRETRO "Build libretro core" OFF)
 option(USE_OPENGL "Use OpenGL API" ON)
-if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND USE_OPENGL
-   AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
-	set(HOLLYCAST_HAVE_REMOTE_PLAY ON)
-	add_compile_definitions(HOLLYCAST_HAVE_REMOTE_PLAY)
+if(NOT LIBRETRO AND NOT ANDROID AND NOT IOS AND NOT WEBOS AND NOT NINTENDO_SWITCH
+   AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
+	add_compile_definitions(HOLLYCAST_HAVE_STEREO_SBS)
 endif()
 set(USE_HIKARU_DEFAULT OFF)
 if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT WEBOS AND NOT IOS AND NOT NINTENDO_SWITCH
@@ -204,9 +208,21 @@ if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
 		OUTPUT_VARIABLE GIT_HASH
 		OUTPUT_STRIP_TRAILING_WHITESPACE
 	)
+	# Use the same numeric RetroAchievements version for a commit on every platform,
+	# even when CI checks out a detached head, omits tags, or uses shallow history.
+	execute_process(
+		COMMAND ${CMAKE_COMMAND} -E env TZ=UTC0 ${GIT_EXECUTABLE} show -s
+			"--format=%cd" "--date=format-local:%Y.%m.%d.%H%M%S" HEAD
+		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+		OUTPUT_VARIABLE HOLLYCAST_RA_VERSION
+		OUTPUT_STRIP_TRAILING_WHITESPACE
+	)
 else()
 	set(GIT_VERSION "v0.0.0-0-g000000000")
 	set(GIT_HASH "000000000")
+endif()
+if(NOT HOLLYCAST_RA_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$")
+	set(HOLLYCAST_RA_VERSION "0.0.0")
 endif()
 
 if(WINDOWS_STORE)
@@ -381,6 +397,12 @@ target_link_libraries(${PROJECT_NAME} PRIVATE flycast_basis_transcoder)
 if(WINDOWS_STORE)
 	set(USE_OPENGL OFF)
 	set(USE_VULKAN OFF)
+endif()
+
+if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND (USE_OPENGL OR USE_VULKAN)
+   AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+	set(HOLLYCAST_HAVE_REMOTE_PLAY ON)
+	add_compile_definitions(HOLLYCAST_HAVE_REMOTE_PLAY)
 endif()
 
 set_target_properties(${PROJECT_NAME} PROPERTIES LINK_FLAGS_RELEASE -s)
@@ -1216,12 +1238,16 @@ if(NOT LIBRETRO)
 			core/deps/rcheevos/src/rhash/aes.c
 			core/deps/rcheevos/src/rhash/cdreader.c
 			core/deps/rcheevos/src/rhash/hash.c
-			core/deps/rcheevos/src/rhash/md5.c
-			core/deps/rcheevos/src/rurl/url.c)
+			core/deps/rcheevos/src/rhash/hash_disc.c
+			core/deps/rcheevos/src/rhash/hash_encrypted.c
+			core/deps/rcheevos/src/rhash/hash_rom.c
+			core/deps/rcheevos/src/rhash/hash_zip.c
+			core/deps/rcheevos/src/rhash/md5.c)
 	target_include_directories(${PROJECT_NAME} PRIVATE core/deps/rcheevos/include)
-	target_compile_definitions(${PROJECT_NAME} PRIVATE USE_RACHIEVEMENTS RC_DISABLE_LUA)
+	target_compile_definitions(${PROJECT_NAME} PRIVATE USE_RACHIEVEMENTS)
 	if(WIN32 AND NOT TARGET_UWP)
-		target_compile_definitions(${PROJECT_NAME} PRIVATE RC_CLIENT_SUPPORTS_RAINTEGRATION)
+		target_sources(${PROJECT_NAME} PRIVATE core/deps/rcheevos/src/rc_client_external.c)
+		target_compile_definitions(${PROJECT_NAME} PRIVATE RC_CLIENT_SUPPORTS_RAINTEGRATION RC_CLIENT_SUPPORTS_EXTERNAL)
 	endif()
 endif()
 

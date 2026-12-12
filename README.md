@@ -43,10 +43,13 @@ Releases tagged `-dev` are built from the `dev` branch and contain the newest, l
 
 - **Modern interface.** A redesigned UI with a game library that shows box art and VMU icons.
 - **Continue Playing and favourites.** Continue Playing lists every game with a save state, newest first, and Resume loads that title's newest manual state or autosave. Start Fresh boots without loading a state. Use the star on a game to keep it in Favourites. These choices do not change your automatic save-state settings.
+- **Save-state backups (Dev).** Overwriting a numbered manual slot keeps its previous state in the load menu. See [how to load a backup](docs/Save-state%20backups.md).
 - **Rewind (Dev).** Hold a button to roll gameplay back through recent in-memory snapshots and release to keep playing from there. See [the rewind guide](docs/Rewind.md).
 - **Playing together (Dev).** Experimental GGPO supports two-player sessions across Android and desktop. See the [GGPO setup guide](docs/Playing%20together.md).
 - **Discord presence (Dev).** Share the current game and, when signed in to RetroAchievements, supported live activity. See the [Discord presence guide](docs/Discord%20presence.md).
 - **Display shaders.** Stack supported effects and adjust them alongside a running game. See the [shader guide](docs/Shaders.md).
+- **Side-by-Side 3D (Dev).** Set up experimental stereoscopic Dreamcast output for a 3D display or headset. See the [Side-by-Side 3D guide](docs/Side-by-Side%203D.md).
+- **Game cheats and frame pacing.** See [60 FPS and widescreen game cheats](docs/Game%20cheats.md), [VRR and smooth frame pacing](docs/Frame%20pacing.md), and [MetalFX upscaling](docs/MetalFX.md).
 - **Library theme packages.** Install themes with custom palettes and library layouts, including Art Book Next, Iconic and Linear ports. See the [theme author guide](docs/Themes.md).
 - **Ready to play.** Sensible defaults let new players start a game straight away, and the advanced settings are still there for power users.
 - **Performance overlay.** A configurable on-screen display with frame timing plus RAM and texture VRAM usage.
@@ -57,6 +60,9 @@ Releases tagged `-dev` are built from the `dev` branch and contain the newest, l
 - **Frequent quality-of-life updates.** Old components are kept up to date, and new features come from requests by people who play every day.
 
 Everything Flycast offers is still included: the full Dreamcast, Naomi, Naomi 2 and Atomiswave core, RetroAchievements, upscaling and widescreen options, and the libretro core.
+
+Standalone Hollycast includes [customizable RetroAchievements sounds](docs/retroachievements-sounds.md).
+For the official Windows Memory Inspector and achievement editor, see [RetroAchievements developer tools](docs/retroachievements-development.md).
 
 Experimental **Sega Hikaru** support is enabled by default in eligible
 standalone builds for Windows, Android, Linux and macOS. Building with Hikaru

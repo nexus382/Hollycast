@@ -29,6 +29,7 @@
 #include "audio/ui_sound.h"
 #include "custom_theme.h"
 #include "rend/osd.h"
+#include "rend/stereo_sbs.h"
 #include "cfg/cfg.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -51,6 +52,7 @@
 #include "imgread/common.h"
 #include "imgread/disc_image.h"
 #include "emulator.h"
+#include "cheats.h"
 #include "wsi/context.h"
 #ifdef USE_HIKARU
 #include "hw/hikaru/roms.h"
@@ -114,11 +116,99 @@ using namespace i18n;
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 bool game_started;
 
 int insetLeft, insetRight, insetTop, insetBottom;
 std::unique_ptr<ImGuiDriver> imguiDriver;
+
+ImVec2 ImGuiDriver::getDisplaySize() const
+{
+	const int width = settings.display.width;
+	const int height = settings.display.height;
+	if (!stereoMenu)
+		return {static_cast<float>(width), static_cast<float>(height)};
+
+	const Rect canvas = stereo_sbs::menuRectangle(0, width, height);
+	const auto logicalSize = stereo_sbs::overlaySize(canvas, width, height);
+	return {static_cast<float>(logicalSize.x), static_cast<float>(logicalSize.y)};
+}
+
+ImVec2 ImGuiDriver::mapPointerPosition(ImVec2 position) const
+{
+	if (!stereoMenu)
+		return position;
+
+	const ImVec2 size = getDisplaySize();
+	for (unsigned eye = 0; eye < 2; ++eye)
+	{
+		const Rect rect = stereo_sbs::menuRectangle(eye, settings.display.width, settings.display.height);
+		const float x = position.x - rect.origin.x;
+		const float y = position.y - rect.origin.y;
+		if (x >= 0.f && x < rect.size.x && y >= 0.f && y < rect.size.y)
+			return {x * size.x / rect.size.x, y * size.y / rect.size.y};
+	}
+	return {-FLT_MAX, -FLT_MAX};
+}
+
+void ImGuiDriver::renderMenuDrawData(ImDrawData* drawData, void (*draw)(ImDrawData*))
+{
+	if (!stereoMenu)
+	{
+		draw(drawData);
+		return;
+	}
+
+	const ImVec2 size = drawData->DisplaySize;
+	if (size.x < 1.f || size.y < 1.f)
+		return;
+
+	// Keep one logical ImGui frame and one backend upload for both eyes.
+	ImDrawData stereoData;
+	stereoData.Valid = drawData->Valid;
+	stereoData.DisplayPos = drawData->DisplayPos;
+	stereoData.DisplaySize = {static_cast<float>(settings.display.width), static_cast<float>(settings.display.height)};
+	stereoData.FramebufferScale = drawData->FramebufferScale;
+	stereoData.OwnerViewport = drawData->OwnerViewport;
+	stereoData.Textures = drawData->Textures;
+
+	auto deleteList = [](ImDrawList* list) { IM_DELETE(list); };
+	std::vector<std::unique_ptr<ImDrawList, decltype(deleteList)>> lists;
+	lists.reserve(drawData->CmdLists.Size * 2);
+	const ImVec2 origin = drawData->DisplayPos;
+	for (unsigned eye = 0; eye < 2; ++eye)
+	{
+		const Rect rect = stereo_sbs::menuRectangle(eye, settings.display.width, settings.display.height);
+		const ImVec2 scale(rect.size.x / size.x, rect.size.y / size.y);
+		const ImVec2 offset(origin.x + rect.origin.x, origin.y + rect.origin.y);
+		for (const ImDrawList* source : drawData->CmdLists)
+		{
+			std::unique_ptr<ImDrawList, decltype(deleteList)> list(source->CloneOutput(), deleteList);
+			for (ImDrawVert& vertex : list->VtxBuffer)
+			{
+				vertex.pos.x = offset.x + (vertex.pos.x - origin.x) * scale.x;
+				vertex.pos.y = offset.y + (vertex.pos.y - origin.y) * scale.y;
+			}
+			for (ImDrawCmd& command : list->CmdBuffer)
+			{
+				ImVec4& clip = command.ClipRect;
+				clip.x = offset.x + std::clamp(clip.x - origin.x, 0.f, size.x) * scale.x;
+				clip.y = offset.y + std::clamp(clip.y - origin.y, 0.f, size.y) * scale.y;
+				clip.z = offset.x + std::clamp(clip.z - origin.x, 0.f, size.x) * scale.x;
+				clip.w = offset.y + std::clamp(clip.w - origin.y, 0.f, size.y) * scale.y;
+			}
+			// CloneOutput copies completed draw buffers without the builder state
+			// that AddDrawList expects. The source was validated by ImGui::Render.
+			stereoData.CmdLists.push_back(list.get());
+			stereoData.CmdListsCount++;
+			stereoData.TotalVtxCount += list->VtxBuffer.Size;
+			stereoData.TotalIdxCount += list->IdxBuffer.Size;
+			lists.push_back(std::move(list));
+		}
+	}
+	draw(&stereoData);
+}
 static bool styleReloadRequested;
 
 static bool inited = false;
@@ -139,10 +229,32 @@ static std::optional<PendingRackLaunch> pendingRackLaunch;
 // Android storage callbacks can invalidate this cache off the render thread.
 static std::atomic<bool> librarySavestateCacheInvalidated{false};
 std::string launchOnExitUri;
+struct MouseButtonEdge
+{
+	ImVec2 position;
+	int button;
+	bool pressed;
+};
+
+static std::mutex mouseInputMutex;
+static ImVec2 mousePosition;
 static u32 mouseButtons;
-static int mouseX, mouseY;
+static u32 suppressedMouseButtons;
 static float mouseWheel;
+static bool mouseInputTouchscreen;
+static bool mouseInputMenuOpen = true;
+static bool discardMouseEdges;
+static bool cancelMouseInput;
+static std::vector<MouseButtonEdge> mouseButtonEdges;
 static bool mouseTouchscreen;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+static std::atomic<bool> stereoPointerVisible;
+
+bool gui_uses_stereo_pointer()
+{
+	return stereoPointerVisible.load(std::memory_order_relaxed);
+}
+#endif
 static std::atomic<bool> settingsTouchInputActive{false};
 static std::string error_msg;
 static bool error_msg_shown;
@@ -265,6 +377,7 @@ static bool openingHeldNetplayLibrary;
 using LockGuard = std::lock_guard<std::recursive_mutex>;
 
 static Toast toast;
+static std::atomic<bool> cheatAvailabilityPending{false};
 static ScheduledThreadRunner<std::chrono::steady_clock::time_point> uiThreadRunner;
 
 static constexpr float GAME_INFO_LONG_PRESS_SECONDS = 3.f;
@@ -292,6 +405,16 @@ static void emuEventCallback(Event event, void *)
 		vgamepad::startGame();
 		break;
 	case Event::Start:
+		cheatAvailabilityPending = !settings.content.gameId.empty();
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+		// Loading a title can replace the global controller with a per-game device.
+		gui_runOnUiThread([] {
+			const auto phone = remoteplay::phoneServerStatus();
+			if (phone.running && (!settings.platform.isConsole()
+					|| remoteplay::phoneControllerForPort(phone.phonePort) != phone.phoneController))
+				remoteplay::phoneServerStop();
+		});
+#endif
 		SettingsNew::stopTextureFilterLiveTune();
 		SettingsNew::closeShaderLiveTune();
 		// Renderer contexts can outlive a title, even when the shader paths match.
@@ -303,6 +426,7 @@ static void emuEventCallback(Event event, void *)
 		break;
 	case Event::Terminate:
 	{
+		cheatAvailabilityPending = false;
 		auto restart = pendingRestart.load();
 		if (restart == PendingRestart::Save || restart == PendingRestart::Discard)
 			pendingRestart.compare_exchange_strong(restart, PendingRestart::Idle);
@@ -329,6 +453,10 @@ static void emuEventCallback(Event event, void *)
 }
 
 static void clearThumbnailCache();
+#ifdef TARGET_MAC
+static std::optional<bool> saveStatePopup;
+static void renderSaveStatePopup();
+#endif
 
 void gui_init()
 {
@@ -516,13 +644,13 @@ void gui_set_mouse_position(int x, int y, bool touchscreen, bool harnessInput)
 		return;
 	// Native UI observations already use the framebuffer coordinates ImGui consumes.
 	const float scale = harnessInput ? 1.f : settings.display.pointScale;
-	mouseX = std::round(x * scale);
-	mouseY = std::round(y * scale);
-	mouseTouchscreen = touchscreen;
+	std::lock_guard lock(mouseInputMutex);
+	mousePosition = {std::round(x * scale), std::round(y * scale)};
+	mouseInputTouchscreen = touchscreen;
 	if (touchscreen && settingsTouchInputActive.load(std::memory_order_relaxed) && (mouseButtons & 1) != 0)
-		queueSettingsTouchSample(ImVec2(mouseX, mouseY), true);
+		queueSettingsTouchSample(mousePosition, true);
 #ifndef LIBRETRO
-	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons);
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
 #endif
 }
 
@@ -540,41 +668,127 @@ void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harne
 {
 	if (test_harness::controllerInputOwned() && !harnessInput)
 		return;
+	if (button < 0 || button >= 32)
+		return;
+	std::lock_guard lock(mouseInputMutex);
+	const u32 mask = 1u << button;
+	if (mouseInputMenuOpen && !touchscreen && button <= 3 && (suppressedMouseButtons & mask) == 0
+			&& ((mouseButtons & mask) != 0) != pressed)
+		mouseButtonEdges.push_back({mousePosition, button, pressed});
 	if (pressed)
-		mouseButtons |= 1 << button;
+		mouseButtons |= mask;
 	else
-		mouseButtons &= ~(1 << button);
-	mouseTouchscreen = touchscreen;
+	{
+		mouseButtons &= ~mask;
+		suppressedMouseButtons &= ~mask;
+	}
+	mouseInputTouchscreen = touchscreen;
 	if (touchscreen && button == 0 && settingsTouchInputActive.load(std::memory_order_relaxed))
-		queueSettingsTouchSample(ImVec2(mouseX, mouseY), pressed);
+		queueSettingsTouchSample(mousePosition, pressed);
 #ifndef LIBRETRO
-	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons);
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
 #endif
 }
 
 void gui_set_mouse_wheel(float delta) {
 	if (test_harness::controllerInputOwned())
 		return;
+	std::lock_guard lock(mouseInputMutex);
 	mouseWheel += delta;
 #ifndef LIBRETRO
-	postprocess::setShaderHostMouse(static_cast<float>(mouseX), static_cast<float>(mouseY), mouseButtons, delta);
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons, delta);
 #endif
-	mouseTouchscreen = false;
+	mouseInputTouchscreen = false;
+}
+
+void gui_cancel_mouse_input()
+{
+	if (test_harness::controllerInputOwned())
+		return;
+	std::lock_guard lock(mouseInputMutex);
+	mouseButtonEdges.clear();
+	mousePosition = {-1.f, -1.f};
+	mouseButtons = suppressedMouseButtons = 0;
+	mouseWheel = 0.f;
+	mouseInputTouchscreen = false;
+	cancelMouseInput = true;
+#ifndef LIBRETRO
+	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
+#endif
 }
 
 static void gui_newFrame()
 {
 	imguiDriver->newFrame();
-	ImGui::GetIO().DisplaySize.x = settings.display.width;
-	ImGui::GetIO().DisplaySize.y = settings.display.height;
+	ImGui::GetIO().DisplaySize = imguiDriver->getDisplaySize();
 
 	ImGuiIO& io = ImGui::GetIO();
 
+	ImVec2 position;
+	u32 buttons;
+	float wheel = 0.f;
+	bool discardEdges, cancelInput;
+	std::vector<MouseButtonEdge> edges;
+	{
+		std::lock_guard lock(mouseInputMutex);
+		position = mousePosition;
+		mouseTouchscreen = mouseInputTouchscreen;
+		buttons = mouseButtons & ~(mouseTouchscreen ? 0u : suppressedMouseButtons);
+		if (io.WantCaptureMouse)
+			wheel = std::exchange(mouseWheel, 0.f);
+		discardEdges = std::exchange(discardMouseEdges, false);
+		cancelInput = std::exchange(cancelMouseInput, false);
+		edges.swap(mouseButtonEdges);
+	}
+
+	if (discardEdges || cancelInput)
+	{
+		// ImGui can still hold button events trickled from the previous frame.
+		// Cancel held buttons without sending a release that could activate a widget.
+		auto& queue = GImGui->InputEventsQueue;
+		if (!queue.empty())
+		{
+			const auto end = std::remove_if(queue.begin(), queue.end(), [cancelInput](const ImGuiInputEvent& event) {
+				switch (event.Type)
+				{
+				case ImGuiInputEventType_MouseButton:
+					return cancelInput || event.MouseButton.MouseSource == ImGuiMouseSource_Mouse;
+				case ImGuiInputEventType_MousePos:
+					return cancelInput || event.MousePos.MouseSource == ImGuiMouseSource_Mouse;
+				case ImGuiInputEventType_MouseWheel:
+					return cancelInput || event.MouseWheel.MouseSource == ImGuiMouseSource_Mouse;
+				default:
+					return false;
+				}
+			});
+			if (end != queue.end())
+				queue.erase(end, queue.end());
+		}
+		if (cancelInput || io.MouseSource == ImGuiMouseSource_Mouse)
+		{
+			if (GImGui->ActiveIdSource == ImGuiInputSource_Mouse && ImGui::IsAnyMouseDown())
+				ImGui::ClearActiveID();
+			io.ClearInputMouse();
+			io.MouseCtrlLeftAsRightClick = false;
+		}
+	}
+
+	const auto mapPosition = [&](const ImVec2& point) {
+		return point.x >= 0 && point.x < settings.display.width && point.y >= 0 && point.y < settings.display.height
+				? imguiDriver->mapPointerPosition(point) : ImVec2(-FLT_MAX, -FLT_MAX);
+	};
+	// Submit each button with its event position so ImGui can trickle fast clicks.
+	io.AddMouseSourceEvent(ImGuiMouseSource_Mouse);
+	for (const MouseButtonEdge& edge : edges)
+	{
+		const ImVec2 point = mapPosition(edge.position);
+		io.AddMousePosEvent(point.x, point.y);
+		io.AddMouseButtonEvent(edge.button, edge.pressed);
+	}
+
 	io.AddMouseSourceEvent(mouseTouchscreen ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
-	const bool pointerInDisplay = mouseX >= 0 && mouseX < settings.display.width
-			&& mouseY >= 0 && mouseY < settings.display.height;
-	const ImVec2 pointerPosition = pointerInDisplay ? ImVec2(mouseX, mouseY) : ImVec2(-FLT_MAX, -FLT_MAX);
-	const bool pointerPressed = (mouseButtons & 1) != 0;
+	const ImVec2 pointerPosition = mapPosition(position);
+	const bool pointerPressed = (buttons & 1) != 0;
 	static bool settingsHadPointerInput = false;
 	const bool inSettings = gui_state == GuiState::Settings;
 	const bool handled = (inSettings || settingsHadPointerInput)
@@ -586,13 +800,10 @@ static void gui_newFrame()
 		io.AddMouseButtonEvent(ImGuiMouseButton_Left, pointerPressed);
 	}
 	if (io.WantCaptureMouse)
-	{
-		io.AddMouseWheelEvent(0, -mouseWheel / 16);
-		mouseWheel = 0;
-	}
-	io.AddMouseButtonEvent(ImGuiMouseButton_Right, (mouseButtons & (1 << 1)) != 0);
-	io.AddMouseButtonEvent(ImGuiMouseButton_Middle, (mouseButtons & (1 << 2)) != 0);
-	io.AddMouseButtonEvent(3, (mouseButtons & (1 << 3)) != 0);
+		io.AddMouseWheelEvent(0, -wheel / 16);
+	io.AddMouseButtonEvent(ImGuiMouseButton_Right, (buttons & (1 << 1)) != 0);
+	io.AddMouseButtonEvent(ImGuiMouseButton_Middle, (buttons & (1 << 2)) != 0);
+	io.AddMouseButtonEvent(3, (buttons & (1 << 3)) != 0);
 
 	// shows a popup navigation window even in game because of the OSD
 	//io.AddKeyEvent(ImGuiKey_GamepadFaceLeft, ((kcode[0] & DC_BTN_X) == 0));
@@ -668,7 +879,6 @@ void gui_set_insets(int left, int right, int top, int bottom)
 
 #if 0
 #include "oslib/timeseries.h"
-#include <vector>
 TimeSeries renderTimes;
 TimeSeries vblankTimes;
 
@@ -776,11 +986,13 @@ void gui_open_texture_filter_settings()
 	}
 }
 
-void gui_start_game(const std::string& path)
+static void startGame(const std::string& path, bool hardcoreRestart)
 {
 	const LockGuard lock(guiMutex);
 	if (gui_state != GuiState::Main && gui_state != GuiState::Closed && gui_state != GuiState::Commands
 			&& gui_state != GuiState::Pause)
+		return;
+	if (game_started && !achievements::confirmUnload())
 		return;
 	const bool returnToNetplay = !heldNetplayPath.empty() && path == heldNetplayPath
 			&& ggpo::sessionHeldForLibrary();
@@ -802,7 +1014,13 @@ void gui_start_game(const std::string& path)
 	showExitSaveDialog = false;
 	showAutoLoadDialog = false;
 	cancelUiSound(); // The game's audio is about to take over the backend.
-	emu.unloadGame();
+	if (hardcoreRestart)
+	{
+		config::AchievementsHardcoreMode = true;
+		SaveSettings();
+		libraryLaunchMode = library::LaunchMode::Fresh;
+	}
+	emu.unloadGame(!hardcoreRestart);
 	reset_vmus();
     chat.reset();
 
@@ -812,6 +1030,11 @@ void gui_start_game(const std::string& path)
 	scanner.stop();
 	gui_setState(GuiState::Loading);
 	gameLoader.load(path);
+}
+
+void gui_start_game(const std::string& path)
+{
+	startGame(path, false);
 }
 
 static void gui_start_library_game(const std::string& path, bool resume, const std::string& statePath)
@@ -887,6 +1110,8 @@ static void finish_exit_save_action(ExitSaveDialogAction action, bool saveFirst)
 		return;
 	}
 
+	if (!achievements::confirmUnload())
+		return;
 	if (saveFirst)
 		save_auto_state_before_action();
 
@@ -959,8 +1184,26 @@ void gui_set_restart_suspended(bool suspended)
 	pendingRestart.store(suspended ? PendingRestart::Suspended : PendingRestart::Idle);
 }
 
+static void request_auto_load(library::LaunchMode launchMode, const std::string& resumePath, bool networkStartup);
+
 void gui_apply_pending_restart()
 {
+	if (achievements::hardcoreRestartPending())
+	{
+		const LockGuard lock(guiMutex);
+		if (game_started && !settings.content.path.empty() && !settings.network.online
+				&& config::AchievementsHostUrl.get().empty() && !showExitSaveDialog
+				&& pendingRestart.load() == PendingRestart::Idle && !assembly_debugger::active())
+		{
+			// Full unload clears patched RAM. Copy the path before unload resets it.
+			const std::string path = settings.content.path;
+			startGame(path, true);
+			if (gui_state == GuiState::Loading)
+				return;
+		}
+		achievements::cancelHardcoreRestart();
+		return;
+	}
 	auto restart = pendingRestart.load();
 	if (restart == PendingRestart::Idle || restart == PendingRestart::Suspended)
 		return;
@@ -977,10 +1220,19 @@ void gui_apply_pending_restart()
 		}
 		if (!emu.resetGame())
 			return;
-		gui_setState(GuiState::Closed);
 		if (assembly_debugger::active())
+		{
+			gui_setState(GuiState::Closed);
 			assembly_debugger::resume();
+			return;
+		}
+		// A reset uses the default boot policy without repeating a library action
+		// or loading a local auto-save into a network session.
+		if (NetworkHandshake::instance != nullptr || config::GGPOEnable)
+			gui_setState(GuiState::Closed);
 		else
+			request_auto_load(library::LaunchMode::Default, {}, false);
+		if (gui_state == GuiState::Closed)
 			emu.start();
 	} catch (const FlycastException& e) {
 		gui_stop_game(e.what(), false);
@@ -992,8 +1244,12 @@ void gui_request_initial_auto_load()
 	// A library action applies to this boot only, never the saved auto-load preference.
 	const auto launchMode = std::exchange(libraryLaunchMode, library::LaunchMode::Default);
 	const std::string resumePath = std::exchange(libraryResumeStatePath, std::string{});
+	request_auto_load(launchMode, resumePath, !game_started && NetworkHandshake::instance != nullptr);
+}
+
+static void request_auto_load(library::LaunchMode launchMode, const std::string& resumePath, bool networkStartup)
+{
 	const bool stateAllowed = dc_savestateAllowed() && !settings.raHardcoreMode;
-	const bool networkStartup = !game_started && NetworkHandshake::instance != nullptr;
 	const int autoSaveSlot = dc_getAutoSaveSlot();
 	const bool stateAvailable = launchMode == library::LaunchMode::Resume ? !resumePath.empty()
 			: !networkStartup && stateAllowed && dc_getStateCreationDate(autoSaveSlot) != 0;
@@ -1052,23 +1308,46 @@ static void appendVectorData(void *context, void *data, int size)
 static void getScreenshot(std::vector<u8>& data, int width = 0)
 {
 	data.clear();
-	// Hikaru has its own presenter; the Dreamcast renderer retains unrelated
-	// pixels. Leave the optional thumbnail empty until that presenter supplies it.
-	if (settings.platform.isHikaru()) return;
 	std::vector<u8> rawData;
 	int height = 0;
-	if (renderer == nullptr || !renderer->GetLastFrame(rawData, width, height))
+	if (settings.platform.isHikaru())
+	{
+#ifdef USE_HIKARU
+		if (!hikaru::frontend::getLastFrame(rawData, width, height))
+			return;
+#else
+		return;
+#endif
+	}
+	else if (renderer == nullptr || !renderer->GetLastFrame(rawData, width, height))
 		return;
 	stbi_flip_vertically_on_write(0);
 	stbi_write_png_to_func(appendVectorData, &data, width, height, 3, &rawData[0], 0);
+}
+
+void gui_captureStateThumbnail(std::vector<u8>& pngData)
+{
+#ifdef __ANDROID__
+	if (!os_IsRenderThread())
+	{
+		pngData.clear();
+		return;
+	}
+#endif
+	getScreenshot(pngData, 640);
 }
 
 static void savestate(int slot)
 {
 	// Potential optimization: move screenshot/state compression/write off the UI thread.
 	std::vector<u8> pngData;
-	getScreenshot(pngData, 640);
-	dc_savestate(slot, pngData.empty() ? nullptr : &pngData[0], pngData.size());
+	gui_captureStateThumbnail(pngData);
+	if (!dc_savestate(slot, pngData.data(), pngData.size()))
+		return;
+#ifdef __ANDROID__
+	if (!os_IsRenderThread())
+		return;
+#endif
 	ImguiStateTexture savestatePic(slot);
 	savestatePic.invalidate();
 }
@@ -2308,8 +2587,9 @@ static void gui_display_game_info()
 	const GameInfoMedia media = load_game_info_media(game);
 
 	ImVec2 windowPos(static_cast<float>(insetLeft), static_cast<float>(insetTop));
-	ImVec2 windowSize(std::max(0, settings.display.width - insetLeft - insetRight),
-			std::max(0, settings.display.height - insetTop - insetBottom));
+	const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+	ImVec2 windowSize(std::max(0.f, displaySize.x - insetLeft - insetRight),
+			std::max(0.f, displaySize.y - insetTop - insetBottom));
 	ImGui::SetNextWindowPos(windowPos);
 	ImGui::SetNextWindowSize(windowSize);
 	ImguiStyleVar _1(ImGuiStyleVar_WindowRounding, 0);
@@ -4609,7 +4889,7 @@ static void drawBoxartBackground()
 	GameBoxart art = boxart.getBoxart(game);
 	ImguiFileTexture tex(art.boxartPath);
 	ImDrawList *dl = ImGui::GetBackgroundDrawList();
-	tex.draw(dl, ImVec2(0, 0), ImVec2(settings.display.width, settings.display.height), 1.f);
+	tex.draw(dl, ImVec2(0, 0), ImGui::GetIO().DisplaySize, 1.f);
 }
 
 static void gui_network_start()
@@ -5019,6 +5299,20 @@ static void gui_display_loadscreen()
     ImGui::End();
 }
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+static void drawStereoPointer(bool active)
+{
+	const ImGuiIO& io = ImGui::GetIO();
+	const ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
+	const bool visible = active && imguiDriver->isStereoMenu() && !mouseTouchscreen
+			&& ImGui::IsMousePosValid() && cursor != ImGuiMouseCursor_None;
+	if (visible)
+		ImGui::RenderMouseCursor(io.MousePos, ImGui::GetStyle().MouseCursorScale,
+				cursor, IM_COL32_WHITE, IM_COL32_BLACK, IM_COL32(0, 0, 0, 48));
+	stereoPointerVisible.store(visible, std::memory_order_relaxed);
+}
+#endif
+
 void gui_display_ui()
 {
 	FC_PROFILE_SCOPE;
@@ -5026,6 +5320,9 @@ void gui_display_ui()
 
 	if (gui_state == GuiState::Closed)
 	{
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		stereoPointerVisible.store(false, std::memory_order_relaxed);
+#endif
 		boxart.setMediaBatchPending(false);
 		return;
 	}
@@ -5066,6 +5363,12 @@ void gui_display_ui()
 	bool gui_open = gui_is_open();
 	auto finishFrame = [&]() {
 		SettingsNew::renderShaderLoadingOverlay();
+#ifdef USE_RACHIEVEMENTS
+		achievements::notifier.draw(true);
+#endif
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+		drawStereoPointer(gui_open);
+#endif
 		ImGui::Render();
 		gui_endFrame(gui_open);
 		uiThreadRunner.execTasks(std::chrono::steady_clock::now());
@@ -5101,6 +5404,9 @@ void gui_display_ui()
 			libraryMenuUi.emplace(settings.display.uiScale / appliedUserUiScale);
 		GuiMenu::renderMainMenuBar();
 	}
+#ifdef TARGET_MAC
+	renderSaveStatePopup();
+#endif
 
 #ifdef TARGET_UWP
 	if (protocolActivated)
@@ -5237,8 +5543,14 @@ void gui_draw_osd()
 	ImGui::NewFrame();
 
 #ifdef USE_RACHIEVEMENTS
-	if (!achievements::notifier.draw())
+	const bool showingAchievement = achievements::notifier.draw();
+#else
+	constexpr bool showingAchievement = false;
 #endif
+	if (gui_state == GuiState::Closed && !showingAchievement && cheatAvailabilityPending.exchange(false)
+			&& config::ShowBootGameFeatures)
+		toast.show(cheatManager.availabilityMessage(), "", 3500);
+	if (!showingAchievement)
 		if (!toast.draw())
 		{
 			std::string message = getFPSNotification();
@@ -5277,6 +5589,9 @@ void gui_draw_osd()
 	// Render menu bar on top during gameplay
 	GuiMenu::renderMainMenuBar();
 	drawInspectorWatchOverlay(ImGui::GetIO().DisplaySize.x - insetRight, insetTop + GuiMenu::mainMenuBarHeight());
+#ifdef TARGET_MAC
+	renderSaveStatePopup();
+#endif
 	app_updates::draw(false);
 	// Use this frame's effective bar height, including fullscreen auto-hide.
 	gui_display_debugger();
@@ -5294,6 +5609,11 @@ void gui_draw_osd()
 		gui_setState(GuiState::Main);
 	}
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const ImGuiIO& io = ImGui::GetIO();
+	const float menuHeight = GuiMenu::mainMenuBarHeight();
+	drawStereoPointer(io.WantCaptureMouse || (menuHeight > 0.f && io.MousePos.y <= menuHeight));
+#endif
 	ImGui::Render();
 	uiThreadRunner.execTasks(std::chrono::steady_clock::now());
 }
@@ -5351,6 +5671,7 @@ void gui_cancel_load() {
 void gui_term()
 {
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	remoteplay::phoneServerStop();
 	remoteplay::serverStop();
 #endif
 	app_updates::stop();
@@ -5425,7 +5746,17 @@ void gui_error(const std::string& what) {
 	error_msg = what;
 }
 
-void gui_loadState(int slot)
+static void pauseForQuickState()
+{
+	emu.stop(/*preserveFastForwardHold=*/true);
+#ifdef __ANDROID__
+	// Complete render-thread pauses before serializing guest state.
+	if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRendering()))
+		emu.finishPendingPause();
+#endif
+}
+
+void gui_loadState(int slot, const std::string& statePath)
 {
 	const LockGuard lock(guiMutex);
 
@@ -5438,8 +5769,9 @@ void gui_loadState(int slot)
 				gui_setState(GuiState::Closed);
 			}
 
-			emu.stop();
-			const StateLoadResult result = dc_loadstateResult(slot);
+			pauseForQuickState();
+			const StateLoadResult result = statePath.empty()
+					? dc_loadstateResult(slot) : dc_loadstateForPathResult(statePath);
 			if (result == StateLoadResult::PartialApplyFailure)
 				gui_stop_game("", false);
 			else
@@ -5469,7 +5801,7 @@ void gui_saveState(int slot, bool stopRestart)
 	{
 		try {
 			if (stopRestart)
-				emu.stop();
+				pauseForQuickState();
 
 			savestate(slot);
 
@@ -5493,7 +5825,7 @@ void gui_saveState(bool stopRestart, bool inRam)
 		{
 			try {
 				if (stopRestart)
-					emu.stop();
+					pauseForQuickState();
 				dc_savestate(-2);
 				if (stopRestart)
 					emu.start();
@@ -5545,7 +5877,10 @@ void gui_togglePause()
 void gui_setState(GuiState newState)
 {
 	if (newState != GuiState::Closed)
+	{
 		rewind_state::setButtonInputAllowed(false);
+		GamepadDevice::SetFastForwardHoldAllowed(false);
+	}
 	if (newState != GuiState::Main)
 		pendingRackLaunch.reset();
 	if (gui_state != newState)
@@ -5558,13 +5893,27 @@ void gui_setState(GuiState newState)
 		resetLibraryLongPress();
 		resetLibraryGameInfoHover();
 	}
-	gui_state = newState;
-	settingsTouchInputActive.store(newState == GuiState::Settings, std::memory_order_relaxed);
+	{
+		std::lock_guard lock(mouseInputMutex);
+		const bool menuOpen = newState != GuiState::Closed;
+		if (mouseInputMenuOpen != menuOpen)
+		{
+			mouseInputMenuOpen = menuOpen;
+			mouseButtonEdges.clear();
+			discardMouseEdges = true;
+			// A button held across the gameplay boundary belongs to the old UI.
+			if (!mouseInputTouchscreen)
+				suppressedMouseButtons = mouseButtons;
+		}
+		gui_state = newState;
+		settingsTouchInputActive.store(newState == GuiState::Settings, std::memory_order_relaxed);
+	}
 	if (newState != GuiState::Closed && newState != GuiState::Loading)
 		SettingsNew::closeShaderLiveTune();
 	if (newState == GuiState::Closed)
 	{
 		rewind_state::setButtonInputAllowed(true);
+		GamepadDevice::SetFastForwardHoldAllowed(true);
 		clearThumbnailCache();
 		// If the game isn't rendering any frame, these flags won't be updated and keyboard/mouse input will be ignored.
 		// So we force them false here. They will be set in the next ImGUI::NewFrame() anyway
@@ -5713,10 +6062,18 @@ struct ThumbnailEntry {
 };
 static std::map<int, ThumbnailEntry> thumbnailCache;
 
+struct SaveStateMenuSlot {
+	time_t timestamp = 0;
+	std::string backupPath;
+	time_t backupTimestamp = 0;
+};
+static std::array<SaveStateMenuSlot, NUM_SAVE_SLOTS> stateMenuSlots;
+static int stateMenuFrame = -2;
+static u64 stateMenuGeneration = 0;
 
-static ImTextureID loadSaveStateThumbnail(int slot)
+static ImTextureID loadSaveStateThumbnail(int slot, const std::string& backupPath)
 {
-	const int key = slot;
+	const int key = backupPath.empty() ? slot : slot + NUM_SAVE_SLOTS;
 	// Check cache first
 	auto cached = thumbnailCache.find(key);
 	if (cached != thumbnailCache.end())
@@ -5724,19 +6081,29 @@ static ImTextureID loadSaveStateThumbnail(int slot)
 
 	// Load screenshot from save state
 	std::vector<u8> pngData;
-	dc_getStateScreenshot(slot, pngData);
-	if (pngData.empty())
+	if (backupPath.empty())
+		dc_getStateScreenshot(slot, pngData);
+	else
+		dc_getStateScreenshotForPath(backupPath, pngData);
+	int width, height, channels;
+	if (pngData.empty() || !stbi_info_from_memory(pngData.data(), pngData.size(), &width, &height, &channels)
+			|| width <= 0 || height <= 0 || width > 2048 || height > 2048)
+	{
+		thumbnailCache[key] = {ImTextureID_Invalid};
 		return ImTextureID_Invalid;
+	}
 
 	// Decode PNG using stb_image
-	int width, height, channels;
-	stbi_set_flip_vertically_on_load(0);
+	stbi_set_flip_vertically_on_load_thread(0);
 	u8* imgData = stbi_load_from_memory(
 		pngData.data(), pngData.size(),
 		&width, &height, &channels, 4);
 
 	if (!imgData)
+	{
+		thumbnailCache[key] = {ImTextureID_Invalid};
 		return ImTextureID_Invalid;
+	}
 
 	// Create texture using imguiDriver abstraction (works with all renderers)
 	std::string texName = "savestate_" + std::to_string(key);
@@ -5745,11 +6112,11 @@ static ImTextureID loadSaveStateThumbnail(int slot)
 		textureId = imguiDriver->updateTextureAndAspectRatio(texName, imgData, width, height, false);
 	} catch (...) {
 		// Renderer might throw during resize
-		free(imgData);
+		stbi_image_free(imgData);
 		return ImTextureID_Invalid;
 	}
 
-	free(imgData);
+	stbi_image_free(imgData);
 
 	// Cache texture
 	thumbnailCache[key] = {textureId};
@@ -5757,13 +6124,21 @@ static ImTextureID loadSaveStateThumbnail(int slot)
 	return textureId;
 }
 
-static void draw_save_state_menu_thumbnail(int slot, float size)
+static void draw_save_state_menu_thumbnail(ImTextureID thumbnail, bool outline)
 {
-	ImTextureID thumbnail = loadSaveStateThumbnail(slot);
+	const ImVec2 box(uiScaled(36.0f), uiScaled(24.0f));
+	ImGui::Dummy(box);
+	const ImVec2 origin = ImGui::GetItemRectMin();
 	if (thumbnail != ImTextureID_Invalid)
-		ImGui::Image(thumbnail, ImVec2(size, size));
-	else
-		ImGui::Dummy(ImVec2(size, size));
+	{
+		const float aspect = std::max(0.01f, imguiDriver->getAspectRatio(thumbnail));
+		const float width = std::min(box.x, box.y * aspect);
+		const float height = width / aspect;
+		const ImVec2 start(origin.x + (box.x - width) / 2, origin.y + (box.y - height) / 2);
+		ImGui::GetWindowDrawList()->AddImage(thumbnail, start, ImVec2(start.x + width, start.y + height));
+	}
+	else if (outline)
+		ImGui::GetWindowDrawList()->AddRect(origin, ImGui::GetItemRectMax(), ImGui::GetColorU32(ImGuiCol_Border));
 }
 
 static void clearThumbnailCache()
@@ -5771,15 +6146,18 @@ static void clearThumbnailCache()
 	// Delete textures before clearing cache
 	for (auto& entry : thumbnailCache)
 	{
+		if (entry.second.id == ImTextureID_Invalid)
+			continue;
 		std::string texName = "savestate_" + std::to_string(entry.first);
 		try {
-			imguiDriver->deleteTexture(texName);
+			imguiDriver->deleteTextureAndAspectRatio(texName);
 		} catch (...) {
 			// Ignore errors during shutdown/cleanup
 		}
 	}
 
 	thumbnailCache.clear();
+	stateMenuFrame = -2;
 }
 
 static std::string format_save_state_menu_time(time_t timestamp)
@@ -5805,43 +6183,95 @@ static std::string format_save_state_menu_time(time_t timestamp)
 
 void render_save_state_slots(bool isSaving)
 {
-    const float thumbnailSize = uiScaled(18.0f);
-    bool hasEntries = false;
+    const int frame = ImGui::GetFrameCount();
+    const u64 generation = dc_getSavestateGeneration();
+    // Reopening refreshes files changed outside the emulator. A publish refreshes an open menu.
+    if (stateMenuFrame != frame && (stateMenuFrame != frame - 1 || stateMenuGeneration != generation)) {
+        clearThumbnailCache();
+        for (int slot = 0; slot < NUM_SAVE_SLOTS; ++slot) {
+            auto& entry = stateMenuSlots[slot];
+            entry.timestamp = dc_getStateCreationDate(slot);
+            entry.backupPath = hostfs::getSavestatePath(slot, false, true);
+            entry.backupTimestamp = dc_getStateCreationDateForPath(entry.backupPath);
+        }
+        stateMenuGeneration = generation;
+    }
+    stateMenuFrame = frame;
+
+    const bool allowed = dc_savestateAllowed()
+            && (isSaving ? !emu.isGgpoGuestGame() : !settings.raHardcoreMode);
 
     for (int slot = 0; slot < NUM_SAVE_SLOTS; slot++)
     {
-        const time_t timestamp = dc_getStateCreationDate(slot);
+        const auto& entry = stateMenuSlots[slot];
+        const time_t timestamp = entry.timestamp;
         const bool isEmpty = (timestamp <= 0);
 
-        // If loading, we only care about occupied slots
-        if (!isSaving && isEmpty) {
-            continue;
-        }
+        const std::string dateStr = isEmpty ? T("Empty") : format_save_state_menu_time(timestamp);
+        const std::string label = isSaving
+                                ? strprintf(T("Save Slot %d (%s)"), slot + 1, dateStr.c_str())
+                                : strprintf(T("Load Slot %d (%s)"), slot + 1, dateStr.c_str());
 
-        hasEntries = true;
-
-        std::string dateStr = isEmpty ? T("Empty") : format_save_state_menu_time(timestamp);
-        std::string label = isSaving
-                          ? strprintf(T("Save Slot %d (%s)"), slot + 1, dateStr.c_str())
-                          : strprintf(T("Load Slot %d (%s)"), slot + 1, dateStr.c_str());
-
-        draw_save_state_menu_thumbnail(slot, thumbnailSize);
+        draw_save_state_menu_thumbnail(isEmpty ? ImTextureID_Invalid : loadSaveStateThumbnail(slot, {}), !isSaving);
         ImGui::SameLine(0, uiScaled(6.0f));
 
-        if (ImGui::MenuItem(label.c_str())) {
+        if (ImGui::MenuItem(label.c_str(), nullptr, false, allowed && (isSaving || !isEmpty))) {
             config::SavestateSlot = slot;
-            if (isSaving) {
-                gui_saveState();
-            } else {
+            if (isSaving)
+                gui_saveState(slot, emu.running());
+            else
                 gui_loadState();
+            return;
+        }
+
+        if (!isSaving && entry.backupTimestamp > 0) {
+            const std::string backupDate = format_save_state_menu_time(entry.backupTimestamp);
+            const std::string backupLabel = strprintf(T("Load Slot %d (BKP, %s)"), slot + 1, backupDate.c_str());
+            draw_save_state_menu_thumbnail(loadSaveStateThumbnail(slot, entry.backupPath), true);
+            ImGui::SameLine(0, uiScaled(6.0f));
+            if (ImGui::MenuItem(backupLabel.c_str(), nullptr, false, allowed)) {
+                config::SavestateSlot = slot;
+                gui_loadState(slot, entry.backupPath);
+                return;
             }
         }
     }
-
-    if (!isSaving && !hasEntries) {
-        ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "%s", T("No Save States"));
-    }
 }
+
+#ifdef TARGET_MAC
+void gui_open_save_state_popup(bool saving)
+{
+	if (game_started && dc_savestateAllowed())
+		saveStatePopup = saving;
+}
+
+static void renderSaveStatePopup()
+{
+	static bool saving = false;
+	constexpr const char* popupId = "##nativeSaveStateSlots";
+	if (saveStatePopup.has_value())
+	{
+		saving = *saveStatePopup;
+		saveStatePopup.reset();
+		const ImGuiViewport* viewport = ImGui::GetMainViewport();
+		ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
+				viewport->WorkPos.y + uiScaled(8.f)), ImGuiCond_Appearing, ImVec2(0.5f, 0.f));
+		ImGui::OpenPopup(popupId);
+	}
+	if (ImGui::BeginPopup(popupId))
+	{
+		if (game_started)
+		{
+			ImGui::TextUnformatted(saving ? T("Save State") : T("Load State"));
+			ImGui::Separator();
+			render_save_state_slots(saving);
+		}
+		else
+			ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+	}
+}
+#endif
 
 #ifdef TARGET_UWP
 // Ugly but a good workaround for MS stupidity

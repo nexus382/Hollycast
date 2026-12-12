@@ -17,6 +17,9 @@
     You should have received a copy of the GNU General Public License
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "network/lan_addresses.h"
+#endif
 #include "settings_new.h"
 #include "settings_new_internal.h"
 #include "shader_preview_layout.h"
@@ -41,6 +44,10 @@
 #include "video_preset.h"
 #include "network/ice.h"
 #include "network/ggpo.h"
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#include "remoteplay/cloudflare_tunnel.h"
+#include "remoteplay/remote_play.h"
+#endif
 #include "widgets/widgets.h"
 #include "version.h"
 #include "wsi/context.h"
@@ -312,7 +319,8 @@ static constexpr MappingEntry dcButtons_src[] = {
 	{ EMU_BTN_MENU, Tnop("Menu") },
 	{ EMU_BTN_ESCAPE, Tnop("Exit") },
 	{ EMU_BTN_PAUSE, Tnop("Pause") },
-	{ EMU_BTN_FFORWARD, Tnop("Fast-forward") },
+	{ EMU_BTN_FFORWARD, Tnop("Fast Forward (Toggle)") },
+	{ EMU_BTN_FFORWARD_HOLD, Tnop("Fast Forward (Hold)") },
 	{ EMU_BTN_REWIND, Tnop("Rewind (hold)") },
 	{ EMU_BTN_LOADSTATE, Tnop("Load State") },
 	{ EMU_BTN_SAVESTATE, Tnop("Save State") },
@@ -370,7 +378,8 @@ static constexpr MappingEntry arcadeButtons_src[] = {
 	{ EMU_BTN_MENU, Tnop("Menu") },
 	{ EMU_BTN_ESCAPE, Tnop("Exit") },
 	{ EMU_BTN_PAUSE, Tnop("Pause") },
-	{ EMU_BTN_FFORWARD, Tnop("Fast-forward") },
+	{ EMU_BTN_FFORWARD, Tnop("Fast Forward (Toggle)") },
+	{ EMU_BTN_FFORWARD_HOLD, Tnop("Fast Forward (Hold)") },
 	{ EMU_BTN_REWIND, Tnop("Rewind (hold)") },
 	{ EMU_BTN_LOADSTATE, Tnop("Load State") },
 	{ EMU_BTN_SAVESTATE, Tnop("Save State") },
@@ -1649,6 +1658,177 @@ static void renderVmuCardManager()
 	}
 }
 
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+static void renderPhoneControllerSettings(int port, remoteplay::PhoneController controller)
+{
+	struct PortSettings
+	{
+		bool motion = true;
+		std::string error;
+		int tunnelRetries = 0;
+		double retryTunnelAt = 0;
+	};
+	static std::array<PortSettings, MAPLE_PORTS> portSettings;
+	static bool cloudAvailable = false;
+	static double refreshCloudAt = 0;
+	const double now = ImGui::GetTime();
+	if (now >= refreshCloudAt)
+	{
+		cloudAvailable = remoteplay::cloudflaredAvailable();
+		refreshCloudAt = now + 3;
+	}
+
+	auto& options = portSettings[port];
+	const bool rodMode = controller == remoteplay::PhoneController::FishingRod;
+	auto session = remoteplay::phoneServerStatus();
+	bool enabled = session.running && session.phonePort == port && session.phoneController == controller;
+	const bool remotePlayActive = remoteplay::serverIsRunning();
+	const bool anotherPhoneActive = session.running && !enabled;
+	ImguiID id(std::to_string(port));
+
+	ImGui::Spacing();
+	ImGui::Text(T("Port %c"), port + 'A');
+	{
+		DisabledScope disabled(enabled || remotePlayActive || anotherPhoneActive);
+		if (ImGui::RadioButton(T("Motion via Cloudflare"), options.motion))
+		{
+			options.motion = true;
+			options.error.clear();
+		}
+		if (ImGui::RadioButton(T("Local Wi-Fi touch controls"), !options.motion))
+		{
+			options.motion = false;
+			options.error.clear();
+		}
+	}
+	if (options.motion)
+	{
+		ImGui::TextWrapped("%s", T("Motion controls open a temporary public HTTPS link through Cloudflare. Keep the pairing QR private."));
+		if (!cloudAvailable && !enabled)
+			ImGui::TextWrapped("%s", T("Cloudflare Tunnel is unavailable. Select Local Wi-Fi touch controls to pair on your home network."));
+	}
+	else
+		ImGui::TextWrapped("%s", T("Connect your phone to the same Wi-Fi. Browser motion controls need HTTPS, so this local link uses touch controls."));
+
+	if (remotePlayActive)
+		ImGui::TextWrapped("%s", rodMode ? T("Stop Remote Play before connecting a phone fishing rod.")
+				: T("Stop Remote Play before connecting a phone steering wheel."));
+	else if (anotherPhoneActive)
+		ImGui::TextWrapped(session.phoneController == remoteplay::PhoneController::FishingRod
+				? T("Turn off the phone fishing rod on Port %c before connecting another phone controller.")
+				: T("Turn off the phone steering wheel on Port %c before connecting another phone controller."),
+				session.phonePort + 'A');
+
+	{
+		DisabledScope disabled(remotePlayActive || anotherPhoneActive || (!enabled && options.motion && !cloudAvailable));
+		if (ImGui::Checkbox(rodMode ? T("Use Phone As Fishing Rod Controller")
+				: T("Use Phone as Steering Wheel"), &enabled))
+		{
+			options.error.clear();
+			options.tunnelRetries = 3;
+			options.retryTunnelAt = 0;
+			if (!enabled)
+				remoteplay::phoneServerStop();
+			else if (remoteplay::phoneServerStart(!options.motion, port, controller, options.error))
+			{
+				session = remoteplay::phoneServerStatus();
+				if (options.motion && !remoteplay::tunnelStart(session.port, options.error, rodMode ? "/rod" : "/wheel"))
+					remoteplay::phoneServerStop();
+			}
+			session = remoteplay::phoneServerStatus();
+		}
+	}
+	if (!options.error.empty())
+		ImGui::TextWrapped("%s", options.error.c_str());
+	if (!session.running || session.phonePort != port || session.phoneController != controller)
+		return;
+
+	std::string origin;
+	if (options.motion)
+	{
+		const auto tunnel = remoteplay::tunnelStatus();
+		if (tunnel.state == remoteplay::TunnelState::Starting)
+			ImGui::TextWrapped("%s", T("Please wait... Preparing the phone connection."));
+		else if (tunnel.state == remoteplay::TunnelState::Running && !tunnel.publicUrl.empty())
+		{
+			origin = tunnel.publicUrl;
+			// Keep an advertised QR stable. Retry only before the first URL.
+			options.tunnelRetries = 0;
+		}
+		else if (tunnel.state == remoteplay::TunnelState::Failed && options.tunnelRetries > 0)
+		{
+			// Quick Tunnel can exit before startup if Cloudflare returns an empty tunnel ID.
+			if (options.retryTunnelAt == 0)
+				options.retryTunnelAt = now + 1;
+			else if (now >= options.retryTunnelAt)
+			{
+				--options.tunnelRetries;
+				options.retryTunnelAt = 0;
+				remoteplay::tunnelStart(session.port, options.error, rodMode ? "/rod" : "/wheel");
+			}
+			ImGui::TextWrapped("%s", T("Please wait... Preparing the phone connection."));
+		}
+		else
+		{
+			if (!tunnel.error.empty())
+				ImGui::TextWrapped("%s", tunnel.error.c_str());
+			ImGui::TextWrapped("%s", rodMode ? T("Turn off the phone fishing rod to retry or choose Local Wi-Fi touch controls.")
+					: T("Turn off the phone steering wheel to retry or choose Local Wi-Fi touch controls."));
+		}
+	}
+	else
+	{
+		static std::vector<std::string> addresses;
+		static double refreshAddressesAt = 0;
+		static std::string selectedAddress;
+		if (now >= refreshAddressesAt)
+		{
+			addresses = network::localIPv4Addresses();
+			refreshAddressesAt = now + 3;
+		}
+		if (addresses.empty())
+		{
+			ImGui::TextWrapped("%s", T("No Wi-Fi or Ethernet IPv4 address is available."));
+			return;
+		}
+		if (std::find(addresses.begin(), addresses.end(), selectedAddress) == addresses.end())
+			selectedAddress = addresses.front();
+		if (addresses.size() > 1)
+		{
+			if (ImGui::BeginCombo(T("Network address"), selectedAddress.c_str()))
+			{
+				for (const auto& address : addresses)
+					if (ImGui::Selectable(address.c_str(), address == selectedAddress))
+						selectedAddress = address;
+				ImGui::EndCombo();
+			}
+			ImGui::TextWrapped("%s", T("If the phone cannot connect, choose the address for your Wi-Fi or Ethernet network."));
+		}
+		origin = "http://" + selectedAddress + ":" + std::to_string(session.port);
+	}
+	if (!origin.empty())
+	{
+		const std::string url = origin + (rodMode ? "/rod" : "/wheel") + "?player=" + std::to_string(port) + "#pin=" + session.pin;
+		ImGui::TextWrapped("%s", T("Scan this QR code with your phone to connect."));
+		RenderPairingQrCode(url);
+		ImGui::Text("%s: %s", T("PIN"), session.pin.c_str());
+		if (ImGui::Button(T("Copy pairing link")))
+		{
+#ifdef __ANDROID__
+			os_CopySensitiveTextToClipboard(url.c_str());
+#else
+			ImGui::SetClipboardText(url.c_str());
+#endif
+		}
+		const auto state = session.players[port];
+		if (state == remoteplay::PlayerState::Connected)
+			ImGui::TextUnformatted(T("Phone connected"));
+		else if (state == remoteplay::PlayerState::Joining)
+			ImGui::TextUnformatted(T("Phone connecting..."));
+	}
+}
+#endif
+
 void renderControlsTab()
 {
 	uiLanguageHandler.init();
@@ -2070,6 +2250,10 @@ void renderControlsTab()
 			}
 		};
 
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+		std::array<remoteplay::PhoneController, MAPLE_PORTS> phoneControllers {};
+		const auto phoneSession = remoteplay::phoneServerStatus();
+#endif
 		bool is_there_any_xhair = false;
 
 		ImGui::PushFont(settingsTitleFont);
@@ -2200,6 +2384,13 @@ void renderControlsTab()
 #endif
 					ImGui::EndCombo();
 				}
+
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+				if (!has_dream_link)
+					phoneControllers[bus] = remoteplay::phoneControllerForPort(bus);
+				if (phoneSession.phonePort == bus && phoneSession.phoneController != phoneControllers[bus])
+					remoteplay::phoneServerStop();
+#endif
 
 				std::list<MapleExpansionDeviceDesc> maple_expansion_device_types = static_maple_expansion_device_types;
 				int port_count = 0;
@@ -2380,6 +2571,12 @@ void renderControlsTab()
 		ImGui::PopStyleColor();
 		ImGui::PopStyleVar(2);
 		ImGui::PopFont();
+
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+		for (int bus = 0; bus < MAPLE_PORTS; ++bus)
+			if (phoneControllers[bus] != remoteplay::PhoneController::None)
+				renderPhoneControllerSettings(bus, phoneControllers[bus]);
+#endif
 
 		// Setting 23: Crosshair Size (10-100)
 		{

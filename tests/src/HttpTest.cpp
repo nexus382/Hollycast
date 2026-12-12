@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "oslib/http_client.h"
 #include <cstdio>
@@ -48,7 +49,7 @@ public:
 			return {};
 		}
 		EXPECT_EQ(method, received->method);
-		EXPECT_EQ(0u, header(*received, "User-Agent").find("Flycast/"));
+		EXPECT_EQ("Hollycast/" HOLLYCAST_RA_VERSION, header(*received, "User-Agent"));
 		return std::move(*received);
 	}
 
@@ -117,6 +118,15 @@ TEST_F(HttpTest, postContent)
 	const Request request = server.expectRequest("POST");
 	EXPECT_EQ("text/plain; charset=x-sjis", header(request, "Content-Type"));
 	EXPECT_EQ("This is the payload", request.content);
+}
+
+TEST_F(HttpTest, postAnonymous)
+{
+	CaptureServer server;
+	std::vector<u8> content;
+	ASSERT_EQ(200, http::postAnonymous(server.url(), "r=codenotes", "application/x-www-form-urlencoded",
+			content, 2000, 1024));
+	EXPECT_EQ("r=codenotes", server.expectRequest("POST").content);
 }
 #endif // #ifndef _WIN32
 

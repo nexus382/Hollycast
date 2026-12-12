@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -20,6 +21,7 @@
 
 #ifdef GDB_SERVER
 #include "gdb_server.h"
+#include <atomic>
 #include "debug_agent.h"
 #include "cfg/option.h"
 #include "oslib/oslib.h"
@@ -173,6 +175,7 @@ public:
 		this->port = port;
 		EventManager::listen(Event::Resume, emuEventCallback, this);
 		EventManager::listen(Event::Terminate, emuEventCallback, this);
+		registered = true;
 	}
 
 	void term()
@@ -180,7 +183,10 @@ public:
 		EventManager::unlisten(Event::Resume, emuEventCallback, this);
 		EventManager::unlisten(Event::Terminate, emuEventCallback, this);
 		stop();
+		registered = false;
 	}
+
+	bool isRegistered() const { return registered; }
 
 	void run()
 	{
@@ -894,6 +900,7 @@ private:
 		}
 	}
 
+	std::atomic<bool> registered{false};
 	bool attached = false;
 	bool postDebugTrapNeeded = false;
 	std::thread thread;
@@ -969,6 +976,12 @@ void init(int port)
 void term()
 {
 	gdbServer.term();
+}
+
+bool isRegistered()
+{
+	// Registration survives game unload, and the next resume can start GDB.
+	return gdbServer.isRegistered();
 }
 
 void debugTrap(u32 event)

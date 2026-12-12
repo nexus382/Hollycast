@@ -1394,6 +1394,8 @@ static bool loadGame()
 		return false;
 	}
 
+	if (!settings.content.gameId.empty())
+		os_notify(cheatManager.availabilityMessage().c_str(), 3500);
 	return true;
 }
 
@@ -2626,14 +2628,6 @@ void retro_get_system_info(struct retro_system_info *info)
 void retro_get_system_av_info(retro_system_av_info *info)
 {
 	INFO_LOG(RENDERER, "retro_get_system_av_info: Res=%d", (int)config::RenderResolution);
-
-	if (cheatManager.isWidescreen())
-	{
-		retro_message msg;
-		msg.msg = "Widescreen cheat activated";
-		msg.frames = 120;
-		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
-	}
 
 	framebufferWidth = config::RenderResolution * 16 / 9;
 	framebufferHeight = config::RenderResolution;

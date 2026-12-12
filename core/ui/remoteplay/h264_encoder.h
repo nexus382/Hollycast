@@ -23,6 +23,10 @@
 #include <memory>
 #include <vector>
 
+#ifdef __ANDROID__
+struct ANativeWindow;
+#endif
+
 namespace remoteplay {
 
 // Low-latency H.264 encoder for WebRTC Remote Play.
@@ -43,6 +47,7 @@ public:
 #ifdef __ANDROID__
 	static std::unique_ptr<H264Encoder> createSurface(int width, int height, int fps,
 			int bitrateKbps, SampleCallback callback);
+	virtual const std::shared_ptr<ANativeWindow>& inputWindow() const = 0;
 	virtual bool submitSurfaceFrame(const std::function<void()>& draw) = 0;
 	virtual bool drain(int64_t timeoutUs = 0) = 0;
 #endif

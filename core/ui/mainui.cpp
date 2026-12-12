@@ -20,6 +20,7 @@
 
 #include "audio/ui_sound.h"
 #include "mainui.h"
+#include "rend/frame_pacer.h"
 #include "rewind.h"
 #include "test_harness.h"
 #include "debug/assembly_debugger.h"
@@ -50,6 +51,9 @@
 #endif
 #endif
 
+#if defined(_WIN32) && !defined(TARGET_UWP)
+#include <windows.h>
+#endif
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +62,56 @@
 static bool mainui_enabled;
 u32 MainFrameCount;
 static bool forceReinit;
+
+static FramePacer framePacer;
+static bool frameWaitProcessed;
+
+bool mainui_frame_pacing_active()
+{
+	return config::SmoothFramePacing && emu.running() && !gui_is_open()
+			&& !settings.platform.isHikaru() && !settings.input.fastForwardMode && !settings.network.online;
+}
+
+void mainui_wait_for_frame()
+{
+	if (frameWaitProcessed)
+		return;
+	frameWaitProcessed = true;
+	const PvrFrameTiming timing = rend_take_frame_timing();
+	if (!mainui_frame_pacing_active() || timing.fieldCycles == 0)
+	{
+		framePacer.reset();
+		return;
+	}
+
+	const auto now = FramePacer::Clock::now();
+	const auto deadline = framePacer.schedule(now, timing.cycles, timing.fieldCycles, SH4_MAIN_CLOCK);
+	if (deadline <= now)
+		return;
+
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	// Windows' ordinary sleep can overshoot a short frame deadline. Reuse a
+	// high-resolution timer when available, falling back on older systems.
+	struct FrameTimer
+	{
+		HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+				TIMER_MODIFY_STATE | SYNCHRONIZE);
+		~FrameTimer() { if (handle != nullptr) CloseHandle(handle); }
+	};
+	static FrameTimer timer;
+	const auto remaining = deadline - FramePacer::Clock::now();
+	if (remaining <= FramePacer::Clock::duration::zero())
+		return;
+	using TimerTick = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
+	LARGE_INTEGER dueTime;
+	dueTime.QuadPart = -std::chrono::ceil<TimerTick>(remaining).count();
+	const auto timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining).count() + 2;
+	if (timer.handle != nullptr && SetWaitableTimer(timer.handle, &dueTime, 0, nullptr, nullptr, FALSE)
+			&& WaitForSingleObject(timer.handle, static_cast<DWORD>(timeout)) == WAIT_OBJECT_0)
+		return;
+#endif
+	std::this_thread::sleep_until(deadline);
+}
 
 static int renderApi(RenderType type)
 {
@@ -71,6 +125,11 @@ static int renderApi(RenderType type)
 bool mainui_rend_frame()
 {
 	FC_PROFILE_SCOPE;
+	frameWaitProcessed = false;
+	// Discard an accepted image if its backend skipped the last swap (e.g. while minimized).
+	rend_take_frame_timing();
+	if (!mainui_frame_pacing_active())
+		framePacer.reset();
 
 	// Apply the confirmed choice before the next poll of Android lifecycle events.
 	gui_apply_pending_restart();
@@ -113,6 +172,7 @@ bool mainui_rend_frame()
 			emu.finishPendingPause();
 #endif
 			gui_display_ui();
+			tickUiSound();
 		} catch (const FlycastException& e) {
 			// Assume this is a graphics API issue
 			forceReinit = true;
@@ -125,6 +185,7 @@ bool mainui_rend_frame()
 	else
 	{
 		try {
+			tickUiSound();
 			const int uiFrame = ImGui::GetFrameCount();
 			const bool frameRendered = emu.render();
 			// Shared-thread execution leaves the guest's rounding mode active,
@@ -174,6 +235,7 @@ bool mainui_rend_frame()
 
 void mainui_init()
 {
+	framePacer.reset();
 	if (!rend_init_renderer()) {
 		ERROR_LOG(RENDERER, "Renderer initialization failed");
 		gui_error(i18n::T("Renderer initialization failed.\nPlease select a different graphics API"));
@@ -206,8 +268,6 @@ void mainui_loop(bool forceStart)
 	while (mainui_enabled)
 	{
 		fc_profiler::startThread("main");
-		tickUiSound();
-
 #ifdef USE_HIKARU
 		static const bool traceHikaru = std::getenv("HIKARU_TRACE_TIMING") != nullptr;
 		const bool measure = traceHikaru && settings.platform.isHikaru() && !gui_is_open();
@@ -224,8 +284,8 @@ void mainui_loop(bool forceStart)
 #if defined(USE_HIKARU) && defined(__APPLE__)
 				// Submit the game and overlay before the macOS SDL display wait,
 				// so the GPU can work while presentation is synchronized.
-				if (settings.platform.isHikaru() && isOpenGL(config::RendererType) && !gui_is_open() && config::VSync
-					&& !settings.input.fastForwardMode)
+				if (settings.platform.isHikaru() && isOpenGL(config::RendererType) && !gui_is_open()
+					&& (config::VSync || config::VariableRefreshRate) && !settings.input.fastForwardMode)
 					glFlush();
 #endif
 				imguiDriver->present();
@@ -234,7 +294,8 @@ void mainui_loop(bool forceStart)
 #endif
 				test_harness::presented();
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
-				remoteplay::capturePresentedFrame();
+				if (!isVulkan(currentHostRenderer))
+					remoteplay::capturePresentedFrame();
 #endif
 			} catch (const FlycastException& e) {
 				forceReinit = true;

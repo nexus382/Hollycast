@@ -23,7 +23,7 @@ class MediaStream {
 class RTCPeerConnection { close() {} }
 const context = vm.createContext({
   document: { querySelector: element, querySelectorAll: () => [], addEventListener() {} },
-  window: { RTCPeerConnection, addEventListener() {} }, navigator: {},
+  window: { RTCPeerConnection, addEventListener() {} }, navigator: {}, location: { pathname: '/' },
   RTCPeerConnection, MediaStream, Date, console, requestAnimationFrame() {},
   setTimeout() {}, clearTimeout() {}, clearInterval() {},
 });

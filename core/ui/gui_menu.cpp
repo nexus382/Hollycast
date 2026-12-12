@@ -27,6 +27,7 @@
 #include "cfg/cfg.h"
 #include "achievements/achievements.h"
 #include "emulator.h"
+#include "input/gamepad_device.h"
 #include "log/LogManager.h"
 #include "imgui.h"
 #include "cfg/option.h"
@@ -284,7 +285,7 @@ void restartGame()
 void toggleFastForward()
 {
 	if (::game_started)
-		settings.input.fastForwardMode = !settings.input.fastForwardMode;
+		GamepadDevice::ToggleFastForward();
 }
 
 void takeScreenshot()
@@ -657,9 +658,7 @@ void renderToolsMenu()
 
 #if defined(_WIN32) && !defined(TARGET_UWP)
 		ImGui::Separator();
-		const bool showDevTools = config::EnableAchievements.get()
-			&& config::AchievementsUseRAIntegration.get()
-			&& achievements::isDevToolsSupported();
+		const bool showDevTools = config::EnableAchievements && config::AchievementsUseRAIntegration;
 		std::vector<achievements::DevToolsMenuItem> devToolsMenu;
 		if (showDevTools)
 			devToolsMenu = achievements::getDevToolsMenu();

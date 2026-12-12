@@ -1215,7 +1215,7 @@ void draw()
 	// Most readings change once a second. Include live labels and dimensions
 	// in the key so hotkeys, resolution and language changes still show at once.
 	const auto textInputs = std::make_tuple(items, metrics.lastSampleTime, metrics.lastMemorySampleTime,
-		settings.input.fastForwardMode, config::FastForwardSpeedLimit.get(), SPG_CONTROL.isPAL(),
+		settings.input.fastForwardMode.load(), config::FastForwardSpeedLimit.get(), SPG_CONTROL.isPAL(),
 		config::ThreadedRendering.get(), config::RendererType.get(), config::IntegerScale.get(), config::UILanguage.get(),
 		rawRenderWidth.load(std::memory_order_relaxed), rawRenderHeight.load(std::memory_order_relaxed),
 		renderedWidth.load(std::memory_order_relaxed), renderedHeight.load(std::memory_order_relaxed),

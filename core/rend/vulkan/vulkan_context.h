@@ -116,12 +116,31 @@ public:
 	// Call only after the graphics queue is idle, before discarding renderer work.
 	void ResetGpuTiming();
 	void Present() noexcept;
+	enum class StereoSource { None, Packed, Framebuffer };
 	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 			vk::Image depthImage = {}, vk::ImageView depthView = {}, bool hikaru = false,
-			vk::ImageAspectFlags depthAspects = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil) noexcept;
+			vk::ImageAspectFlags depthAspects = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+			StereoSource stereoSource = StereoSource::None) noexcept;
 	bool HikaruShaderNeedsSceneDepth() const;
 	void PresentLastFrame();
+	bool LastFrameIsStereoSbs() const;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	bool CanPresentStereoSbs() const;
+	bool CanRenderStereoSbs() const;
+	void PrepareStereoPresentation();
+	void SetStereoSceneWidth(u32 width) { stereoSceneWidth = width; }
+	void SetStereoAllocationFailed(bool failed) { stereoAllocationFailed = failed; }
+#endif
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	bool GetLastFrameForRemotePlay(std::vector<u8>& data, int& width, int& height);
+	vk::Extent2D RemotePlayExtent(int width) const;
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+	bool DrawRemotePlaySurface(const std::shared_ptr<ANativeWindow>& window, vk::Extent2D extent);
+#endif
+	// Called after queued rendering and capture work has finished.
+	void ResetRemotePlayCapture();
+#endif
 
 	vk::PhysicalDevice GetPhysicalDevice() const { return physicalDevice; }
 	vk::Device GetDevice() const { return *device; }
@@ -226,6 +245,7 @@ private:
 	void DoSwapAutomation();
 	void DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 			bool presentationTransformApplied, bool fullPresentation, bool precomposed);
+	void DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio, bool packed);
 	void pollGpuTiming();
 	vk::SurfaceKHR GetSurface() const { return *surface; }
 
@@ -239,6 +259,7 @@ private:
 	u32 height = 0;
 	bool resized = false;
 	bool swapOnVSync = true;
+	bool variableRefresh = false;
 	vk::UniqueInstance instance;
 	vk::PhysicalDevice physicalDevice;
 
@@ -310,10 +331,22 @@ private:
 	std::unique_ptr<QuadPipeline> quadPipeline;
 	std::unique_ptr<QuadPipeline> quadRotatePipeline;
 	std::unique_ptr<QuadDrawer> quadDrawer;
+	std::unique_ptr<QuadDrawer> stereoRightDrawer;
 	std::unique_ptr<QuadDrawer> quadRotateDrawer;
 	std::unique_ptr<ShaderManager> shaderManager;
 	std::unique_ptr<VulkanShaderChain> shaderChain;
 
+	struct FrameReadback;
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	std::unique_ptr<FrameReadback> remotePlayReadback;
+	bool rotateRemotePlayFrame() const;
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+	std::unique_ptr<class VulkanEncoderSurface> encoderSurface;
+	bool surfaceMaintenanceKHR = false;
+	bool surfaceMaintenanceEXT = false;
+	bool encoderPresentFenceSupported = false;
+#endif
+#endif
 	vk::ImageView lastFrameView;
 	vk::Extent2D lastFrameExtent;
 	vk::Extent2D lastFrameSourceExtent;
@@ -323,6 +356,12 @@ private:
 	bool lastFrameFullPresentation = false;
 	bool lastFramePrecomposed = false;
 	bool lastFramePrecomposedRotation = false;
+	StereoSource lastFrameStereoSource = StereoSource::None;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	u32 stereoSceneWidth = 0;
+	bool stereoAllocationFailed = false;
+	bool stereoPresentationFailed = false;
+#endif
 
 	std::unique_ptr<VulkanOverlay> overlay;
 	std::vector<std::vector<std::unique_ptr<Deletable>>> inFlightObjects;

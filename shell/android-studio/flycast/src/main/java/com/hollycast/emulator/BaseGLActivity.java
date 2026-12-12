@@ -33,6 +33,7 @@ import android.window.OnBackInvokedDispatcher;
 import androidx.annotation.Keep;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
 import androidx.core.app.ActivityCompat;
 
 import com.hollycast.emulator.config.Config;
@@ -68,6 +69,36 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
     private String pendingIntentUrl;
     private boolean hasKeyboard = false;
     private AndroidStorage storage;
+    private final SwappyDisplayMode swappyDisplayMode = new SwappyDisplayMode();
+
+    // SwappyDisplayManager delivers legacy display requests on the UI thread.
+    public void requestSwappyDisplayMode(int modeId) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P)
+            return;
+        Window window = getWindow();
+        WindowManager.LayoutParams attrs = window.getAttributes();
+        applySwappyDisplayMode(window, attrs, swappyDisplayMode.request(modeId, attrs.preferredDisplayModeId));
+    }
+
+    // Called from the render thread before the next Swappy present or after the last one.
+    private void setSwappyDisplayModeActive(boolean active, boolean preserveMode) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P)
+            return;
+        handler.post(() -> {
+            Window window = getWindow();
+            WindowManager.LayoutParams attrs = window.getAttributes();
+            int modeId = swappyDisplayMode.setActive(active, preserveMode, attrs.preferredDisplayModeId);
+            applySwappyDisplayMode(window, attrs, modeId);
+        });
+    }
+
+    @RequiresApi(Build.VERSION_CODES.M)
+    private static void applySwappyDisplayMode(Window window, WindowManager.LayoutParams attrs, int modeId) {
+        if (attrs.preferredDisplayModeId != modeId) {
+            attrs.preferredDisplayModeId = modeId;
+            window.setAttributes(attrs);
+        }
+    }
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
