@@ -133,6 +133,7 @@ if(NOT LIBRETRO)
         src/ui/SettingsPopupTest.cpp
         src/ui/CustomThemeTest.cpp
         src/ui/LibrarySavestateTest.cpp
+        src/ui/SaveTransferTest.cpp
         src/ui/LibraryImageTest.cpp
         src/ui/PvrParserTest.cpp
         src/ui/GameScannerTest.cpp
@@ -144,6 +145,11 @@ if(NOT LIBRETRO)
         src/ui/VideoPresetTest.cpp
         src/ui/AndroidMenuPopupTest.cpp
         src/ui/ShaderPreviewLayoutTest.cpp)
+endif()
+
+if(HOLLYCAST_HAVE_SAVE_INTERNET)
+    set_property(SOURCE src/ui/SaveTransferTest.cpp TARGET_DIRECTORY ${PROJECT_NAME}
+        APPEND PROPERTY COMPILE_DEFINITIONS HOLLYCAST_HAVE_SAVE_INTERNET)
 endif()
 
 if(HOLLYCAST_HAVE_REMOTE_PLAY)

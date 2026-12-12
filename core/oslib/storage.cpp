@@ -24,6 +24,7 @@
 #include "i18n.h"
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include <sys/stat.h>
@@ -47,6 +48,8 @@
 #include <unistd.h>
 #elif defined(__linux__)
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 #else
@@ -429,23 +432,20 @@ bool preserveNativeFileAccess(const std::string& destination, const std::string&
 	if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
 		return false;
 
-	const DWORD sourceInformation = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-	DWORD descriptorSize = 0;
-	GetFileSecurityW(sourceName.get(), sourceInformation, nullptr, 0, &descriptorSize);
-	DWORD error = GetLastError();
-	if (error != ERROR_INSUFFICIENT_BUFFER || descriptorSize == 0)
+	// GetFileSecurityW can strip INHERITED_ACE. Use the same ACL API family
+	// for the existing file and the stage so inherited permissions compare correctly.
+	PSECURITY_DESCRIPTOR sourceDescriptor = nullptr;
+	DWORD error = GetNamedSecurityInfoW(sourceName.get(), SE_FILE_OBJECT,
+			OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+			nullptr, nullptr, nullptr, nullptr, &sourceDescriptor);
+	if (error != ERROR_SUCCESS)
 		return windowsAclUnsupported(error);
-	std::vector<u8> descriptor(descriptorSize);
-	if (!GetFileSecurityW(sourceName.get(), sourceInformation,
-			reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()), descriptorSize, &descriptorSize))
-		return windowsAclUnsupported(GetLastError());
-
+	std::unique_ptr<void, decltype(&LocalFree)> descriptor(sourceDescriptor, LocalFree);
 	SECURITY_DESCRIPTOR_CONTROL control;
 	DWORD revision;
 	PSID sourceOwner = nullptr;
 	PACL sourceDacl = nullptr;
 	BOOL defaulted, daclPresent;
-	auto* sourceDescriptor = reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data());
 	if (!GetSecurityDescriptorControl(sourceDescriptor, &control, &revision)
 			|| !GetSecurityDescriptorOwner(sourceDescriptor, &sourceOwner, &defaulted)
 			|| !GetSecurityDescriptorDacl(sourceDescriptor, &daclPresent, &sourceDacl, &defaulted))
@@ -465,6 +465,30 @@ bool preserveNativeFileAccess(const std::string& destination, const std::string&
 			| (changeOwner ? OWNER_SECURITY_INFORMATION : 0);
 	error = SetNamedSecurityInfoW(temporaryName.get(), SE_FILE_OBJECT, information,
 			changeOwner ? sourceOwner : nullptr, nullptr, sourceDacl, nullptr);
+	// A portable installation can contain files owned by an account from a
+	// different PC. Windows may allow replacement but refuse to assign that
+	// SID. Only accept the new owner for ordinary files with inherited access
+	// and an identical ACL on the stage. Never drop a custom access rule.
+	if (changeOwner && (error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_OWNER
+			|| error == ERROR_PRIVILEGE_NOT_HELD) && !(control & SE_DACL_PROTECTED)
+			&& daclPresent && sourceDacl != nullptr && sourceDacl->AceCount != 0)
+	{
+		for (DWORD i = 0; i < sourceDacl->AceCount; ++i)
+		{
+			void *ace = nullptr;
+			if (!GetAce(sourceDacl, i, &ace) || !(static_cast<ACE_HEADER *>(ace)->AceFlags & INHERITED_ACE))
+				return false;
+		}
+		PACL stagedDacl = nullptr;
+		PSECURITY_DESCRIPTOR stagedDescriptor = nullptr;
+		if (GetSecurityInfo(reinterpret_cast<HANDLE>(_get_osfhandle(temporaryFd)), SE_FILE_OBJECT,
+				DACL_SECURITY_INFORMATION, nullptr, nullptr, &stagedDacl, nullptr, &stagedDescriptor) != ERROR_SUCCESS)
+			return false;
+		const bool identical = stagedDacl != nullptr && stagedDacl->AclSize == sourceDacl->AclSize
+				&& std::memcmp(stagedDacl, sourceDacl, sourceDacl->AclSize) == 0;
+		LocalFree(stagedDescriptor);
+		return identical;
+	}
 	return error == ERROR_SUCCESS || windowsAclUnsupported(error);
 #endif // TARGET_UWP
 #else
@@ -830,6 +854,51 @@ public:
 #endif
 	}
 
+	bool publishNewFile(const std::string& temporaryPath, const std::string& destination) override
+	{
+#if defined(_WIN32)
+#ifdef TARGET_UWP
+		std::lock_guard<std::mutex> lock(uwpStorageMutex);
+		if (!recoverUwpTransaction(destination, true))
+			return false;
+#endif
+		nowide::wstackstring temporaryName, destinationName;
+		if (!temporaryName.convert(temporaryPath.c_str()) || !destinationName.convert(destination.c_str()))
+			return false;
+#ifdef TARGET_UWP
+		return MoveFileFromAppW(temporaryName.get(), destinationName.get()) != 0;
+#else
+		return MoveFileExW(temporaryName.get(), destinationName.get(), MOVEFILE_WRITE_THROUGH) != 0;
+#endif
+#elif defined(__SWITCH__) || defined(NINTENDO_SWITCH)
+		// Switch storage has no supported exclusive rename or hard-link operation.
+		return false;
+#else
+#if defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+		if (syscall(SYS_renameat2, AT_FDCWD, temporaryPath.c_str(), AT_FDCWD,
+				destination.c_str(), RENAME_NOREPLACE) == 0)
+			return true;
+		if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP)
+			return false;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+		if (__builtin_available(macOS 10.12, iOS 10.0, *))
+		{
+			if (renamex_np(temporaryPath.c_str(), destination.c_str(), RENAME_EXCL) == 0)
+				return true;
+			if (errno != ENOTSUP && errno != EINVAL)
+				return false;
+		}
+#endif
+		// Linking publishes the closed file in one operation and fails if the
+		// destination name already exists. A failed unlink only leaves staging.
+		if (link(temporaryPath.c_str(), destination.c_str()) != 0)
+			return false;
+		if (flycast::unlink(temporaryPath.c_str()) != 0)
+			WARN_LOG(COMMON, "Could not remove published save staging file '%s'", temporaryPath.c_str());
+		return true;
+#endif
+	}
+
 	bool removeFile(const std::string& path) override
 	{
 		return flycast::unlink(path.c_str()) == 0 || errno == ENOENT;
@@ -1095,6 +1164,13 @@ bool AllStorage::replaceFile(const std::string& temporaryPath, const std::string
 	return stdStorage.replaceFile(temporaryPath, destination);
 }
 
+bool AllStorage::publishNewFile(const std::string& temporaryPath, const std::string& destination)
+{
+	if (customStorage().isKnownPathForWrite(destination))
+		return customStorage().publishNewFile(temporaryPath, destination);
+	return stdStorage.publishNewFile(temporaryPath, destination);
+}
+
 bool AllStorage::removeFile(const std::string& path)
 {
 	if (customStorage().isKnownPathForWrite(path))
@@ -1124,9 +1200,21 @@ File *AtomicFile::takeFile()
 
 bool AtomicFile::publish()
 {
+	return publish(true);
+}
+
+bool AtomicFile::publishNew()
+{
+	return publish(false);
+}
+
+bool AtomicFile::publish(bool replace)
+{
 	if (published || stream != nullptr || temporary.empty())
 		return false;
-	if (!storage.replaceFile(temporary, destination))
+	const bool committed = replace ? storage.replaceFile(temporary, destination)
+			: storage.publishNewFile(temporary, destination);
+	if (!committed)
 		return false;
 	published = true;
 	temporary.clear();

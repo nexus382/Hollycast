@@ -407,11 +407,13 @@ void handleLogin(sock_t sock, const HttpRequest& req)
 	const bool validPin = pinMatches(pin, expected);
 	if (!updateLoginGuard(req.clientIp, validPin))
 	{
+		WARN_LOG(NETWORK, "Remote Play login rejected: reason=rate_limited");
 		sendResponse(sock, 429, "Too Many Requests", "application/json", "{\"error\":\"Too many failed attempts. Wait a minute and try again.\"}");
 		return;
 	}
 	if (!validPin)
 	{
+		WARN_LOG(NETWORK, "Remote Play login rejected: reason=invalid_pin");
 		sendResponse(sock, 403, "Forbidden", "application/json", "{\"error\":\"Wrong PIN.\"}");
 		return;
 	}
@@ -560,6 +562,8 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 		releasePlayerSession(player);
 		return;
 	}
+	const auto connectedAt = Clock::now();
+	INFO_LOG(NETWORK, "Remote Play player connected: player=%d transport=websocket", player + 1);
 	setNoDelay(sock);
 	if (streaming)
 		ensureControllerDevice(player);
@@ -757,6 +761,8 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 		pad->releaseAll();
 	}
 	// The phone is gone: free its controller slot and end its sessions.
+	INFO_LOG(NETWORK, "Remote Play player disconnected: player=%d duration_seconds=%lld", player + 1,
+			(long long)std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - connectedAt).count());
 	releasePlayerSession(player);
 }
 

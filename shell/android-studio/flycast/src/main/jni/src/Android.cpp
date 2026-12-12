@@ -23,6 +23,7 @@
 #include "achievements/achievements.h"
 #include "android_locale.h"
 #include "swappy_display_mode.h"
+#include "imgui.h"
 
 #include <android/log.h>
 #include <android/native_window.h>
@@ -34,6 +35,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <jni.h>
+#include <limits>
 #include <mutex>
 #include <unistd.h>
 #include <exception>
@@ -68,6 +70,8 @@ static jmethodID onGameStateChangeMid;
 extern jmethodID setVGamepadEditModeMid;
 static jmethodID showAlertDialogMid;
 static jmethodID copySensitiveTextToClipboardMid;
+static jmethodID getClipboardTextMid;
+static jmethodID setClipboardTextMid;
 static jmethodID setSwappyDisplayModeActiveMid;
 static std::mutex activityRegistrationMutex;
 
@@ -140,7 +144,7 @@ static google_breakpad::ExceptionHandler *exceptionHandler;
 
 #endif
 
-#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#ifndef LIBRETRO
 #include "ui/remoteplay/cloudflare_tunnel.h"
 #endif
 
@@ -161,7 +165,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initE
     {
     	LogManager::Init();
     	i18n::init(env);
-#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+#ifndef LIBRETRO
         remoteplay::setAndroidCloudflaredDirectory(jni::String(nativeLibraryDirectory, false).to_string());
 #endif
     }
@@ -690,6 +694,82 @@ void os_CopySensitiveTextToClipboard(const char *text)
         env->CallVoidMethod(activity, copyMethod, clipboardText);
 }
 
+static jni::Object getClipboardActivity(JNIEnv *env, const jmethodID& registeredMethod, jmethodID& method)
+{
+    // Keep the activity alive across the call without holding the registration lock.
+    std::lock_guard lock(activityRegistrationMutex);
+    method = registeredMethod;
+    if (g_activity == nullptr || method == nullptr)
+        return {};
+    jobject activity = env->NewLocalRef(g_activity);
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    return jni::Object(activity);
+}
+
+static const char *getClipboardText(ImGuiContext *)
+{
+    // ImGui consumes the returned text after this callback returns.
+    static thread_local std::string text;
+    text.clear();
+    JNIEnv *env = jni::env();
+    jmethodID method;
+    const jni::Object activity = getClipboardActivity(env, getClipboardTextMid, method);
+    if (activity.isNull())
+        return nullptr;
+
+    const jni::Object result(env->CallObjectMethod(activity, method));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    if (result.isNull())
+        return nullptr;
+
+    // Transfer standard UTF-8 so supplementary Unicode characters survive JNI.
+    const auto bytes = static_cast<jbyteArray>(static_cast<jobject>(result));
+    const jsize size = env->GetArrayLength(bytes);
+    text.resize(size);
+    if (size != 0)
+        env->GetByteArrayRegion(bytes, 0, size, reinterpret_cast<jbyte *>(text.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return text.c_str();
+}
+
+static void setClipboardText(ImGuiContext *, const char *text)
+{
+    JNIEnv *env = jni::env();
+    jmethodID method;
+    const jni::Object activity = getClipboardActivity(env, setClipboardTextMid, method);
+    if (activity.isNull())
+        return;
+
+    const size_t length = std::strlen(text);
+    if (length > std::numeric_limits<jsize>::max())
+        return;
+    const jsize size = static_cast<jsize>(length);
+    jbyteArray bytes = env->NewByteArray(size);
+    const jni::Object bytesRef(bytes);
+    if (bytes != nullptr) {
+        if (size != 0)
+            env->SetByteArrayRegion(bytes, 0, size, reinterpret_cast<const jbyte *>(text));
+        if (!env->ExceptionCheck())
+            env->CallVoidMethod(activity, method, bytes);
+    }
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+}
+
+void androidInstallImGuiClipboard()
+{
+    ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+    platform.Platform_GetClipboardTextFn = getClipboardText;
+    platform.Platform_SetClipboardTextFn = setClipboardText;
+}
+
 void updateSwappyDisplayMode(ANativeWindow *window, SwappyDisplayMode mode)
 {
     if (mode != SwappyDisplayMode::Active && window != nullptr) {
@@ -732,6 +812,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_BaseGLActivity_reg
         setVGamepadEditModeMid = env->GetMethodID(actClass, "setVGamepadEditMode", "(Z)V");
         showAlertDialogMid = env->GetMethodID(actClass, "showAlertDialog", "(Ljava/lang/String;)V");
         copySensitiveTextToClipboardMid = env->GetMethodID(actClass, "copySensitiveTextToClipboard", "(Ljava/lang/String;)V");
+        getClipboardTextMid = env->GetMethodID(actClass, "getClipboardText", "()[B");
+        setClipboardTextMid = env->GetMethodID(actClass, "setClipboardText", "([B)V");
         setSwappyDisplayModeActiveMid = env->GetMethodID(actClass, "setSwappyDisplayModeActive", "(ZZ)V");
     }
 }
