@@ -986,16 +986,16 @@ void gui_open_texture_filter_settings()
 	}
 }
 
-static void startGame(const std::string& path, bool hardcoreRestart)
+static void startGame(const std::string& path, library::LaunchMode mode, bool hardcoreRestart = false)
 {
 	const LockGuard lock(guiMutex);
 	if (gui_state != GuiState::Main && gui_state != GuiState::Closed && gui_state != GuiState::Commands
 			&& gui_state != GuiState::Pause)
 		return;
-	if (game_started && !achievements::confirmUnload())
-		return;
 	const bool returnToNetplay = !heldNetplayPath.empty() && path == heldNetplayPath
 			&& ggpo::sessionHeldForLibrary();
+	if (!returnToNetplay && game_started && !achievements::confirmUnload())
+		return;
 	heldNetplayPath.clear();
 	openingHeldNetplayLibrary = false;
 	if (returnToNetplay)
@@ -1005,7 +1005,7 @@ static void startGame(const std::string& path, bool hardcoreRestart)
 		gui_setState(GuiState::Closed);
 		return;
 	}
-	libraryLaunchMode = library::LaunchMode::Default;
+	libraryLaunchMode = mode;
 	libraryResumeStatePath.clear();
 	librarySavestateCacheInvalidated = true;
 	setupChecklist.gameLaunchStarted(config::loadBool("hollycast", "SetupChecklistPending", false), [](bool pending) {
@@ -1018,7 +1018,6 @@ static void startGame(const std::string& path, bool hardcoreRestart)
 	{
 		config::AchievementsHardcoreMode = true;
 		SaveSettings();
-		libraryLaunchMode = library::LaunchMode::Fresh;
 	}
 	emu.unloadGame(!hardcoreRestart);
 	reset_vmus();
@@ -1029,12 +1028,12 @@ static void startGame(const std::string& path, bool hardcoreRestart)
 
 	scanner.stop();
 	gui_setState(GuiState::Loading);
-	gameLoader.load(path);
+	gameLoader.load(path, mode == library::LaunchMode::Resume);
 }
 
 void gui_start_game(const std::string& path)
 {
-	startGame(path, false);
+	startGame(path, library::LaunchMode::Default);
 }
 
 static void gui_start_library_game(const std::string& path, bool resume, const std::string& statePath)
@@ -1042,12 +1041,9 @@ static void gui_start_library_game(const std::string& path, bool resume, const s
 	const LockGuard lock(guiMutex);
 	if (gui_state != GuiState::Main)
 		return;
-	gui_start_game(path);
+	startGame(path, resume ? library::LaunchMode::Resume : library::LaunchMode::Fresh);
 	if (gui_state == GuiState::Loading)
-	{
-		libraryLaunchMode = resume ? library::LaunchMode::Resume : library::LaunchMode::Fresh;
 		libraryResumeStatePath = statePath;
-	}
 }
 
 void gui_stop_game(const std::string& message, bool allowAutoSave)
@@ -1197,7 +1193,7 @@ void gui_apply_pending_restart()
 		{
 			// Full unload clears patched RAM. Copy the path before unload resets it.
 			const std::string path = settings.content.path;
-			startGame(path, true);
+			startGame(path, library::LaunchMode::Fresh, true);
 			if (gui_state == GuiState::Loading)
 				return;
 		}
@@ -3654,7 +3650,7 @@ static void gui_display_content()
 	if (gui_state == GuiState::Main && !heldNetplayPath.empty())
 	{
 		ImGui::TextWrapped("%s", T("Netplay is paused. Select the same game to reconnect."));
-		if (ImGui::Button(T("End Session")))
+		if (ImGui::Button(T("End Session")) && achievements::confirmUnload())
 		{
 			gui_stop_game("", false);
 			ImGui::End();

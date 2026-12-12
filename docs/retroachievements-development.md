@@ -25,7 +25,7 @@ See the official [Memory Inspector guide](https://docs.retroachievements.org/dev
 
 ## Return to Hardcore
 
-Save through the game’s own VMU system first. Start fresh with Hardcore enabled. If the toolkit requests a reset while entering Hardcore, HollyCast reloads the game from a clean boot and skips automatic state loading. Cancelling the reload leaves the existing session in Casual. The setting in HollyCast applies on a fresh game start. A custom achievements host or active GDB server prevents Hardcore play.
+Save through the game’s own VMU system first. Choose **Start Fresh** with Hardcore enabled. Choosing **Resume** starts that session in Casual and keeps your preference for the next fresh boot. If the toolkit requests a reset while entering Hardcore, HollyCast reloads the game from a clean boot and skips automatic state loading. Cancelling the reload leaves the existing session in Casual. The setting in HollyCast applies on a fresh game start. A custom achievements host or active GDB server prevents Hardcore play.
 
 ## Troubleshooting
 

@@ -114,6 +114,7 @@ private:
 	std::string getOrDownloadImage(const char *url);
 	std::pair<std::string, bool> getCachedImage(const char *url);
 	void diskChange();
+	bool mediaReady();
 	void asyncTask(std::function<void()>&& f);
 	void stopThreads();
 #if defined(_WIN32) && !defined(TARGET_UWP)
@@ -154,6 +155,9 @@ private:
 	std::atomic_bool gameReady {};
 	std::atomic_bool loadingGame {};
 	std::atomic_bool active {};
+	enum class MediaState { Ready, Checking, Invalid };
+	std::atomic<MediaState> mediaState { MediaState::Ready };
+	std::optional<std::string> nextMediaHash;
 	bool paused = false;
 	std::string lastError;
 	mutable std::mutex richPresenceMutex;
@@ -272,17 +276,21 @@ Achievements::Achievements()
 	EventManager::listen(Event::Pause, emuEventCallback, this);
 	EventManager::listen(Event::Resume, emuEventCallback, this);
 	EventManager::listen(Event::DiskChange, emuEventCallback, this);
+	EventManager::listen(Event::Reset, emuEventCallback, this);
+	EventManager::listen(Event::VBlank, emuEventCallback, this);
 	idleThread.setPeriod(1000);
 }
 
 Achievements::~Achievements()
 {
+	term();
 	EventManager::unlisten(Event::Start, emuEventCallback, this);
 	EventManager::unlisten(Event::Terminate, emuEventCallback, this);
 	EventManager::unlisten(Event::Pause, emuEventCallback, this);
 	EventManager::unlisten(Event::Resume, emuEventCallback, this);
 	EventManager::unlisten(Event::DiskChange, emuEventCallback, this);
-	term();
+	EventManager::unlisten(Event::Reset, emuEventCallback, this);
+	EventManager::unlisten(Event::VBlank, emuEventCallback, this);
 }
 
 void Achievements::asyncTask(std::function<void()>&& f) {
@@ -373,7 +381,7 @@ void Achievements::setHostOverride(const std::string& host)
 	config::AchievementsHostUrl.set(host);
 	if (rc_client == nullptr)
 		return;
-	rc_client_set_host(rc_client, host.empty() ? nullptr : host.c_str());
+	rc_client_set_host(rc_client, host.c_str());
 	// A host change must never promote a running Casual session to Hardcore.
 	if (!host.empty())
 	{
@@ -1132,9 +1140,13 @@ void Achievements::emuEventCallback(Event event, void *arg)
 		instance->gameReady = false;
 		instance->unloadGame();
 		break;
+	case Event::Reset:
+		if (instance->active && !hardcoreRestart)
+			rc_client_reset(instance->rc_client);
+		break;
 	case Event::VBlank:
 	{
-		if (hardcoreRestart)
+		if (!instance->active || hardcoreRestart || !instance->mediaReady())
 			break;
 		rc_client_do_frame(instance->rc_client);
 		// Adapted from https://github.com/flyinghead/flycast/pull/2625.
@@ -1316,6 +1328,13 @@ void Achievements::raintegrationLoadCallback(int result, const char *error_messa
 	self.raintegrationLoading = false;
 	if (result == RC_OK)
 	{
+		// Attaching an external client doesn't copy the parent host. Clear
+		// the cached value so the SDK forwards the override before login.
+		if (!config::AchievementsHostUrl.get().empty())
+		{
+			rc_client_set_host(client, "");
+			rc_client_set_host(client, config::AchievementsHostUrl.get().c_str());
+		}
 		rc_client_raintegration_set_write_memory_function(client, raintegrationWriteMemory);
 		rc_client_raintegration_set_get_game_name_function(client, raintegrationGetGameName);
 		rc_client_raintegration_set_event_handler(client, raintegrationEventHandler);
@@ -1439,9 +1458,6 @@ void Achievements::gameLoaded(int result, const char *errorMessage)
 		loadingGame = false;
 		return;
 	}
-	active = true;
-	loadingGame = false;
-	EventManager::listen(Event::VBlank, emuEventCallback, this);
 	NOTICE_LOG(COMMON, "RA: game %d loaded: %s, achievements %d leaderboards %d rich presence %d", info->id, info->title,
 			rc_client_has_achievements(rc_client), rc_client_has_leaderboards(rc_client), rc_client_has_rich_presence(rc_client));
 	// Only a clean boot can grant Hardcore. A late login cannot upgrade
@@ -1468,6 +1484,8 @@ void Achievements::gameLoaded(int result, const char *errorMessage)
 		std::string text3 = settings.raHardcoreMode ? i18n::T("Hardcore Mode") : "";
 		notifier.notify(Notification::GameLoaded, image, text1, text2, text3, sound);
 	});
+	active = true;
+	loadingGame = false;
 }
 
 void Achievements::unloadGame()
@@ -1475,12 +1493,13 @@ void Achievements::unloadGame()
 	// A stored login or game lookup may still be completing when the user exits.
 	gameReady = false;
 	stopThreads();
+	nextMediaHash.reset();
+	mediaState = MediaState::Ready;
 	hardcoreRestart = false;
 	if (!active.exchange(false) && !loadingGame)
 		return;
 	loadingGame = false;
 	paused = false;
-	EventManager::unlisten(Event::VBlank, emuEventCallback, this);
 	rc_client_unload_game(rc_client);
 	settings.raHardcoreMode = false;
 	NOTICE_LOG(COMMON, "RA: game unloaded");
@@ -1497,28 +1516,52 @@ void Achievements::unloadGame()
 
 void Achievements::diskChange()
 {
-	if (!active || settings.content.path.empty())
-		// Don't unload the game when the lid is open while swapping disks
-		return;
-	std::string hash = getGameHash();
-	if (hash == "") {
-		unloadGame();
-		return;
+	// The drive changes while emulation is stopped or on the emulation thread.
+	// Ignore an open lid and retain the most recent disc, even during game load.
+	if ((loadingGame || active) && !settings.content.path.empty())
+		nextMediaHash = getGameHash();
+}
+
+bool Achievements::mediaReady()
+{
+	// Serialize lookups at frame boundaries. An old response must never
+	// authorize a frame on a newer disc while its hash is still unverified.
+	const auto state = mediaState.load();
+	if (state == MediaState::Checking)
+		return false;
+	if (!nextMediaHash)
+		return state == MediaState::Ready;
+
+	auto hash = std::move(*nextMediaHash);
+	nextMediaHash.reset();
+	if (hash.empty())
+	{
+		// Keep unsaved toolkit edits alive even if the disc cannot be hashed.
+		mediaState = MediaState::Invalid;
+		rc_client_set_hardcore_enabled(rc_client, 0);
+		settings.raHardcoreMode = false;
+		notifier.notify(Notification::Error, "", i18n::Ts("Media change failed"), i18n::Ts("Unrecognized media inserted"));
+		return false;
 	}
+	mediaState = MediaState::Checking;
 	rc_client_begin_change_media(rc_client, hash.c_str(), [](int result, const char *errorMessage, rc_client_t *client, void *userdata) {
-			if (result == RC_HARDCORE_DISABLED) {
-				settings.raHardcoreMode = false;
-				notifier.notify(Notification::Login, "", i18n::Ts("Hardcore mode disabled"), i18n::Ts("Unrecognized media inserted"));
-			}
-			else if (result != RC_OK)
-			{
-				rc_client_set_hardcore_enabled(client, 0);
-				settings.raHardcoreMode = false;
-				if (errorMessage == nullptr)
-					errorMessage = rc_error_str(result);
-				notifier.notify(Notification::Login, "", i18n::Ts("Media change failed"), errorMessage);
-			}
-		}, this);
+		auto& self = *static_cast<Achievements *>(userdata);
+		if (result == RC_HARDCORE_DISABLED)
+		{
+			settings.raHardcoreMode = false;
+			notifier.notify(Notification::Login, "", i18n::Ts("Hardcore mode disabled"), i18n::Ts("Unrecognized media inserted"));
+		}
+		else if (result != RC_OK)
+		{
+			rc_client_set_hardcore_enabled(client, 0);
+			settings.raHardcoreMode = false;
+			notifier.notify(Notification::Login, "", i18n::Ts("Media change failed"), errorMessage ? errorMessage : rc_error_str(result));
+			self.mediaState = MediaState::Invalid;
+			return;
+		}
+		self.mediaState = MediaState::Ready;
+	}, this);
+	return mediaState == MediaState::Ready;
 }
 
 Game Achievements::getCurrentGame()
@@ -1569,10 +1612,7 @@ std::vector<Achievement> Achievements::getAchievementList()
 				if (!cached)
 					uncachedImages.push_back(url);
 			}
-			std::string status;
-			if (achievement->measured_percent)
-				status = achievement->measured_progress;
-			achievements.emplace_back(image, achievement->title, achievement->description, label, status);
+			achievements.emplace_back(image, achievement->title, achievement->description, label, achievement->measured_progress);
 		}
 	}
 	rc_client_destroy_achievement_list(list);
