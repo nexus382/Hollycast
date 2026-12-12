@@ -77,6 +77,10 @@ if(NOT LIBRETRO)
             gui_debugger.h
             gui_util.cpp
             gui_util.h
+            save_transfer.cpp
+            save_transfer_bundle.cpp
+            save_transfer_lan.cpp
+            save_transfer_storage.cpp
             mainui.cpp
             mainui.h
             performance_overlay.cpp
@@ -139,6 +143,21 @@ if(NOT LIBRETRO)
     endif()
 endif()
 
+if(HOLLYCAST_HAVE_SAVE_INTERNET AND ANDROID)
+    # Use the same per-ABI static libraries as the Remote Play build.
+    set(OPENSSL_ROOT_DIR "${HOLLYCAST_ANDROID_WEBRTC_OPENSSL}")
+    if(EXISTS "${OPENSSL_ROOT_DIR}/${ANDROID_ABI}/include/openssl/ssl.h")
+        set(OPENSSL_ROOT_DIR "${OPENSSL_ROOT_DIR}/${ANDROID_ABI}")
+    endif()
+    if(NOT HOLLYCAST_ANDROID_WEBRTC_OPENSSL OR NOT EXISTS "${OPENSSL_ROOT_DIR}/include/openssl/ssl.h")
+        message(FATAL_ERROR "Save transfers require OpenSSL for ${ANDROID_ABI}. Run prepare-remote-play.sh and pass -PremotePlayAndroidOpenSslDir=<output>/openssl.")
+    endif()
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
+    set(OPENSSL_INCLUDE_DIR "${OPENSSL_ROOT_DIR}/include")
+    set(OPENSSL_SSL_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libssl.a")
+    set(OPENSSL_CRYPTO_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libcrypto.a")
+    find_package(OpenSSL 3 REQUIRED)
+endif()
 if(HOLLYCAST_HAVE_REMOTE_PLAY)
     target_sources(${PROJECT_NAME} PRIVATE
             remoteplay/remote_play.cpp
@@ -181,15 +200,6 @@ if(HOLLYCAST_HAVE_REMOTE_PLAY)
             set(USE_MBEDTLS OFF)
             set(ENABLE_OPENSSL ON)
             set(LIBSRTP_TEST_APPS OFF)
-            set(OPENSSL_ROOT_DIR "${HOLLYCAST_ANDROID_WEBRTC_OPENSSL}")
-            if(EXISTS "${OPENSSL_ROOT_DIR}/${ANDROID_ABI}/include/openssl/ssl.h")
-                set(OPENSSL_ROOT_DIR "${OPENSSL_ROOT_DIR}/${ANDROID_ABI}")
-            endif()
-            set(OPENSSL_USE_STATIC_LIBS TRUE)
-            set(OPENSSL_INCLUDE_DIR "${OPENSSL_ROOT_DIR}/include")
-            set(OPENSSL_SSL_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libssl.a")
-            set(OPENSSL_CRYPTO_LIBRARY "${OPENSSL_ROOT_DIR}/lib/libcrypto.a")
-            find_package(OpenSSL 3 REQUIRED)
         elseif(MINGW AND NOT HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC)
             # MinGW supports direct controller data channels without a media encoder.
             target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_stub.cpp)
@@ -248,4 +258,23 @@ if(HOLLYCAST_HAVE_REMOTE_PLAY)
         target_sources(${PROJECT_NAME} PRIVATE remoteplay/h264_encoder_stub.cpp)
     endif()
 
+endif()
+
+if(HOLLYCAST_HAVE_SAVE_INTERNET)
+    if(NOT TARGET OpenSSL::SSL)
+        find_package(OpenSSL 1.1.1 REQUIRED)
+    endif()
+    target_sources(${PROJECT_NAME} PRIVATE save_transfer_internet.cpp save_relay_socket.cpp)
+    target_link_libraries(${PROJECT_NAME} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    if(WIN32)
+        target_link_libraries(${PROJECT_NAME} PRIVATE crypt32)
+    elseif(APPLE)
+        target_link_libraries(${PROJECT_NAME} PRIVATE "-framework Security" "-framework CoreFoundation")
+    endif()
+    set(HOLLYCAST_SAVE_RELAY_HOST "hollycast-save-relay.tnt-studios-607.workers.dev" CACHE STRING "Hollycast save relay hostname")
+    # Hollycast is created in the parent directory, which owns source properties.
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/save_transfer.cpp TARGET_DIRECTORY ${PROJECT_NAME}
+            APPEND PROPERTY COMPILE_DEFINITIONS HOLLYCAST_HAVE_SAVE_INTERNET)
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/save_relay_socket.cpp TARGET_DIRECTORY ${PROJECT_NAME}
+            APPEND PROPERTY COMPILE_DEFINITIONS HOLLYCAST_SAVE_RELAY_HOST="${HOLLYCAST_SAVE_RELAY_HOST}")
 endif()

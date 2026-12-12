@@ -42,6 +42,7 @@ import com.hollycast.emulator.periph.InputDeviceManager;
 import com.hollycast.emulator.periph.SipEmulator;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -220,6 +221,24 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         });
     }
 
+    // ClipboardManager handles these calls directly, so paste can complete in the current ImGui frame.
+    public byte[] getClipboardText()
+    {
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0)
+            return null;
+        CharSequence text = clip.getItemAt(0).getText();
+        return text == null ? null : text.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    public void setClipboardText(byte[] utf8Text)
+    {
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard != null)
+            clipboard.setPrimaryClip(ClipData.newPlainText("Hollycast", new String(utf8Text, StandardCharsets.UTF_8)));
+    }
+
     // Called from the native render thread.
     public void copySensitiveTextToClipboard(String text)
     {
@@ -229,7 +248,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
             ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             if (clipboard == null)
                 return;
-            ClipData clip = ClipData.newPlainText("Phone VMU URL", text);
+            ClipData clip = ClipData.newPlainText("Hollycast", text);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 // The pairing token grants access to this session. Hide it in the clipboard preview.
                 PersistableBundle extras = new PersistableBundle();

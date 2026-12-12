@@ -32,6 +32,7 @@
 #include "theme.h"
 #include "theme_browser.h"
 #include "gui_util.h"
+#include "save_transfer.h"
 #ifdef HOLLYCAST_TEST_HARNESS
 #include "test_harness.h"
 #include "test_harness_ui.h"
@@ -1322,17 +1323,21 @@ static void renderVmuCardManager()
 	static std::string vmuOpError;
 	static std::vector<hostfs::FileInfo> cachedVmuFiles;
 	static bool refreshVmuList = true;
+	static unsigned transferGeneration = 0;
 
 	const bool perGameEnabled = static_cast<bool>(config::PerGameVmu);
 
 	ImGui::TextDisabled("%s", config::VMUPath.get().empty() ? T("Memory Cards (Data Folder)") : T("Memory Cards (VMU Folder)"));
+	if (save_transfer::available && !game_started && ImGui::Button(T("Transfer Saves")))
+		save_transfer::open();
 	if (perGameEnabled)
 		ImGui::TextDisabled("%s", T("Per Game VMU manages A1 automatically; other shared slots remain editable."));
 
-	if (refreshVmuList)
+	if (refreshVmuList || transferGeneration != save_transfer::generation())
 	{
 		listVmuCardFiles(cachedVmuFiles);
 		refreshVmuList = false;
+		transferGeneration = save_transfer::generation();
 	}
 
 	int selectedIndex = -1;
