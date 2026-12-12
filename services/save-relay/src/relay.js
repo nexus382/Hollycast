@@ -31,16 +31,20 @@ export default {
       return reply(426, "WebSocket upgrade required");
 
     const code = request.headers.get("X-Hollycast-Code") ?? "";
-    if (code.length !== 8 || !/^[0-9]{8}$/.test(code))
+    if (code.length !== 8 || !/^[0-9]{8}$/.test(code)) {
+      console.log({ event: "connection_rejected", reason: "invalid_code" });
       return reply(400, "Invalid code");
+    }
 
     try {
       const ip = request.headers.get("CF-Connecting-IP");
       if (!ip)
         return reply(503, "Relay unavailable");
       const { success } = await env.CONNECTION_LIMIT.limit({ key: ip });
-      if (!success)
+      if (!success) {
+        console.log({ event: "connection_rejected", reason: "rate_limited" });
         return reply(429, "Too many connection attempts");
+      }
       return await env.SESSIONS.getByName(code).fetch(request);
     } catch {
       return reply(503, "Relay unavailable");
@@ -56,16 +60,22 @@ export class SaveRelay extends DurableObject {
       const now = Date.now();
       this.expireSockets(now);
 
-      if (role === "send" && reservation > now)
+      if (role === "send" && reservation > now) {
+        console.log({ event: "connection_rejected", direction: role, reason: "code_in_use" });
         return reply(409, "Code in use");
+      }
 
       const sender = this.ctx.getWebSockets("send").find(ws => ws.readyState === WebSocket.OPEN);
       const senderState = sender?.deserializeAttachment();
       if (role === "receive") {
-        if (!senderState || reservation <= now)
+        if (!senderState || reservation <= now) {
+          console.log({ event: "connection_rejected", direction: role, reason: "code_unavailable" });
           return reply(404, "Code unavailable");
-        if (senderState.paired)
+        }
+        if (senderState.paired) {
+          console.log({ event: "connection_rejected", direction: role, reason: "already_paired" });
           return reply(409, "Code in use");
+        }
       }
 
       const deadline = now + (role === "send" ? PAIR_TIMEOUT : TRANSFER_TIMEOUT);
@@ -89,6 +99,8 @@ export class SaveRelay extends DurableObject {
         this.closeSession(session, 1011, "Relay unavailable");
         return reply(503, "Relay unavailable");
       }
+
+      console.log({ event: "connection_opened", direction: role });
 
       return new Response(null, { status: 101, webSocket: client });
     });
@@ -156,8 +168,10 @@ export class SaveRelay extends DurableObject {
 
   webSocketClose(ws) {
     const state = ws.deserializeAttachment();
-    if (state)
+    if (state) {
+      console.log({ event: "connection_closed", direction: state.role, bytes: state.bytes, messages: state.messages });
       this.closeSession(state.session, 1001, "disconnected", "disconnected", ws);
+    }
   }
 
   webSocketError(ws) {

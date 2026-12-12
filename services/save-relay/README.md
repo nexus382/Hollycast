@@ -10,6 +10,8 @@
 
 Players need no Cloudflare account, URL, port forwarding, or background helper. Both devices must support the same relay protocol. Older Quick Tunnel links cannot join. File and local network transfers still work independently.
 
+The relay records structured connection events in Workers Logs, including accepted or rejected connection attempts, transfer direction, byte and message totals, and disconnects. Invocation logs are disabled. Relay logs exclude pairing codes, client IP addresses, request headers, and save contents. Remote Play connection events are written to the host's Hollycast network log.
+
 ## Operate the relay
 
 The Worker uses a SQLite-backed Durable Object per pairing code. Wrangler manages the binding and migration in [wrangler.jsonc](wrangler.jsonc). Deploy from this directory with Node 22.19+ and npm. Check **Compute → Workers plans → Free** in the target account before deploying. Verify the account and existing Worker name with the owner before updating a deployment.
