@@ -108,10 +108,14 @@ public:
 	{
 		if (!SDL_WasInit(SDL_INIT_AUDIO))
 		{
+#if defined(_WIN32) && defined(USE_SDL_AUDIO) && !defined(TARGET_UWP)
+			return false;
+#else
 			if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
 				ERROR_LOG(AUDIO, "SDL2 error initializing audio subsystem: %s", SDL_GetError());
 				return false;
 			}
+#endif
 		}
 	
 		sample_buffer_size = std::max<u32>(SAMPLE_COUNT * 2, config::AudioBufferSize);
