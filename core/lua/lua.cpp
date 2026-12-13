@@ -459,14 +459,11 @@ static void luaRegister(lua_State *L)
 						gui_open_settings();
 				}))
 				.addFunction("saveState", std::function<void(int)>([](int index) {
-					bool restart = false;
-					if (gui_state == GuiState::Closed) {
-						gui_open_settings();
-						restart = true;
-					}
-					dc_savestate(index);
-					if (restart)
-						gui_open_settings();
+					// Defer until the guest and renderer have returned from VBlank.
+					gui_runOnUiThread([index] {
+						gui_runOnUiThread(std::chrono::steady_clock::now(),
+								[index] { gui_saveState(index, emu.running()); });
+					});
 				}))
 				.addFunction("loadState", std::function<void(int)>([](int index) {
 					// Lua callbacks can run synchronously inside a guest VBlank.

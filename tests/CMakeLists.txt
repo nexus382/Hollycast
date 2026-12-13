@@ -65,6 +65,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/oslib/I18nTest.cpp
         src/oslib/DirectoryTest.cpp
         src/oslib/SavestateWriteTest.cpp
+        src/rend/FramePacerTest.cpp
         src/rend/SampleTextureFilterTest.cpp
         src/rend/TextureAtlasTest.cpp
         src/rend/CustomTextureDumpTest.cpp
@@ -122,6 +123,7 @@ endif()
 
 if(NOT LIBRETRO)
     target_sources(${PROJECT_NAME} PRIVATE
+        src/network/GgpoInputHistoryTest.cpp
         src/RewindTest.cpp
         src/util/RewindBufferTest.cpp
         src/hw/VmuMigrationTest.cpp
@@ -143,6 +145,14 @@ if(NOT LIBRETRO)
         src/ui/VideoPresetTest.cpp
         src/ui/AndroidMenuPopupTest.cpp
         src/ui/ShaderPreviewLayoutTest.cpp)
+endif()
+
+if(HOLLYCAST_HAVE_REMOTE_PLAY)
+    target_sources(${PROJECT_NAME} PRIVATE
+        src/ui/RemotePlayTest.cpp
+        src/ui/RemotePlayWebRtcTest.cpp
+        src/ui/RemotePlayAudioTest.cpp
+        src/ui/RemotePlayCaptureTest.cpp)
 endif()
 
 if(USE_METAL)

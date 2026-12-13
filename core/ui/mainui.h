@@ -1,5 +1,6 @@
 /*
 	Copyright 2020 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -21,6 +22,8 @@
 
 extern u32 MainFrameCount;
 
+bool mainui_frame_pacing_active();
+void mainui_wait_for_frame();
 bool mainui_rend_frame();
 void mainui_init();
 void mainui_term();

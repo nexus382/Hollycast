@@ -34,10 +34,17 @@ public:
 	}
 
 	virtual void newFrame() = 0;
+	ImVec2 getDisplaySize() const;
+	virtual ImVec2 mapPointerPosition(ImVec2 position) const;
 	virtual void renderDrawData(ImDrawData* drawData, bool gui_open) = 0;
 
 	virtual void present() = 0;
 	virtual void setFrameRendered() {}
+
+	// Backends that present flat stereo menus share the eye rectangles and pointer mapping.
+	void setStereoMenu(bool enabled) { stereoMenu = enabled; }
+	bool isStereoMenu() const { return stereoMenu; }
+	void renderMenuDrawData(ImDrawData* drawData, void (*draw)(ImDrawData*));
 
 	virtual ImTextureID getTexture(const std::string& name) = 0;
 	virtual ImTextureID updateTexture(const std::string& name, const u8 *data, int width, int height, bool nearestSampling) = 0;
@@ -78,6 +85,7 @@ protected:
 	}
 
 private:
+	bool stereoMenu = false;
 	std::unordered_map<ImTextureID, float> aspectRatios;	// TODO move this out
 };
 

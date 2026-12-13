@@ -190,9 +190,11 @@ static std::string makeSavestateFileName(const std::string& fileName, int index)
 	return stateFile;
 }
 
-std::string getSavestatePath(int index, bool writable)
+std::string getSavestatePath(int index, bool writable, bool backup)
 {
-	const std::string state_file = makeSavestateFileName(settings.content.fileName, index);
+	std::string state_file = makeSavestateFileName(settings.content.fileName, index);
+	if (backup)
+		state_file += ".bkp";
 
 	// Check user-defined savestate paths first
 	for (const auto& userPath : config::SavestatePath.get())

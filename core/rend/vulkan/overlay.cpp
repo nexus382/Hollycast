@@ -117,8 +117,26 @@ vk::CommandBuffer VulkanOverlay::Prepare(vk::CommandPool commandPool, bool vmu, 
 	return cmdBuffer;
 }
 
-void VulkanOverlay::Draw(vk::CommandBuffer commandBuffer, vk::Extent2D viewport, float scaling, bool vmu, bool crosshair)
+void VulkanOverlay::Draw(vk::CommandBuffer commandBuffer, vk::Extent2D viewport, float scaling, bool vmu, bool crosshair,
+		const StereoOverlayLayout* stereo, bool updateDescriptors)
 {
+	vk::Rect2D eye{};
+	float scaleX = 1.f;
+	float scaleY = 1.f;
+	if (stereo != nullptr)
+	{
+		viewport = vk::Extent2D(stereo->width, stereo->height);
+		const Rect& rect = stereo->eye;
+		eye = vk::Rect2D(vk::Offset2D(rect.origin.x, rect.origin.y), vk::Extent2D(rect.size.x, rect.size.y));
+		scaleX = static_cast<float>(rect.size.x) / viewport.width;
+		scaleY = static_cast<float>(rect.size.y) / viewport.height;
+	}
+	const auto setViewport = [&](float x, float y, float w, float h) {
+		commandBuffer.setViewport(0, vk::Viewport(eye.offset.x + x * scaleX, eye.offset.y + y * scaleY,
+				w * scaleX, h * scaleY));
+		commandBuffer.setScissor(0, stereo != nullptr ? eye
+				: vk::Rect2D(vk::Offset2D(std::max(0.f, x), std::max(0.f, y)), vk::Extent2D(w, h)));
+	};
 	QuadVertex vtx[] {
 		{ -1.f, -1.f, 0.f, 0.f, 1.f },
 		{  1.f, -1.f, 0.f, 1.f, 1.f },
@@ -203,28 +221,28 @@ void VulkanOverlay::Draw(vk::CommandBuffer commandBuffer, vk::Extent2D viewport,
 			}
 			else
 			{
-				y = vmu_padding + getScaledTopInset();
+				y = vmu_padding + (stereo ? stereo->topInset : getScaledTopInset());
 				if (i & 1)
 					y += vmu_padding + h;
 			}
 #endif
-			vk::Viewport viewport(x, y, w, h);
-			commandBuffer.setViewport(0, viewport);
-			commandBuffer.setScissor(0, vk::Rect2D(vk::Offset2D(x, y), vk::Extent2D(w, h)));
-
-			drawers[i]->Draw(commandBuffer, vmuTextures[i]->GetImageView(), vtx, true, color);
+			setViewport(x, y, w, h);
+			drawers[i]->Draw(commandBuffer, updateDescriptors ? vmuTextures[i]->GetImageView() : vk::ImageView(), vtx, true, color);
 		}
 	}
 	if (crosshair)
 	{
 		pipeline->BindPipeline(commandBuffer);
-		bool imageViewBound = false;
+		bool imageViewBound = !updateDescriptors;
 		for (size_t i = 0; i < config::CrosshairColor.size(); i++)
 		{
 			if (!crosshairNeeded(i))
 				continue;
 
-			auto [x, y] = getCrosshairPosition(i);
+			const auto position = stereo ? stereo->crosshairPosition(i) : getCrosshairPosition(i);
+			if (!position)
+				continue;
+			auto [x, y] = *position;
 #ifdef LIBRETRO
 			float w = lightgun_crosshair_size * scaling / config::ScreenStretching * 100.f;
 			float h = lightgun_crosshair_size * scaling;
@@ -235,10 +253,7 @@ void VulkanOverlay::Draw(vk::CommandBuffer commandBuffer, vk::Extent2D viewport,
 #endif
 			x -= w / 2;
 			y -= h / 2;
-			vk::Viewport viewport(x, y, w, h);
-			commandBuffer.setViewport(0, viewport);
-			commandBuffer.setScissor(0, vk::Rect2D(vk::Offset2D(std::max(0.f, x), std::max(0.f, y)),
-					vk::Extent2D(w, h)));
+			setViewport(x, y, w, h);
 			u32 color = config::CrosshairColor[i];
 			float xhairColor[4] {
 				(color & 0xff) / 255.f,

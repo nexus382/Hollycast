@@ -253,12 +253,12 @@ static void addMenuSeparator(NSMenu *menu)
 
 - (void)saveState:(id)sender
 {
-	runMenuAction([]() { GuiMenu::saveState(); });
+	runMenuAction([]() { gui_open_save_state_popup(true); });
 }
 
 - (void)loadState:(id)sender
 {
-	runMenuAction([]() { GuiMenu::loadState(); });
+	runMenuAction([]() { gui_open_save_state_popup(false); });
 }
 
 - (void)exitEmulator:(id)sender

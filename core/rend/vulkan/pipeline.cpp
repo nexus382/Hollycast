@@ -74,10 +74,12 @@ void DescriptorSets::init(SamplerManager* samplerManager, vk::PipelineLayout pip
 }
 
 void DescriptorSets::updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, u32 fragmentUniformOffset,
-		vk::ImageView fogImageView, vk::ImageView paletteImageView, vk::ImageView secAccum)
+		vk::ImageView fogImageView, vk::ImageView paletteImageView, vk::ImageView secAccum, bool newScene)
 {
 	perFrameDescSet = perFrameAlloc.alloc();
-	perPolyDescSets.clear();
+	// Both eyes draw the same polygons from the same uploaded buffers.
+	if (newScene)
+		perPolyDescSets.clear();
 
 	std::vector<vk::DescriptorBufferInfo> bufferInfos;
 	bufferInfos.emplace_back(buffer, vertexUniformOffset, sizeof(VertexShaderUniforms));
@@ -337,7 +339,9 @@ void PipelineManager::CreateModVolPipeline(ModVolMode mode, int cullMode, bool n
 	std::array<vk::DynamicState, 2> dynamicStates = { vk::DynamicState::eViewport, vk::DynamicState::eScissor };
 	vk::PipelineDynamicStateCreateInfo pipelineDynamicStateCreateInfo(vk::PipelineDynamicStateCreateFlags(), dynamicStates);
 
-	ModVolShaderParams shaderParams { naomi2, !settings.platform.isNaomi2() && config::NativeDepthInterpolation };
+	// The resolve quad uses the shared background vertices. Volume geometry has its own indices.
+	ModVolShaderParams shaderParams { naomi2, !settings.platform.isNaomi2() && config::NativeDepthInterpolation,
+			mode != ModVolMode::Final };
 	vk::ShaderModule vertex_module = shaderManager->GetModVolVertexShader(shaderParams);
 	vk::ShaderModule fragment_module = shaderManager->GetModVolShader(!settings.platform.isNaomi2() && config::NativeDepthInterpolation);
 

@@ -28,6 +28,7 @@
 #include "shaders.h"
 #include "texture.h"
 
+#include <array>
 #include <memory>
 #include <vector>
 #include <glm/gtc/type_ptr.hpp>
@@ -59,42 +60,48 @@ protected:
 	{
 		const vk::BufferUsageFlags usageFlags
 			{ vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eUniformBuffer | extraFlags };
-		BufferData *buffer;
-		if (!mainBuffers.empty())
+		if (!mainBuffers)
+			mainBuffers = std::make_shared<MainBufferCache>();
+		std::unique_ptr<BufferData> buffer;
+		if (!mainBuffers->empty())
 		{
-			buffer = mainBuffers.back().release();
-			mainBuffers.pop_back();
+			buffer = std::move(mainBuffers->back());
+			mainBuffers->pop_back();
 			if (buffer->bufferSize < size)
 			{
 				u32 newSize = (u32)buffer->bufferSize;
-				// FIXME vf4evob still complains about buffer in use after 2 frames. Due to swap chain size of 3
-				commandPool->addToFlight(new Deleter(buffer));
 				while (newSize < size)
 					newSize *= 2;
 				INFO_LOG(RENDERER, "Increasing main buffer size %zd -> %d", buffer->bufferSize, newSize);
-				buffer = new BufferData(newSize, usageFlags);
+				// FIXME vf4evob still complains about buffer in use after 2 frames. Due to swap chain size of 3
+				commandPool->addToFlight(new Deleter(std::move(buffer)));
+				buffer = std::make_unique<BufferData>(newSize, usageFlags);
 			}
 		}
 		else {
-			buffer = new BufferData(std::max(512 * 1024u, size), usageFlags);
+			buffer = std::make_unique<BufferData>(std::max(512 * 1024u, size), usageFlags);
 		}
 
 		class BufferHolder : public Deletable
 		{
 		public:
-			BufferHolder(BufferData *buffer, BaseDrawer *drawer) : buffer(buffer), drawer(drawer) {}
+			BufferHolder(std::unique_ptr<BufferData> buffer, const std::shared_ptr<MainBufferCache>& cache)
+				: buffer(std::move(buffer)), cache(cache) {}
 
 			~BufferHolder() override {
-				drawer->mainBuffers.emplace_back(buffer);
+				// A drawer can be retired before the command pool reclaims this buffer.
+				if (auto available = cache.lock())
+					available->push_back(std::move(buffer));
 			}
 
 		private:
-			BufferData *buffer;
-			BaseDrawer *drawer;
+			std::unique_ptr<BufferData> buffer;
+			std::weak_ptr<MainBufferCache> cache;
 		};
-		commandPool->addToFlight(new BufferHolder(buffer, this));
+		BufferData *result = buffer.get();
+		commandPool->addToFlight(new BufferHolder(std::move(buffer), mainBuffers));
 
-		return buffer;
+		return result;
 	}
 
 	template<typename T>
@@ -209,10 +216,12 @@ protected:
 	}
 
 	vk::Rect2D baseScissor;
+	int eyeOffsetX = 0;
 	vk::Rect2D currentScissor;
 	TransformMatrix matrices;
 	CommandPool *commandPool = nullptr;
-	std::vector<std::unique_ptr<BufferData>> mainBuffers;
+	using MainBufferCache = std::vector<std::unique_ptr<BufferData>>;
+	std::shared_ptr<MainBufferCache> mainBuffers;
 	rend_context *rendContext = nullptr;
 };
 
@@ -227,6 +236,7 @@ public:
 	}
 	virtual void term() {}
 	virtual void createAttachments(int index, vk::ImageView imageView, vk::Image image) {}
+	virtual void prepareAttachments() {}
 	virtual vk::RenderPass getRenderPass(bool load) { return {}; }
 
 	virtual void beginRender(vk::CommandBuffer cmdBuffer, int index) = 0;
@@ -248,7 +258,7 @@ public:
 	virtual ~Drawer() = default;
 	void Term();
 
-	bool Draw(const Texture *fogTexture, const Texture *paletteTexture);
+	bool Draw(const Texture *fogTexture, const Texture *paletteTexture, bool stereo = false);
 	virtual void EndRenderPass() {
 		renderPassStarted = false;
 	}
@@ -279,13 +289,15 @@ private:
 	void DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<SortedTriangle>& polys, u32 first, u32 last, bool multipass);
 	void DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const std::vector<PolyParam>& polys, u32 first, u32 last);
 	void DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int count);
-	void UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const FragmentShaderUniforms& fragmentUniforms);
+	void UploadMainBuffer(const std::array<VertexShaderUniforms, 2>& vertexUniforms,
+			const FragmentShaderUniforms& fragmentUniforms, bool stereo);
+	void DrawLists(vk::CommandBuffer cmdBuffer);
 
 	int imageIndex = 0;
 	struct {
 		vk::DeviceSize indexOffset = 0;
 		vk::DeviceSize modVolOffset = 0;
-		vk::DeviceSize vertexUniformOffset = 0;
+		std::array<vk::DeviceSize, 2> vertexUniformOffsets{};
 		vk::DeviceSize fragmentUniformOffset = 0;
 		vk::DeviceSize naomi2OpaqueOffset = 0;
 		vk::DeviceSize naomi2PunchThroughOffset = 0;
@@ -311,7 +323,9 @@ class ScreenDrawer : public Drawer
 {
 public:
 	ScreenDrawer();
-	void Init(SamplerManager *samplerManager, ShaderManager *shaderManager, const vk::Extent2D& viewport);
+	void Init(SamplerManager *samplerManager, ShaderManager *shaderManager, const vk::Extent2D& viewport, bool stereo = false);
+	void PrepareAttachments();
+	void RetainColorFrom(const ScreenDrawer& source);
 
 	void EndRenderPass() override;
 	bool PresentFrame();
@@ -321,9 +335,14 @@ protected:
 	u32 GetSwapChainSize() override { return 2; }
 
 private:
+	void allocateAttachments();
 	void createAttachments(vk::CommandBuffer cmdBuffer);
 
+	bool stereo = false;
 	bool frameRendered = false;
+	bool hasColor = false;
+	size_t initializedColorCount = 0;
+	vk::Image retainedColor;
 	float aspectRatio = 0.f;
 	bool emulateFramebuffer = false;
 };
@@ -395,6 +414,7 @@ class DynamicRender : public RenderDelegate
 public:
 	void term() override;
 	void createAttachments(int index, vk::ImageView imageView, vk::Image image) override;
+	void prepareAttachments() override;
 
 	void beginRender(vk::CommandBuffer cmdBuffer, int index) override;
 	void endRender(vk::CommandBuffer cmdBuffer) override;

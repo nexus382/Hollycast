@@ -1,0 +1,54 @@
+{
+  "formatVersion": 1,
+  "cheats": [
+    {
+      "id": "8567380ef7d57c2c537efd5c8912452b",
+      "identity": {
+        "disc_number": "1/1",
+        "fingerprint": "5afc899bae259669919ee65bac74ae24",
+        "fingerprint_algo": "ip-header-md5",
+        "game_id": "MK-51000",
+        "ram_size": 16777216,
+        "region": "USA",
+        "release_date": "19991005",
+        "rom_name": "Sonic Adventure (USA) (En,Ja,Fr,De,Es) (Rev A).chd",
+        "system": "dreamcast",
+        "title": "SONIC ADVENTURE",
+        "version": "V1.005"
+      },
+      "operations": [
+        {
+          "description": "99 Rings (16-bit)",
+          "offset": 7678948,
+          "type": "set",
+          "value": 99,
+          "width": 16
+        }
+      ],
+      "revision": 1,
+      "schema_version": "hollycast-cheat-v1",
+      "title": "99 Rings (16-bit)",
+      "verification_status": "working"
+    }
+  ],
+  "notes": [
+    {
+      "address": 7678948,
+      "id": "ceb8702e1eca1e60ba61a406fc80e5dd",
+      "identity": {
+        "disc_number": "1/1",
+        "fingerprint": "5afc899bae259669919ee65bac74ae24",
+        "fingerprint_algo": "ip-header-md5",
+        "game_id": "MK-51000",
+        "ram_size": 16777216,
+        "region": "USA",
+        "release_date": "19991005",
+        "rom_name": "Sonic Adventure (USA) (En,Ja,Fr,De,Es) (Rev A).chd",
+        "system": "dreamcast",
+        "title": "SONIC ADVENTURE",
+        "version": "V1.005"
+      },
+      "text": "USA Rev A test note: the rings counter at this address is 16-bit. Select 16-bit in Browse RAM to read it."
+    }
+  ]
+}

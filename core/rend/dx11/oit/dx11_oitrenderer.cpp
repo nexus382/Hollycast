@@ -45,6 +45,8 @@ const D3D11_INPUT_ELEMENT_DESC MainLayout[]
 
 struct DX11OITRenderer : public DX11Renderer
 {
+	bool CanPresentStereoSbs() const override { return false; }
+
 	struct PixelPolyConstants
 	{
 		float clipTest[4];

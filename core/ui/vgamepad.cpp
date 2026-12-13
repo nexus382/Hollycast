@@ -720,6 +720,7 @@ struct EditSessionState
 	bool hapticFeedback;
 	bool visualFeedback;
 	bool circularStick;
+	bool fastForwardHold;
 	int vibration;
 	int transparency;
 	int idleTimeout;
@@ -1009,6 +1010,7 @@ static void saveCustomization(const std::string& imagePath)
 	config::VirtualGamepadHapticFeedback.save();
 	config::VirtualGamepadVisualFeedback.save();
 	config::VirtualGamepadCircularStick.save();
+	config::VirtualGamepadFastForwardHold.save();
 	config::VirtualGamepadVibration.save();
 	config::VirtualGamepadTransparency.save();
 	config::VirtualGamepadIdleTimeout.save();
@@ -1099,6 +1101,7 @@ static void captureEditSession()
 	EditSession.hapticFeedback = static_cast<bool>(config::VirtualGamepadHapticFeedback);
 	EditSession.visualFeedback = static_cast<bool>(config::VirtualGamepadVisualFeedback);
 	EditSession.circularStick = static_cast<bool>(config::VirtualGamepadCircularStick);
+	EditSession.fastForwardHold = static_cast<bool>(config::VirtualGamepadFastForwardHold);
 	EditSession.vibration = static_cast<int>(config::VirtualGamepadVibration);
 	EditSession.transparency = static_cast<int>(config::VirtualGamepadTransparency);
 	EditSession.idleTimeout = static_cast<int>(config::VirtualGamepadIdleTimeout);
@@ -1122,6 +1125,7 @@ static void restoreGlobalEditSettings()
 	config::VirtualGamepadHapticFeedback = EditSession.hapticFeedback;
 	config::VirtualGamepadVisualFeedback = EditSession.visualFeedback;
 	config::VirtualGamepadCircularStick = EditSession.circularStick;
+	config::VirtualGamepadFastForwardHold = EditSession.fastForwardHold;
 	config::VirtualGamepadVibration = EditSession.vibration;
 	config::VirtualGamepadTransparency = EditSession.transparency;
 	config::VirtualGamepadIdleTimeout = EditSession.idleTimeout;
@@ -1324,6 +1328,11 @@ static void drawCustomizePanel()
 		config::VirtualGamepadEnabled = enabled;
 	if (drawCustomizeCheckbox("VirtualControllerVisualFeedback", i18n::T("Visual Feedback"), visualFeedback))
 		config::VirtualGamepadVisualFeedback = visualFeedback;
+
+	bool fastForwardHold = static_cast<bool>(config::VirtualGamepadFastForwardHold);
+	if (drawCustomizeCheckbox("VirtualControllerFastForwardHold", i18n::T("Hold to Fast Forward"), fastForwardHold))
+		config::VirtualGamepadFastForwardHold = fastForwardHold;
+
 	bool circularStick = static_cast<bool>(config::VirtualGamepadCircularStick);
 	if (drawCustomizeCheckbox("VirtualControllerCircularStick", i18n::T("Circular Stick Travel"), circularStick))
 		config::VirtualGamepadCircularStick = circularStick;

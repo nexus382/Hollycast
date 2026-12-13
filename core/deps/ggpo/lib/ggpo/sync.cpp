@@ -49,9 +49,12 @@ void
 Sync::SetLastConfirmedFrame(int frame) 
 {   
    _last_confirmed_frame = frame;
-   if (_last_confirmed_frame > 0) {
+   // Input delay can confirm future frames before the game polls its controllers.
+   // Keep the current frame for repeated reads and the confirmed frame for rollback.
+   const int first_frame_to_keep = MIN(frame, _framecount);
+   if (first_frame_to_keep > 0) {
       for (int i = 0; i < _config.num_players; i++) {
-         _input_queues[i].DiscardConfirmedFrames(frame - 1);
+         _input_queues[i].DiscardConfirmedFrames(first_frame_to_keep - 1);
       }
    }
 }
@@ -105,10 +108,9 @@ Sync::GetConfirmedInputs(void *values, int size, int frame)
 }
 
 int
-Sync::SynchronizeInputs(void *values, int size, int *predicted_flags)
+Sync::SynchronizeInputs(void *values, int size)
 {
    int disconnect_flags = 0;
-   int predictions = 0;
    char *output = (char *)values;
 
    ASSERT(size >= _config.num_players * _config.input_size);
@@ -119,13 +121,11 @@ Sync::SynchronizeInputs(void *values, int size, int *predicted_flags)
       if (_local_connect_status[i].disconnected && _framecount > _local_connect_status[i].last_frame) {
          disconnect_flags |= (1 << i);
          input.erase();
-      } else if (!_input_queues[i].GetInput(_framecount, &input)) {
-         predictions |= 1 << i;
+      } else {
+         _input_queues[i].GetInput(_framecount, &input);
       }
       memcpy(output + (i * _config.input_size), input.bits, _config.input_size);
    }
-   if (predicted_flags)
-      *predicted_flags = predictions;
    return disconnect_flags;
 }
 

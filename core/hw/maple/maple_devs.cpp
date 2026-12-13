@@ -25,6 +25,12 @@
 #include <filesystem>
 #include <atomic>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <nowide/stackstring.hpp>
+#endif
 
 const char* maple_sega_controller_name = "Dreamcast Controller";
 const char* maple_sega_vmu_name        = "Visual Memory";
@@ -509,6 +515,29 @@ bool isNativeVmuPath(const std::string& path)
 	return path.find("://") == std::string::npos;
 }
 
+FILE *createExclusiveVmuFile(const std::string& path, bool update)
+{
+#ifdef _WIN32
+	// The MinGW MSVCRT rejects the "x" fopen modifier.
+	nowide::wstackstring name;
+	if (!name.convert(path.c_str()))
+		return nullptr;
+	const int fd = _wopen(name.get(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY,
+			_S_IREAD | _S_IWRITE);
+	if (fd < 0)
+		return nullptr;
+	FILE *file = _fdopen(fd, update ? "w+b" : "wb");
+	if (file == nullptr)
+	{
+		_close(fd);
+		_wunlink(name.get());
+	}
+	return file;
+#else
+	return nowide::fopen(path.c_str(), update ? "w+bx" : "wbx");
+#endif
+}
+
 FILE *createVmuMigrationFile(const std::string& destination, std::string& temporaryPath)
 {
 	static std::atomic<u64> sequence { 0 };
@@ -517,7 +546,7 @@ FILE *createVmuMigrationFile(const std::string& destination, std::string& tempor
 	{
 		temporaryPath = destination + ".migration-" + std::to_string(base)
 				+ "-" + std::to_string(sequence.fetch_add(1));
-		FILE *file = nowide::fopen(temporaryPath.c_str(), "wbx");
+		FILE *file = createExclusiveVmuFile(temporaryPath, false);
 		if (file != nullptr)
 			return file;
 	}
@@ -652,7 +681,7 @@ void maple_sega_vmu::OnSetup()
 					// Do not truncate a destination whose state cannot be verified.
 				}
 				if (!destinationExists)
-					file = nowide::fopen(wpath.c_str(), "w+bx");
+					file = createExclusiveVmuFile(wpath, true);
 			}
 			if (file == nullptr)
 				ERROR_LOG(MAPLE, "Failed to create VMU save file \"%s\"", wpath.c_str());

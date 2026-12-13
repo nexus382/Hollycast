@@ -26,6 +26,7 @@
 #include "theme.h"
 #include "cfg/cfg.h"
 #include "emulator.h"
+#include "input/gamepad_device.h"
 #include "log/LogManager.h"
 #include "imgui.h"
 #include "cfg/option.h"
@@ -279,7 +280,7 @@ void restartGame()
 void toggleFastForward()
 {
 	if (::game_started)
-		settings.input.fastForwardMode = !settings.input.fastForwardMode;
+		GamepadDevice::ToggleFastForward();
 }
 
 void takeScreenshot()

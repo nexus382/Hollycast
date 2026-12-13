@@ -359,6 +359,10 @@ typedef struct {
 		hikaru_composite_uniforms_t locs;
 	} framebuffer;
 	struct {
+		GLuint textures[4];
+		unsigned width, height, view_width, view_height;
+	} last_composite;
+	struct {
 		hikaru_layer_texture_t textures[2];
 		/* The two layers upload sequentially and share this 1555 staging image. */
 		uint8_t *abgr1555_staging;
