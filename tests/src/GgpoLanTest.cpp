@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <thread>
 
 namespace
 {
@@ -39,7 +41,7 @@ TEST(GgpoLanTest, HostListsProbesAndRepliesOnlyToAnApprovedAddressWithAValidPort
 	ASSERT_TRUE(host.available());
 	UdpSocket guest;
 	ASSERT_TRUE(VALID(guest.fd));
-	ASSERT_TRUE(set_recv_timeout(guest.fd, 500));
+	ASSERT_TRUE(set_recv_timeout(guest.fd, 100));
 	sockaddr_in destination{};
 	destination.sin_family = AF_INET;
 	destination.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -50,25 +52,43 @@ TEST(GgpoLanTest, HostListsProbesAndRepliesOnlyToAnApprovedAddressWithAValidPort
 			reinterpret_cast<const sockaddr*>(&destination), sizeof(destination));
 	};
 
+	// Allow the loopback datagram to arrive before changing approval or port.
+	// A single nonblocking poll can run before delivery on macOS runners.
+	const auto pump = [&](const char *approved = "", int port = 0) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+		do {
+			host.poll(approved, port);
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		} while (std::chrono::steady_clock::now() < deadline);
+	};
+	const auto expectNoReply = [&] {
+		std::array<char, 17> unexpected{};
+		EXPECT_LT(recvfrom(guest.fd, unexpected.data(), unexpected.size(), 0, nullptr, nullptr), 0);
+	};
+
 	ASSERT_EQ(15, sendProbe(15));
-	host.poll("127.0.0.1", 19713);
+	pump("127.0.0.1", 19713);
+	expectNoReply();
 	EXPECT_TRUE(host.peers().empty());
 
 	ASSERT_EQ(16, sendProbe(16));
-	host.poll();
+	pump();
+	expectNoReply();
 	EXPECT_EQ((std::vector<std::string>{ "127.0.0.1" }), host.peers());
 
 	++probe[6];
 	ASSERT_EQ(16, sendProbe(16));
-	host.poll("127.0.0.2", 19713);
+	pump("127.0.0.2", 19713);
+	expectNoReply();
 
 	++probe[6];
 	ASSERT_EQ(16, sendProbe(16));
-	host.poll("127.0.0.1", 19715);
+	pump("127.0.0.1", 19715);
+	expectNoReply();
 
 	++probe[6];
 	ASSERT_EQ(16, sendProbe(16));
-	host.poll("127.0.0.1", 19716);
+	pump("127.0.0.1", 19716);
 
 	std::array<char, 17> response{};
 	sockaddr_in sender{};
