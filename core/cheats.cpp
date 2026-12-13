@@ -676,7 +676,7 @@ found_cheats:
 			}
 		}
 		if (widescreen_cheat != nullptr)
-			availability.widescreen = Support::Yes;
+			availability.widescreen = Support::Patch;
 		if (!config::WidescreenGameHacks || settings.raHardcoreMode)
 			widescreen_cheat = nullptr;
 		if (widescreen_cheat != nullptr)
@@ -693,7 +693,7 @@ found_cheats:
 		{
 			if (gameId == cheat.gameId && (cheat.version.empty() || version == cheat.version))
 			{
-				availability.frameRate = Support::Yes;
+				availability.frameRate = Support::Patch;
 				if (config::FrameRateGameCheats && !settings.raHardcoreMode
 						&& !config::GGPOEnable && !config::BattleCableEnable)
 				{
@@ -714,14 +714,19 @@ found_cheats:
 			productId.erase(0, 2);
 
 		const std::string_view regions(ip_meta.area_symbols, sizeof(ip_meta.area_symbols));
+		const auto withNative = [](Support support) {
+			if (support == Support::Patch || support == Support::NativeAndPatch)
+				return Support::NativeAndPatch;
+			return Support::Native;
+		};
 		for (const auto& native : nativeGameFeatures)
 		{
 			if (native.productId != productId || regions.find(native.region) == std::string_view::npos)
 				continue;
 			if (native.widescreen)
-				availability.widescreen = Support::Native;
+				availability.widescreen = withNative(availability.widescreen);
 			if (native.frameRate)
-				availability.frameRate = Support::Native;
+				availability.frameRate = withNative(availability.frameRate);
 		}
 	}
 	cheatAvailability.store(availability, std::memory_order_relaxed);
@@ -736,8 +741,10 @@ std::string CheatManager::availabilityMessage() const
 		{
 		case Support::Native:
 			return T("NATIVE");
-		case Support::Yes:
-			return T("YES");
+		case Support::Patch:
+			return T("PATCH");
+		case Support::NativeAndPatch:
+			return T("NATIVE + PATCH");
 		default:
 			return T("NO");
 		}

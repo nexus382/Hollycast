@@ -292,7 +292,7 @@ void renderOnScreenDisplayTab()
 			T("Show widescreen and 60 FPS support when a game starts."),
 			static_cast<bool>(config::ShowBootGameFeatures),
 			[](bool enabled) { config::ShowBootGameFeatures.set(enabled); },
-			T("Shows Yes, No, or Native for widescreen and 60 FPS when a game starts."));
+			T("Shows native support and available patches for widescreen and 60 FPS when a game starts."));
 
 		RenderGeneralToggleSettingRow(
 			"ShowVMU",

@@ -4,6 +4,7 @@
 #include "cfg/cfg.h"
 #include "cheats.h"
 #include "emulator.h"
+#include "reios/reios.h"
 #include "hw/sh4/sh4_mem.h"
 
 class CheatManagerTest : public ::testing::Test {
@@ -15,6 +16,30 @@ protected:
 		emu.init();
 	}
 };
+
+TEST_F(CheatManagerTest, BootFeatureAvailability)
+{
+	const ip_meta_t saved = ip_meta;
+	CheatManager mgr;
+	memcpy(ip_meta.area_symbols, "  E     ", 8);
+	memcpy(ip_meta.product_version, "V1.009", 6);
+	mgr.reset("MK-5102250");
+	EXPECT_EQ("Widescreen: NATIVE + PATCH\n60 FPS: NO", mgr.availabilityMessage());
+
+	memcpy(ip_meta.product_version, "V1.050", 6);
+	mgr.reset("MK-5114950");
+	EXPECT_EQ("Widescreen: NATIVE\n60 FPS: PATCH", mgr.availabilityMessage());
+	memcpy(ip_meta.product_version, "V1.000", 6);
+	mgr.reset("MK-5114950");
+	EXPECT_EQ("Widescreen: NATIVE\n60 FPS: NO", mgr.availabilityMessage());
+
+	memcpy(ip_meta.area_symbols, " U      ", 8);
+	mgr.reset("MK-51000");
+	EXPECT_NE(std::string::npos, mgr.availabilityMessage().find("60 FPS: NO"));
+	mgr.reset("MK-51117");
+	EXPECT_EQ("Widescreen: PATCH\n60 FPS: NATIVE", mgr.availabilityMessage());
+	ip_meta = saved;
+}
 
 TEST_F(CheatManagerTest, TestLoad)
 {
