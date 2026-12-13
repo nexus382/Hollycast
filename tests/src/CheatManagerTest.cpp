@@ -38,6 +38,19 @@ TEST_F(CheatManagerTest, BootFeatureAvailability)
 	EXPECT_NE(std::string::npos, mgr.availabilityMessage().find("60 FPS: NO"));
 	mgr.reset("MK-51117");
 	EXPECT_EQ("Widescreen: PATCH\n60 FPS: NATIVE", mgr.availabilityMessage());
+	mgr.reset("MK-57020");
+	EXPECT_EQ("Widescreen: NATIVE\n60 FPS: NO", mgr.availabilityMessage());
+	mgr.reset("T1404N");
+	EXPECT_EQ("Widescreen: NATIVE\n60 FPS: NATIVE", mgr.availabilityMessage());
+
+	memcpy(ip_meta.area_symbols, "J       ", 8);
+	mgr.reset("T38706M");
+	EXPECT_EQ("Widescreen: NO\n60 FPS: NATIVE", mgr.availabilityMessage());
+	memcpy(ip_meta.area_symbols, "  E     ", 8);
+	mgr.reset("T38706M");
+	EXPECT_EQ("Widescreen: NO\n60 FPS: NO", mgr.availabilityMessage());
+	mgr.reset("T40210D 50");
+	EXPECT_EQ("Widescreen: NATIVE + PATCH\n60 FPS: NO", mgr.availabilityMessage());
 	ip_meta = saved;
 }
 

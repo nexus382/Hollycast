@@ -74,7 +74,7 @@
 	{ "T1212N", 'U', false, true }, // Marvel vs. Capcom 2: New Age of Heroes
 	{ "T1202N", 'U', false, true }, // Marvel vs. Capcom: Clash of Super Heroes
 	{ "T9701N", 'U', false, true }, // Mortal Kombat Gold
-	{ "T1404N", 'U', false, true }, // Ms. Pac-Man Maze Madness
+	{ "T1404N", 'U', true, true }, // Ms. Pac-Man Maze Madness
 	{ "51004", 'U', false, true }, // NBA 2K
 	{ "51063", 'U', false, true }, // NBA 2K1
 	{ "51178", 'U', false, true }, // NBA 2K2
@@ -214,3 +214,54 @@
 	{ "T8118D50", 'E', true, true }, // F355 Challenge
 	{ "51035", 'E', false, true }, // Crazy Taxi
 	{ "T36812D50", 'E', false, true }, // Power Stone 2
+
+// Native display options and disc header aliases (https://www.dreamcast.es/infusions/articles/articles.php?article_id=330).
+	{ "T40509D50", 'E', true, false }, // Aqua GT
+	{ "T17714D50", 'U', true, false }, // Donald Duck: Goin' Quackers
+	{ "T8113D50", 'E', true, false }, // Fur Fighters
+	{ "T8107N", 'U', true, false }, // Fur Fighters
+	{ "T40210D50", 'E', true, false }, // Tokyo Highway Challenge 2
+	{ "57020", 'U', true, false }, // Toy Commander
+	{ "YW015DC", 'E', true, false }, // Wind and Water: Puzzle Battles
+
+// Regional 60 FPS gameplay list: https://dreamcast-talk.com/forum/viewtopic.php?t=6787
+	{ "T9501N", 'U', false, true }, // AirForce Delta
+	{ "T40217N", 'U', false, true }, // Bangai-O
+	{ "51049", 'U', false, true }, // ChuChu Rocket!
+	{ "T17721N", 'U', false, true }, // Conflict Zone
+	{ "T44306N", 'U', false, true }, // Fatal Fury - Mark of the Wolves
+	{ "T1209N", 'U', false, true }, // GigaWing
+	{ "T1222N", 'U', false, true }, // GigaWing 2
+	{ "51002", 'U', false, true }, // House of the Dead 2, The
+	{ "T44302N", 'U', false, true }, // King of Fighters, The - Evolution
+	{ "T40208N", 'U', false, true }, // MagForce Racing
+	{ "T11010N", 'U', false, true }, // Maximum Pool
+	{ "T9713N", 'U', false, true }, // Midway's Greatest Arcade Hits - Volume 1
+	{ "T9714N", 'U', false, true }, // Midway's Greatest Arcade Hits - Volume 2
+	{ "T1402N", 'U', false, true }, // Mr. Driller
+	{ "51176", 'U', false, true }, // NCAA College Football 2K2 - Road to the Rose Bowl
+	{ "51102", 'U', false, true }, // Outtrigger
+	{ "T40219N", 'U', false, true }, // Razor Freestyle Scooter
+	{ "T44303N", 'U', false, true }, // Reel Fishing + Wild
+	{ "51146", 'U', false, true }, // Sega Smash Pack - Volume 1
+	{ "T40207N", 'U', false, true }, // SnoCross Championship Racing
+	{ "51144", 'U', false, true }, // Typing of the Dead, The
+	{ "T44301N", 'U', false, true }, // Virtua Athlete 2000
+	{ "51028", 'U', false, true }, // Virtua Striker 2
+	{ "T46703M", 'J', false, true }, // Border Down
+	{ "T46702M", 'J', false, true }, // Border Down
+	{ "T2402M", 'J', false, true }, // Guilty Gear X
+	{ "T2401M", 'J', false, true }, // Guilty Gear X
+	{ "T38706M", 'J', false, true }, // Ikaruga
+	{ "T47303M", 'J', false, true }, // King of Fighters 2000, The
+	{ "T47304M", 'J', false, true }, // King of Fighters 2001, The
+	{ "T47305M", 'J', false, true }, // King of Fighters 2002, The
+	{ "HDR0006", 'J', false, true }, // Nettou Golf
+	{ "HDR0173", 'J', false, true }, // Pro Yakyuu Team o Tsukurou! & Asobou!
+	{ "T9907M", 'J', false, true }, // Psyvariar 2 - The Will to Fabricate
+	{ "T47802M", 'J', false, true }, // Radirgy
+	{ "HDR0074", 'J', false, true }, // Rent a Hero No. 1
+	{ "T47702M", 'J', false, true }, // Shikigami no Shiro II
+	{ "T47701M", 'J', false, true }, // Shikigami no Shiro II
+	{ "T1236M", 'J', false, true }, // Super Street Fighter II X for Matching Service
+	{ "T1235M", 'J', false, true }, // Vampire Chronicle for Matching Service

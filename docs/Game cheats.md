@@ -19,4 +19,6 @@ Use the built-in patches for supported Dreamcast games. Support depends on the g
 
 On Dev standalone, turn on **Settings → On-screen display → Show Widescreen and 60 FPS at Boot**. It is on by default. **PATCH** means Hollycast has a matching built-in code, even if disabled. **NATIVE** means the game supports the feature itself. **NATIVE + PATCH** means both are available. **NO** means neither is listed for this release.
 
-Native 60 FPS means gameplay can reach 60 FPS. Performance may vary by scene and video mode. A 60 Hz video signal or a smooth menu alone does not qualify. Native widescreen may require an in-game setting or unlock, and some games restrict it in VGA mode.
+Native 60 FPS means gameplay can reach 60 FPS. Performance may vary by scene and video mode. A 60 Hz video signal or a smooth menu alone does not qualify. Some games require a built-in option or input code. For example, enter **FLYBOY** as your name in Re-Volt USA. In Sega Smash Pack Volume 1, the frame rate depends on the selected game.
+
+Native widescreen may require an in-game setting or unlock, and some games restrict it in VGA mode.
