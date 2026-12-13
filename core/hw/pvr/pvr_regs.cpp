@@ -1,4 +1,8 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "pvr_regs.h"
+#ifdef HOLLYCAST_TEST_HARNESS
+#include "ui/test_harness_research_trace.h"
+#endif
 #include "pvr_mem.h"
 #include "Renderer_if.h"
 #include "ta.h"
@@ -190,6 +194,10 @@ void pvr_WriteReg(u32 paddr,u32 data)
 	case FB_R_SOF1_addr:
 	case FB_R_SOF2_addr:
 		data &= 0x00fffffc;
+#ifdef HOLLYCAST_TEST_HARNESS
+		if (test_harness::research::frameArmed.load(std::memory_order_relaxed))
+			test_harness::research::selectFramebuffer(addr == FB_R_SOF2_addr, PvrReg(addr, u32), data);
+#endif
 		if (addr == FB_R_SOF1_addr)
 			FramebufferWatcher::Instance().fbSofUpdated(data);
 		rend_swap_frame(data);

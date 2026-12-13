@@ -409,8 +409,8 @@ bool recoverUwpTransaction(const std::string& destination, bool writeOperation, 
 bool preserveNativeFileAccess(const std::string& destination, const std::string& temporaryPath, int temporaryFd)
 {
 #ifdef _WIN32
-	(void)temporaryFd;
 #ifdef TARGET_UWP
+	(void)temporaryFd;
 	(void)temporaryPath;
 	(void)destination;
 	// createUwpTemporaryFile applies the source security descriptor atomically
@@ -725,21 +725,21 @@ public:
 					continue;
 				break;
 			}
-#endif
-#ifndef TARGET_UWP
-			// MinGW's legacy MSVCRT does not support the C11 fopen "x" mode.
-			nowide::wstackstring temporaryName;
-			if (!temporaryName.convert(temporaryPath.c_str()))
+#else
+			// Legacy Windows CRTs reject fopen's "x" mode. Use exclusive creation
+			// at the descriptor level so another writer's stage is never truncated.
+			nowide::wstackstring stageName;
+			if (!stageName.convert(temporaryPath.c_str()))
 				break;
-			const int fd = _wopen(temporaryName.get(), _O_CREAT | _O_EXCL | _O_RDWR
-					| _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+			const int fd = _wopen(stageName.get(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT,
+					_S_IREAD | _S_IWRITE);
 			if (fd >= 0)
 			{
 				file = _fdopen(fd, "wb");
 				if (file == nullptr)
 				{
 					_close(fd);
-					flycast::unlink(temporaryPath.c_str());
+					_wunlink(stageName.get());
 					break;
 				}
 			}
@@ -825,6 +825,10 @@ public:
 		if (!recoverUwpTransaction(destination, true, true))
 			WARN_LOG(COMMON, "Save replacement recovery pending for '%s' (error 0x%x)", destination.c_str(), error);
 		return false;
+#elif defined(_WIN32)
+		nowide::wstackstring stageName, destinationName;
+		return stageName.convert(temporaryPath.c_str()) && destinationName.convert(destination.c_str())
+				&& MoveFileExW(stageName.get(), destinationName.get(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
 		return flycast::rename(temporaryPath.c_str(), destination.c_str()) == 0;
 #endif

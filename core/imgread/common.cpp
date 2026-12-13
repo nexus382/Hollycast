@@ -34,15 +34,15 @@ static u8 bin2bcd(u32 v) {
 	return (u8)((v % 10) | ((v / 10) << 4));
 }
 
-static bool convertSector(u8* in_buff, u8* out_buff, int from, int to, int sector)
+static bool convertSector(u8* in_buff, u8* out_buff, int from, int to, int sector, u8* subchannel)
 {
 	//get subchannel data, if any
 	if (from == 2448) {
-		memcpy(q_subchannel, in_buff + 2352, 96);
+		memcpy(subchannel, in_buff + 2352, sizeof(q_subchannel));
 		from -= 96;
 	}
 	else {
-		memset(q_subchannel, 0, sizeof(q_subchannel));
+		memset(subchannel, 0, sizeof(q_subchannel));
 	}
 
 	//if no conversion
@@ -298,10 +298,13 @@ bool Disc::readSector(u32 FAD, u8 *dst, SectorFormat *sector_type, u8 *subcode, 
 	return false;
 }
 
-u32 Disc::ReadSectors(u32 FAD, u32 count, u8* dst, u32 fmt, bool stopOnMiss, LoadProgress *progress, bool *readError)
+u32 Disc::ReadSectors(u32 FAD, u32 count, u8* dst, u32 fmt, bool stopOnMiss, LoadProgress *progress, bool *readError, bool updateSubchannel)
 {
 	if (readError != nullptr)
 		*readError = false;
+	// Callers inspecting a separate image must leave the drive's subchannel data alone.
+	u8 localSubchannel[sizeof(q_subchannel)] {};
+	u8 *subchannel = updateSubchannel ? q_subchannel : localSubchannel;
 	u8 temp[2448];
 	SectorFormat secfmt;
 	SubcodeFormat subfmt;
@@ -317,7 +320,7 @@ u32 Disc::ReadSectors(u32 FAD, u32 count, u8* dst, u32 fmt, bool stopOnMiss, Loa
 		}
 		if (FAD >= LeadOut.StartFAD && stopOnMiss)
 			return i;
-		if (!readSector(FAD, temp, &secfmt, q_subchannel, &subfmt))
+		if (!readSector(FAD, temp, &secfmt, subchannel, &subfmt))
 		{
 			if (readError != nullptr)
 				*readError = true;
@@ -328,14 +331,14 @@ u32 Disc::ReadSectors(u32 FAD, u32 count, u8* dst, u32 fmt, bool stopOnMiss, Loa
 
 		//TODO: Proper sector conversions
 		if (secfmt == SECFMT_2352) {
-			convertSector(temp, dst, 2352, fmt, FAD);
+			convertSector(temp, dst, 2352, fmt, FAD, subchannel);
 		}
 		else if (fmt == 2048 && secfmt == SECFMT_2336_MODE2) {
 			memcpy(dst, temp + 8, 2048);
 		}
 		else if (fmt == 2340 && secfmt == SECFMT_2336_MODE2) {
 			// Bleemcast
-			convertSector(temp, dst, 2336, fmt, FAD);
+			convertSector(temp, dst, 2336, fmt, FAD, subchannel);
 		}
 		else if (fmt == 2048 && (secfmt == SECFMT_2048_MODE1 || secfmt == SECFMT_2048_MODE2_FORM1)) {
 			memcpy(dst, temp, 2048);
@@ -346,7 +349,7 @@ u32 Disc::ReadSectors(u32 FAD, u32 count, u8* dst, u32 fmt, bool stopOnMiss, Loa
 		}
 		else if (fmt == 2048 && secfmt == SECFMT_2448_MODE2) {
 			// Pier Solar and the Great Architects
-			convertSector(temp, dst, 2448, fmt, FAD);
+			convertSector(temp, dst, 2448, fmt, FAD, subchannel);
 		}
 		else {
 			if (readError != nullptr)

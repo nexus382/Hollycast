@@ -97,6 +97,7 @@
 #include "gui_font.h"
 using namespace i18n;
 #include "gui_menu.h"
+#include "inspector_bookmarks.h"
 #include "performance_overlay.h"
 
 #ifdef _WIN32
@@ -483,6 +484,8 @@ void gui_init()
     EventManager::listen(Event::Start, emuEventCallback);
 	EventManager::listen(Event::Terminate, emuEventCallback);
 	EventManager::listen(Event::VBlank, emuEventCallback);
+	initInspectorBookmarks();
+	initInspectorSearch();
     ggpo::receiveChatMessages([](int playerNum, const std::string& msg) { chat.receive(playerNum, msg); });
 
 #ifdef TARGET_UWP
@@ -983,7 +986,7 @@ void gui_open_texture_filter_settings()
 	}
 }
 
-void gui_start_game(const std::string& path)
+static void startGame(const std::string& path, library::LaunchMode mode, bool hardcoreRestart = false)
 {
 	const LockGuard lock(guiMutex);
 	if (gui_state != GuiState::Main && gui_state != GuiState::Closed && gui_state != GuiState::Commands
@@ -991,6 +994,8 @@ void gui_start_game(const std::string& path)
 		return;
 	const bool returnToNetplay = !heldNetplayPath.empty() && path == heldNetplayPath
 			&& ggpo::sessionHeldForLibrary();
+	if (!returnToNetplay && game_started && !achievements::confirmUnload())
+		return;
 	heldNetplayPath.clear();
 	openingHeldNetplayLibrary = false;
 	if (returnToNetplay)
@@ -1000,7 +1005,7 @@ void gui_start_game(const std::string& path)
 		gui_setState(GuiState::Closed);
 		return;
 	}
-	libraryLaunchMode = library::LaunchMode::Default;
+	libraryLaunchMode = mode;
 	libraryResumeStatePath.clear();
 	librarySavestateCacheInvalidated = true;
 	setupChecklist.gameLaunchStarted(config::loadBool("hollycast", "SetupChecklistPending", false), [](bool pending) {
@@ -1009,7 +1014,12 @@ void gui_start_game(const std::string& path)
 	showExitSaveDialog = false;
 	showAutoLoadDialog = false;
 	cancelUiSound(); // The game's audio is about to take over the backend.
-	emu.unloadGame();
+	if (hardcoreRestart)
+	{
+		config::AchievementsHardcoreMode = true;
+		SaveSettings();
+	}
+	emu.unloadGame(!hardcoreRestart);
 	reset_vmus();
     chat.reset();
 
@@ -1018,7 +1028,12 @@ void gui_start_game(const std::string& path)
 
 	scanner.stop();
 	gui_setState(GuiState::Loading);
-	gameLoader.load(path);
+	gameLoader.load(path, mode == library::LaunchMode::Resume);
+}
+
+void gui_start_game(const std::string& path)
+{
+	startGame(path, library::LaunchMode::Default);
 }
 
 static void gui_start_library_game(const std::string& path, bool resume, const std::string& statePath)
@@ -1026,12 +1041,9 @@ static void gui_start_library_game(const std::string& path, bool resume, const s
 	const LockGuard lock(guiMutex);
 	if (gui_state != GuiState::Main)
 		return;
-	gui_start_game(path);
+	startGame(path, resume ? library::LaunchMode::Resume : library::LaunchMode::Fresh);
 	if (gui_state == GuiState::Loading)
-	{
-		libraryLaunchMode = resume ? library::LaunchMode::Resume : library::LaunchMode::Fresh;
 		libraryResumeStatePath = statePath;
-	}
 }
 
 void gui_stop_game(const std::string& message, bool allowAutoSave)
@@ -1094,6 +1106,8 @@ static void finish_exit_save_action(ExitSaveDialogAction action, bool saveFirst)
 		return;
 	}
 
+	if (!achievements::confirmUnload())
+		return;
 	if (saveFirst)
 		save_auto_state_before_action();
 
@@ -1170,6 +1184,22 @@ static void request_auto_load(library::LaunchMode launchMode, const std::string&
 
 void gui_apply_pending_restart()
 {
+	if (achievements::hardcoreRestartPending())
+	{
+		const LockGuard lock(guiMutex);
+		if (game_started && !settings.content.path.empty() && !settings.network.online
+				&& config::AchievementsHostUrl.get().empty() && !showExitSaveDialog
+				&& pendingRestart.load() == PendingRestart::Idle && !assembly_debugger::active())
+		{
+			// Full unload clears patched RAM. Copy the path before unload resets it.
+			const std::string path = settings.content.path;
+			startGame(path, library::LaunchMode::Fresh, true);
+			if (gui_state == GuiState::Loading)
+				return;
+		}
+		achievements::cancelHardcoreRestart();
+		return;
+	}
 	auto restart = pendingRestart.load();
 	if (restart == PendingRestart::Idle || restart == PendingRestart::Suspended)
 		return;
@@ -3620,7 +3650,7 @@ static void gui_display_content()
 	if (gui_state == GuiState::Main && !heldNetplayPath.empty())
 	{
 		ImGui::TextWrapped("%s", T("Netplay is paused. Select the same game to reconnect."));
-		if (ImGui::Button(T("End Session")))
+		if (ImGui::Button(T("End Session")) && achievements::confirmUnload())
 		{
 			gui_stop_game("", false);
 			ImGui::End();
@@ -5554,6 +5584,7 @@ void gui_draw_osd()
 	SettingsNew::renderShaderLiveTuneOverlay();
 	// Render menu bar on top during gameplay
 	GuiMenu::renderMainMenuBar();
+	drawInspectorWatchOverlay(ImGui::GetIO().DisplaySize.x - insetRight, insetTop + GuiMenu::mainMenuBarHeight());
 #ifdef TARGET_MAC
 	renderSaveStatePopup();
 #endif
@@ -5656,6 +5687,8 @@ void gui_term()
 		ImGui::DestroyContext();
 	    EventManager::unlisten(Event::Resume, emuEventCallback);
 		EventManager::unlisten(Event::Pause, emuEventCallback);
+		termInspectorBookmarks();
+		termInspectorSearch();
 	    EventManager::unlisten(Event::Start, emuEventCallback);
 	    EventManager::unlisten(Event::Terminate, emuEventCallback);
 	    EventManager::unlisten(Event::VBlank, emuEventCallback);

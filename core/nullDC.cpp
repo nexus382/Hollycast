@@ -131,7 +131,8 @@ int flycast_init(int argc, char* argv[])
 
 #ifdef USE_RACHIEVEMENTS
 		if (config::EnableAchievements && !settings.naomi.slave
-				&& !config::AchievementsUserName.get().empty() && !config::AchievementsToken.get().empty())
+				&& (config::AchievementsUseRAIntegration
+					|| (!config::AchievementsUserName.get().empty() && !config::AchievementsToken.get().empty())))
 			achievements::init();
 #endif
 

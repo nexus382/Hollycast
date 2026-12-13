@@ -231,7 +231,9 @@ Json live()
 		{"system_cpu_percent", optional(metrics.systemCpuPercent)}, {"gpu_busy_percent", optional(metrics.gpuBusyPercent)},
 		{"gpu_render_ms", optional(metrics.gpuRenderMs)}, {"frame_average_ms", optional(metrics.frameAverageMs)},
 		{"frame_minimum_ms", optional(metrics.frameMinimumMs)}, {"frame_maximum_ms", optional(metrics.frameMaximumMs)},
-		{"process_resident_bytes", optional(metrics.processResidentBytes)}};
+		{"process_resident_bytes", optional(metrics.processResidentBytes)},
+		{"render_size", optional(metrics.renderSize)}, {"guest_framebuffer_size", optional(metrics.framebufferSize)},
+		{"viewport_size", optional(metrics.viewportSize)}};
 	return {{"sequence", frames}, {"sample_age_ms", age}, {"sample_available", sampledAt != 0}, {"osd", osd},
 		{"stale", !sampledAt || stamp() - sampledAt > 500000}, {"machine", machine},
 		{"game_state", {{"status", mappingStatus}, {"profile_id", current ? Json(current->id) : Json()},

@@ -99,12 +99,12 @@ void windowDragScroll(bool allowHorizontal = true);
 class BackgroundGameLoader
 {
 public:
-	void load(const std::string& path)
+	void load(const std::string& path, bool resumeState)
 	{
 		progress.reset();
-		future = std::async(std::launch::async, [this, path] {
+		future = std::async(std::launch::async, [this, path, resumeState] {
 			ThreadName _("GameLoader");
-			emu.loadGame(path.c_str(), &progress);
+			emu.loadGame(path.c_str(), &progress, resumeState);
 		});
 	}
 

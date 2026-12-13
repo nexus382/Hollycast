@@ -30,6 +30,7 @@ using namespace Windows::Foundation;
 using namespace Windows::Foundation::Collections;
 using namespace Windows::Storage::Streams;
 using namespace Windows::Web::Http;
+using namespace Windows::Web::Http::Filters;
 using namespace Windows::Web::Http::Headers;
 
 static HttpClient^ httpClient;
@@ -65,7 +66,9 @@ static void getHeaders(IIterator<IKeyValuePair<String^, String^>^>^ it, Headers&
 	}
 }
 
-int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
+static int streamRequest(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders,
+		Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes,
+		const char *payload = nullptr, const char *contentType = nullptr)
 {
 	content.clear();
 	if (cancelled && cancelled->load()) return 499;
@@ -75,7 +78,24 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	try
 	{
 		Uri^ uri = ref new Uri(ref new String(wurl.get()));
-		HttpRequestMessage^ request = ref new HttpRequestMessage(HttpMethod::Get, uri);
+		HttpRequestMessage^ request = ref new HttpRequestMessage(payload == nullptr ? HttpMethod::Get : HttpMethod::Post, uri);
+		HttpClient^ client = httpClient;
+		if (payload != nullptr)
+		{
+			nowide::wstackstring wpayload, wcontentType, wagent;
+			if (!wpayload.convert(payload) || !wcontentType.convert(contentType) || !wagent.convert(getUserAgent().c_str()))
+				return 500;
+			auto body = ref new HttpStringContent(ref new String(wpayload.get()));
+			body->Headers->ContentType = ref new HttpMediaTypeHeaderValue(ref new String(wcontentType.get()));
+			request->Content = body;
+			auto filter = ref new HttpBaseProtocolFilter();
+			filter->CookieUsageBehavior = HttpCookieUsageBehavior::NoCookies;
+			filter->AllowAutoRedirect = false;
+			filter->AllowUI = false;
+			filter->ServerCredential = nullptr;
+			client = ref new HttpClient(filter);
+			client->DefaultRequestHeaders->UserAgent->ParseAdd(ref new String(wagent.get()));
+		}
 
 		if (reqHeaders != nullptr)
 		{
@@ -88,7 +108,7 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			}
 		}
 
-		IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^ op = httpClient->SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead);
+		IAsyncOperationWithProgress<HttpResponseMessage^, HttpProgress>^ op = client->SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead);
 		// A cancelled operation can invoke its completion callback after this call returns.
 		auto asyncEvent = std::make_shared<cResetEvent>();
 		using Clock = std::chrono::steady_clock;
@@ -122,8 +142,8 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			if (maxBodyBytes != unlimitedBody && declaredLength != nullptr && declaredLength->Value > maxBodyBytes)
 				return bodyTooLarge;
 
-			const auto bodyDeadline = timeoutMs > 0 ? Clock::now() + std::chrono::milliseconds(timeoutMs)
-					: Clock::time_point::max();
+			const auto bodyDeadline = payload != nullptr ? headerDeadline
+					: timeoutMs > 0 ? Clock::now() + std::chrono::milliseconds(timeoutMs) : Clock::time_point::max();
 			IAsyncOperationWithProgress<IInputStream^, uint64_t>^ streamOp = httpContent->ReadAsInputStreamAsync();
 			asyncEvent->Reset();
 			streamOp->Completed = ref new AsyncOperationWithProgressCompletedHandler<IInputStream^, uint64_t>(
@@ -137,6 +157,10 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			}
 			IInputStream^ input = streamOp->GetResults();
 			for (;;) {
+				if (payload != nullptr && Clock::now() >= bodyDeadline) {
+					content.clear();
+					return 408;
+				}
 				Buffer^ requested = ref new Buffer(4096);
 				IAsyncOperationWithProgress<IBuffer^, uint32_t>^ readOp = input->ReadAsync(requested, 4096, InputStreamOptions::None);
 				asyncEvent->Reset();
@@ -162,9 +186,21 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	catch (Exception^ e)
 	{
 		content.clear();
-		WARN_LOG(COMMON, "http::get error %.*S", e->Message->Length(), e->Message->Data());
+		WARN_LOG(COMMON, "HTTP request error %.*S", e->Message->Length(), e->Message->Data());
 		return cancelled && cancelled->load() ? 499 : 500;
 	}
+}
+
+int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders,
+		int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
+{
+	return streamRequest(url, content, reqHeaders, respHeaders, timeoutMs, cancelled, maxBodyBytes);
+}
+
+int postAnonymous(const std::string& url, const char *payload, const char *contentType,
+		std::vector<u8>& reply, int timeoutMs, size_t maxBodyBytes)
+{
+	return streamRequest(url, reply, nullptr, nullptr, timeoutMs, nullptr, maxBodyBytes, payload, contentType);
 }
 
 int post(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply)

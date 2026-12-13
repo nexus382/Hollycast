@@ -5,6 +5,8 @@
 #include "rewind.h"
 #include "cfg/cfg.h"
 #include "sdl/sdl.h"
+#include "ui/test_harness.h"
+#include "achievements/achievements.h"
 #ifdef _WIN32
 #include <SDL_syswm.h>
 #endif
@@ -1167,6 +1169,13 @@ bool sdl_recreate_window(u32 flags)
 	if (backgroundTest != nullptr && std::strcmp(backgroundTest, "1") == 0)
 		flags |= SDL_WINDOW_HIDDEN;
 #endif
+#if defined(_WIN32) && defined(HOLLYCAST_TEST_HARNESS)
+	if (test_harness::backgroundWindow())
+	{
+		flags &= ~(SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED);
+		flags |= SDL_WINDOW_HIDDEN;
+	}
+#endif
 	window = SDL_CreateWindow("Hollycast", windowPos.x, windowPos.y,
 			windowPos.w * hdpiScaling, windowPos.h * hdpiScaling, flags);
 	if (window == nullptr)
@@ -1205,6 +1214,9 @@ bool sdl_recreate_window(u32 flags)
 #endif
 
 	void *windowCtx = window;
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	achievements::updateWindow();
+#endif
 #ifdef _WIN32
 	if (isDirectX(config::RendererType))
 #ifdef TARGET_UWP

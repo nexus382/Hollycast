@@ -37,6 +37,7 @@
 #include <mutex>
 #include <unistd.h>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <atomic>
 #include <utility>
@@ -63,6 +64,8 @@ static ANativeWindow *g_window = nullptr;
 
 // Activity
 jobject g_activity;
+static jmethodID openWebUrlMid;
+static jmethodID copyTextMid;
 extern jmethodID showScreenKeyboardMid;
 static jmethodID onGameStateChangeMid;
 extern jmethodID setVGamepadEditModeMid;
@@ -719,6 +722,8 @@ void updateSwappyDisplayMode(ANativeWindow *window, SwappyDisplayMode mode)
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_BaseGLActivity_register(JNIEnv *env, jobject obj, jobject activity)
 {
     std::lock_guard lock(activityRegistrationMutex);
+    if (activity == nullptr && !env->IsSameObject(g_activity, obj))
+        return;
     if (g_activity != nullptr) {
         env->DeleteGlobalRef(g_activity);
         g_activity = nullptr;
@@ -731,9 +736,60 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_BaseGLActivity_reg
         onGameStateChangeMid = env->GetMethodID(actClass, "onGameStateChange", "(Z)V");
         setVGamepadEditModeMid = env->GetMethodID(actClass, "setVGamepadEditMode", "(Z)V");
         showAlertDialogMid = env->GetMethodID(actClass, "showAlertDialog", "(Ljava/lang/String;)V");
+        openWebUrlMid = env->GetMethodID(actClass, "openWebUrl", "([B)Z");
+        copyTextMid = env->GetMethodID(actClass, "copyText", "([B)Z");
         copySensitiveTextToClipboardMid = env->GetMethodID(actClass, "copySensitiveTextToClipboard", "(Ljava/lang/String;)V");
         setSwappyDisplayModeActiveMid = env->GetMethodID(actClass, "setSwappyDisplayModeActive", "(ZZ)V");
     }
+}
+
+static bool callAndroidUiAction(const jmethodID& method, const std::string& text)
+{
+	if (text.size() > static_cast<size_t>(std::numeric_limits<jsize>::max()))
+		return false;
+	JNIEnv *env;
+	jobject activityRef;
+	jmethodID action;
+	{
+		std::lock_guard lock(activityRegistrationMutex);
+		if (g_activity == nullptr || method == nullptr)
+			return false;
+		action = method;
+		env = jni::env();
+		activityRef = env->NewLocalRef(g_activity);
+	}
+	jni::Object activity(activityRef);
+	jboolean succeeded = JNI_FALSE;
+	if (!activity.isNull())
+	{
+		// Passing bytes lets Java decode standard UTF-8, including supplementary
+		// characters, without JNI's modified UTF-8 string encoding.
+		jni::ByteArray bytes(text.size());
+		if (!bytes.isNull())
+		{
+			if (!text.empty())
+				bytes.setData(reinterpret_cast<const u8 *>(text.data()), 0, text.size());
+			if (!env->ExceptionCheck())
+				succeeded = env->CallBooleanMethod(activity, action, static_cast<jbyteArray>(bytes));
+		}
+	}
+	if (env->ExceptionCheck())
+	{
+		env->ExceptionClear();
+		WARN_LOG(BOOT, "Android UI action failed");
+		return false;
+	}
+	return succeeded == JNI_TRUE;
+}
+
+bool os_OpenWebUrl(const std::string& url)
+{
+	return callAndroidUiAction(openWebUrlMid, url);
+}
+
+bool os_CopyText(const std::string& text)
+{
+	return callAndroidUiAction(copyTextMid, text);
 }
 
 void enableNetworkBroadcast(bool enable)

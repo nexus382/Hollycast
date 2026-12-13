@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 	Copyright (c) 2014 Karen Tsai (angelXwind). All rights reserved.
 
 	This file is part of Flycast.
@@ -18,7 +19,9 @@
 	along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #include "types.h"
+#include "oslib/oslib.h"
 #include <vector>
 #include <string>
 
@@ -37,6 +40,34 @@ int darw_printf(const char* text,...)
 }
 
 void os_DoEvents() {
+}
+
+bool os_OpenWebUrl(const std::string& url)
+{
+	NSURL *target = [NSURL URLWithString:[NSString stringWithUTF8String:url.c_str()]];
+	if (![[target scheme] isEqualToString:@"https"])
+		return false;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[[UIApplication sharedApplication] openURL:target options:@{} completionHandler:^(BOOL opened) {
+			if (!opened)
+				os_notify("Could not open the browser");
+		}];
+	});
+	return true;
+}
+
+bool os_CopyText(const std::string& text)
+{
+	NSString *value = [NSString stringWithUTF8String:text.c_str()];
+	if (value == nil)
+		return false;
+	void (^copy)(void) = ^{ [UIPasteboard generalPasteboard].string = value; };
+	if ([NSThread isMainThread])
+		copy();
+	else
+		// Keep the copy ordered before the browser launch without blocking the render thread.
+		dispatch_async(dispatch_get_main_queue(), copy);
+	return true;
 }
 
 std::string os_PrecomposedString(std::string string){

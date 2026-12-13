@@ -11,6 +11,7 @@ inline constexpr char ControllerApiName[] = "Hollycast Test Harness";
 
 #ifdef HOLLYCAST_TEST_HARNESS
 bool controllerInputOwned();
+bool backgroundWindow();
 bool acceptsControllerInput(std::string_view api, std::string_view id);
 void prepareStorage();
 void poll();
@@ -20,6 +21,7 @@ void recordRewind();
 void releaseInputs();
 #else
 inline bool controllerInputOwned() { return false; }
+inline bool backgroundWindow() { return false; }
 inline bool acceptsControllerInput(std::string_view, std::string_view) { return true; }
 inline void prepareStorage()
 {

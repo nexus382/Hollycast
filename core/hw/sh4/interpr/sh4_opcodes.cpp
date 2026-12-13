@@ -1,9 +1,11 @@
 /*
+	Portions Copyright 2026 The Hollycast Authors
 	All non fpu opcodes
 */
 #include "types.h"
 
 #include "hw/sh4/sh4_mem.h"
+#include "sh4_store.h"
 #include "hw/sh4/sh4_mmr.h"
 #include "hw/sh4/sh4_core.h"
 #include "hw/sh4/modules/mmu.h"
@@ -29,9 +31,9 @@
 #define ReadMemBOS8(to,addr,offset)     ReadMemS8(to,addr+offset)
 
 //Write Mem Macros
-#define WriteMemU32(addr,data)          WriteMem32(addr,(u32)data)
-#define WriteMemU16(addr,data)          WriteMem16(addr,(u16)data)
-#define WriteMemU8(addr,data)           WriteMem8(addr,(u8)data)
+#define WriteMemU32(addr,data)          SH4_STORE(u32, WriteMem32, addr, data)
+#define WriteMemU16(addr,data)          SH4_STORE(u16, WriteMem16, addr, data)
+#define WriteMemU8(addr,data)           SH4_STORE(u8, WriteMem8, addr, data)
 
 //Base,offset format
 #define WriteMemBOU32(addr,offset,data) WriteMemU32(addr+offset,data)
@@ -1804,7 +1806,7 @@ sh4op(i1100_1101_iiii_iiii)
 
 	temp &= GetImm8(op);
 
-	WriteMem8(ctx->gbr + ctx->r[0], temp);
+	WriteMemU8(ctx->gbr + ctx->r[0], temp);
 }
 
 
@@ -1815,7 +1817,7 @@ sh4op(i1100_1110_iiii_iiii)
 
 	temp ^= GetImm8(op);
 
-	WriteMem8(ctx->gbr + ctx->r[0], temp);
+	WriteMemU8(ctx->gbr + ctx->r[0], temp);
 }
 
 
@@ -1826,7 +1828,7 @@ sh4op(i1100_1111_iiii_iiii)
 
 	temp |= GetImm8(op);
 
-	WriteMem8(ctx->gbr + ctx->r[0], temp);
+	WriteMemU8(ctx->gbr + ctx->r[0], temp);
 }
 
 //tas.b @<REG_N>
@@ -1843,7 +1845,7 @@ sh4op(i0100_nnnn_0001_1011)
 
 	val |= 0x80;
 
-	WriteMem8(ctx->r[n], val);
+	WriteMemU8(ctx->r[n], val);
 
 	ctx->sr.T = srT;
 }

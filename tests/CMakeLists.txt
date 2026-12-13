@@ -17,6 +17,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC inc)
 target_sources(${PROJECT_NAME} PRIVATE
         src/DcnetStatusTest.cpp
         src/CheatManagerTest.cpp
+        src/CommunityCheatTest.cpp
         src/ConfigFileTest.cpp
         src/OptionTest.cpp
         src/div32_test.cpp

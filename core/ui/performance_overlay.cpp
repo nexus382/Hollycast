@@ -909,6 +909,20 @@ HarnessMetrics harnessMetrics()
 		result.frameMaximumMs = metrics.frameTimeMaximum;
 	}
 	if ((items & Ram) && metrics.processMemoryValid) result.processResidentBytes = metrics.processResidentBytes;
+	if (items & Resolution)
+	{
+		const auto size = [](const std::atomic<int>& width, const std::atomic<int>& height)
+			-> std::optional<std::pair<int, int>> {
+			const int w = width.load(std::memory_order_relaxed);
+			const int h = height.load(std::memory_order_relaxed);
+			if (w <= 0 || h <= 0)
+				return std::nullopt;
+			return std::pair{w, h};
+		};
+		result.renderSize = size(renderedWidth, renderedHeight);
+		result.framebufferSize = size(rawRenderWidth, rawRenderHeight);
+		result.viewportSize = size(outputViewportWidth, outputViewportHeight);
+	}
 	return result;
 }
 #endif

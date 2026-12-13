@@ -108,10 +108,12 @@ static void CALLBACK getCallback(HINTERNET, DWORD_PTR context, DWORD status, voi
 	state.changed.notify_one();
 }
 
-static int cancellableGet(const std::string& url, std::vector<u8>& content, const Headers* reqHeaders,
-		Headers* respHeaders, int timeoutMs, const std::atomic<bool>& cancelled, size_t maxBodyBytes) {
+static int asyncRequest(const std::string& url, std::vector<u8>& content, const Headers* reqHeaders,
+		Headers* respHeaders, int timeoutMs, const std::atomic<bool>* cancelled, size_t maxBodyBytes,
+		const char *payload = nullptr) {
 	content.clear();
-	if (cancelled.load()) return 499;
+	const auto isCancelled = [&] { return cancelled != nullptr && cancelled->load(); };
+	if (isCancelled()) return 499;
 	CrackedUrl cracked;
 	if (!crackUrl(url, cracked)) return 500;
 	using Internet = std::unique_ptr<void, decltype(&InternetCloseHandle)>;
@@ -128,8 +130,12 @@ static int cancellableGet(const std::string& url, std::vector<u8>& content, cons
 		std::unique_lock<std::mutex> lock(state.mutex);
 		state.changed.wait(lock, [&] { return state.closed; });
 	};
-	std::unique_ptr<void, decltype(close)> request(HttpOpenRequestA(connection.get(), "GET", parts.lpszUrlPath,
-		nullptr, nullptr, nullptr, !strcmp(parts.lpszScheme, "https") ? INTERNET_FLAG_SECURE : 0,
+	DWORD flags = !strcmp(parts.lpszScheme, "https") ? INTERNET_FLAG_SECURE : 0;
+	if (payload != nullptr)
+		flags |= INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_AUTH | INTERNET_FLAG_NO_AUTO_REDIRECT
+				| INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
+	std::unique_ptr<void, decltype(close)> request(HttpOpenRequestA(connection.get(), payload == nullptr ? "GET" : "POST", parts.lpszUrlPath,
+		nullptr, nullptr, nullptr, flags,
 		reinterpret_cast<DWORD_PTR>(&state)), close);
 	if (!request) return 500;
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 30000);
@@ -143,7 +149,7 @@ static int cancellableGet(const std::string& url, std::vector<u8>& content, cons
 		if (GetLastError() != ERROR_IO_PENDING) return false;
 		std::unique_lock<std::mutex> lock(state.mutex);
 		while (!state.complete) {
-			if (cancelled.load() || std::chrono::steady_clock::now() >= deadline) {
+			if (isCancelled() || std::chrono::steady_clock::now() >= deadline) {
 				lock.unlock();
 				request.reset(); // No WinINet call is active: cancel only pending asynchronous I/O.
 				return false;
@@ -155,11 +161,13 @@ static int cancellableGet(const std::string& url, std::vector<u8>& content, cons
 	std::string headers;
 	if (reqHeaders) for (const auto& [name, value] : *reqHeaders) headers += name + ": " + value + "\r\n";
 	prepare();
-	if (!wait(HttpSendRequestA(request.get(), headers.c_str(), static_cast<DWORD>(headers.size()), nullptr, 0)))
-		return cancelled.load() ? 499 : 500;
-	if (cancelled.load()) return 499;
+	if (!wait(HttpSendRequestA(request.get(), headers.c_str(), static_cast<DWORD>(headers.size()),
+			const_cast<char *>(payload), payload != nullptr ? static_cast<DWORD>(strlen(payload)) : 0)))
+		return isCancelled() ? 499 : 500;
+	if (isCancelled()) return 499;
 	DWORD status = 500, size = sizeof(status);
 	if (!HttpQueryInfoA(request.get(), HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, nullptr)) return 500;
+	if (payload != nullptr && !success(status)) return static_cast<int>(status);
 	if (respHeaders) {
 		char raw[4096]; size = sizeof(raw);
 		if (HttpQueryInfoA(request.get(), HTTP_QUERY_RAW_HEADERS_CRLF, raw, &size, nullptr)) {
@@ -180,12 +188,13 @@ static int cancellableGet(const std::string& url, std::vector<u8>& content, cons
 				&& static_cast<u64>(length) > maxBodyBytes) return bodyTooLarge;
 	}
 	for (;;) {
-		if (cancelled.load()) { content.clear(); return 499; }
+		if (isCancelled()) { content.clear(); return 499; }
+		if (payload != nullptr && std::chrono::steady_clock::now() >= deadline) { content.clear(); return 408; }
 		u8 buffer[4096]; DWORD read = 0;
 		prepare();
 		if (!wait(InternetReadFile(request.get(), buffer, sizeof(buffer), &read))) {
 			content.clear();
-			return cancelled.load() ? 499 : 500;
+			return isCancelled() ? 499 : 500;
 		}
 		if (read == 0) break;
 		if (!appendBody(content, buffer, read, maxBodyBytes)) return bodyTooLarge;
@@ -196,7 +205,7 @@ static int cancellableGet(const std::string& url, std::vector<u8>& content, cons
 int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
 {
 	content.clear();
-	if (cancelled != nullptr) return cancellableGet(url, content, reqHeaders, respHeaders, timeoutMs, *cancelled, maxBodyBytes);
+	if (cancelled != nullptr) return asyncRequest(url, content, reqHeaders, respHeaders, timeoutMs, cancelled, maxBodyBytes);
 	CrackedUrl cracked;
 	if (!crackUrl(url, cracked))
 		return 500;
@@ -382,6 +391,13 @@ int post(const std::string& url, const char *payload, const char *contentType, s
 	return post(url, contentType, (const u8 *)payload, strlen(payload), reply);
 }
 
+int postAnonymous(const std::string& url, const char *payload, const char *contentType,
+		std::vector<u8>& reply, int timeoutMs, size_t maxBodyBytes)
+{
+	const Headers headers { { "Content-Type", contentType } };
+	return asyncRequest(url, reply, &headers, nullptr, timeoutMs, nullptr, maxBodyBytes, payload);
+}
+
 int post(const std::string& url, const std::vector<PostField>& fields)
 {
 	static const std::string boundary("----flycast-boundary-8304529454");
@@ -490,15 +506,16 @@ static size_t receiveHeader(const char *buffer, size_t size, size_t nitems, Head
 	return nitems;
 }
 
-static CURL *makeCurlEasy(const std::string& url)
+static CURL *makeCurlEasy(const std::string& url, bool anonymous = false)
 {
 	CURL *curl = curl_easy_init();
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, getUserAgent().c_str());
-	curl_easy_setopt(curl, CURLOPT_AUTOREFERER, 1);
-	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1);
+	if (!anonymous) {
+		curl_easy_setopt(curl, CURLOPT_AUTOREFERER, 1L);
+		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+		curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+	}
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30);	// default is 300 s so 5 min
-
-	curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
 
 	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 
@@ -561,10 +578,15 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	return (int)httpCode;
 }
 
-int post(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply)
+static int postForm(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply,
+		bool anonymous, int timeoutMs, size_t maxBodyBytes)
 {
-	CURL *curl = makeCurlEasy(url);
-	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1);
+	CURL *curl = makeCurlEasy(url, anonymous);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	if (timeoutMs > 0)
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
+	if (maxBodyBytes != unlimitedBody && maxBodyBytes <= static_cast<size_t>(std::numeric_limits<curl_off_t>::max()))
+		curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(maxBodyBytes));
 
 	curl_easy_setopt(curl, CURLOPT_POST, 1);
 	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
@@ -576,7 +598,7 @@ int post(const std::string& url, const char *payload, const char *contentType, s
 	}
 
 	std::vector<u8> recvBuffer;
-	ReceiveContext receive{&recvBuffer, unlimitedBody};
+	ReceiveContext receive{&recvBuffer, maxBodyBytes};
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveData);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &receive);
 	CURLcode res = curl_easy_perform(curl);
@@ -585,12 +607,26 @@ int post(const std::string& url, const char *payload, const char *contentType, s
 	if (res == CURLE_OK)
 	{
 		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-		reply = recvBuffer;
+		reply = std::move(recvBuffer);
 	}
+	else if (receive.exceeded || res == CURLE_FILESIZE_EXCEEDED)
+		httpCode = bodyTooLarge;
 	curl_slist_free_all(headers);
 	curl_easy_cleanup(curl);
 
 	return (int)httpCode;
+}
+
+int post(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply)
+{
+	return postForm(url, payload, contentType, reply, false, 0, unlimitedBody);
+}
+
+int postAnonymous(const std::string& url, const char *payload, const char *contentType,
+		std::vector<u8>& reply, int timeoutMs, size_t maxBodyBytes)
+{
+	reply.clear();
+	return postForm(url, payload, contentType, reply, true, timeoutMs, maxBodyBytes);
 }
 
 static size_t nullCallback(char *ptr, size_t size, size_t nmemb, void *userdata) {

@@ -2,6 +2,9 @@
 	Portions Copyright 2026 The Hollycast Authors
 */
 #include "spg.h"
+#ifdef HOLLYCAST_TEST_HARNESS
+#include "ui/test_harness_research_trace.h"
+#endif
 #include "hw/holly/holly_intc.h"
 #include "hw/holly/sb.h"
 #include "hw/sh4/sh4_sched.h"
@@ -143,7 +146,13 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 		}
 
 		if (SPG_VBLANK.vstart == prv_cur_scanline)
+		{
 			SPG_STATUS.vsync = 1;
+#ifdef HOLLYCAST_TEST_HARNESS
+			if (test_harness::research::frameArmed.load(std::memory_order_relaxed))
+				test_harness::research::displayBoundary(test_harness::research::DisplayBoundary::VBlankStart);
+#endif
+		}
 
 		if (SPG_VBLANK.vbend == prv_cur_scanline)
 			SPG_STATUS.vsync = 0;
@@ -181,6 +190,10 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 			else
 				SPG_STATUS.fieldnum = 0;
 
+#ifdef HOLLYCAST_TEST_HARNESS
+			if (test_harness::research::frameArmed.load(std::memory_order_relaxed))
+				test_harness::research::displayBoundary(test_harness::research::DisplayBoundary::Refresh);
+#endif
 			rend_vblank();
 
 			u64 now = getTimeMs();
@@ -201,7 +214,8 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 			real_times[cpu_time_idx] = now;
 
 #ifdef TEST_AUTOMATION
-			replay_input();
+			if (!settings.raHardcoreMode)
+				replay_input();
 #endif
 
 #if !defined(NDEBUG) || defined(DEBUGFAST)

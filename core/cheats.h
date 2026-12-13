@@ -45,7 +45,10 @@ struct Cheat
 		runNextIfNeq,
 		runNextIfGt,
 		runNextIfLt,
-		copy
+		copy,
+		globalGate,
+		writeOnce,
+		delay
 	};
 	Type type;
 	std::string description;
@@ -59,6 +62,15 @@ struct Cheat
 	u32 repeatAddressIncrement = 0;
 	u32 destAddress = 0;
 	bool builtIn;
+	// Explicit import boundaries keep run-next conditions within their group.
+	bool groupStart = false;
+	bool groupEnd = false;
+	bool incompleteImport = false;
+	// Runtime state. A fresh enable re-arms both one-shot operations.
+	bool appliedOnce = false;
+	u32 delayFramesRemaining = 0;
+	// End of the RAM span checked when this operation was admitted.
+	u32 requiredRamSize = 0;
 
 	Cheat(Type type = Type::disabled, const std::string& description = "", bool enabled = false,
 			u32 size = 0, u32 address = 0, u32 value = 0, bool builtIn = false)
@@ -77,15 +89,18 @@ public:
 	void reset(const std::string& gameId);
 	void apply();
 	size_t cheatCount() const { return cheats.size(); }
+	const Cheat& cheatAt(size_t index) const { return cheats.at(index); }
 	const std::string& cheatDescription(size_t index) const { return cheats[index].description; }
 	bool cheatEnabled(size_t index) const { return cheats[index].enabled; }
-	void enableCheat(size_t index, bool enabled) { cheats[index].enabled = enabled; }
+	void enableCheat(size_t index, bool enabled);
 	void loadCheatFile(const std::string& filename);
 	void saveCheatFile(const std::string& filename);
 	// Returns true if using 16:9 anamorphic screen ratio
 	bool isWidescreen() const { return widescreen_cheat != nullptr; }
 	std::string availabilityMessage() const;
-	void addGameSharkCheat(const std::string& name, const std::string& s);
+	// Returns false if unsupported words were skipped, keeping recognized operations.
+	bool addGameSharkCheat(const std::string& name, const std::string& s);
+	void addLocalCheats(const std::string& name, const std::vector<Cheat>& operations);
 
 private:
 	struct GameFrameRateCheat;
@@ -96,6 +111,7 @@ private:
 		Support frameRate = Support::No;
 	};
 
+	void persistCheats();
 	u32 readRam(u32 addr, u32 bits);
 	void writeRam(u32 addr, u32 value, u32 bits);
 	void setActive(bool active);
@@ -109,6 +125,7 @@ private:
 	std::atomic<Availability> cheatAvailability{Availability{}};
 	bool frameRateCheatApplied = false;
 	bool active = false;
+	size_t enabledFrameControls = 0;
 	std::vector<Cheat> cheats;
 	std::string gameId;
 

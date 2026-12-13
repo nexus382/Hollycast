@@ -201,6 +201,8 @@ struct settings_t
 		std::string gameId;
 		std::string fileName;
 		std::string title;
+		u8 arcadeRegionMask = 0;
+		std::string arcadeReleaseDate;
 		bool windowsCE;
 
 		void reset()
@@ -209,6 +211,8 @@ struct settings_t
 			gameId.clear();
 			fileName.clear();
 			title.clear();
+			arcadeRegionMask = 0;
+			arcadeReleaseDate.clear();
 			windowsCE = false;
 		}
 	} content;
