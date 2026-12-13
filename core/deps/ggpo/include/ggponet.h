@@ -609,10 +609,26 @@ GGPO_API GGPOErrorCode __cdecl ggpo_send_message(GGPOSession *,
 #ifdef __cplusplus
 };
 
-// Transfers a prebound gameplay socket to GGPO, invalidating the caller's handle.
+// The caller keeps context alive until the session is closed. Both callbacks
+// are nonblocking. send consumes or copies the datagram before returning.
+// receive writes at most capacity bytes and returns the datagram size, or 0
+// when no datagram is available.
+struct GGPODatagramTransport {
+   void *context;
+   void (*send)(void *context, const void *data, int size);
+   int (*receive)(void *context, void *data, int capacity);
+};
+
+// Use 127.0.0.1 and this port for the transport's sole remote player.
+constexpr unsigned short GGPO_DATAGRAM_PEER_PORT = 19713;
+
+// With a transport, GGPO copies the callbacks and uses no socket.
+// Otherwise a prebound socket, if provided, is transferred to GGPO and
+// the caller's handle is invalidated.
 GGPOErrorCode ggpo_start_session_with_socket(GGPOSession **session, GGPOSessionCallbacks *cb,
                   const char *game, int num_players, int input_size, unsigned short localport,
-                  const void *verification, int verification_size, uintptr_t *bound_socket);
+                  const void *verification, int verification_size, uintptr_t *bound_socket,
+                  const GGPODatagramTransport *transport = nullptr);
 #endif
 
 #endif

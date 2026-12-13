@@ -259,6 +259,24 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         });
     }
 
+    // Called on the native render thread only when the user selects Paste.
+    public byte[] pasteNetplayCode()
+    {
+        try {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0)
+                return null;
+            CharSequence text = clip.getItemAt(0).getText();
+            if (text == null || text.length() == 0 || text.length() > 16416)
+                return null;
+            byte[] bytes = text.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            return bytes.length <= 16416 ? bytes : null;
+        } catch (SecurityException e) {
+            return null;
+        }
+    }
+
     private void setStorageDirectories(boolean refreshArtwork)
     {
         String android_home_directory = Environment.getExternalStorageDirectory().getAbsolutePath();

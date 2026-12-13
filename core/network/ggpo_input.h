@@ -18,6 +18,8 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -51,6 +53,16 @@ struct Inputs
 		} relPos;
 		std::uint8_t keys[6];
 	} u;
+
+	// A stall can accumulate more movement than a single signed wire value.
+	// Leave any excess in the accumulator for the next accepted input.
+	void setMouseDeltas(float x, float y, float wheel)
+	{
+		const auto sample = [](float delta) {
+			return static_cast<std::int16_t>(std::clamp(std::round(delta), -32768.f, 32767.f));
+		};
+		u.relPos = { sample(x), sample(y), sample(wheel) };
+	}
 
 	// Maple exposes the upper eight bits of each trigger to Dreamcast games.
 	void setDreamcastTriggers(std::uint16_t left, std::uint16_t right)

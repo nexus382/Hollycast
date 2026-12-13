@@ -58,10 +58,16 @@ Udp::~Udp(void)
 }
 
 void
-Udp::Init(uint16 port, Poll *poll, Callbacks *callbacks, uintptr_t *bound_socket)
+Udp::Init(uint16 port, Poll *poll, Callbacks *callbacks, uintptr_t *bound_socket,
+          const GGPODatagramTransport *transport)
 {
    _callbacks = callbacks;
    poll->RegisterLoop(this);
+
+   if (transport != nullptr) {
+      _transport = *transport;
+      return;
+   }
 
    Log("binding udp socket to port %d.", port);
    if (bound_socket == nullptr) {
@@ -77,6 +83,11 @@ Udp::Init(uint16 port, Poll *poll, Callbacks *callbacks, uintptr_t *bound_socket
 void
 Udp::SendTo(char *buffer, int len, int flags, struct sockaddr *dst, int destlen)
 {
+   if (_transport.send != nullptr) {
+      _transport.send(_transport.context, buffer, len);
+      return;
+   }
+
    int res = sendto(_socket, buffer, len, flags, dst, destlen);
    if (res == SOCKET_ERROR) {
       const int error = WSAGetLastError();
@@ -110,6 +121,24 @@ Udp::OnLoopPoll(void *cookie)
    uint8          recv_buf[MAX_UDP_PACKET_SIZE];
    sockaddr_in    recv_addr;
    socklen_t      recv_addr_len;
+
+   if (_transport.receive != nullptr) {
+      // Give other GGPO poll handlers a turn even when the channel stays busy.
+      constexpr int max_packets_per_poll = 64;
+      sockaddr_in peer{};
+      peer.sin_family = AF_INET;
+      peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      peer.sin_port = htons(GGPO_DATAGRAM_PEER_PORT);
+      for (int i = 0; i < max_packets_per_poll; i++) {
+         UdpMsg msg(UdpMsg::Invalid);
+         const int len = _transport.receive(_transport.context, &msg, MAX_UDP_PACKET_SIZE);
+         if (len <= 0)
+            break;
+         if (len >= static_cast<int>(sizeof(msg.hdr)) && len <= static_cast<int>(MAX_UDP_PACKET_SIZE))
+            _callbacks->OnMsg(peer, &msg, len);
+      }
+      return true;
+   }
 
    for (;;) {
       recv_addr_len = sizeof(recv_addr);

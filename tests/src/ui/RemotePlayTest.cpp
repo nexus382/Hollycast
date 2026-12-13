@@ -177,3 +177,26 @@ TEST(RemotePlayTest, ParsesQuickTunnelUrlFromCloudflaredOutput)
 	EXPECT_EQ(parseQuickTunnelUrl("no url here"), "");
 	EXPECT_EQ(parseQuickTunnelUrl("https://example.com is not it"), "");
 }
+
+TEST(RemotePlayTest, RegistersOnlyExactQuickTunnelLabels)
+{
+	EXPECT_EQ(quickTunnelLabel("https://brave-river-1234.trycloudflare.com"), "brave-river-1234");
+	EXPECT_EQ(quickTunnelLabel("https://7.trycloudflare.com"), "7");
+	for (const char *url : {
+			"http://brave.trycloudflare.com",
+			"https://.trycloudflare.com",
+			"https://Brave.trycloudflare.com",
+			"https://-brave.trycloudflare.com",
+			"https://brave-.trycloudflare.com",
+			"https://brave.river.trycloudflare.com",
+			"https://brave%2driver.trycloudflare.com",
+			"https://brave@river.trycloudflare.com",
+			"https://brave.trycloudflare.com.evil.example",
+			"https://brave.trycloudflare.com:443",
+			"https://brave.trycloudflare.com/",
+			"https://brave.trycloudflare.com?pin=1234",
+			"https://brave.trycloudflare.com#join",
+		})
+		EXPECT_TRUE(quickTunnelLabel(url).empty()) << url;
+	EXPECT_TRUE(quickTunnelLabel("https://" + std::string(64, 'a') + ".trycloudflare.com").empty());
+}

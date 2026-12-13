@@ -81,6 +81,8 @@ void renderOnScreenDisplayTab();
 void renderAudioTab();
 void renderControlsTab();
 void renderNetworkTab();
+void renderGgpoLocalAddresses(int port = 0);
+void renderGgpoInternetAddress(bool host);
 void renderAdvancedTab();
 void renderAboutTab();
 void focusBoxArtSection();

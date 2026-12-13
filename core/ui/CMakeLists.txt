@@ -56,6 +56,8 @@ if(NOT LIBRETRO)
             game_scanner.h
             imgui_driver.h
             gui.cpp
+            ggpo_lobby.cpp
+            ggpo_lobby.h
             library.cpp
             gui.h
             gui_font.cpp
@@ -250,8 +252,24 @@ if(HOLLYCAST_HAVE_REMOTE_PLAY)
         endif()
         add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../core/deps/libdatachannel"
                 "${CMAKE_CURRENT_BINARY_DIR}/libdatachannel" EXCLUDE_FROM_ALL)
-        target_link_libraries(${PROJECT_NAME} PRIVATE datachannel-static opus)
+        # The private room uses the same WebRTC transport without any media tracks.
+        if(NOT TARGET OpenSSL::Crypto)
+            find_package(OpenSSL REQUIRED)
+        endif()
+        target_sources(${PROJECT_NAME} PRIVATE
+                ../network/ggpo_invite.cpp
+                ../network/ggpo_invite.h
+                ../network/ggpo_room.cpp
+                ../network/ggpo_room.h)
+        target_link_libraries(${PROJECT_NAME} PRIVATE datachannel-static opus OpenSSL::Crypto)
         target_compile_definitions(${PROJECT_NAME} PRIVATE HOLLYCAST_HAVE_WEBRTC=1)
+        set(HOLLYCAST_PLAY_SERVER "" CACHE STRING "Public HTTPS origin for private rooms and Remote Play links")
+        if(HOLLYCAST_PLAY_SERVER)
+            if(NOT HOLLYCAST_PLAY_SERVER MATCHES "^https://[A-Za-z0-9.-]+(:[0-9]+)?$")
+                message(FATAL_ERROR "HOLLYCAST_PLAY_SERVER must be an HTTPS origin without a path")
+            endif()
+            target_compile_definitions(${PROJECT_NAME} PRIVATE HOLLYCAST_PLAY_SERVER="${HOLLYCAST_PLAY_SERVER}")
+        endif()
     elseif(WIN32 AND (MSVC OR MINGW) AND HOLLYCAST_REMOTEPLAY_WEBRTC AND HOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC)
         message(FATAL_ERROR "Windows WebRTC requested but libdatachannel is missing. Run git submodule update --init --recursive core/deps/libdatachannel")
     else()

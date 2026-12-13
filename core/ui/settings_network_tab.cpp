@@ -140,7 +140,7 @@ static void renderGgpoAddress(const std::string& endpoint)
 	ImGui::PopID();
 }
 
-static void renderGgpoLocalAddresses()
+void renderGgpoLocalAddresses(int port)
 {
 	static std::vector<std::string> addresses;
 	static double refreshAt = 0;
@@ -152,24 +152,28 @@ static void renderGgpoLocalAddresses()
 	}
 
 	ImGui::TextUnformatted(T("Your local address"));
-	ImGui::TextWrapped("%s", T("Use this address when both players are on the same network."));
-	ImGui::TextWrapped("%s", T("If Player 1 uses an alternate port, share the local address and port shown on their waiting screen."));
+	if (port == 0)
+	{
+		ImGui::TextWrapped("%s", T("Use this address when both players are on the same network."));
+		ImGui::TextWrapped("%s", T("If Player 1 uses an alternate port, share the local address and port shown on their waiting screen."));
+	}
 	if (addresses.empty())
 		ImGui::TextDisabled("%s", T("No local IPv4 address found."));
 	else
 	{
-		renderGgpoAddress(addresses.front());
+		const std::string suffix = port > 0 ? ":" + std::to_string(port) : "";
+		renderGgpoAddress(addresses.front() + suffix);
 		if (addresses.size() > 1 && ImGui::TreeNode(T("Other local addresses")))
 		{
 			ImGui::TextWrapped("%s", T("These addresses belong to other network adapters. Use the address on the network shared with the other player."));
 			for (size_t i = 1; i < addresses.size(); ++i)
-				renderGgpoAddress(addresses[i]);
+				renderGgpoAddress(addresses[i] + suffix);
 			ImGui::TreePop();
 		}
 	}
 }
 
-static void renderGgpoInternetAddress()
+void renderGgpoInternetAddress(bool host)
 {
 	if (!ImGui::CollapsingHeader(T("Playing over the internet?"), ImGuiTreeNodeFlags_DefaultOpen))
 		return;
@@ -177,7 +181,7 @@ static void renderGgpoInternetAddress()
 	static std::future<std::string> lookup;
 	static std::string address;
 	static bool checked = false;
-	ImGui::TextWrapped("%s", config::ActAsServer
+	ImGui::TextWrapped("%s", host
 			? T("Player 1: check your public IPv4, enter Player 2's public IPv4 above, and start the game. Share the address shown on the waiting screen.")
 			: T("Player 2: check and share your public IPv4 with Player 1. Enter the address from Player 1's waiting screen above, then start the same game."));
 	ImGui::TextWrapped("%s", T("This check may use ipify to find your public IPv4."));
@@ -202,7 +206,7 @@ static void renderGgpoInternetAddress()
 	{
 		ImGui::TextUnformatted(T("Your public IPv4"));
 		renderGgpoAddress(address);
-		ImGui::TextWrapped("%s", config::ActAsServer
+		ImGui::TextWrapped("%s", host
 				? T("For Player 1, the waiting screen adds the port Player 2 needs.")
 				: T("Share this address with Player 1."));
 		ImGui::TextWrapped("%s", T("Check again when you switch networks. A public IPv4 alone does not guarantee you can host."));
@@ -313,6 +317,25 @@ static void renderRemotePlaySettings()
 				ImGui::TextWrapped("%s", tunnel.error.c_str());
 			else if (tunnel.state == remoteplay::TunnelState::Running && !tunnel.publicUrl.empty())
 			{
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+				if (!tunnel.shortUrl.empty())
+				{
+					const auto code = tunnel.shortUrl.substr(tunnel.shortUrl.rfind('/') + 1);
+					ImGui::Text(T("Join code  %.4s %.4s"), code.c_str(), code.c_str() + 4);
+					ImGui::TextWrapped("%s", tunnel.shortUrl.c_str());
+					ImGui::TextWrapped("%s", T("The short link lasts about three minutes. Guests still need the PIN."));
+					if (ImGui::Button(T("Copy short link")))
+						ImGui::SetClipboardText(tunnel.shortUrl.c_str());
+					if (ImGui::TreeNode(T("Short link QR code")))
+					{
+						RenderPairingQrCode(tunnel.shortUrl);
+						ImGui::TreePop();
+					}
+					ImGui::TextUnformatted(T("Direct join link"));
+				}
+				else if (tunnel.canCreateShortLink && ImGui::Button(T("Create short link")))
+					remoteplay::createShortLink();
+#endif
 				ImGui::TextWrapped("%s", tunnel.publicUrl.c_str());
 				if (ImGui::Button(T("Copy address")))
 					ImGui::SetClipboardText(tunnel.publicUrl.c_str());
@@ -452,6 +475,12 @@ void renderNetworkTab()
 				// GGPO Settings
 				if (config::GGPOEnable)
 				{
+#if defined(USE_GGPO) && defined(HOLLYCAST_HAVE_WEBRTC)
+					if (!game_started && !gui_has_held_netplay_session())
+					{
+						ImGui::TextWrapped("%s", T("Select a Dreamcast game in your library to host or join a private room with an eight-digit code."));
+					}
+#else
 					RenderGeneralToggleSettingRow(
 						"PlayAsPlayer1",
 						ICON_FA_USER,
@@ -482,10 +511,11 @@ void renderNetworkTab()
 						T("Enter the other player's IP address and optional port."));
 
 #ifdef USE_GGPO
-					renderGgpoInternetAddress();
+					renderGgpoInternetAddress(config::ActAsServer);
 #endif
 
 					if (config::ActAsServer)
+#endif
 						RenderGeneralToggleSettingRow(
 							"GGPOAutoDelay",
 							ICON_FA_CLOCK,

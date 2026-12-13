@@ -72,6 +72,7 @@ static jmethodID showAlertDialogMid;
 static jmethodID copySensitiveTextToClipboardMid;
 static jmethodID getClipboardTextMid;
 static jmethodID setClipboardTextMid;
+static jmethodID pasteNetplayCodeMid;
 static jmethodID setSwappyDisplayModeActiveMid;
 static std::mutex activityRegistrationMutex;
 
@@ -770,6 +771,42 @@ void androidInstallImGuiClipboard()
     platform.Platform_SetClipboardTextFn = setClipboardText;
 }
 
+std::string os_PasteNetplayCode()
+{
+    JNIEnv *env = jni::env();
+    jmethodID pasteMethod;
+    jobject activity;
+    {
+        std::lock_guard lock(activityRegistrationMutex);
+        if (g_activity == nullptr || pasteNetplayCodeMid == nullptr)
+            return {};
+        activity = env->NewLocalRef(g_activity);
+        pasteMethod = pasteNetplayCodeMid;
+    }
+    const jni::Object activityRef(activity);
+    if (activity == nullptr) {
+        env->ExceptionClear();
+        return {};
+    }
+    const jni::ByteArray text(env->CallObjectMethod(activity, pasteMethod));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return {};
+    }
+    if (static_cast<jbyteArray>(text) == nullptr)
+        return {};
+    const size_t size = text.size();
+    if (size == 0 || size > 16416)
+        return {};
+    std::string result(size, '\0');
+    text.getData(reinterpret_cast<u8 *>(result.data()), 0, size);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return {};
+    }
+    return result;
+}
+
 void updateSwappyDisplayMode(ANativeWindow *window, SwappyDisplayMode mode)
 {
     if (mode != SwappyDisplayMode::Active && window != nullptr) {
@@ -814,6 +851,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_BaseGLActivity_reg
         copySensitiveTextToClipboardMid = env->GetMethodID(actClass, "copySensitiveTextToClipboard", "(Ljava/lang/String;)V");
         getClipboardTextMid = env->GetMethodID(actClass, "getClipboardText", "()[B");
         setClipboardTextMid = env->GetMethodID(actClass, "setClipboardText", "([B)V");
+        pasteNetplayCodeMid = env->GetMethodID(actClass, "pasteNetplayCode", "()[B");
         setSwappyDisplayModeActiveMid = env->GetMethodID(actClass, "setSwappyDisplayModeActive", "(ZZ)V");
     }
 }

@@ -6,6 +6,9 @@ if(WIN32)
 endif()
 
 target_link_libraries(${PROJECT_NAME} PRIVATE GTest::gtest_main)
+if(TARGET datachannel-static)
+    target_sources(${PROJECT_NAME} PRIVATE src/GgpoInviteTest.cpp src/GgpoRoomTest.cpp)
+endif()
 
 # HttpTest calls libcurl directly; Apple builds use the native HTTP client in the core.
 if(APPLE)
@@ -26,6 +29,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/MapleGgpoTest.cpp
         src/audio/AlsaCaptureTest.cpp
         src/GgpoAdaptiveDelayTest.cpp
+        src/GgpoLanTest.cpp
         src/GgpoResumeBarrierTest.cpp
         src/SessionStateTest.cpp
         src/AicaArmTest.cpp

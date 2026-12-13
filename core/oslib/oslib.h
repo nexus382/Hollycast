@@ -33,6 +33,7 @@ void os_SetThreadName(const char *name);
 void os_notify(const char *msg, int durationMs = 2000, const char *details = nullptr);
 #ifdef __ANDROID__
 void os_CopySensitiveTextToClipboard(const char *text);
+std::string os_PasteNetplayCode();
 #endif
 
 #ifdef DREAMPOTATO_INTEGRATED_MODE

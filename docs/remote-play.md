@@ -32,6 +32,29 @@ When a guest connects, Hollycast automatically adds a Sega Controller to that
 player's port if it was set to "None" (the default for Players 2–4), so games
 can detect every guest.
 
+## Join with a short link or code
+
+On builds with WebRTC and GGPO, the [HollyCast Worker](Playing%20together.md#cloudflare-workers) is configured by default.
+Internet Remote Play shows an eight-digit join code and a temporary short link.
+Choose **Copy short link** or open **Short link QR code**. Guests can also
+open [Join Remote Play](https://hollycast-netplay-rooms.tnt-studios-607.workers.dev/), enter all eight digits and choose **Find host**.
+
+Check that the invitation came from someone you trust. Choose **Continue to
+host** to open the temporary Cloudflare address. Enter the host's separate
+PIN there and select a controller. Never enter the PIN on the code lookup page.
+
+The link lasts about three minutes. Use **Create short link** for another
+guest after it expires. The direct address remains available if the short link
+expires or the service is down. Expiration does not disconnect players.
+Choose **Stop Remote Play** to end the session.
+
+The Worker receives the tunnel's public hostname. The PIN stays out of the
+link and QR code. Only the host needs the service configured. To override
+the build's default, set `RemotePlayJoinServer` in the `remoteplay` section
+of `emu.cfg` to a trusted HTTPS origin without a trailing slash. Leave it
+empty to use only the direct link. Local play and phone controllers keep
+their own connection flows.
+
 ## Use a phone as a Dreamcast fishing rod
 
 In **Settings → Controls**, select **Fishing Controller** on the Dreamcast port the game uses.
