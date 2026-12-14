@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
@@ -41,11 +42,26 @@ ImRect normalizedRect(const Canvas& canvas, const Rect& rect)
 					canvas.origin.y + (rect.y + rect.h) * canvas.size.y));
 }
 
+constexpr float minInfoFontSize = 10.f;
+
+// Keep the panel fixed. Overlap pages by a line so a glyph crossing a page
+// boundary is fully visible on the adjacent page, even in multi-column rows.
+float infoPageOffset(float height, float viewport, float lineHeight, float start)
+{
+	if (height <= viewport) return 0.f;
+	const float step = std::max(lineHeight, viewport - lineHeight);
+	const int pages = 1 + static_cast<int>(std::ceil((height - viewport) / step));
+	const float seconds = std::max(5.f, viewport / lineHeight);
+	const int page = static_cast<int>((ImGui::GetTime() - start) / seconds) % pages;
+	return std::min(page * step, height - viewport);
+}
+
 template<typename Fits>
 float fitThemeFontSize(float preferred, Fits fits)
 {
 	if (fits(preferred)) return preferred;
-	float low = 1.f, high = preferred;
+	float low = std::min(minInfoFontSize, preferred), high = preferred;
+	if (!fits(low)) return low;
 	for (int step = 0; step < 10; ++step)
 	{
 		const float candidate = (low + high) * 0.5f;
@@ -470,32 +486,40 @@ void drawElement(const Element& element, const Canvas& canvas, const std::string
 		// Small label rectangles must still show a whole line on shorter windows.
 		float fontSize = std::min(visible.GetHeight(),
 				std::clamp(element.fontSize * canvas.size.y, 1.f, 96.f));
-		if (element.type == "metadata" && element.wrap && element.marqueeSeconds == 0 && fontSize > 1.f)
+		float pageOffset = 0.f;
+		if (element.type == "metadata" && element.wrap && element.marqueeSeconds == 0)
 		{
-			// A synopsis and other wrapped game info must fit the authored rectangle.
+			fontSize = std::min(visible.GetHeight(), std::max(fontSize, minInfoFontSize));
 			ImFont* font = element.bold && boldFont ? boldFont : ImGui::GetFont();
 			const ImVec2 size = visible.GetSize();
 			const ImGuiID key = ImGui::GetID(&element);
-			ImGuiID hash = ImHashStr(text.c_str(), text.size());
+			ImGuiID hash = ImHashData(text.data(), text.size());
 			hash = ImHashData(&size, sizeof(size), hash);
 			hash = ImHashData(&fontSize, sizeof(fontSize), hash);
 			hash = ImHashData(&font, sizeof(font), hash);
 			ImGuiStorage* storage = ImGui::GetStateStorage();
 			const ImGuiID hashKey = ImHashStr("metadataFit", 0, key);
+			const ImGuiID heightKey = ImHashStr("metadataHeight", 0, key);
+			const ImGuiID startKey = ImHashStr("metadataStart", 0, key);
 			const float cached = storage->GetFloat(key);
 			if (cached > 0.f && storage->GetInt(hashKey) == static_cast<int>(hash))
 				fontSize = cached;
 			else
 			{
 				fontSize = fitThemeFontSize(fontSize, [&](float candidate) {
-					return font->CalcTextSizeA(candidate, FLT_MAX, size.x, text.c_str()).y <= size.y;
+					const ImVec2 measured = font->CalcTextSizeA(candidate, FLT_MAX, size.x, text.c_str());
+					return measured.x <= size.x && measured.y <= size.y;
 				});
 				storage->SetInt(hashKey, static_cast<int>(hash));
 				storage->SetFloat(key, fontSize);
+				storage->SetFloat(heightKey, font->CalcTextSizeA(fontSize, FLT_MAX, size.x, text.c_str()).y);
+				storage->SetFloat(startKey, static_cast<float>(ImGui::GetTime()));
 			}
+			pageOffset = infoPageOffset(storage->GetFloat(heightKey), size.y, fontSize, storage->GetFloat(startKey));
 		}
 		ImGui::PushFont(element.bold ? boldFont : nullptr, fontSize);
 		ImVec2 textPos = visible.Min;
+		textPos.y -= pageOffset;
 		float wrapWidth = visible.GetWidth();
 		if (element.marqueeSeconds > 0)
 		{
@@ -530,7 +554,7 @@ void drawElement(const Element& element, const Canvas& canvas, const std::string
 		else if (element.wrap)
 		{
 			// Clip at complete lines so a short description panel never shows half a glyph.
-			const float bottom = visible.Min.y + std::floor(visible.GetHeight() / fontSize) * fontSize;
+			const float bottom = pageOffset > 0.f ? visible.Max.y : visible.Min.y + std::floor(visible.GetHeight() / fontSize) * fontSize;
 			drawList->PushClipRect(visible.Min, ImVec2(visible.Max.x, bottom), true);
 			drawList->AddText(ImGui::GetFont(), fontSize, textPos, color(tint), text.c_str(), nullptr, visible.GetWidth());
 			drawList->PopClipRect();
@@ -685,33 +709,48 @@ void drawFittedDetails(const Element& element, const LibraryItem& item, float pr
 		const auto value = item.metadata.find(field);
 		if (value == item.metadata.end() || value->second.empty()) continue;
 		const char* label = metadataLabel(field);
-		hash = ImHashStr(label, 0, hash);
-		hash = ImHashStr(value->second.c_str(), value->second.size(), hash);
+		hash = ImHashData(label, std::strlen(label), hash);
+		hash = ImHashData(value->second.data(), value->second.size(), hash);
 		if (field == "description") description = &value->second;
 		else fields.emplace_back(label, &value->second);
 	}
 	const char* empty = element.text.empty() ? i18n::T("No game details available.") : element.text.c_str();
-	hash = ImHashStr(empty, 0, hash);
-	const ImVec2 origin = rect.Min;
+	hash = ImHashData(empty, std::strlen(empty), hash);
+	ImVec2 origin = rect.Min;
 	ImDrawList* draw = ImGui::GetWindowDrawList();
-	const auto content = [&](float size, bool render) {
+	const auto content = [&](float size, int columns, bool render) {
 		const float gap = size * 0.5f, rowGap = size * 0.2f;
-		const float columnWidth = std::max(1.f, available.x / element.columns);
+		const float columnWidth = std::max(1.f, available.x / columns);
 		std::array<float, 3> labels{};
 		for (size_t i = 0; i < fields.size(); ++i)
-			labels[i % element.columns] = std::max(labels[i % element.columns],
+			labels[i % columns] = std::max(labels[i % columns],
 					std::min(columnWidth * 0.36f, font->CalcTextSizeA(size, FLT_MAX, 0, fields[i].first).x));
 		float y = 0;
-		for (size_t row = 0; row < fields.size(); row += element.columns)
+		for (size_t row = 0; row < fields.size(); row += columns)
 		{
 			float height = 0;
-			for (int column = 0; column < element.columns && row + column < fields.size(); ++column)
+			for (int column = 0; column < columns && row + column < fields.size(); ++column)
 			{
 				const auto& field = fields[row + column];
 				const float labelWidth = std::max(1.f, labels[column]);
 				const float valueWidth = std::max(1.f, columnWidth - labelWidth - gap * 2);
-				height = std::max({height, font->CalcTextSizeA(size, FLT_MAX, labelWidth, field.first).y,
-						font->CalcTextSizeA(size, FLT_MAX, valueWidth, field.second->c_str()).y});
+				const ImVec2 label = font->CalcTextSizeA(size, FLT_MAX, labelWidth, field.first);
+				const ImVec2 value = font->CalcTextSizeA(size, FLT_MAX, valueWidth, field.second->c_str());
+				// ImGui wraps at least one glyph even when it exceeds the requested width.
+				if (label.x > labelWidth || value.x > valueWidth || labelWidth + gap + valueWidth > columnWidth)
+				{
+					if (columns > 1) return FLT_MAX;
+					// A very narrow panel needs the label above the value.
+					const float labelHeight = font->CalcTextSizeA(size, FLT_MAX, columnWidth, field.first).y;
+					height = labelHeight + font->CalcTextSizeA(size, FLT_MAX, columnWidth, field.second->c_str()).y;
+					if (render)
+					{
+						draw->AddText(font, size, origin + ImVec2(0, y), ImGui::GetColorU32(ImGuiCol_TextDisabled), field.first, nullptr, columnWidth);
+						draw->AddText(font, size, origin + ImVec2(0, y + labelHeight), color(element.color), field.second->c_str(), nullptr, columnWidth);
+					}
+					continue;
+				}
+				height = std::max({height, label.y, value.y});
 				if (render)
 				{
 					const ImVec2 pos = origin + ImVec2(column * columnWidth, y);
@@ -719,31 +758,39 @@ void drawFittedDetails(const Element& element, const LibraryItem& item, float pr
 					draw->AddText(font, size, pos + ImVec2(labelWidth + gap, 0), color(element.color), field.second->c_str(), nullptr, valueWidth);
 				}
 			}
-			y += height + (row + element.columns < fields.size() ? rowGap : 0.f);
+			y += height + (row + columns < fields.size() ? rowGap : 0.f);
 		}
 		if (description != nullptr || fields.empty())
 		{
 			if (!fields.empty()) y += size * 0.6f;
 			const char* text = description != nullptr ? description->c_str() : empty;
 			if (render) draw->AddText(font, size, origin + ImVec2(0, y), color(element.color), text, nullptr, std::max(1.f, available.x));
-			y += font->CalcTextSizeA(size, FLT_MAX, std::max(1.f, available.x), text).y;
+			if (!render) y += font->CalcTextSizeA(size, FLT_MAX, std::max(1.f, available.x), text).y;
 		}
 		return y;
 	};
 	ImGuiStorage* state = ImGui::GetStateStorage();
 	const ImGuiID hashKey = ImGui::GetID("fittedContentHash"), sizeKey = ImGui::GetID("fittedFontSize");
+	const ImGuiID heightKey = ImGui::GetID("fittedHeight");
+	const ImGuiID columnsKey = ImGui::GetID("fittedColumns"), startKey = ImGui::GetID("detailsStart");
 	float size = state->GetFloat(sizeKey);
+	int columns = state->GetInt(columnsKey);
 	if (size <= 0 || state->GetInt(hashKey) != static_cast<int>(hash))
 	{
-		// Reflow only when the game, scraped metadata, font or viewport changes.
-		// Rendering still uses the same measured widths, so no lines are discarded.
+		columns = element.columns;
+		while (columns > 1 && content(minInfoFontSize, columns, false) == FLT_MAX)
+			--columns;
 		size = fitThemeFontSize(preferredSize, [&](float candidate) {
-			return content(candidate, false) <= available.y - 1.f;
+			return content(candidate, columns, false) <= available.y - 1.f;
 		});
 		state->SetInt(hashKey, static_cast<int>(hash));
 		state->SetFloat(sizeKey, size);
+		state->SetInt(columnsKey, columns);
+		state->SetFloat(heightKey, content(size, columns, false));
+		state->SetFloat(startKey, static_cast<float>(ImGui::GetTime()));
 	}
-	content(size, true);
+	origin.y -= infoPageOffset(state->GetFloat(heightKey), available.y, size, state->GetFloat(startKey));
+	content(size, columns, true);
 }
 
 void drawDetails(const Layout& layout, const Canvas& canvas, const LibraryItem* item)
@@ -761,7 +808,7 @@ void drawDetails(const Layout& layout, const Canvas& canvas, const LibraryItem* 
 		if (ImGui::BeginChild("##details", rect.GetSize(), ImGuiChildFlags_None,
 				ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs
 						| ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
-			drawFittedDetails(element, *item, std::clamp(element.fontSize * canvas.size.y, 10.f, 96.f));
+			drawFittedDetails(element, *item, std::clamp(element.fontSize * canvas.size.y, minInfoFontSize, 96.f));
 		ImGui::EndChild();
 		ImGui::PopStyleVar();
 	}

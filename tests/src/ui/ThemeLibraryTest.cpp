@@ -641,6 +641,43 @@ TEST_F(ThemeLibraryTest, ResponsiveFallbackPreservesTheSelectedGame)
 	EXPECT_EQ(renderFrame(playCenter, false), 1);
 }
 
+TEST_F(ThemeLibraryTest, NarrowDetailsReflowAndPageLiteralMetadata)
+{
+	layout.browser = {0, 0, 0.45f, 1};
+	themes::Element details;
+	details.type = "details";
+	details.rect = {0.5f, 0, 0.08f, 0.4f};
+	details.fontSize = 0.05f;
+	details.fields = {"developer", "publisher", "players", "description"};
+	details.columns = 3;
+	layout.elements = {details};
+	auto& metadata = items[0].metadata;
+	metadata["developer"] = metadata["publisher"] = metadata["players"] = "WWW";
+	metadata["description"] = "Short###same";
+	const ImVec2 away(-1, -1);
+	renderFrame(away, false);
+	renderFrame(away, false);
+	ImGuiWindow* pane = nullptr;
+	for (auto* window : GImGui->Windows)
+		if (window->Active && std::string(window->Name).find("##details_") != std::string::npos) pane = window;
+	ASSERT_NE(pane, nullptr);
+	auto& storage = pane->StateStorage;
+	EXPECT_LT(storage.GetInt(pane->GetID("fittedColumns")), 3);
+	const auto heightKey = pane->GetID("fittedHeight");
+	const float shortHeight = storage.GetFloat(heightKey);
+	metadata["description"] = std::string(1000, 'A') + "###same";
+	renderFrame(away, false);
+	EXPECT_GT(storage.GetFloat(heightKey), shortHeight);
+	EXPECT_FLOAT_EQ(storage.GetFloat(pane->GetID("fittedFontSize")), 10.f);
+	ASSERT_GT(pane->DrawList->VtxBuffer.Size, 0);
+	const float firstY = pane->DrawList->VtxBuffer[0].pos.y;
+	GImGui->Time += 17.0;
+	renderFrame(away, false);
+	ASSERT_GT(pane->DrawList->VtxBuffer.Size, 0);
+	EXPECT_NE(pane->DrawList->VtxBuffer[0].pos.y, firstY);
+	EXPECT_FLOAT_EQ(pane->ScrollMax.y, 0.f);
+}
+
 TEST_F(ThemeLibraryTest, LongGameDetailsFitWithoutBlockingTiles)
 {
 	layout.id = "fixed-details";
