@@ -3675,8 +3675,6 @@ static void gui_display_content()
 		if (ImGui::BeginPopup("##themeLibraryMenu"))
 		{
 			if (ImGui::MenuItem("DCnet")) themedDcnet = true;
-			if (save_transfer::available && ImGui::MenuItem(T("Transfer Saves"), nullptr, false, !game_started))
-				save_transfer::open();
 			if (ImGui::MenuItem(T("Settings"))) gui_setState(GuiState::Settings);
 			ImGui::EndPopup();
 		}
@@ -3852,12 +3850,6 @@ static void gui_display_content()
 		placeInline(ICON_FA_MAGNIFYING_GLASS);
 		if (ImGui::Button(ICON_FA_MAGNIFYING_GLASS "##themeFilter")) showFilter = !showFilter;
 		if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Filter"));
-		if (save_transfer::available && !game_started)
-		{
-			placeInline(T("Transfer Saves"));
-			if (ImGui::Button(T("Transfer Saves")))
-				save_transfer::open();
-		}
 		placeInline(ICON_FA_GEAR);
 		if (ImGui::Button(ICON_FA_GEAR "##themeSettings")) gui_setState(GuiState::Settings);
 		if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Settings"));
@@ -3997,8 +3989,6 @@ static void gui_display_content()
 		lastLibraryCoverMedia = currentLibraryCoverMedia;
 		lastBoxartDisplayMode = currentBoxartDisplayMode;
 	}
-    if (save_transfer::available && gui_state == GuiState::Main && !game_started && ImGui::Button(T("Transfer Saves")))
-        save_transfer::open();
     IconButton settingsBtn(ICON_FA_GEAR, T("Settings"));
 	ImGui::SameLine(0, 32.0f * libraryToolbarScale);
 	const float iconScaleSliderWidth = 135.0f * libraryToolbarScale;
