@@ -196,6 +196,11 @@ std::string getSavestatePath(int index, bool writable, bool backup)
 	if (backup)
 		state_file += ".bkp";
 
+	return getSavestatePathForName(state_file, writable);
+}
+
+std::string getSavestatePathForName(const std::string& state_file, bool writable)
+{
 	// Check user-defined savestate paths first
 	for (const auto& userPath : config::SavestatePath.get())
 	{

@@ -3,6 +3,7 @@
 #include "save_transfer.h"
 
 #include "gui_util.h"
+#include "emulator.h"
 #include "save_transfer_storage.h"
 #include "settings.h"
 #include "game_scanner.h"
@@ -148,22 +149,6 @@ std::unique_ptr<hostfs::AtomicFile> stageBundle()
 	return staged;
 }
 
-void backup(const std::string& destination)
-{
-	auto& storage = hostfs::storage();
-	const auto name = storage.getFileInfo(destination).name + ".transfer-backup-" + uniqueSuffix();
-	const auto backupPath = destination.rfind("content://", 0) == 0
-			? get_writable_data_path(name) : storage.getSubPath(storage.getParentPath(destination), name);
-	hostfs::AtomicFile staged(storage, backupPath);
-	std::unique_ptr<hostfs::File> output(staged.takeFile());
-	if (!output)
-		throw std::runtime_error(T("Could not create a backup. The existing save was kept."));
-	auto source = openRead(destination);
-	copyFile(*source, *output);
-	if (!staged.publishNew())
-		throw std::runtime_error(T("Could not publish the backup. The existing save was kept."));
-}
-
 bool incompatibleState(hostfs::File& file, const Entry& entry)
 {
 	if (!isStateName(entry.name) || entry.size < 24)
@@ -201,7 +186,7 @@ Result inspect(const std::string& path, const std::vector<std::string>& games,
 		auto destination = locations.destinationFor(entry);
 		const bool conflict = locations.destinationExists(entry);
 		const bool incompatible = incompatibleState(*input, entry);
-		result.preview.push_back({std::move(entry), std::move(destination), !conflict && !incompatible,
+		result.preview.push_back({std::move(entry), std::move(destination), !incompatible,
 				conflict, incompatible});
 	}
 	return result;
@@ -311,13 +296,13 @@ Result importSaves(const std::string& path, const std::vector<Row>& selected,
 				throw std::runtime_error(T("A destination changed. Reopen the bundle to review conflicts."));
 			const bool replace = row.replaces() && exists;
 			if (replace && isVmuName(target.name) && storage.getFileInfo(destination).size != 128 * 1024)
-				throw std::runtime_error(T("The existing file is not a 128 KiB VMU. Choose Keep both and enter a different name."));
+				throw std::runtime_error(T("The existing file is not a 128 KiB VMU. Import under another name."));
 			hostfs::AtomicFile staged(storage, destination);
 			if (!staged.file())
 			{
 #if defined(_WIN32) && !defined(TARGET_UWP)
 				if (replace)
-					throw std::runtime_error(T("Windows could not prepare a replacement for this save. Check its file permissions or choose Keep both."));
+					throw std::runtime_error(T("Windows could not prepare a replacement for this save. Check its file permissions or use another destination."));
 #endif
 				throw std::runtime_error(T("Could not stage the imported save."));
 			}
@@ -326,9 +311,17 @@ Result importSaves(const std::string& path, const std::vector<Row>& selected,
 				extractEntry(*input, row.entry, *output);
 				finishWrite(*output);
 			}
-			if (replace)
-				backup(destination);
-			if (!(replace ? staged.publish() : staged.publishNew()))
+			if (replace && isVmuName(target.name))
+			{
+				const auto card = backupVmu(destination, reserved);
+				if (card.empty())
+					throw std::runtime_error(T("Could not back up the VMU. The existing card was kept."));
+				result.importedNames += "\n" + std::string(T("VMU backup: ")) + card;
+			}
+			const bool published = !replace ? staged.publishNew()
+					: isStateName(target.name) ? dc_replaceImportedState(staged, destination, target.name)
+					: staged.publish();
+			if (!published)
 				throw std::runtime_error(T("Could not safely store the imported save."));
 			++result.imported;
 			if (row.keepBoth())
@@ -833,12 +826,12 @@ void draw()
 	ImGui::BeginDisabled(busy || receiving || sharing);
 	if (!rows.empty() && !sharing)
 	{
-		if (ImGui::Button(mode == Mode::Import ? T("Select all without conflicts") : T("Select all")))
+		if (ImGui::Button(T("Select all")))
 		{
 			std::unordered_set<std::string> selectedNames;
 			for (auto& row : rows)
 			{
-				row.selected = (!row.conflict || row.keepBoth()) && !row.incompatible;
+				row.selected = !row.incompatible;
 				if (row.duplicateName)
 				{
 					auto key = row.entry.name;
@@ -894,7 +887,7 @@ void draw()
 					}
 					else
 						ImGui::TextDisabled("%s", T("Import into an unused save slot"));
-					if (ImGui::Button(T("Cancel Keep both")))
+					if (ImGui::Button(T("Use original destination")))
 					{
 						row.newVmuName.reset();
 						row.useFreeStateSlot = false;
@@ -903,8 +896,10 @@ void draw()
 				}
 				else if (row.conflict)
 				{
-					ImGui::TextWrapped("%s", T("Already exists. Check to replace it, or keep both copies."));
-					if (ImGui::Button(T("Keep both")))
+					ImGui::TextWrapped("%s", isVmuName(row.entry.name)
+							? T("The current card will get a dated copy in the VMU manager.")
+							: T("The current state will replace this slot's previous backup."));
+					if (ImGui::Button(isVmuName(row.entry.name) ? T("Import under another name") : T("Use a free slot")))
 					{
 						if (isVmuName(row.entry.name))
 						{
@@ -987,7 +982,11 @@ void draw()
 			ImGui::SetNextWindowSize(ImVec2(std::min(uiScaled(540.f), ImGui::GetIO().DisplaySize.x * .9f), 0));
 			if (ImGui::BeginPopupModal(T("Review replacements"), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 			{
-				ImGui::TextWrapped("%s", T("Replace these existing saves? Hollycast will back up each original before replacing it."));
+				ImGui::TextWrapped("%s", T("Use the incoming saves in their original slots?"));
+				if (std::any_of(rows.begin(), rows.end(), [](const Row& row) { return row.replaces() && isVmuName(row.entry.name); }))
+					ImGui::TextWrapped("%s", T("Current VMUs will appear in the VMU manager with the date and time."));
+				if (std::any_of(rows.begin(), rows.end(), [](const Row& row) { return row.replaces() && isStateName(row.entry.name); }))
+					ImGui::TextWrapped("%s", T("Each current state becomes the slot's backup. The older backup will be replaced."));
 				if (ImGui::BeginChild("##Replacements", ImVec2(0, std::min(ImGui::GetIO().DisplaySize.y * .3f,
 						(replacements + 1) * ImGui::GetTextLineHeightWithSpacing()))))
 				{

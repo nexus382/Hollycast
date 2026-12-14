@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <ctime>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -136,6 +137,55 @@ bool existsIn(const std::string& folder, const std::string& name)
 		return false;
 	}
 }
+}
+
+std::string backupVmu(const std::string& source, const Names& reserved)
+{
+	auto& storage = hostfs::storage();
+	const auto original = storage.getFileInfo(source).name;
+	const auto dot = original.rfind('.');
+	if (dot == std::string::npos || !isVmuName(original))
+		return {};
+
+	const auto now = std::time(nullptr);
+	std::tm local{};
+#ifdef _WIN32
+	if (localtime_s(&local, &now) != 0)
+#else
+	if (!localtime_r(&now, &local))
+#endif
+		return {};
+	char stamp[32];
+	if (!std::strftime(stamp, sizeof(stamp), "_%Y-%m-%d_%H-%M-%S", &local))
+		return {};
+
+	// Keep the card extension and use the manager's folder even for legacy cards.
+	const auto& root = config::VMUPath.get();
+	for (int n = 0; n < 1000; ++n)
+	{
+		const std::string suffix = stamp + (n ? "_" + std::to_string(n) : "") + original.substr(dot);
+		size_t length = std::min(dot, 255 - suffix.size());
+		while (length && (static_cast<unsigned char>(original[length]) & 0xc0) == 0x80)
+			--length;
+		const auto name = original.substr(0, length) + suffix;
+		if (reserved.count(nameKey(name)))
+			continue;
+		const auto path = root.empty() ? get_writable_data_path(name) : storage.getSubPath(root, name);
+		if (storage.exists(path))
+			continue;
+
+		std::unique_ptr<hostfs::File> input(storage.openFile(source, "rb"));
+		std::vector<u8> bytes(vmuSize);
+		if (!input || input->read(bytes.data(), 1, bytes.size()) != bytes.size() || input->error())
+			return {};
+		hostfs::AtomicFile staged(storage, path);
+		std::unique_ptr<hostfs::File> output(staged.takeFile());
+		if (!output || output->write(bytes.data(), 1, bytes.size()) != bytes.size()
+				|| !output->flush() || !output->close() || !staged.publishNew())
+			return {};
+		return name;
+	}
+	return {};
 }
 
 Locations::Locations(const std::vector<std::string>& gamePaths)

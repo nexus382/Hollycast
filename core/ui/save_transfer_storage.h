@@ -9,6 +9,8 @@
 
 namespace save_transfer
 {
+std::string backupVmu(const std::string& source, const std::unordered_set<std::string>& reserved);
+
 class Locations
 {
 public:
