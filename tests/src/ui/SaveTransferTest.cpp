@@ -117,6 +117,32 @@ TEST_F(SaveTransferTest, DatedCardsStayVisibleInTheConfiguredManagerFolder)
 	EXPECT_TRUE(std::filesystem::exists(source));
 }
 
+TEST_F(SaveTransferTest, KeepBothPreservesTheOldSlotAndEarlierBackup)
+{
+	const std::string name = "Transfer Game_2.state";
+	const auto path = (folder / name).string();
+	const auto spare = (folder / "Transfer Game_1.state").string();
+	std::ofstream(path) << "current";
+	std::ofstream(path + ".bkp") << "earlier";
+	for (const std::string value : {"incoming", "later"})
+	{
+		hostfs::AtomicFile staged(hostfs::storage(), path);
+		std::unique_ptr<hostfs::File> file(staged.takeFile());
+		ASSERT_NE(nullptr, file);
+		ASSERT_EQ(value.size(), file->write(value.data(), 1, value.size()));
+		ASSERT_TRUE(file->close());
+		// The second attempt must preserve the now occupied spare slot.
+		EXPECT_EQ(value == "incoming", dc_replaceImportedState(staged, path, name, spare));
+		auto read = [](const std::string& filename) {
+			std::ifstream input(filename);
+			return std::string(std::istreambuf_iterator<char>(input), {});
+		};
+		EXPECT_EQ("incoming", read(path));
+		EXPECT_EQ("current", read(spare));
+		EXPECT_EQ("earlier", read(path + ".bkp"));
+	}
+}
+
 TEST_F(SaveTransferTest, RepeatedImportsRotateOnlyTheCurrentSlotBackup)
 {
 	const std::string name = "Transfer Game_2.state";

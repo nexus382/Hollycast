@@ -47,12 +47,10 @@ struct Row
 	bool selected = false;
 	bool conflict = false;
 	bool incompatible = false;
-	std::optional<std::string> newVmuName = std::nullopt;
-	bool useFreeStateSlot = false;
+	bool keepBoth = true;
 	bool duplicateName = false;
 
-	bool keepBoth() const { return newVmuName.has_value() || useFreeStateSlot; }
-	bool replaces() const { return selected && conflict && !keepBoth(); }
+	bool replaces() const { return selected && conflict; }
 };
 
 struct Result
@@ -186,7 +184,7 @@ Result inspect(const std::string& path, const std::vector<std::string>& games,
 		auto destination = locations.destinationFor(entry);
 		const bool conflict = locations.destinationExists(entry);
 		const bool incompatible = incompatibleState(*input, entry);
-		result.preview.push_back({std::move(entry), std::move(destination), !incompatible,
+		result.preview.push_back({std::move(entry), std::move(destination), !incompatible && !conflict,
 				conflict, incompatible});
 	}
 	return result;
@@ -248,55 +246,35 @@ Result importSaves(const std::string& path, const std::vector<Row>& selected,
 		auto input = openRead(path);
 		auto& storage = hostfs::storage();
 		const Locations locations(games);
-		// Reserve fixed destinations first. An alternate slot must never take
-		// the place of a different state arriving in the same batch.
-		std::vector<std::string> targets;
-		targets.reserve(selected.size());
+		// Reserve every incoming name before allocating backup slots.
 		for (const auto& row : selected)
 		{
-			auto& name = targets.emplace_back(row.newVmuName.value_or(row.entry.name));
-			if (row.useFreeStateSlot)
-				continue;
-			if (row.newVmuName && (!isVmuName(row.entry.name) || !isVmuName(name) || name == row.entry.name))
-				throw std::runtime_error(T("Enter a different VMU filename ending in .bin or .vmu."));
-			auto key = name;
+			auto key = row.entry.name;
 			string_tolower(key);
 			if (!reserved.insert(key).second)
-				throw std::runtime_error(T("Another save in this bundle uses that name. Choose a different name."));
+				throw std::runtime_error(T("Another save in this bundle uses that name."));
 		}
-		for (size_t i = 0; i < selected.size(); ++i)
+		for (const auto& row : selected)
 		{
-			const auto& row = selected[i];
-			if (row.useFreeStateSlot)
-			{
-				targets[i] = locations.freeStateSlotName(row.entry, reserved);
-				if (targets[i].empty())
-					throw std::runtime_error(row.entry.name + "\n" + T("No free manual slot found. Check that the game is in your library and has an unused slot."));
-				auto key = targets[i];
-				string_tolower(key);
-				reserved.insert(key);
-			}
-			else if (row.newVmuName)
-			{
-				Entry target = row.entry;
-				target.name = targets[i];
-				if (locations.destinationExists(target))
-					throw std::runtime_error(target.name + "\n" + T("A save already uses this name. Choose a different VMU name."));
-			}
-		}
-		for (size_t i = 0; i < selected.size(); ++i)
-		{
-			const auto& row = selected[i];
-			Entry target = row.entry;
-			target.name = targets[i];
+			const auto& target = row.entry;
 			const auto destination = locations.destinationFor(target);
-			const bool exists = storage.exists(destination);
-			if ((!row.keepBoth() && destination != row.destination)
-					|| ((!row.conflict || row.keepBoth()) && (exists || locations.destinationExists(target))))
+			const bool replace = storage.exists(destination);
+			if (destination != row.destination || replace != row.conflict
+					|| (!replace && locations.destinationExists(target)))
 				throw std::runtime_error(T("A destination changed. Reopen the bundle to review conflicts."));
-			const bool replace = row.replaces() && exists;
 			if (replace && isVmuName(target.name) && storage.getFileInfo(destination).size != 128 * 1024)
-				throw std::runtime_error(T("The existing file is not a 128 KiB VMU. Import under another name."));
+				throw std::runtime_error(T("The existing file is not a 128 KiB VMU. It was kept."));
+			std::string backupSlot;
+			std::string backupPath;
+			if (replace && row.keepBoth && isStateName(target.name))
+			{
+				backupSlot = locations.freeStateSlotName(target, reserved);
+				if (backupSlot.empty())
+					throw std::runtime_error(target.name + "\n" + T("No free manual slot found. Check that the game is in your library and has an unused slot."));
+				Entry backup = target;
+				backup.name = backupSlot;
+				backupPath = locations.destinationFor(backup);
+			}
 			hostfs::AtomicFile staged(storage, destination);
 			if (!staged.file())
 			{
@@ -319,13 +297,13 @@ Result importSaves(const std::string& path, const std::vector<Row>& selected,
 				result.importedNames += "\n" + std::string(T("VMU backup: ")) + card;
 			}
 			const bool published = !replace ? staged.publishNew()
-					: isStateName(target.name) ? dc_replaceImportedState(staged, destination, target.name)
+					: isStateName(target.name) ? dc_replaceImportedState(staged, destination, target.name, backupPath)
 					: staged.publish();
 			if (!published)
 				throw std::runtime_error(T("Could not safely store the imported save."));
 			++result.imported;
-			if (row.keepBoth())
-				result.importedNames += "\n" + target.name;
+			if (!backupSlot.empty())
+				result.importedNames += "\n" + std::string(T("State backup: ")) + backupSlot;
 		}
 	} catch (const std::exception& error) {
 		result.error = error.what();
@@ -826,12 +804,12 @@ void draw()
 	ImGui::BeginDisabled(busy || receiving || sharing);
 	if (!rows.empty() && !sharing)
 	{
-		if (ImGui::Button(T("Select all")))
+		if (ImGui::Button(mode == Mode::Export ? T("Select all") : T("Select all without conflicts")))
 		{
 			std::unordered_set<std::string> selectedNames;
 			for (auto& row : rows)
 			{
-				row.selected = !row.incompatible;
+				row.selected = !row.incompatible && !row.conflict;
 				if (row.duplicateName)
 				{
 					auto key = row.entry.name;
@@ -878,38 +856,30 @@ void draw()
 					ImGui::SetTooltip("%s", row.entry.path.c_str());
 				if (row.incompatible)
 					ImGui::TextDisabled("%s", T("Incompatible save state version"));
-				else if (row.keepBoth())
-				{
-					if (row.newVmuName)
-					{
-						ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * .6f);
-						ImGui::InputText(T("New VMU filename"), &*row.newVmuName);
-					}
-					else
-						ImGui::TextDisabled("%s", T("Import into an unused save slot"));
-					if (ImGui::Button(T("Use original destination")))
-					{
-						row.newVmuName.reset();
-						row.useFreeStateSlot = false;
-						row.selected = false;
-					}
-				}
 				else if (row.conflict)
 				{
-					ImGui::TextWrapped("%s", isVmuName(row.entry.name)
-							? T("The current card will get a dated copy in the VMU manager.")
-							: T("The current state will replace this slot's previous backup."));
-					if (ImGui::Button(isVmuName(row.entry.name) ? T("Import under another name") : T("Use a free slot")))
+					const bool card = isVmuName(row.entry.name);
+					if (ImGui::RadioButton(T("Skip"), !row.selected))
+						row.selected = false;
+					ImGui::SameLine();
+					if (ImGui::RadioButton(T("Keep both"), row.selected && row.keepBoth))
 					{
-						if (isVmuName(row.entry.name))
-						{
-							const auto dot = row.entry.name.find_last_of('.');
-							row.newVmuName = row.entry.name.substr(0, dot) + "-imported" + row.entry.name.substr(dot);
-						}
-						else
-							row.useFreeStateSlot = true;
+						row.keepBoth = true;
 						row.selected = true;
 					}
+					if (!card)
+					{
+						ImGui::SameLine();
+						if (ImGui::RadioButton(T("Replace"), row.selected && !row.keepBoth))
+						{
+							row.keepBoth = false;
+							row.selected = true;
+						}
+					}
+					ImGui::TextWrapped("%s", !row.selected ? T("Already exists. Skipped unless selected.")
+							: card ? T("The incoming VMU becomes active. The current card gets a dated backup in the VMU manager.")
+							: row.keepBoth ? T("The incoming state takes this slot. The current state moves to a free manual slot.")
+							: T("The current state will replace this slot's previous backup."));
 				}
 				ImGui::EndGroup();
 				ImGui::PopID();
@@ -985,8 +955,8 @@ void draw()
 				ImGui::TextWrapped("%s", T("Use the incoming saves in their original slots?"));
 				if (std::any_of(rows.begin(), rows.end(), [](const Row& row) { return row.replaces() && isVmuName(row.entry.name); }))
 					ImGui::TextWrapped("%s", T("Current VMUs will appear in the VMU manager with the date and time."));
-				if (std::any_of(rows.begin(), rows.end(), [](const Row& row) { return row.replaces() && isStateName(row.entry.name); }))
-					ImGui::TextWrapped("%s", T("Each current state becomes the slot's backup. The older backup will be replaced."));
+				if (std::any_of(rows.begin(), rows.end(), [](const Row& row) { return row.replaces() && !row.keepBoth && isStateName(row.entry.name); }))
+					ImGui::TextWrapped("%s", T("For Replace, the current state replaces the slot's previous backup."));
 				if (ImGui::BeginChild("##Replacements", ImVec2(0, std::min(ImGui::GetIO().DisplaySize.y * .3f,
 						(replacements + 1) * ImGui::GetTextLineHeightWithSpacing()))))
 				{

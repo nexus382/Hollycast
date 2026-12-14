@@ -290,9 +290,21 @@ static bool publishSavestate(hostfs::AtomicFile& staged, const std::string& file
 	return true;
 }
 
-bool dc_replaceImportedState(hostfs::AtomicFile& staged, const std::string& destination, const std::string& name)
+bool dc_replaceImportedState(hostfs::AtomicFile& staged, const std::string& destination, const std::string& name,
+		const std::string& freeSlotPath)
 {
 	std::lock_guard<std::mutex> lock(savestateWriteMutex);
+	// Publish the old state without clobbering a slot created after preview.
+	// The active file stays in place until its replacement is ready.
+	if (!freeSlotPath.empty())
+	{
+		hostfs::AtomicFile backup(hostfs::storage(), freeSlotPath);
+		if (stageStateCopy(destination, backup) != StateCopyResult::Copied || !backup.publishNew())
+			return false;
+		const bool published = staged.publish();
+		++savestateGeneration; // The backup slot changed even if publication failed.
+		return published;
+	}
 	// Imports run in the library, where there is no active game or slot.
 	return publishSavestate(staged, destination, destination, hostfs::getSavestatePathForName(name + ".bkp", true));
 }

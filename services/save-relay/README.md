@@ -6,7 +6,7 @@
 1. On the sending device, open **Transfer Saves → Send / Export → Internet**. Select VMUs, save states, or both. Choose **Create Internet code**.
 2. Share the eight digits privately. On the receiving device, open **Transfer Saves → Receive / Import → Internet**, type or paste the digits and choose **Connect to sender** within five minutes.
 3. Compare the six-digit number on both screens with the other person by voice or another trusted channel. If it differs, cancel. If it matches, confirm on both devices. Keep both apps open until the download finishes.
-4. Review the incoming files. Existing names are skipped by default. Use **Keep both** to choose a new VMU name or an unused save slot. Replacing an existing save requires separate confirmation. Use save states only from people you trust and with a compatible game and emulator version.
+4. Review the incoming files. Existing names are skipped by default. Choose **Keep both** to make the incoming save active. The previous VMU gets a dated copy in the VMU manager. The previous state goes to a free manual slot. **Replace** uses the slot’s rotating backup instead. Replacing an existing save requires separate confirmation. Use save states only from people you trust and with a compatible game and emulator version.
 
 Players need no Cloudflare account, URL, port forwarding, or background helper. Both devices must support the same relay protocol. Older Quick Tunnel links cannot join. File and local network transfers still work independently.
 
