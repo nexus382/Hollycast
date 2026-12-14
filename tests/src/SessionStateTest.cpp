@@ -172,7 +172,7 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 		// Local adoption failed. End the TCP stream without acknowledging the bundle.
 		EXPECT_EQ(shutdown(client.get(), SHUT_WR), 0);
 		EXPECT_EQ(server.wait_for(1s), std::future_status::ready);
-		EXPECT_EQ(server.get(), TransferResult::Retry);
+		EXPECT_EQ(server.get(), TransferResult::AdoptionUnconfirmed);
 		EXPECT_EQ(rejected.sin_port, 0);
 	}
 

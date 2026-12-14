@@ -26,6 +26,7 @@
 #include "theme.h"
 #include "cfg/cfg.h"
 #include "emulator.h"
+#include "network/ggpo.h"
 #include "input/gamepad_device.h"
 #include "log/LogManager.h"
 #include "imgui.h"
@@ -257,6 +258,11 @@ void pauseOrResume()
 	{
 		if (gui_state == GuiState::Main)
 			gui_start_game(settings.content.path);
+		return;
+	}
+	if (ggpo::active())
+	{
+		gui_hold_netplay();
 		return;
 	}
 	if (gui_state == GuiState::Closed)
@@ -564,7 +570,7 @@ void renderSystemMenu()
 #endif
 
 		// Restart
-		if (ImGui::MenuItem(T("Restart"), nullptr, false, ::game_started && !gui_has_held_netplay_session()))
+		if (ImGui::MenuItem(T("Restart"), nullptr, false, ::game_started && !ggpo::active() && !gui_has_held_netplay_session()))
 		{
 			restartGame();
 		}

@@ -217,4 +217,53 @@ assert.equal(lostReturn.server.writes,1,'Rotating a completed return must preser
 assert.equal(lostReturn.server.card[123],86);
 
 const local=setup();assert.equal(await local.sync.checkpoint(),true);assert.equal(local.server.requests,0,'Local files must never be uploaded');
+
+// A deferred retry must retain both the exact failed operation and the
+// newer local image, even if a completely new tab takes over.
+const durable=setup();
+let entry;
+const journal={async access(slot,expected,next){
+ assert.equal(slot,'0');
+ assert.equal(expected,entry?.version??null);
+ entry=next;
+}};
+durable.sync.journal=journal;
+await durable.sync.checkout('0','"1"',durable.lease);
+durable.server.failBefore=true;
+durable.core.flash[123]=92;
+assert.equal(await durable.sync.autoCheckpoint(),false);
+const requestCount=durable.server.requests;
+durable.core.flash[123]=93;
+await durable.sync.autoCheckpoint();
+await durable.sync.writes;
+assert.equal(durable.server.requests,requestCount);
+const reopenedCore={flash:new Uint8Array(131072)};
+const reopened=new durable.Sync(reopenedCore,()=>{},null,'test');
+reopened.journal=journal;
+reopenedCore.flash.set(reopened.restore(entry.text));
+assert.equal(reopened.pending.data[123],92);
+assert.equal(reopenedCore.flash[123],93);
+assert.equal(await reopened.checkpoint(true),true);
+await reopened.writes;
+assert.equal(durable.server.card[123],93);
+assert.equal(entry,null,'Only a confirmed return clears the recovery');
+
+const denied=setup();
+denied.sync.journal={async access(){throw Object.assign(new Error('newer tab'),{journalConflict:true});}};
+await assert.rejects(denied.sync.checkout('0','"1"',denied.lease),/newer tab/);
+assert.equal(denied.server.requests,0,'A competing journal writer cannot claim the host card');
+
+const linked=setup();
+await linked.sync.checkout('0','"1"',linked.lease);
+linked.sync.linkPending=true;
+linked.core.flash[111]=44;
+await linked.sync.autoCheckpoint();
+assert.equal(linked.server.writes,0,'A partial link must stay local');
+const interrupted=linked.fork();
+assert.equal(await interrupted.tab.checkpoint(true),false,'Reload must preserve the link review decision');
+assert.equal(linked.server.writes,0);
+interrupted.tab.linkPending=false;
+assert.equal(await interrupted.tab.checkpoint(true),true);
+assert.equal(linked.server.card[111],44);
+
 console.log('Phone progress sync, VMU execution, retries, reload recovery, disk failures, and conflict checks passed');

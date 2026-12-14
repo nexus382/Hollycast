@@ -39,6 +39,9 @@ int flycast_init(int argc, char* argv[]);
 void flycast_term();
 void dc_exit();
 bool dc_savestate(int index = 0, const u8 *pngData = nullptr, u32 pngSize = 0);
+namespace hostfs { class AtomicFile; }
+bool dc_replaceImportedState(hostfs::AtomicFile& staged, const std::string& destination, const std::string& name,
+		const std::string& freeSlotPath = {});
 u64 dc_getSavestateGeneration();
 enum class StateLoadResult
 {

@@ -6,6 +6,9 @@ if(WIN32)
 endif()
 
 target_link_libraries(${PROJECT_NAME} PRIVATE GTest::gtest_main)
+if(TARGET datachannel-static)
+    target_sources(${PROJECT_NAME} PRIVATE src/GgpoInviteTest.cpp src/GgpoRoomTest.cpp)
+endif()
 
 # HttpTest calls libcurl directly; Apple builds use the native HTTP client in the core.
 if(APPLE)
@@ -26,6 +29,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/MapleGgpoTest.cpp
         src/audio/AlsaCaptureTest.cpp
         src/GgpoAdaptiveDelayTest.cpp
+        src/GgpoLanTest.cpp
         src/GgpoResumeBarrierTest.cpp
         src/SessionStateTest.cpp
         src/AicaArmTest.cpp
@@ -133,6 +137,7 @@ if(NOT LIBRETRO)
         src/ui/SettingsPopupTest.cpp
         src/ui/CustomThemeTest.cpp
         src/ui/LibrarySavestateTest.cpp
+        src/ui/SaveTransferTest.cpp
         src/ui/LibraryImageTest.cpp
         src/ui/PvrParserTest.cpp
         src/ui/GameScannerTest.cpp
@@ -144,6 +149,11 @@ if(NOT LIBRETRO)
         src/ui/VideoPresetTest.cpp
         src/ui/AndroidMenuPopupTest.cpp
         src/ui/ShaderPreviewLayoutTest.cpp)
+endif()
+
+if(HOLLYCAST_HAVE_SAVE_INTERNET)
+    set_property(SOURCE src/ui/SaveTransferTest.cpp TARGET_DIRECTORY ${PROJECT_NAME}
+        APPEND PROPERTY COMPILE_DEFINITIONS HOLLYCAST_HAVE_SAVE_INTERNET)
 endif()
 
 if(HOLLYCAST_HAVE_REMOTE_PLAY)

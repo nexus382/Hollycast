@@ -36,6 +36,10 @@
 #include "imgui_stdlib.h"
 #include "network/net_handshake.h"
 #include "network/ggpo.h"
+#include "ggpo_lobby.h"
+#ifdef HOLLYCAST_HAVE_WEBRTC
+#include "network/ggpo_room.h"
+#endif
 #include "network/ice.h"
 #include "input/gamepad_device.h"
 #include "test_harness.h"
@@ -48,6 +52,7 @@
 #include "library_savestates.h"
 #include "library_media.h"
 #include "gui_util.h"
+#include "save_transfer.h"
 #include "gui_font.h"
 #include "imgread/common.h"
 #include "imgread/disc_image.h"
@@ -372,6 +377,9 @@ static void updateLibraryMediaProgress()
 static Chat chat;
 static std::recursive_mutex guiMutex;
 static std::string heldNetplayPath;
+#ifdef USE_GGPO
+static GgpoLobby netplayLobby;
+#endif
 static bool openingHeldNetplayLibrary;
 using LockGuard = std::lock_guard<std::recursive_mutex>;
 
@@ -457,6 +465,10 @@ static std::optional<bool> saveStatePopup;
 static void renderSaveStatePopup();
 #endif
 
+#ifdef __ANDROID__
+void androidInstallImGuiClipboard();
+#endif
+
 void gui_init()
 {
 	DEBUG_LOG(COMMON, "gui_init() called");
@@ -467,6 +479,9 @@ void gui_init()
 
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
+#ifdef __ANDROID__
+	androidInstallImGuiClipboard();
+#endif
 #if FC_PROFILER
 	ImPlot::CreateContext();
 #endif
@@ -983,7 +998,7 @@ void gui_open_texture_filter_settings()
 	}
 }
 
-void gui_start_game(const std::string& path)
+static void startGame(const std::string& path, ggpo::QuickSession session)
 {
 	const LockGuard lock(guiMutex);
 	if (gui_state != GuiState::Main && gui_state != GuiState::Closed && gui_state != GuiState::Commands
@@ -1010,6 +1025,11 @@ void gui_start_game(const std::string& path)
 	showAutoLoadDialog = false;
 	cancelUiSound(); // The game's audio is about to take over the backend.
 	emu.unloadGame();
+#ifdef USE_GGPO
+	if (!session.active())
+		netplayLobby = {};
+#endif
+	ggpo::quickSession = std::move(session);
 	reset_vmus();
     chat.reset();
 
@@ -1019,6 +1039,11 @@ void gui_start_game(const std::string& path)
 	scanner.stop();
 	gui_setState(GuiState::Loading);
 	gameLoader.load(path);
+}
+
+void gui_start_game(const std::string& path)
+{
+	startGame(path, {});
 }
 
 static void gui_start_library_game(const std::string& path, bool resume, const std::string& statePath)
@@ -1109,19 +1134,25 @@ static void finish_exit_save_action(ExitSaveDialogAction action, bool saveFirst)
 	gui_stop_game("", false);
 }
 
+bool gui_hold_netplay()
+{
+	const LockGuard lock(guiMutex);
+	if (!emu.running() || settings.content.path.empty() || !ggpo::holdSessionForLibrary())
+		return false;
+	heldNetplayPath = settings.content.path;
+	openingHeldNetplayLibrary = true;
+	// Keep pumping gameplay frames until GGPO acknowledges the hold at a frame boundary.
+	gui_setState(GuiState::Closed);
+	return true;
+}
+
 static void request_exit_save_action(ExitSaveDialogAction action)
 {
 	const LockGuard lock(guiMutex);
 	if (!heldNetplayPath.empty())
 		return;
-	if (action == ExitSaveDialogAction::ReturnToLibrary && emu.running() && !settings.content.path.empty() && ggpo::holdSessionForLibrary())
-	{
-		heldNetplayPath = settings.content.path;
-		openingHeldNetplayLibrary = true;
-		// Keep pumping gameplay frames until GGPO acknowledges the hold at a frame boundary.
-		gui_setState(GuiState::Closed);
+	if (action == ExitSaveDialogAction::ReturnToLibrary && gui_hold_netplay())
 		return;
-	}
 	const bool maySave = dc_savestateAllowed();
 	if (maySave && !config::AutoSaveState && config::SaveProtection)
 	{
@@ -1156,7 +1187,7 @@ void gui_request_exit_emulator()
 
 void gui_request_restart_game()
 {
-	if (game_started && !showExitSaveDialog && pendingRestart.load() == PendingRestart::Idle)
+	if (game_started && !ggpo::active() && !showExitSaveDialog && pendingRestart.load() == PendingRestart::Idle)
 		request_exit_save_action(ExitSaveDialogAction::RestartGame);
 }
 
@@ -1756,7 +1787,12 @@ static void render_reconnect_dialog()
 		else
 		{
 			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + uiScaled(320.f));
-			ImGui::TextWrapped("%s", T("Connection lost. Waiting for the other player to reconnect."));
+#ifdef HOLLYCAST_HAVE_WEBRTC
+			if (ggpo::quickSession.room && ggpo::quickSession.room->recovering())
+				ImGui::TextWrapped("%s", T("Network interrupted. Finding a new private connection..."));
+			else
+#endif
+				ImGui::TextWrapped("%s", T("Waiting for the other player to return or reconnect."));
 			ImGui::PopTextWrapPos();
 			ImGui::Text(T("Time remaining: %d s"), waiting);
 		}
@@ -2545,6 +2581,41 @@ static void draw_library_game_info_hover(const GameMedia& game, const GameBoxart
 #endif
 }
 
+#ifdef USE_GGPO
+static bool canPlayOnline(const GameMedia& game)
+{
+	return heldNetplayPath.empty() && !pendingRackLaunch && !game.device && !game.arcade
+			&& game.system == "Dreamcast" && !game.path.empty()
+			&& discimage::supportsExtension(get_file_extension(game.fileName));
+}
+
+static void drawPlayOnlineAction(const GameMedia& game, bool themed = false)
+{
+	if (gui_state != GuiState::Main)
+		return;
+	if (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false) && canPlayOnline(game))
+		netplayLobby.open(game);
+	if (themed || (!ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !ImGui::IsPopupOpen("##online"))
+			|| !canPlayOnline(game) || !ImGui::BeginPopupContextItem("##online"))
+		return;
+	if (ImGui::MenuItem(T("Play Online")))
+		netplayLobby.open(game);
+	ImGui::EndPopup();
+}
+#endif
+
+static bool openLibraryNetplay(const GameMedia& game)
+{
+#ifdef USE_GGPO
+	if (gui_state == GuiState::Main && config::GGPOEnable && canPlayOnline(game))
+	{
+		netplayLobby.open(game);
+		return true;
+	}
+#endif
+	return false;
+}
+
 static void gui_display_game_info()
 {
 	GameMedia game = selectedGameForInfo;
@@ -2568,6 +2639,17 @@ static void gui_display_game_info()
 
 		if (ImGui::Button(T("Close")))
 			gui_setState(GuiState::Main);
+#ifdef USE_GGPO
+		if (canPlayOnline(game))
+		{
+			ImGui::SameLine(0, uiScaled(10.f));
+			if (ImGui::Button(T("Play Online")))
+			{
+				netplayLobby.open(game);
+				gui_setState(GuiState::Main);
+			}
+		}
+#endif
 		if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight))
 			gui_setState(GuiState::Main);
 
@@ -2893,6 +2975,10 @@ static bool drawLibraryCoverButton(ImguiTexture& texture, const std::string& too
 			&& mouse.y >= starMin.y && mouse.y <= starMin.y + buttonSize.y;
 	splitter.Merge(drawList);
 	updateLibraryLongPress(game, game.path, ImGui::IsItemActive() && !mouseOverStar);
+#ifdef USE_GGPO
+	if (!mouseOverStar)
+		drawPlayOnlineAction(game);
+#endif
 	if (!mouseOverStar)
 		draw_library_game_info_hover(game, art);
 	return pressed;
@@ -2900,6 +2986,8 @@ static bool drawLibraryCoverButton(ImguiTexture& texture, const std::string& too
 
 static void startLibraryGame(const GameMedia& game, const GameBoxart& art, bool resume)
 {
+	if (openLibraryNetplay(game))
+		return;
 	librarySavestateCacheInvalidated = true;
 	// Recheck on activation: another save may have been written since the card was rendered.
 	const SavestateInfo state = resume ? dc_getLatestStateForGame(game.path) : SavestateInfo{};
@@ -3382,11 +3470,18 @@ static void drawThemedLibrary(const themes::Theme& theme, const themes::Layout& 
 		const bool itemFocused = ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
 
 		// Keep per-game actions available when a theme replaces the stock table/cards.
+#ifdef USE_GGPO
+		drawPlayOnlineAction(game, true);
+#endif
 		const bool contextOpen = ImGui::BeginPopupContextItem();
 		if (contextOpen)
 		{
 			ImGui::TextUnformatted(items[index].title.c_str());
 			ImGui::Separator();
+#ifdef USE_GGPO
+			if (canPlayOnline(game) && ImGui::MenuItem(T("Play Online")))
+				netplayLobby.open(game);
+#endif
 			if (view == library::View::ContinuePlaying && !game.device && !game.path.empty())
 			{
 				const SavestateInfo& state = librarySavestateCache.get(game.path, game.fileName);
@@ -3456,6 +3551,8 @@ static void drawThemedLibrary(const themes::Theme& theme, const themes::Layout& 
 
 	auto startThemedGame = [&](size_t index, bool resume, bool fromContextMenu) {
 		const GameMedia& game = visibleGames[index];
+		if (openLibraryNetplay(game))
+			return;
 		const GameBoxart& art = artwork[index];
 		std::string statePath;
 		if (resume)
@@ -3619,7 +3716,18 @@ static void gui_display_content()
 
 	if (gui_state == GuiState::Main && !heldNetplayPath.empty())
 	{
-		ImGui::TextWrapped("%s", T("Netplay is paused. Select the same game to reconnect."));
+		ImGui::TextWrapped("%s", T("Netplay is paused."));
+		const int remaining = ggpo::reconnectSecondsRemaining();
+		if (remaining >= 0)
+			ImGui::Text(T("Time remaining: %d s"), remaining);
+		if (ImGui::Button(T("Resume Game")))
+		{
+			const std::string path = heldNetplayPath;
+			gui_start_game(path);
+			ImGui::End();
+			return;
+		}
+		ImGui::SameLine();
 		if (ImGui::Button(T("End Session")))
 		{
 			gui_stop_game("", false);
@@ -3629,6 +3737,10 @@ static void gui_display_content()
 		ImGui::Separator();
 	}
 
+#ifdef USE_GGPO
+	if (gui_state == GuiState::Main && !game_started && heldNetplayPath.empty())
+		netplayLobby.drawRematch();
+#endif
 	bool showDcnet = false;
 	if (!customChrome && gui_state == GuiState::Main && ImGui::BeginTabBar("mainTabs"))
 	{
@@ -4214,6 +4326,10 @@ static void gui_display_content()
 						const ImVec2 iconCellPos = ImGui::GetCursorScreenPos();
 						const bool rowPressed = ImGui::Selectable(("##row_" + std::to_string(rowIndex)).c_str(),
 								false, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap, ImVec2(0.0f, tableRowContentHeight));
+						updateLibraryLongPress(game, game.path, ImGui::IsItemActive());
+#ifdef USE_GGPO
+						drawPlayOnlineAction(game);
+#endif
 						ImGui::SetCursorScreenPos(iconCellPos);
 						if (!game.device && !art.boxartPath.empty())
 						{
@@ -4269,6 +4385,8 @@ static void gui_display_content()
 
 						if (rowPressed && !favouritePressed)
 						{
+							if (openLibraryNetplay(game))
+								return true;
 							if (gui_state == GuiState::SelectDisk)
 							{
 								try {
@@ -4508,6 +4626,9 @@ static void gui_display_content()
 								pressed = ImGui::Selectable(gameName.c_str());
 								ImGui::PopFont();
 								updateLibraryLongPress(game, game.path.empty() ? "bios" : game.path, ImGui::IsItemActive());
+#ifdef USE_GGPO
+								drawPlayOnlineAction(game);
+#endif
 								draw_library_game_info_hover(game);
 							}
 							if (!config::BoxartDisplayMode)
@@ -4521,6 +4642,8 @@ static void gui_display_content()
 						}
 						if (pressed && !favouritePressed)
 						{
+							if (openLibraryNetplay(game))
+								return true;
 							if (!config::BoxartDisplayMode)
 								art = boxart.getBoxart(game);
 							settings.content.title = art.name;
@@ -4862,7 +4985,9 @@ static void gui_network_start()
 {
 	drawBoxartBackground();
 	centerNextWindow();
-	ImGui::SetNextWindowSize(ScaledVec2(360, 0));
+	const ImVec2 viewport = ImGui::GetMainViewport()->WorkSize;
+	const float width = std::min(viewport.x * 0.94f, uiScaled(360.f));
+	ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, viewport.y * 0.93f));
 	ImGui::SetNextWindowBgAlpha(0.8f);
 	ImguiStyleVar _1(ImGuiStyleVar_WindowPadding, ScaledVec2(20, 20));
 
@@ -4876,7 +5001,12 @@ static void gui_network_start()
 		{
 			ImGui::Text("%s", T("Starting..."));
 			try {
-				if (networkStatus.get())
+				const bool connected = networkStatus.get();
+#ifdef USE_GGPO
+				if (ggpo::quickSession.active())
+					netplayLobby.finishStartup(connected);
+#endif
+				if (connected)
 					gui_resume_game();
 				else
 					gui_stop_game();
@@ -4891,6 +5021,11 @@ static void gui_network_start()
 			if (config::GGPOEnable)
 			{
 				const auto share = ggpo::startupAddress();
+				if (share.gameplayPort > 0)
+				{
+					netplayLobby.advertise(share.gameplayPort);
+					SettingsNew::renderGgpoLocalAddresses(share.gameplayPort);
+				}
 				if (!share.status.empty())
 					ImGui::TextWrapped("%s", share.status.c_str());
 				if (!share.internetEndpoint.empty())
@@ -5426,6 +5561,15 @@ void gui_display_ui()
 	case GuiState::Main:
 		//gui_display_demo();
 		gui_display_content();
+#ifdef USE_GGPO
+		// Start only after the library has released the game scanner lock.
+		if (gui_state == GuiState::Main && netplayLobby.draw())
+		{
+			settings.content.title = netplayLobby.title;
+			startGame(netplayLobby.path, netplayLobby.session);
+			netplayLobby.session.room.reset();
+		}
+#endif
 		break;
 	case GuiState::GameInfo:
 		gui_display_game_info();
@@ -5468,6 +5612,13 @@ void gui_display_ui()
 		setupChecklist.libraryReady(config::loadBool("hollycast", "SetupChecklistPending", false));
 	if (gui_state == GuiState::Main || gui_state == GuiState::Settings)
 		gui_display_setup_checklist();
+	if (!game_started && (gui_state == GuiState::Main || gui_state == GuiState::Settings))
+	{
+		const auto transferGeneration = save_transfer::generation();
+		save_transfer::draw();
+		if (transferGeneration != save_transfer::generation())
+			librarySavestateCacheInvalidated = true;
+	}
 
 	finishFrame();
 
@@ -5635,6 +5786,10 @@ void gui_cancel_load() {
 
 void gui_term()
 {
+	save_transfer::stop();
+#ifdef USE_GGPO
+	netplayLobby = {};
+#endif
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 	remoteplay::phoneServerStop();
 	remoteplay::serverStop();

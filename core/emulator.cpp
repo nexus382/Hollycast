@@ -749,6 +749,8 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 
 		config::Settings::instance().reset();
 		config::Settings::instance().load(false);
+		// GGPO must be enabled before the drive reads and hashes the disc.
+		ggpo::quickSession.apply();
 		dc_reset(true);
 		memset(&settings.network.md5, 0, sizeof(settings.network.md5));
 
@@ -966,6 +968,9 @@ void Emulator::unloadGame(bool allowAutoSave)
 #endif
 		EventManager::event(Event::Terminate);
 	}
+	// A cancelled startup can close GGPO in dc_reset. Its datagram callbacks
+	// must retain the private room until the session is completely closed.
+	ggpo::quickSession = {};
 }
 
 void Emulator::term()
@@ -1112,6 +1117,7 @@ void loadGameSpecificSettings()
 
 	// Reload per-game settings
 	config::Settings::instance().load(true);
+	ggpo::quickSession.apply();
 
 	if (config::GGPOEnable || settings.raHardcoreMode)
 		config::Sh4Clock.override(200);

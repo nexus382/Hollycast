@@ -118,6 +118,7 @@ extern bool showExitSaveDialog;
 void gui_setState(GuiState newState);
 
 bool gui_has_held_netplay_session();
+bool gui_hold_netplay();
 
 static inline bool gui_is_open()
 {

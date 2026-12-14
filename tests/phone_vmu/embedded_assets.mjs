@@ -6,6 +6,7 @@ import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 
 const assets=[
+ ['../../core/network/phone_vmu_display.h','VMUDISPLAY'],
  ['../../core/network/phone_vmu_page.h','HTML'],
  ['../../core/deps/vmu-softvms/core.h','VMUJS'],
  ['../../core/deps/vmu-softvms/core.h','VMULICENSE'],

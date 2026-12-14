@@ -41,7 +41,7 @@ excluded from ordinary release builds.
 | Host | Standalone Windows and Linux native builds | Android, libretro, Switch, UWP, macOS, and device acceptance |
 | Systems | Generic SH-4 telemetry for Dreamcast, Naomi, Naomi 2, Atomiswave, and System SP; bounded dual-CPU/RAM diagnostics for Hikaru-enabled builds | A platform-wide or all-title gameplay pass |
 | Title semantics | A game-specific claim requires a mapping verified against that title and build | Generic telemetry does not establish what a mapped value means |
-| Windows settings UI | Standalone Windows exposes native controls for General, Library, Video, OSD, Audio, Controls, Network, Advanced, and About | Hardware/network prerequisites, read-only state, apply/restart behavior, and per-control acceptance still require separate verification |
+| Windows settings UI | Standalone Windows exposes native controls for General, Library, Video, OSD, Audio, Controls, Phone Accessories, Network, Advanced, and About | Hardware/network prerequisites, read-only state, apply/restart behavior, and per-control acceptance still require separate verification |
 | Rendering | Crazy Taxi live-control/capture smoke on Dreamcast OpenGL/DX11/Vulkan and Naomi OpenGL | Visual parity, comparative performance, or full-title playthrough |
 | Guest controls | Native controller API drives emulated gamepad state | Guest keyboard, mouse, lightgun, operator, or JVS controls; native UI keys operate the host emulator UI, not a guest keyboard |
 | Media identity | The selected primary game file and explicitly seeded originals are hashed | Companion tracks/images, parent ROMs, or which BIOS/archive member the loader selected unless separately verified |
@@ -327,7 +327,7 @@ node tools/testing/hollytest.mjs scroll-window --run D:/tmp/hollytest-session-00
 ```
 
 `settings --page` accepts `general`, `library`, `video`, `osd`, `audio`,
-`controls`, `network`, `advanced`, or `about`; it requests that page and checks
+`controls`, `phone`, `network`, `advanced`, or `about`; it requests that page and checks
 fresh page readback when the native snapshot exposes it. Select one visible,
 enabled item by a unique exact label, semantic ID, or current item ID. A label
 can match its friendly semantic label or displayed label; if more than one item

@@ -35,6 +35,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URL;
@@ -57,13 +58,17 @@ public class HttpClient {
     }
 
     public int openUrl(String url_string, byte[][] content, String[] reqHeaderNames, String[] reqHeaderValues,
-                       String[][] respHeaderNames, String[][] respHeaderValues, int timeoutMs, long cancellationToken, long bodyLimit)
+                       String[][] respHeaderNames, String[][] respHeaderValues, int timeoutMs, long cancellationToken,
+                       long bodyLimit, boolean followRedirects)
     {
         HttpURLConnection conn = null;
         Thread canceller = null;
         try {
             URL url = new URL(url_string);
             conn = (HttpURLConnection)url.openConnection();
+            final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            if (!followRedirects)
+                conn.setInstanceFollowRedirects(false);
             if (cancellationToken != 0) {
                 final HttpURLConnection request = conn;
                 canceller = new Thread(() -> {
@@ -71,7 +76,9 @@ public class HttpClient {
                         // disconnect before connect can be a no-op. Keep the
                         // cancellation latched until the request's finally block.
                         for (;;) {
-                            if (isCancelled(cancellationToken)) request.disconnect();
+                            if (isCancelled(cancellationToken)
+                                    || (!followRedirects && System.nanoTime() - deadline >= 0))
+                                request.disconnect();
                             Thread.sleep(25);
                         }
                     } catch (InterruptedException stopped) { /* Request completed normally. */ }
@@ -118,7 +125,9 @@ public class HttpClient {
 
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 while ((length = is.read(buffer)) > 0) {
-                    if (bodyLimit >= 0 && length > bodyLimit - baos.size()) {
+                        if (!followRedirects && System.nanoTime() - deadline >= 0)
+                            return 408;
+                        if (bodyLimit >= 0 && length > bodyLimit - baos.size()) {
                         is.close();
                         content[0] = new byte[0];
                         return -2;
@@ -132,15 +141,15 @@ public class HttpClient {
 
             return conn.getResponseCode();
         } catch (MalformedURLException e) {
-            Log.e("hollycast", "Malformed URL", e);
+            if (followRedirects) Log.e("hollycast", "Malformed URL", e);
         } catch (IOException e) {
-            Log.e("hollycast", "I/O error", e);
+            if (followRedirects) Log.e("hollycast", "I/O error", e);
             if (cancellationToken != 0 && isCancelled(cancellationToken))
                 return 499;
         } catch (SecurityException e) {
-            Log.e("hollycast", "Security error", e);
+            if (followRedirects) Log.e("hollycast", "Security error", e);
         } catch (Throwable t) {
-            Log.e("hollycast", "Unknown error", t);
+            if (followRedirects) Log.e("hollycast", "Unknown error", t);
         } finally {
             if (canceller != null) {
                 canceller.interrupt();
@@ -159,6 +168,31 @@ public class HttpClient {
         return 500;
     }
     private static native boolean isCancelled(long cancellationToken);
+
+    public int postNoReply(String urlString, byte[] payload, int timeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlString).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("User-Agent", userAgent);
+            conn.setRequestProperty("Content-Type", "text/plain");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream stream = conn.getOutputStream()) {
+                stream.write(payload);
+            }
+            return conn.getResponseCode();
+        } catch (IOException | SecurityException e) {
+            return 0;
+        } finally {
+            if (conn != null)
+                conn.disconnect();
+        }
+    }
 
     private CloseableHttpClient getHttpClient()
     {

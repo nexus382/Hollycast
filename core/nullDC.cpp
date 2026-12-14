@@ -239,6 +239,76 @@ static StateCopyResult stageStateCopy(const std::string& source, hostfs::AtomicF
 		? StateCopyResult::Copied : StateCopyResult::Failed;
 }
 
+// Normal saves and imports must rotate the same single backup and roll back
+// a failed publication in the same order. The caller holds savestateWriteMutex.
+static bool publishSavestate(hostfs::AtomicFile& staged, const std::string& filename,
+		const std::string& previous, const std::string& backupPath)
+{
+	auto& storage = hostfs::storage();
+	std::unique_ptr<hostfs::AtomicFile> backup;
+	try {
+		if (!previous.empty() && storage.exists(previous))
+		{
+			backup = std::make_unique<hostfs::AtomicFile>(storage, backupPath);
+			const auto copyResult = stageStateCopy(previous, *backup);
+			if (copyResult == StateCopyResult::Failed)
+				return false;
+			if (copyResult == StateCopyResult::Empty)
+				backup.reset();
+		}
+		// Stage both files first. A failed main replacement must leave the old backup alone.
+		if (!staged.publish())
+			return false;
+	} catch (const std::exception& error) {
+		WARN_LOG(SAVESTATE, "Failed to publish state %s: %s", filename.c_str(), error.what());
+		return false;
+	}
+	if (backup != nullptr)
+	{
+		try {
+			if (backup->publish())
+				backup.reset();
+		} catch (const std::exception& error) {
+			WARN_LOG(SAVESTATE, "Failed to publish backup for %s: %s", filename.c_str(), error.what());
+		}
+	}
+	if (backup != nullptr)
+	{
+		try {
+			hostfs::AtomicFile rollback(storage, filename);
+			if (stageStateCopy(backup->temporaryPath(), rollback) == StateCopyResult::Copied && rollback.publish())
+				return false;
+		} catch (const std::exception& error) {
+			WARN_LOG(SAVESTATE, "Failed to restore state %s: %s", filename.c_str(), error.what());
+		}
+		// Keep the previous state available for recovery if the provider also refused rollback.
+		WARN_LOG(SAVESTATE, "Previous state retained at %s", backup->releaseTemporaryPath().c_str());
+		++savestateGeneration;
+		return false;
+	}
+	++savestateGeneration;
+	return true;
+}
+
+bool dc_replaceImportedState(hostfs::AtomicFile& staged, const std::string& destination, const std::string& name,
+		const std::string& freeSlotPath)
+{
+	std::lock_guard<std::mutex> lock(savestateWriteMutex);
+	// Publish the old state without clobbering a slot created after preview.
+	// The active file stays in place until its replacement is ready.
+	if (!freeSlotPath.empty())
+	{
+		hostfs::AtomicFile backup(hostfs::storage(), freeSlotPath);
+		if (stageStateCopy(destination, backup) != StateCopyResult::Copied || !backup.publishNew())
+			return false;
+		const bool published = staged.publish();
+		++savestateGeneration; // The backup slot changed even if publication failed.
+		return published;
+	}
+	// Imports run in the library, where there is no active game or slot.
+	return publishSavestate(staged, destination, destination, hostfs::getSavestatePathForName(name + ".bkp", true));
+}
+
 u64 dc_getSavestateGeneration()
 {
 	return savestateGeneration.load();
@@ -349,53 +419,10 @@ bool dc_savestate(int index, const u8 *pngData, u32 pngSize)
 		goto fail;
 	if (atomicFile != nullptr)
 	{
-		auto& storage = hostfs::storage();
-		std::unique_ptr<hostfs::AtomicFile> backup;
-		try {
-			if (index >= 0 && index < NUM_SAVE_SLOTS)
-			{
-				const std::string previous = hostfs::getSavestatePath(index, false);
-				if (storage.exists(previous))
-				{
-					backup = std::make_unique<hostfs::AtomicFile>(storage, hostfs::getSavestatePath(index, true, true));
-					const auto copyResult = stageStateCopy(previous, *backup);
-					if (copyResult == StateCopyResult::Failed)
-						goto fail;
-					if (copyResult == StateCopyResult::Empty)
-						backup.reset();
-				}
-			}
-			// Stage both files first. A failed main replacement must leave the old backup alone.
-			if (!atomicFile->publish())
-				goto fail;
-		} catch (const std::exception& error) {
-			WARN_LOG(SAVESTATE, "Failed to publish state %s: %s", filename.c_str(), error.what());
+		const bool manual = index >= 0 && index < NUM_SAVE_SLOTS;
+		if (!publishSavestate(*atomicFile, filename, manual ? hostfs::getSavestatePath(index, false) : "",
+				manual ? hostfs::getSavestatePath(index, true, true) : ""))
 			goto fail;
-		}
-		if (backup != nullptr)
-		{
-			try {
-				if (backup->publish())
-					backup.reset();
-			} catch (const std::exception& error) {
-				WARN_LOG(SAVESTATE, "Failed to publish backup for %s: %s", filename.c_str(), error.what());
-			}
-		}
-		if (backup != nullptr)
-		{
-			try {
-				hostfs::AtomicFile rollback(storage, filename);
-				if (stageStateCopy(backup->temporaryPath(), rollback) == StateCopyResult::Copied && rollback.publish())
-					goto fail;
-			} catch (const std::exception& error) {
-				WARN_LOG(SAVESTATE, "Failed to restore state %s: %s", filename.c_str(), error.what());
-			}
-			// Keep the previous state available for recovery if the provider also refused rollback.
-			WARN_LOG(SAVESTATE, "Previous state retained at %s", backup->releaseTemporaryPath().c_str());
-			++savestateGeneration;
-			goto fail;
-		}
-		++savestateGeneration;
 	}
 
 #if defined(HAS_FMEMOPEN) && defined(USE_HIKARU)

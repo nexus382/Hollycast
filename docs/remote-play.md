@@ -32,6 +32,42 @@ When a guest connects, Hollycast automatically adds a Sega Controller to that
 player's port if it was set to "None" (the default for Players 2–4), so games
 can detect every guest.
 
+## Join with a short link or code
+
+On builds with WebRTC and GGPO, the [HollyCast Worker](Playing%20together.md#cloudflare-workers) is configured by default.
+Internet Remote Play shows an eight-digit join code and a temporary short link.
+Choose **Copy short link** or open **Short link QR code**. Guests can also
+open [Join Remote Play](https://hollycast-netplay-rooms.tnt-studios-607.workers.dev/), enter all eight digits and choose **Find host**.
+
+Check that the invitation came from someone you trust. Choose **Continue to
+host** to open the temporary Cloudflare address. Enter the host's separate
+PIN there and select a controller. Never enter the PIN on the code lookup page.
+
+The link lasts about three minutes. Use **Create short link** for another
+guest after it expires. The direct address remains available if the short link
+expires or the service is down. Expiration does not disconnect players.
+Choose **Stop Remote Play** to end the session.
+
+The Worker receives the tunnel's public hostname. The PIN stays out of the
+link and QR code. Only the host needs the service configured. To override
+the build's default, set `RemotePlayJoinServer` in the `remoteplay` section
+of `emu.cfg` to a trusted HTTPS origin without a trailing slash. Leave it
+empty to use only the direct link. Local play and phone controllers keep
+their own connection flows.
+
+## Phone Accessories
+
+Open **Settings → Phone Accessories** to pair a VMU, steering wheel or fishing
+rod. Choose the Dreamcast device in **Controls** first. Existing shortcuts
+under Controls and On-screen display still work.
+
+In wheel **Settings** or rod **Motion settings**, name and save up to 20
+profiles per controller. Choosing the same name updates a profile. Wheel
+profiles include steering, pedals, button visibility and placement. Rod
+profiles store cast thresholds and steering adjustments. Profiles stay in
+this browser for the current address. A new temporary Cloudflare address
+uses separate storage, so use a stable local address for repeat touch play.
+
 ## Use a phone as a Dreamcast fishing rod
 
 In **Settings → Controls**, select **Fishing Controller** on the Dreamcast port the game uses.
@@ -41,7 +77,11 @@ The code pairs the browser to that port. Keep it private.
 For motion controls, choose the temporary HTTPS connection via Cloudflare.
 Tap **Enable motion** on the phone and allow motion access when prompted.
 Hold the phone upright with the screen facing you and use **Recenter** to reset its resting position.
-Move the phone to cast and move your thumb around the reel to wind the line.
+Keep still during calibration. Open **Motion settings** to practice a swing, tune
+the cast thresholds, and adjust lateral sensitivity and dead zone. Return to rest
+before the next swing. If your browser lacks usable rotation data, select a cast
+power and tap **Cast**. Circle the reel to vary the winding speed or hold the
+reel button for steady input.
 Local Wi-Fi mode works with the **Cast**, **Hook** and reel controls on the page.
 The phone displays game vibration feedback and vibrates when the browser supports it.
 
@@ -69,11 +109,28 @@ then tap **Hide buttons** again to hide the selections. Reopen selection mode
 to reveal hidden buttons and change the selection. LT and RT buttons are also available.
 Adjust **Pedal travel** in **Wheel settings** from 10% to 90% of screen height.
 
-The wheel negotiates a direct WebRTC input channel using local network
-candidates. **Direct Wi-Fi** confirms that controller inputs use that connection.
-Cloudflare still serves the HTTPS page and carries connection setup and heartbeat
-messages. If direct input cannot connect, **Cloudflare fallback** indicates that
-inputs use the HTTPS tunnel. The direct wheel connection uses no TURN relay.
+Choose **Arcade** for quicker turns, **Standard** for the original steering
+response or **Simulation** for a wider range. Adjusting the steering settings
+creates a custom profile. You can also invert steering, tune smoothing, or
+switch from drag pedals to fixed or digital pedals. After rotating the phone,
+hold it steady and check the center before driving again.
+
+## Phone controller connection and recovery
+
+Both controllers try a direct, ordered WebRTC input channel using local
+network candidates. **Direct Wi-Fi** means input is using that channel.
+**Local Wi-Fi** or **Cloudflare fallback** means input uses the original
+WebSocket. The socket stays connected for setup and rod vibration feedback.
+Neither controller requires a TURN relay or streams video.
+
+Leaving the page releases the controls. If input stops for 350 ms during
+play, Hollycast neutralizes the controller and requests a reset. Release
+and press again after an interruption. If the socket drops, the open page
+tries to reconnect to the same port up to four times. The pairing PIN stays
+in page memory only. Closing the tab or choosing **Disconnect** on the rod
+ends automatic recovery. If another page already controls the port, close
+it before connecting again. If you restart pairing in Hollycast, scan the
+new QR code.
 
 ## Stream settings and connection quality
 

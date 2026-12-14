@@ -1,5 +1,6 @@
 /* -----------------------------------------------------------------------
  * GGPO.net (http://ggpo.net)  -  Copyright 2009 GroundStorm Studios, LLC.
+ * Portions Copyright 2026 The Hollycast Authors
  *
  * Use of this software is governed by the MIT license that can be found
  * in the LICENSE file.
@@ -39,6 +40,11 @@ SyncTestBackend::SyncTestBackend(GGPOSessionCallbacks *cb,
 
 SyncTestBackend::~SyncTestBackend()
 {
+   // A failed replay can leave pending comparison copies in the queue.
+   while (!_saved_frames.empty()) {
+      free(_saved_frames.front().buf);
+      _saved_frames.pop();
+   }
 }
 
 GGPOErrorCode
@@ -130,7 +136,10 @@ SyncTestBackend::IncrementFrame(void)
 
       _rollingback = true;
       while(!_saved_frames.empty()) {
-         _callbacks.advance_frame(0);
+         if (!_callbacks.advance_frame(0)) {
+            _rollingback = false;
+            return GGPO_ERRORCODE_GENERAL_FAILURE;
+         }
 
          // Verify that the checksumn of this frame is the same as the one in our
          // list.
