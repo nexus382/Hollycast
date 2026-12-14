@@ -70,7 +70,14 @@ void TermAudio();
 void ClearAudioOutput();
 u32 AudioOutputQueuedFrames();
 void WriteSample(s16 right, s16 left);
+#ifdef HOLLYCAST_HAVE_WEBRTC
+// The tap receives borrowed interleaved L/R PCM16 frames at 44.1 kHz,
+// before host volume. It must copy promptly and never wait for the consumer.
+using AudioOutputTap = void (*)(const void *frames, u32 count);
+void SetAudioOutputTap(AudioOutputTap tap);
+#endif
 // Plays interleaved stereo frames while no game is running, opening the backend if needed.
+bool CanPushUiAudio();
 void PushUiAudio(const s16 *frames, u32 count);
 // Closes a backend opened by PushUiAudio. A running game's backend is left alone.
 void StopUiAudio();

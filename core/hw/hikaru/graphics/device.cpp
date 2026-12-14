@@ -194,6 +194,12 @@ void Device::present(unsigned depthTexture) {
     backend->present(width, height);
     invalidateGeometry();
 }
+bool Device::readOutput(uint8_t* rgba, unsigned outputWidth, unsigned outputHeight) {
+    if (outputWidth != width || outputHeight != height)
+        return false;
+    backend->readPixels(0, 0, 0, width, height, rgba);
+    return true;
+}
 Draw Device::drawState() const {
     Draw d=state;
     const auto& target=targets.at(framebuffer);

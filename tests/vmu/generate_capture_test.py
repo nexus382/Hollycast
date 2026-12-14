@@ -184,6 +184,7 @@ void gui_start_game(const char* path) { openedFile=path; }
 void SDL_free(void* pointer) { std::free(pointer); }
 void gui_set_mouse_button(int,bool,bool) {}
 void gui_set_mouse_position(int,int,bool) {}
+void gui_cancel_mouse_input() {}
 void updateFullscreenCursorVisibility(int) {}
 void checkRawInput() {}
 void SDL_GetWindowSize(void*,int* width,int* height) { *width=640; *height=480; }

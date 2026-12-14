@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -25,6 +26,8 @@
 #include "dx11_quad.h"
 #include "dx11_texture.h"
 #include "dx11_renderstate.h"
+
+struct StereoOverlayLayout;
 
 class DX11Overlay
 {
@@ -52,7 +55,7 @@ public:
 		device.reset();
 	}
 
-	void draw(u32 width, u32 height, bool vmu, bool crosshair);
+	void draw(u32 width, u32 height, bool vmu, bool crosshair, const StereoOverlayLayout* stereo = nullptr);
 
 private:
 	ComPtr<ID3D11Device> device;

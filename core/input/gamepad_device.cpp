@@ -55,6 +55,19 @@ u16 rt2[4];
 u8 kb_shift[MAPLE_PORTS];	// shift keys pressed (bitmask)
 u8 kb_key[MAPLE_PORTS][6];	// normal keys pressed
 
+namespace {
+std::mutex fastForwardMutex;
+bool fastForwardToggled = false;
+bool fastForwardHoldAllowed = false;
+// An all-ports device can hold the action on more than one mapping port.
+std::unordered_map<const GamepadDevice*, unsigned> fastForwardHolders;
+
+void updateFastForwardMode()
+{
+	settings.input.fastForwardMode = fastForwardToggled || !fastForwardHolders.empty();
+}
+}
+
 std::vector<std::shared_ptr<GamepadDevice>> GamepadDevice::_gamepads;
 std::mutex GamepadDevice::_gamepads_mutex;
 
@@ -91,6 +104,48 @@ void GamepadDevice::setButtonState(int port, DreamcastKey key, bool pressed)
 		kcode[port] |= key;
 		pressedButtons[port] &= ~key;
 	}
+}
+
+void GamepadDevice::ToggleFastForward()
+{
+	const std::lock_guard lock(fastForwardMutex);
+	if (settings.network.online || settings.naomi.multiboard)
+		return;
+	fastForwardToggled = !fastForwardToggled;
+	updateFastForwardMode();
+}
+
+void GamepadDevice::ResetFastForward()
+{
+	const std::lock_guard lock(fastForwardMutex);
+	fastForwardToggled = false;
+	fastForwardHolders.clear();
+	updateFastForwardMode();
+}
+
+void GamepadDevice::ClearFastForwardHold()
+{
+	const std::lock_guard lock(fastForwardMutex);
+	fastForwardHolders.clear();
+	updateFastForwardMode();
+}
+
+void GamepadDevice::SetFastForwardHoldAllowed(bool allowed)
+{
+	const std::lock_guard lock(fastForwardMutex);
+	fastForwardHoldAllowed = allowed;
+	if (!allowed)
+	{
+		fastForwardHolders.clear();
+		updateFastForwardMode();
+	}
+}
+
+void GamepadDevice::releaseFastForwardHold()
+{
+	const std::lock_guard lock(fastForwardMutex);
+	if (fastForwardHolders.erase(this) != 0)
+		updateFastForwardMode();
 }
 
 bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
@@ -130,8 +185,28 @@ bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
 			break;
 		case EMU_BTN_FFORWARD:
 			if (pressed && !gui_is_open())
-				settings.input.fastForwardMode = !settings.input.fastForwardMode && !settings.network.online && !settings.naomi.multiboard;
+				ToggleFastForward();
 			break;
+		case EMU_BTN_FFORWARD_HOLD:
+		{
+			const std::lock_guard lock(fastForwardMutex);
+			// Port -1 is valid for hotkeys on a device with no emulated port.
+			const unsigned portBit = 1u << (port + 1);
+			if (pressed)
+			{
+				if (!fastForwardHoldAllowed || settings.network.online || settings.naomi.multiboard)
+					break;
+				fastForwardHolders[this] |= portBit;
+			}
+			else if (auto holder = fastForwardHolders.find(this); holder != fastForwardHolders.end())
+			{
+				holder->second &= ~portBit;
+				if (holder->second == 0)
+					fastForwardHolders.erase(holder);
+			}
+			updateFastForwardMode();
+			break;
+		}
 		case EMU_BTN_REWIND:
 			rewind_state::setRequested(this, pressed);
 			break;
@@ -268,7 +343,7 @@ bool GamepadDevice::gamepad_btn_input(u32 code, bool pressed)
 {
 	// Harness runs consume the normal mapping path, but physical devices must
 	// not overwrite their leased inputs or trigger unrelated emulator hotkeys.
-	if (test_harness::controllerInputOwned() && api_name() != test_harness::ControllerApiName)
+	if (!test_harness::acceptsControllerInput(api_name(), unique_id()))
 		return false;
 	const InputMapping::InputDef inputDef = InputMapping::InputDef::from_button(code);
 
@@ -380,7 +455,7 @@ bool GamepadDevice::detectAxis(u32 code, int value)
 //
 bool GamepadDevice::gamepad_axis_input(u32 code, int value)
 {
-	if (test_harness::controllerInputOwned() && api_name() != test_harness::ControllerApiName)
+	if (!test_harness::acceptsControllerInput(api_name(), unique_id()))
 		return false;
 	if (detectAxis(code, value))
 		return true;
@@ -621,6 +696,7 @@ std::shared_ptr<InputMapping> GamepadDevice::gameplayMapping()
 void GamepadDevice::releaseMappedInputs()
 {
 	rewind_state::releaseSource(this);
+	releaseFastForwardHold();
 	const auto mapping = gamepadPreset ? gamepadPreset : input_mapper;
 	if (!mapping || _maple_port < 0 || _maple_port > MAPLE_PORTS)
 		return;
@@ -1046,6 +1122,7 @@ void GamepadDevice::Unregister(const std::shared_ptr<GamepadDevice>& gamepad)
 		}
 	}
 	rewind_state::releaseSource(gamepad.get());
+	gamepad->releaseFastForwardHold();
 	// Keep the device alive, and run native callbacks outside the registry lock.
 	if (removed && removed->cabinetForceActive.exchange(false, std::memory_order_relaxed))
 		removed->setForceFeedback(0.f);

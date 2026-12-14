@@ -1,5 +1,6 @@
 /*
 	Copyright 2023 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -206,6 +207,13 @@ public:
 	File *takeFile();
 	bool publish();
 	const std::string& temporaryPath() const { return temporary; }
+	// Transfers cleanup of a closed staging file to the caller.
+	std::string releaseTemporaryPath()
+	{
+		std::string path;
+		path.swap(temporary);
+		return path;
+	}
 
 private:
 	Storage& storage;

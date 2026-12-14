@@ -35,6 +35,7 @@ export function agentInvocation(nodeExecutable, cli, directory, command, args = 
 }
 const SETTINGS = {
   config: new Set(['UseReios', 'Dynarec.Enabled', 'aica.DSPEnabled', 'rend.ShowFPS', 'rend.Resolution',
+    'Dreamcast.Region', 'Dreamcast.Broadcast', 'Dreamcast.Cable', 'rend.SmoothFramePacing', 'rend.VariableRefreshRate',
     'pvr.rend', 'rend.vsync', 'rend.ThreadedRendering', 'ta.skip', 'pvr.AutoSkipFrame',
     'rend.WideScreen', 'rend.PerStripSorting', 'rend.UseMipmaps', 'pvr.MaxThreads',
     'HikaruSorting', 'HikaruMaxLayers', 'HikaruPlanetRegion', 'HikaruPlanetDpadStick', 'HikaruAudioPacing',

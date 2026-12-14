@@ -116,11 +116,21 @@ public:
 	// Call only after the graphics queue is idle, before discarding renderer work.
 	void ResetGpuTiming();
 	void Present() noexcept;
+	enum class StereoSource { None, Packed, Framebuffer };
 	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 			vk::Image depthImage = {}, vk::ImageView depthView = {}, bool hikaru = false,
-			vk::ImageAspectFlags depthAspects = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil) noexcept;
+			vk::ImageAspectFlags depthAspects = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+			StereoSource stereoSource = StereoSource::None) noexcept;
 	bool HikaruShaderNeedsSceneDepth() const;
 	void PresentLastFrame();
+	bool LastFrameIsStereoSbs() const;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	bool CanPresentStereoSbs() const;
+	bool CanRenderStereoSbs() const;
+	void PrepareStereoPresentation();
+	void SetStereoSceneWidth(u32 width) { stereoSceneWidth = width; }
+	void SetStereoAllocationFailed(bool failed) { stereoAllocationFailed = failed; }
+#endif
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
 
 	vk::PhysicalDevice GetPhysicalDevice() const { return physicalDevice; }
@@ -226,6 +236,7 @@ private:
 	void DoSwapAutomation();
 	void DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 			bool presentationTransformApplied, bool fullPresentation, bool precomposed);
+	void DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio, bool packed);
 	void pollGpuTiming();
 	vk::SurfaceKHR GetSurface() const { return *surface; }
 
@@ -239,6 +250,7 @@ private:
 	u32 height = 0;
 	bool resized = false;
 	bool swapOnVSync = true;
+	bool variableRefresh = false;
 	vk::UniqueInstance instance;
 	vk::PhysicalDevice physicalDevice;
 
@@ -310,6 +322,7 @@ private:
 	std::unique_ptr<QuadPipeline> quadPipeline;
 	std::unique_ptr<QuadPipeline> quadRotatePipeline;
 	std::unique_ptr<QuadDrawer> quadDrawer;
+	std::unique_ptr<QuadDrawer> stereoRightDrawer;
 	std::unique_ptr<QuadDrawer> quadRotateDrawer;
 	std::unique_ptr<ShaderManager> shaderManager;
 	std::unique_ptr<VulkanShaderChain> shaderChain;
@@ -323,6 +336,12 @@ private:
 	bool lastFrameFullPresentation = false;
 	bool lastFramePrecomposed = false;
 	bool lastFramePrecomposedRotation = false;
+	StereoSource lastFrameStereoSource = StereoSource::None;
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	u32 stereoSceneWidth = 0;
+	bool stereoAllocationFailed = false;
+	bool stereoPresentationFailed = false;
+#endif
 
 	std::unique_ptr<VulkanOverlay> overlay;
 	std::vector<std::vector<std::unique_ptr<Deletable>>> inFlightObjects;

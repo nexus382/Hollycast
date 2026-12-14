@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "oslib/storage.h"
 #include "archive/rzip.h"
@@ -315,6 +316,27 @@ TEST(SavestateWriteTest, OverlappingAttemptsUseIndependentTemporaryFiles)
 	ASSERT_NE(first.file(), nullptr);
 	ASSERT_NE(second.file(), nullptr);
 	EXPECT_NE(first.temporaryPath(), second.temporaryPath());
+}
+
+TEST(SavestateWriteTest, FailedReplacementCanRetainClosedStageForRecovery)
+{
+	FakeStorage storage;
+	const std::string backup = "slot.state.bkp";
+	ASSERT_TRUE(save(storage, backup, oldPayload));
+	const auto original = storage.state->files.at(backup);
+	std::string retainedPath;
+	{
+		hostfs::AtomicFile transaction(storage, backup);
+		std::unique_ptr<hostfs::File> stage(transaction.takeFile());
+		ASSERT_NE(stage, nullptr);
+		ASSERT_EQ(stage->write(newPayload.data(), 1, newPayload.size()), newPayload.size());
+		ASSERT_TRUE(stage->close());
+		storage.state->failure = Failure::Replace;
+		ASSERT_FALSE(transaction.publish());
+		retainedPath = transaction.releaseTemporaryPath();
+	}
+	EXPECT_EQ(storage.state->files.at(backup), original);
+	EXPECT_EQ(storage.state->files.at(retainedPath), newPayload);
 }
 
 TEST(SavestateWriteTest, FailedRzipOpenReleasesTheUnclaimedStreamOnce)

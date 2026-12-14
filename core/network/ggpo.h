@@ -30,7 +30,15 @@ namespace ggpo
 inline constexpr int SERVER_PORT = 19713;
 
 std::vector<std::string> localIPv4Addresses();
-std::string routerPublicIPv4Address();
+std::string internetIPv4Address();
+
+struct StartupAddress
+{
+	std::string status;
+	std::string internetEndpoint;
+};
+
+StartupAddress startupAddress();
 std::future<bool> startNetwork();
 void startSession(int localPort, int localPlayerNum);
 void stopSession();

@@ -24,6 +24,7 @@
 #include <cassert>
 #include <mutex>
 #include <deque>
+#include <utility>
 
 #ifdef LIBRETRO
 void retro_rend_present();
@@ -45,6 +46,14 @@ static bool pend_rend;
 static bool rendererEnabled = true;
 
 static bool presented;
+#ifndef LIBRETRO
+static PvrFrameTiming presentedTiming;
+
+PvrFrameTiming rend_take_frame_timing()
+{
+	return std::exchange(presentedTiming, {});
+}
+#endif
 static u32 fbAddrHistory[2] { 1, 1 };
 
 class PvrMessageQueue
@@ -61,11 +70,19 @@ public:
 
 		MessageType type = NoMessage;
 		FramebufferInfo config;
+#ifndef LIBRETRO
+		PvrFrameTiming timing;
+#endif
 	};
 
 	void enqueue(MessageType type, FramebufferInfo config = FramebufferInfo())
 	{
 		Message msg { type, config };
+#ifndef LIBRETRO
+		// A delayed render can present inline when its buffer is already selected.
+		if (type == Present || (type == Render && config::DelayFrameSwapping && fb_w_cur == FB_R_SOF1))
+			msg.timing = { sh4_sched_now64(), spg_getFrameCycles() };
+#endif
 		if (config::ThreadedRendering)
 		{
 			// FIXME need some synchronization to avoid blinking in densha de go
@@ -194,13 +211,13 @@ private:
 		switch (msg.type)
 		{
 		case Render:
-			render();
+			render(msg);
 			break;
 		case RenderFramebuffer:
 			renderFramebuffer(msg.config);
 			break;
 		case Present:
-			present();
+			present(msg);
 			break;
 		case Stop:
 		case NoMessage:
@@ -219,7 +236,7 @@ private:
 		return executed;
 	}
 
-	void render()
+	void render(const Message& msg)
 	{
 		FC_PROFILE_SCOPE;
 
@@ -299,8 +316,13 @@ private:
 
 		if (!renderToScreen)
 			renderEnd.Set();
-		else if (config::DelayFrameSwapping && fb_w_cur == FB_R_SOF1)
-			present();
+		else if (config::DelayFrameSwapping && fb_w_cur == FB_R_SOF1
+#ifndef LIBRETRO
+				// A buffer selected during rendering has its own timestamped Present.
+				&& msg.timing.fieldCycles != 0
+#endif
+				)
+			present(msg);
 
 		//clear up & free data ..
 		FinishRender(true);
@@ -319,13 +341,16 @@ private:
 		renderer->RenderFramebuffer(config);
 	}
 
-	void present()
+	void present([[maybe_unused]] const Message& msg)
 	{
 		FC_PROFILE_SCOPE;
 
 		if (renderer->Present())
 		{
 			presented = true;
+#ifndef LIBRETRO
+			presentedTiming = msg.timing;
+#endif
 			if (!config::ThreadedRendering && !config::VblankPacing && !ggpo::active())
 				emu.getSh4Executor()->Stop();
 #ifdef LIBRETRO

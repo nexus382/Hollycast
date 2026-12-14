@@ -51,6 +51,11 @@ public:
 	virtual bool gamepad_axis_input(u32 code, int value);
 	virtual ~GamepadDevice();
 
+	static void ToggleFastForward();
+	static void ResetFastForward();
+	static void ClearFastForwardHold();
+	static void SetFastForwardHoldAllowed(bool allowed);
+
 	void detectInput(bool combo, input_detected_cb input_changed);
 	void cancel_detect_input() {
 		_input_detected = nullptr;
@@ -244,6 +249,7 @@ private:
 	void applyGamepadPreset();
 	std::shared_ptr<InputMapping> gameplayMapping();
 	void releaseMappedInputs();
+	void releaseFastForwardHold();
 	void resetAxisInput(u32 port, DreamcastKey key);
 	std::shared_ptr<InputMapping> gamepadPreset;
 	std::atomic<bool> gamepadPresetRequested{false};

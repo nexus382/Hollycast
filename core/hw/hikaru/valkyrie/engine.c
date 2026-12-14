@@ -704,6 +704,56 @@ int hikaru_vendor_test_frame_packet_ownership(HikaruEngine *engine)
 }
 #endif
 
+bool hikaru_engine_read_gl_output(HikaruEngine *engine, int width, int height, uint8_t *rgba)
+{
+    if (!engine || !engine->machine || !engine->machine->renderer || width <= 0 || height <= 0 || !rgba)
+        return false;
+
+    GLint maxSize;
+    glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &maxSize);
+    if (width > maxSize || height > maxSize)
+        return false;
+
+    HostGlState host;
+    save_gl_state(&host);
+    prepare_gl();
+    GLuint framebuffer = 0, color = 0;
+    glGenFramebuffers(1, &framebuffer);
+    glGenRenderbuffers(1, &color);
+    bool captured = false;
+    if (framebuffer && color) {
+        glBindRenderbuffer(GL_RENDERBUFFER, color);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width, height);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+                && hikaru_renderer_recompose(engine->machine->renderer, width, height)) {
+            GLint packBuffer, alignment, rowLength, skipRows, skipPixels;
+            glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuffer);
+            glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+            glGetIntegerv(GL_PACK_ROW_LENGTH, &rowLength);
+            glGetIntegerv(GL_PACK_SKIP_ROWS, &skipRows);
+            glGetIntegerv(GL_PACK_SKIP_PIXELS, &skipPixels);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+            glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+            glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+            glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            captured = glGetError() == GL_NO_ERROR;
+            glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+            glPixelStorei(GL_PACK_ROW_LENGTH, rowLength);
+            glPixelStorei(GL_PACK_SKIP_ROWS, skipRows);
+            glPixelStorei(GL_PACK_SKIP_PIXELS, skipPixels);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packBuffer);
+        }
+    }
+    restore_gl_state(&host);
+    glDeleteFramebuffers(1, &framebuffer);
+    glDeleteRenderbuffers(1, &color);
+    return captured;
+}
+
 void hikaru_engine_resize(HikaruEngine *engine, uint32_t target_fbo, unsigned width, unsigned height)
 {
     if (!engine || !engine->machine || !engine->machine->renderer || !width || !height) return;

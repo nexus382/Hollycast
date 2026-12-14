@@ -2,6 +2,8 @@
 // Portions Copyright 2026 The Hollycast Authors
 #pragma once
 #include <string>
+#include <cstdint>
+#include <vector>
 #ifdef HOLLYCAST_TEST_HARNESS
 #include "valkyrie/engine.h"
 #include <array>
@@ -17,6 +19,8 @@ bool gamepadPresetEnabled();
 // render, releaseGraphics and unload run on the thread owning the GL context.
 void load(const std::string& path);
 bool render();
+// Read the last game-only frame on the render owner with its context current.
+bool getLastFrame(std::vector<uint8_t>& rgb, int& width, int& height);
 // Called after the host swaps the frame; emits a queued LoadState event for its first presented generation.
 void framePresented();
 // Saves wait for the current frame. Loads are validated immediately and applied

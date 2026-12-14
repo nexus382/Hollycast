@@ -16,6 +16,8 @@ Choose **Settings > Video > Graphics API > Metal (Experimental)**, then per-tria
 
 Under **Video > Rendering Options**, enable **MetalFX Upscaling** to use spatial scaling when the game image is smaller than its viewport. **Use Temporal Upscaling** adds subpixel sampling, scene depth and motion estimated from consecutive frames. It works with all three sorting methods. Framebuffer video, Hikaru and active display shader chains use spatial scaling when enlargement is needed. The controls check each scaler’s availability on the Mac. Both options default to off.
 
+MetalFX requires macOS 13 or later and a supported GPU. The spatial control is disabled when unavailable; the temporal control appears after spatial is enabled and is unavailable for Hikaru. Frames without valid temporal inputs fall back to spatial scaling. Temporal upscaling is experimental and fast motion or transparency may produce artifacts.
+
 The build option is restricted to standalone macOS. iOS, tvOS and libretro integration are outside this first version. The existing macOS deployment target is preserved, but runtime coverage on older macOS and Intel/AMD GPUs is still needed. Metal 4 is not required.
 
 ## Included
