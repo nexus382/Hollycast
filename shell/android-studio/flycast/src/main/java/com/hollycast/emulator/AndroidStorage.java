@@ -1,5 +1,6 @@
 /*
 	Copyright 2023 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -215,7 +216,7 @@ public class AndroidStorage {
 
     private static boolean isTransactionalName(String name) {
         return name != null && (name.endsWith(".state") || name.endsWith(".state.net")
-                || name.endsWith(".state.tmp") || name.endsWith(".cfg.save"));
+                || name.endsWith(".state.tmp") || name.endsWith(".state.bkp") || name.endsWith(".cfg.save"));
     }
 
     private static boolean isTreeAddress(Uri uri) {

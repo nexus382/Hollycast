@@ -39,6 +39,7 @@ private:
 
 	SDL_GLContext glcontext = nullptr;
 	bool swapOnVSync = false;
+	bool singleRefresh = false;
 #ifdef USE_HIKARU
 	bool swapForHikaru = false;
 #endif

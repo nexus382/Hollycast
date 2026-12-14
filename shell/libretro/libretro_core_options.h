@@ -89,7 +89,7 @@ struct retro_core_option_v2_category option_cats_us[] = {
    {
       "hacks",
       "Emulation Hacks",
-      "Configure widescreen overrides, GD-ROM loading speed and texture replacement settings."
+      "Configure widescreen, game frame rate, GD-ROM loading speed and texture replacement settings."
    },
    {
       "input",
@@ -708,6 +708,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "Widescreen Cheats (Restart Required)",
       NULL,
       "Activates cheats that allow certain games to display in widescreen format.",
+      NULL,
+      "hacks",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled",
+   },
+   {
+      CORE_OPTION_NAME "_60fps_cheats",
+      "60 FPS Game Cheats (Restart Required)",
+      NULL,
+      "Applies built-in 60 FPS codes to supported Dreamcast game revisions. Some games may not function properly. Please report any games that have issues with speed, timing, or physics when 60 FPS codes are enabled.",
       NULL,
       "hacks",
       {

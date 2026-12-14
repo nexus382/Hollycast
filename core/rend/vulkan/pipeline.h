@@ -59,7 +59,7 @@ public:
 
 	void nextFrame();
 	void updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, u32 fragmentUniformOffset,
-			vk::ImageView fogImageView, vk::ImageView paletteImageView, vk::ImageView secAccum = {});
+			vk::ImageView fogImageView, vk::ImageView paletteImageView, vk::ImageView secAccum, bool newScene);
 	void bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const PolyParam& poly, int polyNumber, vk::Buffer buffer,
 			vk::DeviceSize uniformOffset, vk::DeviceSize lightOffset, bool punchThrough);
 	void bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const ModifierVolumeParam& mvParam, int polyNumber, vk::Buffer buffer,

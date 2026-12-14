@@ -23,6 +23,9 @@
 #include "ui/test_harness.h"
 #include <algorithm>
 #include "rend/vmu_window.h"
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+#include "rend/stereo_sbs.h"
+#endif
 
 // Mouse buttons
 // bit 0: Button C
@@ -46,6 +49,76 @@ s32 mo_y_prev[4] = { -1, -1, -1, -1 };
 // last known screen/window size
 static s32 mo_width;
 static s32 mo_height;
+
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+static std::mutex stereoViewportMutex;
+static struct {
+	int width = 0;
+	int height = 0;
+	Rect leftEye;
+	Rect rightEye;
+	float shiftX = 0.f;
+	float shiftY = 0.f;
+	float scaleX = 1.f;
+} stereoViewport;
+
+void SetMouseStereoViewport(int width, int height, const Rect& leftEye, const Rect& rightEye,
+		float shiftX, float shiftY, bool scene, float displayAspect)
+{
+	// The widescreen scene renders more world around the centered Dreamcast aim range.
+	const float scaleX = scene && config::Widescreen ? 1.f / getWidescreenHorizontalScale(displayAspect) : 1.f;
+	std::lock_guard<std::mutex> lock(stereoViewportMutex);
+	stereoViewport = {width, height, leftEye, rightEye, shiftX + (1.f - scaleX) * 0.5f, shiftY, scaleX};
+}
+
+bool GetMouseStereoViewport(unsigned eye, int width, int height, Rect& rect, float& shiftX, float& shiftY, float& scaleX)
+{
+	std::lock_guard<std::mutex> lock(stereoViewportMutex);
+	if (eye > 1 || width <= 0 || height <= 0 || width != stereoViewport.width || height != stereoViewport.height)
+		return false;
+	const Rect& eyeRect = eye == 0 ? stereoViewport.leftEye : stereoViewport.rightEye;
+	if (eyeRect.size.x <= 0 || eyeRect.size.y <= 0)
+		return false;
+	rect = eyeRect;
+	shiftX = stereoViewport.shiftX;
+	shiftY = stereoViewport.shiftY;
+	scaleX = stereoViewport.scaleX;
+	return true;
+}
+
+void ClearMouseStereoViewport()
+{
+	std::lock_guard<std::mutex> lock(stereoViewportMutex);
+	stereoViewport.width = 0;
+}
+
+static void mapStereoMousePosition(int x, int y, int width, int height, s32& guestX, s32& guestY)
+{
+	if (width <= 0 || height <= 0 || !stereo_sbs::requested(config::RendererType.get()))
+		return;
+
+	std::lock_guard<std::mutex> lock(stereoViewportMutex);
+	if (stereoViewport.width <= 0 || stereoViewport.height <= 0)
+		return;
+
+	// SDL reports logical window coordinates, while the renderer uses drawable pixels.
+	const float screenX = (float)x * stereoViewport.width / width;
+	const float screenY = (float)y * stereoViewport.height / height;
+	const Rect& eye = screenX < stereoViewport.width / 2 ? stereoViewport.leftEye : stereoViewport.rightEye;
+	if (eye.size.x <= 0 || eye.size.y <= 0)
+		return;
+
+	const float eyeX = (screenX - eye.origin.x) / eye.size.x;
+	const float eyeY = (screenY - eye.origin.y) / eye.size.y;
+	if (eyeX < 0.f || eyeX >= 1.f || eyeY < 0.f || eyeY >= 1.f)
+	{
+		guestX = guestY = -1;
+		return;
+	}
+	guestX = (s32)std::floor((eyeX - stereoViewport.shiftX) * 640.f / stereoViewport.scaleX);
+	guestY = (s32)std::floor((eyeY - stereoViewport.shiftY) * 480.f);
+}
+#endif
 
 void Mouse::setAbsPos(int x, int y, int width, int height) {
 	SetMousePosition(x, y, width, height, maple_port());
@@ -74,10 +147,20 @@ void Mouse::setButton(Button button, bool pressed)
 		else
 			mo_buttons[maple_port()] |= 1 << (int)button;
 	}
-	if ((gui_is_open() || gui_mouse_captured()) && !is_detecting_input())
-		// Don't register mouse clicks as gamepad presses when gui is open
-		// This makes the gamepad presses to be handled first and the mouse position to be ignored
-		return;
+	const u32 buttonBit = 1u << button;
+	if (pressed)
+	{
+		if ((gui_is_open() || gui_mouse_captured()) && !is_detecting_input())
+			return;
+		mappedButtonPresses |= buttonBit;
+	}
+	else
+	{
+		// Release only presses routed to the mapper, even if the UI now owns the mouse.
+		if ((mappedButtonPresses & buttonBit) == 0)
+			return;
+		mappedButtonPresses &= ~buttonBit;
+	}
 	gamepad_btn_input(button, pressed);
 }
 
@@ -145,6 +228,10 @@ void SetMousePosition(int x, int y, int width, int height, u32 mouseId)
 	mo_width = width;
 	mo_height = height;
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	const int screenX = x;
+	const int screenY = y;
+#endif
 	if (config::Rotate90)
 	{
 		int t = y;
@@ -156,6 +243,10 @@ void SetMousePosition(int x, int y, int width, int height, u32 mouseId)
 	mo_x_abs[mouseId] = x;
 	mo_y_abs[mouseId] = y;
 
+#ifdef HOLLYCAST_HAVE_STEREO_SBS
+	// Keep relative deltas continuous when the pointer crosses the seam between eyes.
+	mapStereoMousePosition(screenX, screenY, mo_width, mo_height, mo_x_abs[mouseId], mo_y_abs[mouseId]);
+#endif
 	if (mo_x_prev[mouseId] != -1)
 	{
 		std::lock_guard<std::mutex> lock(relPosMutex);

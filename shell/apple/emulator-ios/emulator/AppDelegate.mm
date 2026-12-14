@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 	Copyright (c) 2014 Lounge Katt. All rights reserved.
 
 	This file is part of Flycast.
@@ -22,7 +23,9 @@
 //
 #import "AppDelegate.h"
 #import <AVFoundation/AVFoundation.h>
+#import <OpenGLES/EAGL.h>
 
+#include <exception>
 #include <mach/task.h>
 #include <mach/mach_init.h>
 #include "emulator.h"
@@ -34,6 +37,8 @@ static bool emulatorRunning;
 
 @implementation AppDelegate {
 	NSURL *openedURL;
+	std::vector<u8> autosaveThumbnail;
+	bool lifecycleStateSaved;
 }
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
@@ -64,6 +69,8 @@ static bool emulatorRunning;
 {
     // Sent when the application is about to move from active to inactive state. This can occur for certain types of temporary interruptions (such as an incoming phone call or SMS message) or when the user quits the application and it begins the transition to the background state.
     // Use this method to pause ongoing tasks, disable timers, and throttle down OpenGL ES frame rates. Games should use this method to pause the game.
+	autosaveThumbnail.clear();
+	lifecycleStateSaved = false;
 	emulatorRunning = emu.running();
 	if (emulatorRunning)
 	{
@@ -74,6 +81,17 @@ static bool emulatorRunning;
 			emu.unloadGame();
 		}
 	}
+	// OpenGL readback is only legal before the app enters the background.
+	if (config::AutoSaveState && !settings.content.path.empty() && dc_savestateAllowed()
+			&& [EAGLContext currentContext] != nil)
+	{
+		try {
+			gui_captureStateThumbnail(autosaveThumbnail);
+		} catch (const std::exception& e) {
+			autosaveThumbnail.clear();
+			WARN_LOG(SAVESTATE, "Could not capture iOS autosave thumbnail: %s", e.what());
+		}
+	}
 }
 
 - (void)applicationDidEnterBackground:(UIApplication *)application
@@ -81,7 +99,8 @@ static bool emulatorRunning;
     // Use this method to release shared resources, save user data, invalidate timers, and store enough application state information to restore your application to its current state in case it is terminated later. 
     // If your application supports background execution, this method is called instead of applicationWillTerminate: when the user quits.
 	if (config::AutoSaveState && !settings.content.path.empty())
-		dc_savestate(config::SavestateSlot);
+		lifecycleStateSaved = dc_savestate(dc_getAutoSaveSlot(), autosaveThumbnail.data(), autosaveThumbnail.size());
+	autosaveThumbnail.clear();
 }
 
 - (void)applicationWillEnterForeground:(UIApplication *)application
@@ -92,6 +111,8 @@ static bool emulatorRunning;
 - (void)applicationDidBecomeActive:(UIApplication *)application
 {
     // Restart any tasks that were paused (or not yet started) while the application was inactive. If the application was previously in the background, optionally refresh the user interface.
+	autosaveThumbnail.clear();
+	lifecycleStateSaved = false;
 	if (emulatorRunning)
 	{
 		emu.start();
@@ -102,6 +123,8 @@ static bool emulatorRunning;
 - (void)applicationWillTerminate:(UIApplication *)application
 {
     // Called when the application is about to terminate. Save data if appropriate. See also applicationDidEnterBackground:.
+	if (lifecycleStateSaved)
+		dc_skipAutoSaveOnNextUnload();
 	flycast_term();
 	LogManager::Shutdown();
 }

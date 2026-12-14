@@ -24,6 +24,7 @@
 #ifdef USE_EGL
 #include "types.h"
 #include "cfg/option.h"
+#include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 
 #ifndef EGL_OPENGL_ES3_BIT
@@ -102,7 +103,20 @@ bool EGLGraphicsContext::init()
 		int num_config;
 
 		EGLConfig config;
-		EGLBoolean configChosen = eglChooseConfig(display, pi32ConfigAttribs, &config, 1, &num_config);
+		EGLBoolean configChosen = EGL_FALSE;
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+		// Keep the display context compatible with a MediaCodec input surface.
+		constexpr EGLint recordableAndroid = 0x3142;
+		const EGLint recordableAttribs[] = {
+			EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+			EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+			EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+			recordableAndroid, EGL_TRUE, EGL_NONE
+		};
+		configChosen = eglChooseConfig(display, recordableAttribs, &config, 1, &num_config);
+#endif
+		if (!configChosen || num_config != 1)
+			configChosen = eglChooseConfig(display, pi32ConfigAttribs, &config, 1, &num_config);
 #ifdef USE_HIKARU
 		if ((!configChosen || num_config != 1) && forHikaru)
 		{
@@ -250,12 +264,18 @@ void EGLGraphicsContext::swap()
 
 void EGLGraphicsContext::changeSwapInterval()
 {
-	if (!gameSwapIntervalChanged && swapOnVSync == (!settings.input.fastForwardMode && config::VSync))
+	const bool useVariableRefresh = !settings.input.fastForwardMode && config::VariableRefreshRate;
+	const bool onVSync = !settings.input.fastForwardMode && (config::VSync || useVariableRefresh);
+	const bool useSingleRefresh = useVariableRefresh || (onVSync && mainui_frame_pacing_active());
+	if (!gameSwapIntervalChanged && swapOnVSync == onVSync && singleRefresh == useSingleRefresh)
 		return;
-	swapOnVSync = (!settings.input.fastForwardMode && config::VSync);
+	swapOnVSync = onVSync;
+	singleRefresh = useSingleRefresh;
 	gameSwapIntervalChanged = false;
 	currentSwapInterval = 0;
-	if (swapOnVSync)
+	if (singleRefresh)
+		currentSwapInterval = 1;
+	else if (swapOnVSync)
 	{
 		if (settings.display.refreshRate > 60.f)
 			currentSwapInterval = settings.display.refreshRate / 60.f * gameSwapInterval;

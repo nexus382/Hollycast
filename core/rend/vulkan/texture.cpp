@@ -675,13 +675,14 @@ void Texture::deferDeleteResource(FlightManager *manager)
 	manager->addToFlight(new ResourceDeleter(this));
 }
 
-void FramebufferAttachment::Init(u32 width, u32 height, vk::Format format, const vk::ImageUsageFlags& usage, const std::string& name)
+void FramebufferAttachment::Init(u32 width, u32 height, vk::Format format, const vk::ImageUsageFlags& usage,
+		const std::string& name, bool readback)
 {
 	this->format = format;
 	this->extent = vk::Extent2D { width, height };
 	bool depth = format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD24UnormS8Uint || format == vk::Format::eD16UnormS8Uint;
 
-	if (usage & vk::ImageUsageFlagBits::eTransferSrc)
+	if (readback && (usage & vk::ImageUsageFlagBits::eTransferSrc))
 	{
 		stagingBufferData = std::make_unique<BufferData>(width * height * 4,
 				vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
@@ -699,7 +700,7 @@ void FramebufferAttachment::Init(u32 width, u32 height, vk::Format format, const
 	VmaAllocationCreateInfo allocCreateInfo = { VmaAllocationCreateFlags(), VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY };
 	if (usage & vk::ImageUsageFlagBits::eTransientAttachment)
 		allocCreateInfo.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
-	allocation = VulkanContext::Instance()->GetAllocator().AllocateForImage(*image, allocCreateInfo);
+	allocation = VulkanContext::Instance()->GetAllocator().AllocateForImage(*image, allocCreateInfo, /*checkBindResult=*/true);
 
 	if ((usage & vk::ImageUsageFlagBits::eColorAttachment) || (usage & vk::ImageUsageFlagBits::eDepthStencilAttachment))
 	{

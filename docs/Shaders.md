@@ -17,3 +17,7 @@ associated files together.
 4. With a game running, choose **Preview and Adjust** to see changes beside the
    game. Live preview requires a supported renderer and a pausable game; it is
    unavailable during online play.
+
+On supported macOS hardware, the experimental native Metal renderer also offers
+MetalFX upscaling under **Video > Rendering Options**. Spatial and optional
+temporal upscaling are described in the [Metal renderer guide](Native%20Metal%20renderer.md).

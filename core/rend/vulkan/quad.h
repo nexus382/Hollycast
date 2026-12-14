@@ -2,6 +2,7 @@
     Created on: Nov 7, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -23,6 +24,7 @@
 #include "buffer.h"
 #include "shaders.h"
 
+#include <array>
 #include <memory>
 
 struct QuadVertex
@@ -133,10 +135,14 @@ public:
 	QuadDrawer& operator=(QuadDrawer &&) = default;
 	QuadDrawer& operator=(const QuadDrawer &) = delete;
 
-	void Init(QuadPipeline *pipeline);
-	void Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4] = nullptr, bool nearestFilter = false, const float *color = nullptr);
+	static constexpr std::array<float, 2> UnclampedU{ 1.f, 0.f };
+	void Init(QuadPipeline *pipeline, bool perImageVertices = false);
+	void PrepareFrame(unsigned imageIndex);
+	void Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4] = nullptr,
+			bool nearestFilter = false, const float *color = nullptr, std::array<float, 2> uClamp = UnclampedU);
 private:
 	QuadPipeline *pipeline = nullptr;
-	std::unique_ptr<QuadBuffer> buffer;
+	bool perImageVertices = false;
+	std::vector<std::unique_ptr<QuadBuffer>> buffers;
 	std::vector<vk::UniqueDescriptorSet> descriptorSets;
 };
