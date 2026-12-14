@@ -160,17 +160,11 @@ Locations::Locations(const std::vector<std::string>& gamePaths)
 	}
 }
 
-std::vector<Entry> Locations::listSaves() const
+std::vector<Entry> Locations::listSaves(bool& incomplete) const
 {
+	incomplete = false;
 	std::vector<Entry> entries;
 	Names seenPaths, stateRoots, vmuRoots;
-	struct Source
-	{
-		std::string name;
-		std::string path;
-		bool gameFolder;
-	};
-	std::unordered_map<std::string, Source> sources;
 	const Names shared = sharedVmuNames();
 	auto scan = [&](const std::string& folder, bool vmu, const Names* stems = nullptr, bool legacy = false) {
 		Names& roots = vmu ? vmuRoots : stateRoots;
@@ -180,6 +174,12 @@ std::vector<Entry> Locations::listSaves() const
 		try {
 			contents = hostfs::storage().listContent(folder);
 		} catch (const hostfs::StorageException&) {
+			// Optional system search paths may never have been created.
+			if (stems || (!legacy && folder == nativeRoot(get_writable_data_path(""))))
+				incomplete = true;
+			for (const auto& root : configuredRoots(vmu))
+				if (folder == root)
+					incomplete = true;
 			return;
 		}
 		std::sort(contents.begin(), contents.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
@@ -194,7 +194,6 @@ std::vector<Entry> Locations::listSaves() const
 			const bool knownVmu = vmu && isKnownVmu(file.name, shared);
 			if (vmu && (stems != nullptr || legacy) && !knownVmu)
 				continue;
-			const std::string key = nameKey(file.name);
 			size_t size;
 			try {
 				size = file.size != 0 ? file.size : hostfs::storage().getFileInfo(file.path).size;
@@ -202,18 +201,10 @@ std::vector<Entry> Locations::listSaves() const
 						|| (get_file_extension(file.name) != "vmu" && !hasVmuRoot(file.path))))
 					continue;
 			} catch (const hostfs::StorageException&) {
+				incomplete = true;
 				continue;
 			}
 			const auto keyPath = pathKey(file.path);
-			const auto [previous, inserted] = sources.try_emplace(key, Source{file.name, keyPath, stems != nullptr});
-			if (!inserted)
-			{
-				const auto& source = previous->second;
-				// The first matching save wins across fallback folders. Keep distinct
-				// saves beside different games available for individual export.
-				if (source.name == file.name && !(source.path != keyPath && source.gameFolder && stems != nullptr))
-					continue;
-			}
 			if ((vmu ? size == vmuSize : size != 0) && seenPaths.insert(keyPath).second)
 				entries.push_back({file.name, file.path, size});
 		}
@@ -240,7 +231,7 @@ std::vector<Entry> Locations::listSaves() const
 	// Older releases kept their active VMU files next to the configuration file.
 	scan(nativeRoot(get_writable_config_path("")), true, nullptr, true);
 
-	std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.name < b.name; });
+	std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.name < b.name; });
 	return entries;
 }
 

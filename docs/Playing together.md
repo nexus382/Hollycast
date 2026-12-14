@@ -32,40 +32,7 @@ title or save data. Guest Wi-Fi or networks that block broadcasts may require
 manual entry. Addresses identify devices on the network and do not verify a
 player's identity.
 
-Play Online temporarily uses two standard controllers, full left-stick
-input and a single A1 VMU. Widescreen game hacks are disabled for the match
-because they change game memory. **Player 1 shares their console flash and the
-entire A1 card** with Player 2. Player 2 uses temporary copies. The connection
-test automatically sets delay. The small overlay shows ping in milliseconds
-and delay in frames. Turn off **Network Statistics** to hide it.
-
-Use **System > Pause** or return to the library to hold a match. Choose
-**Resume Game** before the timer runs out. Both players wait for the return
-countdown. **End Session** closes the match. After a Play Online session,
-**Play Again** reopens setup for a fresh match using the host's current saves.
-Each player must choose to connect again.
-
-## Private rooms over the internet
-
-Both players need compatible WebRTC builds. No HollyCast account is needed.
-
-### Join using a short code
-
-1. Launch the same game on both devices with GGPO enabled.
-2. Player 1 chooses **Host Game**. Player 2 chooses **Join Game**. Player 2 tells Player 1
-   their local address and keeps the screen open. Player 1 selects **Host for**
-   next to that address. Only approve someone you trust.
-3. Once Player 1 is waiting, Player 2 selects **Join** next to the host's
-   address. If nobody appears, use **Enter address manually** on each device.
-   The host enters Player 2's address without a port. Player 2 enters the
-   address and port on Player 1's waiting screen.
-4. For internet play, select **Internet** before choosing a role. Use
-   **Check public IPv4** and follow the internet instructions below.
-
-Nearby searches use local UDP broadcasts on port 19715. They carry no game
-title or save data. Guest Wi-Fi or networks that block broadcasts may require
-manual entry. Addresses identify devices on the network and do not verify a
-player's identity.
+### During a match
 
 Play Online temporarily uses two standard controllers, full left-stick
 input and a single A1 VMU. Widescreen game hacks are disabled for the match
@@ -82,39 +49,13 @@ Each player must choose to connect again.
 
 ## Private rooms over the internet
 
-On builds with WebRTC support, choose **Play Online > Private Room** before
-choosing **Host Game** or **Join Game**. Private rooms are for two players
-using the same Dreamcast disc revision. They use a separate connection from
-the **Nearby** and direct **Internet** options. Both players need a compatible
-HollyCast build. You do not need a HollyCast account.
-
-Select the same Dreamcast game on both devices. The lobby shows whether
-you can use an eight-digit code or need a full invite.
-
-### Invite a friend without a room server
-
-1. Expand **Room server (optional)** and clear the address on both devices.
-   Player 1 chooses **Create
-   Invite**, then **Copy Invite** or **Show QR Code**. Share it privately.
-2. Player 2 pastes the invite and chooses **Connect**. To use a QR code,
-   scan it with your phone's camera or a QR reader, copy the decoded text,
-   then choose **Paste** in HollyCast. There is no in-app camera permission.
-3. Player 2 sends the **Copy Reply** text or its QR code back. Player 1
-   pastes it into **Player 2's reply** and selects **Check Reply**.
-4. Compare the verification codes with each other over a trusted channel.
-   If they match, both players choose **Codes Match — Start Game**.
-   If they differ, go back and start again with a new invite.
-
-Full invites contain connection details and a secret. Treat them like a
-password. Do not post them publicly or include them in bug reports. The
-clipboard can retain a copy after the room closes. If a QR code is too large
-to display, use Copy instead. Room setup expires after about three minutes.
+On WebRTC builds, start the same game on both devices with GGPO enabled.
+HollyCast opens **Private Room** automatically.
 
 ### Join using a short code
 
-1. Choose **Private Room** on both devices. HollyCast uses the public room
-   service by default. If you changed **Room server (optional)**, use the same
-   address on both devices. The default is `https://hollycast-netplay-rooms.tnt-studios-607.workers.dev`.
+1. Use the default room service on both devices. If you configured a custom
+   server, both players need the same address.
 2. Player 1 chooses **Host Game** and **Create Room Code**. Share all eight
    digits privately, including any leading zeroes. The code expires after
    three minutes. **Copy Room Code** and **Show QR Code** are also available.
@@ -133,6 +74,25 @@ encrypted WebRTC data channels. Player 2 still receives Player 1's console
 flash and A1 card, so only approve someone you trust. These protections
 apply to **Private Room**. Direct IP and Nearby play keep their original
 network protocol.
+
+### Invite a friend without a room server
+
+1. To use manual invites, set `NetplayRoomServer` to an empty value in the
+   `[network]` section of both configuration files before starting HollyCast.
+   Player 1 chooses **Create Invite**, then **Copy Invite** or **Show QR Code**. Share it privately.
+2. Player 2 pastes the invite and chooses **Connect**. To use a QR code,
+   scan it with your phone's camera or a QR reader, copy the decoded text,
+   then choose **Paste** in HollyCast. There is no in-app camera permission.
+3. Player 2 sends the **Copy Reply** text or its QR code back. Player 1
+   pastes it into **Player 2's reply** and selects **Check Reply**.
+4. Compare the verification codes with each other over a trusted channel.
+   If they match, both players choose **Codes Match — Start Game**.
+   If they differ, go back and start again with a new invite.
+
+Full invites contain connection details and a secret. Treat them like a
+password. Do not post them publicly or include them in bug reports. The
+clipboard can retain a copy after the room closes. If a QR code is too large
+to display, use Copy instead. Room setup expires after about three minutes.
 
 ### Connections and recovery
 
@@ -178,6 +138,12 @@ reply polls about once a second for ten seconds, then every three seconds.
 Gameplay does not poll the service unless
 the connection needs repair.
 
+Under **Observability > Events**, filter by `service` for `netplay` or `remote_play`.
+Creation, successful reads and conflicts count signaling messages. A match uses
+several messages and gameplay runs between peers. Remote Play also reports
+unavailable codes. Logging runs inside the mailbox with a fixed URL to keep
+codes and addresses out of messages. Automatic invocation logs are off.
+
 To try it locally, run `npx wrangler@4.173.1 dev --local --ip 127.0.0.1 --port 19718`
 from `tools/netplay/cloudflare`. With either local server, set NetplayRoomServer in the network configuration to
 `http://127.0.0.1:19718` on two clients on the same computer. Run
@@ -194,6 +160,8 @@ Never put an account token in HollyCast or in the room address.
 ## Manual setup for Dreamcast and arcade
 
 1. On both devices, open **Settings > Network** and select **GGPO rollback**.
+   On WebRTC builds, expand **Manual connection for arcade games** for arcade play.
+   Dreamcast disc games use the private room lobby on these builds.
 2. On the same network, enter each other's Wi-Fi or Ethernet address from
    **Your local address**. For internet play, use **Check public IPv4** and
    follow the steps below.

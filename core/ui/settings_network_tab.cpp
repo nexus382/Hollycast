@@ -476,44 +476,49 @@ void renderNetworkTab()
 				if (config::GGPOEnable)
 				{
 #if defined(USE_GGPO) && defined(HOLLYCAST_HAVE_WEBRTC)
-					if (!game_started && !gui_has_held_netplay_session())
-					{
+					const bool canConfigure = !game_started && !gui_has_held_netplay_session();
+					if (canConfigure)
 						ImGui::TextWrapped("%s", T("Select a Dreamcast game in your library to host or join a private room with an eight-digit code."));
+					if (canConfigure && ImGui::TreeNode("GGPODirect", "%s", T("Manual connection for arcade games")))
+#endif
+					{
+						RenderGeneralToggleSettingRow(
+							"PlayAsPlayer1",
+							ICON_FA_USER,
+							T("Play as Player 1"),
+							T("Host the game session"),
+							static_cast<bool>(config::ActAsServer),
+							[](bool enabled) { config::ActAsServer = enabled; },
+							T(
+								"Play as Player 1\n"
+								"When enabled, you host the session (Player 1).\n"
+								"Deselect to connect as Player 2."
+							));
+
+#ifdef USE_GGPO
+						renderGgpoLocalAddresses();
+#endif
+
+						RenderGeneralTextInputSettingRow(
+							"GGPONetPeerRow",
+							ICON_FA_NETWORK_WIRED,
+							T("Other player's address"),
+							config::ActAsServer ? T("Enter Player 2's address.") : T("Enter Player 1's address. If their waiting screen shows a port, include it with the address."),
+							[]() {
+								InputText("##PeerInput", &config::NetworkServer.get(),
+									ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
+									dnsCharFilter);
+							},
+							T("Enter the other player's IP address and optional port."));
+
+#ifdef USE_GGPO
+						renderGgpoInternetAddress(config::ActAsServer);
+#endif
+#if defined(USE_GGPO) && defined(HOLLYCAST_HAVE_WEBRTC)
+						ImGui::TreePop();
+#endif
 					}
-#else
-					RenderGeneralToggleSettingRow(
-						"PlayAsPlayer1",
-						ICON_FA_USER,
-						T("Play as Player 1"),
-						T("Host the game session"),
-						static_cast<bool>(config::ActAsServer),
-						[](bool enabled) { config::ActAsServer = enabled; },
-						T(
-							"Play as Player 1\n"
-							"When enabled, you host the session (Player 1).\n"
-							"Deselect to connect as Player 2."
-						));
-
-#ifdef USE_GGPO
-					renderGgpoLocalAddresses();
-#endif
-
-					RenderGeneralTextInputSettingRow(
-						"GGPONetPeerRow",
-						ICON_FA_NETWORK_WIRED,
-						T("Other player's address"),
-						config::ActAsServer ? T("Enter Player 2's address.") : T("Enter Player 1's address. If their waiting screen shows a port, include it with the address."),
-						[]() {
-							InputText("##PeerInput", &config::NetworkServer.get(),
-								ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-								dnsCharFilter);
-						},
-						T("Enter the other player's IP address and optional port."));
-
-#ifdef USE_GGPO
-					renderGgpoInternetAddress(config::ActAsServer);
-#endif
-
+#if !defined(USE_GGPO) || !defined(HOLLYCAST_HAVE_WEBRTC)
 					if (config::ActAsServer)
 #endif
 						RenderGeneralToggleSettingRow(

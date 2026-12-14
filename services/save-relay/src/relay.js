@@ -16,6 +16,12 @@ function reply(status, body) {
   });
 }
 
+// Use a readable dashboard message without logging request headers or codes.
+function logConnection(event, direction, reason, counters) {
+  const message = [direction, event, reason].filter(Boolean).join(" ");
+  console.log({ message, event, direction, reason, ...counters });
+}
+
 export default {
   async fetch(request, env) {
     const { pathname, search } = new URL(request.url);
@@ -30,9 +36,10 @@ export default {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return reply(426, "WebSocket upgrade required");
 
+    const direction = pathname === "/v1/send" ? "send" : "receive";
     const code = request.headers.get("X-Hollycast-Code") ?? "";
     if (code.length !== 8 || !/^[0-9]{8}$/.test(code)) {
-      console.log({ event: "connection_rejected", reason: "invalid_code" });
+      logConnection("connection_rejected", direction, "invalid_code");
       return reply(400, "Invalid code");
     }
 
@@ -42,7 +49,7 @@ export default {
         return reply(503, "Relay unavailable");
       const { success } = await env.CONNECTION_LIMIT.limit({ key: ip });
       if (!success) {
-        console.log({ event: "connection_rejected", reason: "rate_limited" });
+        logConnection("connection_rejected", direction, "rate_limited");
         return reply(429, "Too many connection attempts");
       }
       return await env.SESSIONS.getByName(code).fetch(request);
@@ -61,7 +68,7 @@ export class SaveRelay extends DurableObject {
       this.expireSockets(now);
 
       if (role === "send" && reservation > now) {
-        console.log({ event: "connection_rejected", direction: role, reason: "code_in_use" });
+        logConnection("connection_rejected", role, "code_in_use");
         return reply(409, "Code in use");
       }
 
@@ -69,11 +76,11 @@ export class SaveRelay extends DurableObject {
       const senderState = sender?.deserializeAttachment();
       if (role === "receive") {
         if (!senderState || reservation <= now) {
-          console.log({ event: "connection_rejected", direction: role, reason: "code_unavailable" });
+          logConnection("connection_rejected", role, "code_unavailable");
           return reply(404, "Code unavailable");
         }
         if (senderState.paired) {
-          console.log({ event: "connection_rejected", direction: role, reason: "already_paired" });
+          logConnection("connection_rejected", role, "already_paired");
           return reply(409, "Code in use");
         }
       }
@@ -100,7 +107,7 @@ export class SaveRelay extends DurableObject {
         return reply(503, "Relay unavailable");
       }
 
-      console.log({ event: "connection_opened", direction: role });
+      logConnection("connection_opened", role);
 
       return new Response(null, { status: 101, webSocket: client });
     });
@@ -117,6 +124,7 @@ export class SaveRelay extends DurableObject {
     }
 
     if (state.paired && state.role === "receive" && message === "done") {
+      logConnection("download_acknowledged", state.role);
       this.closeSession(state.session, 1000, "done");
       return;
     }
@@ -169,7 +177,7 @@ export class SaveRelay extends DurableObject {
   webSocketClose(ws) {
     const state = ws.deserializeAttachment();
     if (state) {
-      console.log({ event: "connection_closed", direction: state.role, bytes: state.bytes, messages: state.messages });
+      logConnection("connection_closed", state.role, undefined, { bytes: state.bytes, messages: state.messages });
       this.closeSession(state.session, 1001, "disconnected", "disconnected", ws);
     }
   }

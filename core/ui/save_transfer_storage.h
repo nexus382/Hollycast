@@ -13,7 +13,7 @@ class Locations
 {
 public:
 	explicit Locations(const std::vector<std::string>& gamePaths);
-	std::vector<Entry> listSaves() const;
+	std::vector<Entry> listSaves(bool& incomplete) const;
 	std::string localStateName(const std::string& name) const;
 	std::string destinationFor(const Entry& entry) const;
 	bool destinationExists(const Entry& entry) const;

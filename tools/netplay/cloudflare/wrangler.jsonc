@@ -6,7 +6,9 @@
   "workers_dev": true,
   "preview_urls": false,
   "send_metrics": false,
-  "observability": { "enabled": false },
+  "observability": {
+    "logs": { "enabled": true, "invocation_logs": false }
+  },
   "durable_objects": {
     "bindings": [{ "name": "MAILBOXES", "class_name": "RoomMailbox" }]
   },

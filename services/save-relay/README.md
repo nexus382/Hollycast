@@ -33,7 +33,7 @@ The public host is set by `HOLLYCAST_SAVE_RELAY_HOST` in [core/ui/CMakeLists.txt
 
 - A valid code accepts one receiver. Session alarms expire unused codes after five minutes and paired sessions after 30 minutes. Reconnecting needs a new code.
 - Both connections use WSS. Inside those connections the two apps establish a separate TLS 1.3 session with an ephemeral certificate. The comparison number comes from that session's key exporter with committed random contributions from both peers. The eight digits only locate a session. The second comparison authenticates it.
-- The Worker can see connection metadata, the code, timing, and sizes. It forwards opaque frames. Save contents and names are never written to Durable Object storage. Socket attachments hold only session state and counters. Worker observability is off by default.
+- The Worker can see connection metadata, the code, timing, and sizes. It forwards opaque frames. Save contents and names are never written to Durable Object storage. Socket attachments hold only session state and counters. In Workers Logs, count download_acknowledged for receiver acknowledgements. A closed socket alone does not establish delivery. Import decisions stay local.
 - One 1 MiB chunk is outstanding at a time. The sender waits for the receiver to flush and close its temporary file before reporting delivery. Local bundle validation and the user's import decision follow separately.
 - The Worker limits connection attempts per IP and Cloudflare location, session lifetime, frames, and bytes. The free plan still has shared daily limits. Exhaustion can interrupt transfers. Use local network or file transfer until service recovers. No automatic paid fallback is configured.
 

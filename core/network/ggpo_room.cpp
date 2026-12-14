@@ -143,6 +143,8 @@ struct PrivateRoom::Impl
 				return std::string(body.begin(), body.end());
 			if (!send.empty() && (status == 201 || status == 204))
 				return send;
+			if (status == 429)
+				throw RoomError{ T("Too many room requests. Wait a minute, then create a new room.") };
 			// A code is displayed only after registration. A missing locator is
 			// an expired or mistyped code, not an answer still being prepared.
 			if (locator && status == 404 && send.empty())
@@ -364,8 +366,9 @@ struct PrivateRoom::Impl
 			}
 			show(Stage::Connecting, T("Waiting for the other player to confirm..."));
 		}
-		// Only the approved peer receives the next reconnect key. Having the
-		// original invitation alone must never allow a player to take over.
+		// The first exchange establishes a private recovery key after approval.
+		// On subsequent routes this exchange confirms the control channel works
+		// in both directions, but the recovery key stays tied to the session.
 		std::string next;
 		if (host)
 		{
@@ -411,7 +414,7 @@ struct PrivateRoom::Impl
 			if (!invite::validCode(key) || (!host && fullInvite != manual))
 				throw RoomError{ T("Enter an eight-digit room code or use a full invite without a server.") };
 		}
-		std::string next = connect(key, fullInvite ? invitation.substr(dot + 1) : "", 0, paired);
+		const std::string recoveryKey = connect(key, fullInvite ? invitation.substr(dot + 1) : "", 0, paired);
 		if (manual)
 			return;
 		// Do not read the reliable channel until the guest has adopted the saves.
@@ -439,9 +442,11 @@ struct PrivateRoom::Impl
 				}
 			repairing = true;
 			try {
-				next = connect(next, {}, ++attempt);
+				// A queued "ready" may be lost along with the new route. Use the
+				// original approved session key and unique attempt numbers so both
+				// peers still agree on the next mailbox after a one-sided failure.
+				connect(recoveryKey, {}, ++attempt);
 				interrupted = false;
-				attempt = 0;
 			} catch (...) {
 				// Keep the old path and the monitor alive. A later attempt uses
 				// fresh mailboxes, even if the previous POST reached the server.

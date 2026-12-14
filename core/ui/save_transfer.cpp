@@ -62,11 +62,13 @@ struct Result
 	std::string outputName;
 	std::string importedNames;
 	size_t imported = 0;
+	bool incompleteScan = false;
 };
 
 Mode mode = Mode::Export;
 Method method = Method::File;
 std::atomic<bool> transferCancelled{false};
+bool incompleteScan = false;
 bool openRequested = false;
 bool pickerPending = false;
 bool closeAfterDiscard = false;
@@ -254,7 +256,7 @@ Result exportSaves(const std::string& path, const std::vector<Row>& selected)
 }
 
 Result importSaves(const std::string& path, const std::vector<Row>& selected,
-		const std::vector<std::string>& games)
+		const std::vector<std::string>& games, std::unordered_set<std::string> reserved)
 {
 	Result result;
 	try {
@@ -263,7 +265,6 @@ Result importSaves(const std::string& path, const std::vector<Row>& selected,
 		const Locations locations(games);
 		// Reserve fixed destinations first. An alternate slot must never take
 		// the place of a different state arriving in the same batch.
-		std::unordered_set<std::string> reserved;
 		std::vector<std::string> targets;
 		targets.reserve(selected.size());
 		for (const auto& row : selected)
@@ -276,7 +277,7 @@ Result importSaves(const std::string& path, const std::vector<Row>& selected,
 			auto key = name;
 			string_tolower(key);
 			if (!reserved.insert(key).second)
-				throw std::runtime_error(T("Two selected saves have the same destination. Choose a different name or deselect one."));
+				throw std::runtime_error(T("Another save in this bundle uses that name. Choose a different name."));
 		}
 		for (size_t i = 0; i < selected.size(); ++i)
 		{
@@ -342,6 +343,7 @@ Result importSaves(const std::string& path, const std::vector<Row>& selected,
 void setMode(Mode next)
 {
 	mode = next;
+	incompleteScan = false;
 	message.clear();
 	bundlePath.clear();
 	stagedInput.reset();
@@ -352,7 +354,7 @@ void setMode(Mode next)
 		pending = std::async(std::launch::async, [](const std::vector<std::string>& games) {
 			Result result;
 			std::unordered_map<std::string, size_t> first;
-			for (auto& entry : Locations(games).listSaves())
+			for (auto& entry : Locations(games).listSaves(result.incompleteScan))
 			{
 				auto key = entry.name;
 				string_tolower(key);
@@ -574,7 +576,16 @@ void startImport()
 {
 	message.clear();
 	operation = Operation::Import;
-	pending = std::async(std::launch::async, importSaves, bundlePath, selectedRows(), gamePaths());
+	// Keep unselected names available for a later import from this same bundle.
+	std::unordered_set<std::string> reserved;
+	for (const auto& row : rows)
+		if (!row.selected && !row.incompatible)
+		{
+			auto name = row.entry.name;
+			string_tolower(name);
+			reserved.insert(std::move(name));
+		}
+	pending = std::async(std::launch::async, importSaves, bundlePath, selectedRows(), gamePaths(), std::move(reserved));
 }
 
 void checkOperation()
@@ -594,6 +605,7 @@ void checkOperation()
 				return;
 			}
 			rows = std::move(result.preview);
+			incompleteScan = result.incompleteScan;
 			stagedInput = std::move(result.stagedInput);
 			if (stagedInput)
 				bundlePath = stagedInput->temporaryPath();
@@ -769,6 +781,8 @@ void draw()
 #endif
 #endif
 		ImGui::Separator();
+		if (mode == Mode::Export && incompleteScan)
+			ImGui::TextWrapped("%s", T("Some saves or folders could not be read. Check folder permissions before relying on this backup."));
 		if (mode == Mode::Import && method == Method::File)
 		{
 			ImGui::TextWrapped("%s", T("Open a .hollysave file to review its contents before importing."));

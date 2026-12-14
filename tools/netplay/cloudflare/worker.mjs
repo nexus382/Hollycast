@@ -103,7 +103,10 @@ export default {
                 return reply(400);
         }
         const id = remoteCode ? `remote:${remoteCode}` : netplayId;
-        const response = await env.MAILBOXES.getByName(id).fetch('https://mailbox.invalid/', {
+        // Cloudflare includes the request URL in custom events. Log only inside
+        // the mailbox, using fixed URLs that contain no room identifiers.
+        const endpoint = remoteCode ? 'https://mailbox.invalid/remote' : 'https://mailbox.invalid/netplay';
+        const response = await env.MAILBOXES.getByName(id).fetch(endpoint, {
             method: request.method, body,
         });
         if (!remoteCode || request.method === 'POST')
@@ -132,20 +135,33 @@ export class RoomMailbox {
     }
 
     async fetch(request) {
+        const remote = new URL(request.url).pathname === '/remote';
+        const service = remote ? 'remote_play' : 'netplay';
         const body = request.method === 'POST' ? await request.text() : null;
         // Keep the check and first write synchronous so concurrent answers cannot
         // overwrite each other. A retry never extends the original expiry.
         const now = Date.now();
         const entry = this.storage.kv.get('signal');
         const live = entry && entry.expiresAt > now;
-        if (body === null)
+        if (body === null) {
+            // Empty GGPO polls are normal while waiting for the other player.
+            if (live || remote) {
+                const event = live ? 'signal_read' : 'code_unavailable';
+                console.log({ message: service + ' ' + event, service, event });
+            }
             return live ? reply(200, entry.body, { 'Content-Type': 'application/octet-stream' }) : reply(404);
-        if (live)
-            return reply(entry.body === body ? 204 : 409);
+        }
+        if (live) {
+            if (entry.body === body)
+                return reply(204);
+            console.log({ message: service + ' signal_conflict', service, event: 'signal_conflict' });
+            return reply(409);
+        }
 
         const expiresAt = now + ttlMs;
         this.storage.kv.put('signal', { body, expiresAt });
         await this.storage.setAlarm(expiresAt);
+        console.log({ message: service + ' signal_created', service, event: 'signal_created' });
         return reply(201);
     }
 

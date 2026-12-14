@@ -122,7 +122,8 @@ void exerciseRoom(const std::string& server)
 	auto player2 = guest.transport();
 	checkPacket(player1, player2);
 	checkPacket(player2, player1);
-	if (!server.empty())
+	// A second repair must use fresh mailboxes while the first ones are still live.
+	for (int repair = 0; !server.empty() && repair < 2; ++repair)
 	{
 		// Keep the original GGPO transport handles while changing ICE routes.
 		// Only one player sees packet loss. The other must follow the repair.

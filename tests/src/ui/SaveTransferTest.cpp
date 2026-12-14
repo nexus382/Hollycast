@@ -10,6 +10,7 @@
 #include "ui/save_transfer_internet.h"
 #include "ui/save_transfer_storage.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -56,6 +57,25 @@ TEST_F(SaveTransferTest, UsesLocalGameSpellingOnlyForUnambiguousStates)
 	EXPECT_EQ("CRAZY TAXI_99.state", locations.localStateName("CRAZY TAXI_99.state"));
 	EXPECT_EQ("RACER.state", locations.localStateName("RACER.state"));
 	EXPECT_EQ("Other.state", locations.localStateName("Other.state"));
+}
+
+TEST_F(SaveTransferTest, ListsDistinctCopiesAndIgnoresEmptyShadows)
+{
+	const auto custom = folder / "custom";
+	ASSERT_TRUE(std::filesystem::create_directory(custom));
+	config::SavestatePath = std::vector<std::string>{custom.string(), folder.string()};
+	std::ofstream(folder / "Transfer duplicate.state") << "first";
+	std::ofstream(custom / "Transfer duplicate.state") << "second";
+	std::ofstream(folder / "Transfer fallback.state") << "valid";
+	std::ofstream(custom / "Transfer fallback.state").close();
+	bool incomplete;
+	const auto entries = Locations({}).listSaves(incomplete);
+	EXPECT_EQ(2, std::count_if(entries.begin(), entries.end(), [](const Entry& entry) {
+		return entry.name == "Transfer duplicate.state";
+	}));
+	EXPECT_EQ(1, std::count_if(entries.begin(), entries.end(), [](const Entry& entry) {
+		return entry.name == "Transfer fallback.state" && entry.size == 5;
+	}));
 }
 
 TEST_F(SaveTransferTest, KeepBothReservesIncomingSlotsAndNeverUsesAutosave)

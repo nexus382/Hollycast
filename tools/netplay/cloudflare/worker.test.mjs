@@ -35,6 +35,28 @@ function fixture() {
     return { env, boxes, send };
 }
 
+test('room events use fixed internal URLs and skip empty GGPO polls', async t => {
+    const { send, env } = fixture();
+    const logged = t.mock.method(console, 'log', () => {});
+    const urls = [];
+    const getByName = env.MAILBOXES.getByName;
+    env.MAILBOXES.getByName = id => ({
+        fetch(url, options) {
+            urls.push(url);
+            return getByName(id).fetch(url, options);
+        },
+    });
+    await send('GET');
+    await send('POST', 'privateSignal');
+    await send('GET');
+    await send('GET', undefined, '/?code=01234567');
+    assert.deepEqual([...new Set(urls)], ['https://mailbox.invalid/netplay', 'https://mailbox.invalid/remote']);
+    const events = logged.mock.calls.map(call => call.arguments[0]);
+    assert.deepEqual(events.map(e => e.message),
+        ['netplay signal_created', 'netplay signal_read', 'remote_play code_unavailable']);
+    assert.doesNotMatch(JSON.stringify(events), /privateSignal|01234567|[a-f0-9]{64}/);
+});
+
 test('only one answer wins, with idempotent retries and isolated mailboxes', async () => {
     const { send } = fixture();
     assert.equal((await send('GET')).status, 404);
