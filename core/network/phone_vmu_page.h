@@ -15,101 +15,132 @@ inline constexpr char page[] = R"HTML(<!doctype html>
   color-scheme: light;
   font-family: Arial, Helvetica, sans-serif;
   color: #46534c;
-  background: #c7cdc4;
-  --shell: #e4e7dc;
-  --shell-light: #f7f8ef;
-  --shell-edge: #b6c0b0;
-  --print: #707c70;
+  background: #b1b3ae;
+  --shell: #e2e0d4;
+  --shell-light: #fbf8ed;
+  --shell-edge: #b8b8ad;
+  --seam: #8e8f82;
+  --print: #555850;
+  --logo: #b85938;
   --lcd: #9eb3a5;
-  --key-light: #c4ced0;
-  --key-dark: #96a5aa;
+  --key-light: #d1d9d9;
+  --key-dark: #8e9d9f;
+}
+body[data-shell="smoke"] {
+  --shell: #353a42; --shell-light: #616975; --shell-edge: #23262c;
+  --seam: #12171c; --print: #edf0eb; --logo: #ff9568;
+  --key-light: #808b94; --key-dark: #49545b;
+}
+body[data-shell="blue"] {
+  --shell: #3585bc; --shell-light: #79c4e9; --shell-edge: #246291;
+  --seam: #164568; --print: #112e45; --logo: #153c5c;
+  --key-light: #d5ecf0; --key-dark: #86a9b8;
+}
+body[data-shell="lavender"] {
+  --shell: #c6badb; --shell-light: #eee6f6; --shell-edge: #9f91ba;
+  --seam: #766787; --print: #493d60; --logo: #775393;
+  --key-light: #e2dae9; --key-dark: #a398b1;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-/* Suppress double-tap zoom on the casing and overlay as well as the LCD/buttons. */
+/* Suppress double-tap zoom on the casing and overlays. */
 html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: manipulation; }
 body { user-select: none; -webkit-user-select: none; }
 
-/* The viewport is the moulded casing, with no surrounding page or device card. */
+/* The casing spans the safe viewport and leaves room for the status overlay. */
 .device {
-  container-type: size;
   position: fixed;
   inset: 0;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) clamp(185px, 30vh, 300px);
-  gap: clamp(8px, 1.8vh, 18px);
-  padding: max(8px, env(safe-area-inset-top)) clamp(10px, 3vw, 22px)
-    max(34px, env(safe-area-inset-bottom));
-  border: 1px solid #b9c2b3;
-  border-radius: 14px 14px 54px 54px / 14px 14px 28px 28px;
-  background: linear-gradient(105deg, #f1f3e9 0%, var(--shell) 14%, #e7eade 75%, #d9dfd0 100%);
-  box-shadow: inset 3px 0 3px #ffffffb0, inset -4px 0 4px #a1ae9c50,
-    inset 0 -5px 3px #9ba99450, inset 0 2px 1px #fff;
+  grid-template: var(--case-layout, "brand" auto "lcd" minmax(0, 1fr) "keys" clamp(178px, 29dvh, 254px) / minmax(0, 1fr));
+  gap: clamp(8px, 1.8dvh, 16px);
+  padding: max(8px, env(safe-area-inset-top)) max(clamp(13px, 4vw, 32px), env(safe-area-inset-right))
+    max(var(--case-bottom, 29px), env(safe-area-inset-bottom)) max(clamp(13px, 4vw, 32px), env(safe-area-inset-left));
+  border: 1px solid var(--seam);
+  border-radius: 15px 15px 54px 54px / 15px 15px 28px 28px;
+  background: var(--case-grain, none), linear-gradient(112deg, var(--shell-light), var(--shell) 28% 78%, var(--shell-edge));
+  box-shadow: inset 3px 2px 4px #fff7, inset -4px -5px 7px #131b2744;
 }
-.device::before, .device::after {
+body[data-shell="blue"] .device {
+  --case-grain: repeating-linear-gradient(90deg, #164d720b 0 11px, #b5e5fd19 12px 13px),
+    radial-gradient(ellipse at 22% 0, #ddf7ff91, transparent 54%);
+}
+.device::before {
   content: '';
   position: absolute;
   pointer-events: none;
-  border-radius: 8px 8px 44px 44px / 8px 8px 22px 22px;
-}
-.device::before {
-  inset: 30px 11px 12px;
-  border-left: 1px solid #b5c0ac6b;
-  border-right: 1px solid #b5c0ac6b;
-  box-shadow: -2px 0 1px #fff8, 2px 0 1px #fff8;
-}
-.device::after {
-  inset: 38px 19px 6px;
-  border-bottom: 1px solid #a8b69c66;
-  box-shadow: 0 2px 1px #ffffffa0;
+  inset: 60px 7px 6px;
+  border: solid var(--seam);
+  border-width: 0 1px 1px;
+  border-radius: 3px 3px 47px 47px / 3px 3px 23px 23px;
+  box-shadow: 0 1px 1px #fff7;
+  opacity: .55;
 }
 .brand {
+  grid-area: brand;
   display: flex;
   align-items: center;
   justify-content: center;
-  align-self: end;
-  gap: 8px;
-  padding-bottom: 7px;
-  color: #778170;
-  font-size: clamp(27px, 7.5vw, 39px);
+  gap: 5px;
+  padding: 3px 0 9px;
+  border-bottom: 1px solid var(--shell-edge);
+  box-shadow: 0 1px 0 #fff5;
+  color: var(--print);
+  font-size: var(--brand-size, clamp(26px, 7vw, 39px));
   font-weight: 500;
-  letter-spacing: -1.6px;
+  letter-spacing: -1.5px;
   line-height: 1;
-  text-shadow: 0 1px 0 #fff9;
 }
-.brand svg { width: 39px; height: 39px; overflow: visible; flex: none; }
-.screen { display: grid; place-items: center; min-width: 0; min-height: 0; }
+.brand svg { width: 1.12em; height: 1.12em; flex: none; color: var(--logo); }
+.screen {
+  grid-area: lcd;
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  min-height: 0;
+  container-type: size;
+}
 .screen-bezel {
-  width: 100%;
-  aspect-ratio: 1.16;
+  width: min(100%, 545px);
+  aspect-ratio: 1.17;
   display: grid;
   align-items: center;
-  padding: clamp(5px, 1.5vw, 10px);
-  border: 1px solid #dbe1d1;
-  border-radius: 9px;
-  background: linear-gradient(130deg, #f0f3e6, #d3dcc8);
-  box-shadow: -1px -1px 2px #a0ae9255, 2px 2px 2px #fff9, inset 1px 1px 1px #fff;
+  padding: clamp(7px, 1.8vw, 13px);
+  border: 1px solid var(--seam);
+  border-radius: 12px;
+  background: linear-gradient(142deg, var(--shell-light), var(--shell-edge));
+  box-shadow: 0 2px 1px #fff7, inset 2px 2px 1px #fff7, inset -1px -2px 3px #132a3431;
 }
 @supports (width: 1cqh) {
-  .screen { container-type: size; }
-  .screen-bezel { width: min(100%, 116cqh); }
+  .screen-bezel { width: min(100%, 117cqh, 545px); }
 }
 .lcd-glass {
   position: relative;
   aspect-ratio: 6 / 5;
   overflow: hidden;
-  border: 1px solid #718577;
-  border-radius: 5px;
+  border: 1px solid #475c4f;
+  border-radius: 6px;
   background: var(--lcd);
-  box-shadow: 0 0 0 2px #bac7b5, 0 1px 1px #fff;
+  box-shadow: 0 0 0 2px #43564860, 0 2px 1px #fff8;
+  filter: contrast(var(--lcd-contrast, 1)) brightness(var(--lcd-brightness, 1));
 }
-.lcd-glass::after {
+.lcd-glass::after, body.lcd-grid .lcd-glass::before {
   content: '';
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  box-shadow: inset 3px 4px 7px #253d3040, inset -1px -1px 2px #e0e9d44d;
   pointer-events: none;
 }
+.lcd-glass::after {
+  background: linear-gradient(145deg, #fffff517, transparent 42%);
+  box-shadow: inset 3px 4px 9px #253d3050, inset -1px -1px 2px #e0e9d45a;
+}
+body.lcd-grid .lcd-glass::before {
+  z-index: 1;
+  height: var(--lcd-grid-height, 80%);
+  background-image: linear-gradient(90deg, #273d3340 1px, transparent 1px), linear-gradient(#273d3340 1px, transparent 1px);
+  background-size: calc(100% / 48) calc(100% / var(--lcd-rows, 32));
+}
+.lcd-glass:has(canvas[height="40"]) { --lcd-grid-height: 100%; --lcd-rows: 40; }
 canvas {
   display: block;
   width: 100%;
@@ -128,79 +159,134 @@ canvas.rotated { transform: rotate(180deg); }
   justify-content: space-around;
   padding: 0 6%;
   color: #52705c;
-  opacity: .18;
+  opacity: .25;
   pointer-events: none;
 }
 .lcd-icons svg { width: 13%; height: 64%; }
 canvas[height="40"] + .lcd-icons { display: none; }
 
-.hardware { position: relative; min-height: 0; }
-.system {
-  position: absolute;
-  z-index: 2;
-  top: 4%; right: 0;
-  width: 51%;
-  display: flex;
-  justify-content: space-between;
-  gap: 7px;
+.hardware {
+  grid-area: keys;
+  display: grid;
+  place-items: center;
+  min-height: 0;
+  container-type: size;
 }
+.pad {
+  position: relative;
+  width: min(100%, 510px);
+  height: min(100%, 285px);
+  display: grid;
+  grid-template: "dpad system" minmax(58px, .8fr) "dpad actions" minmax(83px, 1fr)
+    / minmax(132px, 1fr) minmax(132px, .92fr);
+  align-items: center;
+  gap: 6px 9px;
+  padding-bottom: 12px;
+}
+/* The button layout stacks when a landscape casing is forced on a narrow screen. */
+@container (max-width: 274px) {
+  .pad {
+    grid-template: "system system" 58px "dpad actions" minmax(132px, 1fr)
+      / minmax(132px, 1fr) minmax(88px, .7fr);
+    height: min(100%, 216px);
+    padding-bottom: 0;
+  }
+  .system { justify-self: center; width: min(100%, 200px); }
+  .pad::after { display: none; }
+}
+@container (max-width: 228px) {
+  .pad {
+    grid-template: "system" 58px "dpad" minmax(132px, 1fr) "actions" 76px / minmax(0, 1fr);
+    height: min(100%, 340px);
+  }
+}
+.pad::after {
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  bottom: 1px;
+  left: calc(50% - 21px);
+  width: 42px;
+  height: 8px;
+  background: radial-gradient(circle, var(--seam) 1px, #fff4 1.2px 1.8px, transparent 2px) 0 0 / 6px 4px;
+}
+.system, .actions { display: flex; justify-content: space-between; gap: 3px; }
+.system { grid-area: system; }
+.actions { grid-area: actions; }
 .system button, .actions button {
   position: relative;
+  flex: 1;
+  min-width: 44px;
   padding: 0;
   border: 0;
-  border-radius: 0;
+  border-radius: 8px;
   background: none;
   box-shadow: none;
   color: var(--print);
+  touch-action: none;
 }
-.system button { flex: 1; min-width: 44px; height: 76px; }
-.key-label { display: block; pointer-events: none; }
-.system .key-label {
+.system button { height: 58px; }
+.actions button { height: 72px; }
+.key-label {
   position: absolute;
-  top: 0; left: 0; right: 0;
-  font-family: 'Arial Narrow', Arial, sans-serif;
-  font-size: clamp(12px, 3.7vw, 17px);
-  font-weight: 600;
-  letter-spacing: -.5px;
-  text-transform: uppercase;
-  text-shadow: 0 1px 0 #fff8;
+  left: 0; right: 0;
+  pointer-events: none;
+  font-weight: 700;
+  line-height: 1;
 }
+.system .key-label {
+  top: 2px;
+  font-size: clamp(10px, 2.8vw, 14px);
+  letter-spacing: -.25px;
+  text-transform: uppercase;
+}
+.actions .key-label { bottom: 0; font-size: 19px; }
 .system button::before, .actions button::before {
   content: '';
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
   border-radius: 50%;
-  border: 1px solid #829393;
-  background: linear-gradient(140deg, var(--key-light), var(--key-dark));
-  box-shadow: 0 2px 2px #53675c7a, 0 0 0 3px #d0d9c6,
-    0 0 1px 4px #8e9d8677, inset 1px 2px 2px #eff6edc9, inset -1px -2px 2px #7d919050;
+  border: 1px solid #536366;
+  background: linear-gradient(150deg, var(--key-light), var(--key-dark));
+  box-shadow: 0 0 0 3px var(--shell-edge), 0 3px 1px 1px #12232380,
+    inset 1px 2px 2px #fff8, inset -1px -2px 3px #45595f65;
 }
-.system button::before { top: 29px; width: clamp(24px, 7.4vw, 33px); height: clamp(24px, 7.4vw, 33px); }
-.pad { position: absolute; inset: 0; }
+.system button::before { top: 21px; width: 26px; height: 26px; }
+.actions button::before { top: 2px; width: clamp(42px, 12cqw, 50px); height: clamp(42px, 12cqw, 50px); }
+.actions button[data-key="4"] { transform: translateY(5px); }
+.actions button[data-key="5"] { transform: translateY(-5px); }
+.hardware button:disabled { opacity: .55; }
+.hardware button:is(.pressed, :active):not(:disabled)::before {
+  margin-top: 2px;
+  background: var(--key-dark);
+  box-shadow: 0 0 0 3px var(--shell-edge), inset 1px 2px 3px #22343e80;
+}
 .dpad {
-  position: absolute;
-  top: 51%; left: -1%;
-  transform: translateY(-50%);
-  width: clamp(132px, 43vw, 172px);
+  grid-area: dpad;
+  justify-self: center;
+  position: relative;
+  width: min(100%, clamp(132px, 38cqw, 179px));
   aspect-ratio: 1;
 }
 .dpad::before {
   content: '';
   position: absolute;
-  inset: -1px;
+  inset: 0;
   border-radius: 50%;
-  background: linear-gradient(135deg, #64776c, #b8c2b4 65%, #d1d8cb);
-  border: 1px solid #a3b19a;
-  box-shadow: 0 0 0 4px #d9e1cf, 0 0 1px 5px #bfccb4, inset 2px 3px 4px #3a4d4666;
+  background: linear-gradient(143deg, var(--seam), var(--shell-edge) 85%);
+  border: 1px solid var(--seam);
+  box-shadow: 0 0 0 3px var(--shell-edge), 0 1px 1px 3px #fff7, inset 2px 3px 5px #13222766;
 }
 .dpad-face {
   position: absolute;
   inset: 0;
   width: 100%; height: 100%;
-  filter: drop-shadow(0 3px 1px #5a71698f);
+  filter: drop-shadow(0 3px 1px #1e323c99);
   pointer-events: none;
 }
+.dpad-face stop:first-child { stop-color: var(--key-light); }
+.dpad-face stop:last-child { stop-color: var(--key-dark); }
 .dpad button {
   position: absolute;
   z-index: 1;
@@ -211,40 +297,25 @@ canvas[height="40"] + .lcd-icons { display: none; }
   border-radius: 7px;
   background: none;
   color: transparent;
-  box-shadow: none;
+  touch-action: none;
 }
 .dpad button[data-key="0"] { top: 0; left: calc(100% / 3); }
 .dpad button[data-key="1"] { bottom: 0; left: calc(100% / 3); }
 .dpad button[data-key="2"] { top: calc(100% / 3); left: 0; }
 .dpad button[data-key="3"] { top: calc(100% / 3); right: 0; }
-.actions {
-  position: absolute;
-  top: 47%; right: 0;
-  width: 49%;
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
+.dpad button:is(.pressed, :active) { background: #142d3120; box-shadow: inset 0 2px 3px #12283233; }
+.dpad:has(button:is(.pressed, :active)) .dpad-face {
+  transform: translateY(1px);
+  filter: brightness(.94) drop-shadow(0 1px 1px #1e323c99);
 }
-.actions button { flex: 1; min-width: 44px; height: 101px; }
-.actions button::before { top: 6px; width: clamp(44px, 14vw, 61px); height: clamp(44px, 14vw, 61px); }
-.actions .key-label {
-  position: absolute;
-  bottom: 0; left: 0; right: 0;
-  font-size: clamp(22px, 6vw, 29px);
-  font-weight: 600;
-  line-height: 1;
-  text-shadow: 0 1px 0 #fff8;
-}
-.actions button[data-key="4"] { transform: translateY(12px); }
-.actions button[data-key="5"] { transform: translateY(-12px); }
-.hardware button:disabled { opacity: .8; }
-.hardware button.pressed::before, .hardware button:active::before {
-  margin-top: 2px;
-  background: #92a3a4;
-  box-shadow: 0 0 0 3px #d0d9c6, inset 1px 2px 3px #5f776c66;
-}
-.dpad button.pressed, .dpad button:active { background: #e9f5e329; box-shadow: inset 0 2px 3px #415b5133; }
-.dpad:has(button.pressed) .dpad-face { transform: translateY(1px); filter: brightness(.96) drop-shadow(0 1px 1px #5a71698f); }
+
+body[data-style="modern"] .device { border-radius: 12px; background: var(--shell); }
+body[data-style="modern"] .device::before,
+body[data-style="modern"] .pad::after { display: none; }
+body[data-style="modern"] .brand { border: 0; box-shadow: none; }
+body[data-style="modern"] .screen-bezel { background: var(--shell-edge); box-shadow: none; }
+body[data-style="modern"] .hardware button::before { background: var(--key-light); box-shadow: 0 2px 0 var(--seam); }
+body[data-style="modern"] .hardware button:is(.pressed, :active):not(:disabled)::before { background: var(--key-dark); box-shadow: none; }
 
 #menu {
   position: fixed;
@@ -257,23 +328,37 @@ canvas[height="40"] + .lcd-icons { display: none; }
 #controls {
   position: fixed;
   z-index: 3;
-  inset: max(60px, env(safe-area-inset-top)) 12px auto;
-  max-height: calc(100% - 80px);
+  inset: calc(52px + max(8px, env(safe-area-inset-top))) max(12px, env(safe-area-inset-right)) auto max(12px, env(safe-area-inset-left));
+  max-height: calc(100% - 60px - max(8px, env(safe-area-inset-top)) - max(12px, env(safe-area-inset-bottom)));
   overflow: auto;
   margin-left: auto;
-  width: min(440px, calc(100% - 24px));
+  width: min(440px, calc(100% - max(12px, env(safe-area-inset-left)) - max(12px, env(safe-area-inset-right))));
   padding: 16px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  background: #f2f5ecee;
+  gap: 10px;
+  color: #263a34;
+  overscroll-behavior: contain;
+  background: #f5f7f2;
   border: 1px solid #b5c2ab;
   border-radius: 14px;
   box-shadow: 0 6px 24px #42553c38;
 }
 #controls[hidden], button[hidden], label[hidden] { display: none; }
 #controls p, #controls details { margin: 0; width: 100%; font-size: 14px; line-height: 1.5; }
+#controls details > :is(button, .file) { margin-right: 6px; }
+#controls > details { background:#fff; border:1px solid #d1dad3; border-radius:12px; padding:0 12px; }
+#controls summary { cursor:pointer; padding:12px 0; font-size:16px; font-weight:600; }
+#controls details > :not(summary) { margin-bottom:10px; }
+#controls label:not(.file) { flex-wrap:wrap; justify-content:space-between; }
+#controls select, #controls input { max-width:100%; accent-color:#276353; }
+#controls .file { display:inline-flex; }
+#controls [hidden], #sync-status:empty { display:none; }
+#controls #play, #controls #mirror { background:#235849; color:white; border-color:#235849; }
+#controls a { color:#216151; }
+#controls input[type=checkbox] { width:20px; height:20px; }
+#controls label:has(input[type=checkbox]) { justify-content:flex-start; min-height:40px; }
 #vmu-invite-label { width: 100%; }
 #vmu-invite { display: block; width: 100%; }
 #vmu-invite-qr { width: min(100%, 220px, 42dvh); height: auto; background: white; }
@@ -314,38 +399,44 @@ select:focus-visible, button:focus-visible, .file:focus-within { outline: 3px so
 .file input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 #controls button[aria-pressed="true"] { background: #526657; color: #fff; }
 
+body[data-layout="landscape"] {
+  --case-layout: "brand keys" auto "lcd keys" minmax(0, 1fr) / minmax(0, 1fr) minmax(min(47%, 316px), .88fr);
+  --brand-size: 24px;
+  --case-bottom: 12px;
+}
+@media (orientation: landscape) {
+  body:not([data-layout="portrait"]) {
+    --case-layout: "brand keys" auto "lcd keys" minmax(0, 1fr) / minmax(0, 1fr) minmax(min(47%, 316px), .88fr);
+    --brand-size: 24px;
+    --case-bottom: 12px;
+  }
+}
+@media (max-height: 410px) {
+  body[data-layout="portrait"] .device {
+    --case-layout: "brand" auto "lcd" minmax(0, 1fr) "keys" 158px / minmax(0, 1fr);
+    --brand-size: 21px;
+    --case-bottom: 16px;
+  }
+  /* On short displays the D-pad otherwise scales with the long screen edge. */
+  body[data-layout="portrait"] .pad {
+    grid-template-rows: 58px 83px;
+    padding-bottom: 0;
+    align-content: center;
+  }
+  body[data-layout="portrait"] .pad::after { display: none; }
+  body[data-layout="portrait"] .dpad { width: 132px; }
+}
 body.lcd-only .device { display: block; padding: 0; border: 0; border-radius: 0; background: var(--lcd); box-shadow: none; }
-body.lcd-only .device::before, body.lcd-only .device::after,
-body.lcd-only .brand, body.lcd-only .hardware { display: none; }
+body.lcd-only .device::before, body.lcd-only .brand, body.lcd-only .hardware { display: none; }
 body.lcd-only .screen { height: 100%; container-type: normal; }
 body.lcd-only .screen-bezel, body.lcd-only .lcd-glass {
   position: fixed; inset: 0; width: 100%; height: 100%; aspect-ratio: auto;
   padding: 0; border: 0; border-radius: 0; box-shadow: none; background: var(--lcd);
 }
+body.lcd-only .lcd-glass { --lcd-grid-height: 100%; }
 body.lcd-only .lcd-glass::after, body.lcd-only .lcd-icons { display: none; }
 body.lcd-only canvas { width: 100%; height: 100%; }
 
-@media (orientation: landscape) {
-  .device {
-    grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) minmax(min(44%, 244px), .58fr);
-    gap: 4px 12px;
-    padding: max(6px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
-      max(10px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-  }
-  .brand { grid-area: 1 / 1; align-self: center; padding: 0; font-size: 26px; }
-  .brand svg { width: 29px; height: 29px; }
-  .screen { grid-area: 2 / 1; }
-  .hardware { grid-area: 1 / 2 / 3 / 3; }
-  .dpad { width: 132px; top: 56%; }
-  .system { top: 10%; width: 54%; }
-  .system button { height: 70px; }
-  .system .key-label { font-size: 13px; }
-  .system button::before { width: 25px; height: 25px; top: 26px; }
-  .actions { top: 52%; width: 48%; gap: 9px; }
-  .actions button { height: 90px; }
-  .actions button::before { width: 46px; height: 46px; }
-  .actions .key-label { font-size: 22px; }
-}
 </style></head><body>
 <main class="device" aria-label="Virtual Memory Unit">
 <div class="brand" aria-hidden="true">
@@ -361,16 +452,17 @@ R"HTML(<svg viewBox="0 0 64 64" fill="none"><path d="M32.00,30.80 L32.13,30.63 L
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 6v7h5"/></svg>
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 15l6-6M8 10l-3 3a4 4 0 0 0 6 6l3-3M10 8l3-3a4 4 0 0 1 6 6l-3 3"/></svg>
 </div></div></div></div>
-<div class="hardware">
-<div class="system">
+<div class="hardware"><div class="pad">
+<div class="system" role="group" aria-label="VMU system buttons">
 <button type="button" data-key="7" aria-label="Sleep or wake VMU"><span class="key-label">Sleep</span></button>
 <button type="button" data-key="6" aria-label="VMU Mode"><span class="key-label">Mode</span></button>
 <button id="ff" type="button" aria-label="Toggle selected mini-game speed" aria-pressed="false" disabled><span class="key-label">FF</span></button>
 </div>
-<div class="pad"><div class="dpad" role="group" aria-label="Directional pad">
+<div class="dpad" role="group" aria-label="Directional pad">
 <svg class="dpad-face" viewBox="0 0 100 100" aria-hidden="true">
 <defs><linearGradient id="dpad-surface" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#c9d2d1"/><stop offset=".45" stop-color="#aebdbf"/><stop offset="1" stop-color="#8d9fa4"/></linearGradient></defs>
 <path d="M36 8H64Q69 8 69 13V31H87Q92 31 92 36V64Q92 69 87 69H69V87Q69 92 64 92H36Q31 92 31 87V69H13Q8 69 8 64V36Q8 31 13 31H31V13Q31 8 36 8Z" fill="url(#dpad-surface)" stroke="#d7e0d9" stroke-width="1.2"/>
+<path d="M46 22l4-5 4 5M46 78l4 5 4-5M22 46l-5 4 5 4M78 46l5 4-5 4" fill="none" stroke="#4e5d6666" stroke-width="1.5"/>
 <circle cx="50" cy="50" r="1.7" fill="#9eafb0" stroke="#d4ded5" stroke-width=".8"/>
 </svg>
 <button type="button" data-key="0" aria-label="Up">▲</button><button type="button" data-key="2" aria-label="Left">◀</button>
@@ -384,32 +476,50 @@ R"HTML(<svg viewBox="0 0 64 64" fill="none"><path d="M32.00,30.80 L32.13,30.63 L
 <p id="status" role="status" aria-live="polite">Connecting to Hollycast…</p>
 <button id="menu" type="button" aria-controls="controls" aria-expanded="true">Controls</button>
 <aside id="controls" aria-label="VMU controls">
-<p id="vmu-link-status" role="status" hidden></p>
-<svg id="vmu-invite-qr" role="img" aria-label="Scan to join the VMU link" shape-rendering="crispEdges" hidden><path id="vmu-invite-path" fill="black"/></svg>
-<label id="vmu-invite-label" hidden>Copy invite <input id="vmu-invite" type="url" readonly></label>
-<button id="close-vmu-link" type="button" hidden>Disconnect VMU link</button>
 <label for="slot">VMU <select id="slot"><option value="0">A1</option><option value="1">A2</option><option value="2">B1</option><option value="3">B2</option><option value="4">C1</option><option value="5">C2</option><option value="6">D1</option><option value="7">D2</option></select></label>
-<p><a id="open-a1" target="_blank" rel="noopener">Open A1</a> · <a id="open-a2" target="_blank" rel="noopener">Open A2</a></p>
+<button id="play" type="button">Play mini-game on this card</button><button id="mirror" type="button" hidden>Return to Dreamcast</button>
+<p id="storage-warning" role="alert" hidden></p>
+<p id="sync-status" role="status" aria-live="polite"></p>
+<div id="link-review" hidden><p>Link ended unexpectedly. Automatic saves are paused. Check both cards before keeping this transfer. You can download a copy under Memory card.</p>
+<button id="accept-link" type="button">Keep changes and resume</button>
+<button id="discard-link" type="button">Use Hollycast copy</button></div>
+<div id="conflict" hidden><p id="conflict-text"></p><button id="keep-phone" type="button">Keep my phone copy</button> <button id="use-desktop" type="button">Use Hollycast copy</button></div>
+<details id="display-group"><summary>Display</summary>
+<label>Shell<select id="display-shell"><option value="white">Pearl white</option><option value="smoke">Smoke</option><option value="blue">Clear blue</option><option value="lavender">Lavender</option></select></label>
+<label>Style<select id="display-style"><option value="classic">Classic</option><option value="modern">Modern</option></select></label>
+<label>Layout<select id="display-layout"><option value="auto">Automatic</option><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></label>
+<label>Contrast<input id="display-contrast" type="range" min="60" max="160"></label>
+<label>Brightness<input id="display-brightness" type="range" min="60" max="160"></label>
+<label><input id="display-grid" type="checkbox">LCD pixel grid</label>
+<label id="haptics-label"><input id="display-haptics" type="checkbox">Button vibration</label>
 <button id="layout" type="button">LCD only</button><button id="rotate" type="button" aria-pressed="false">Rotate LCD</button><button id="fullscreen" type="button" hidden>Fullscreen</button>
 <button id="awake" type="button" aria-pressed="true">Keep awake: On</button>
 <p id="awake-status" role="status">Tap the VMU to keep this screen awake.</p>
-<button id="play" type="button">Play mini-game on this card</button>
-<label class="file">Open VMU game<input id="game-file" type="file" accept=".vms,.bin,.vmu"></label>
-<button id="mirror" type="button" hidden>Return to Dreamcast</button><button id="restart" type="button" hidden>Restart mini-game</button><button id="download" type="button" hidden>Download VMU copy</button>
-<button id="create-vmu-link" type="button" hidden>Create VMU link</button>
-<button id="join-vmu-link" type="button" hidden>Join VMU link</button>
-<p id="sync-status" role="status" aria-live="polite"></p>
-<div id="conflict" hidden><p id="conflict-text"></p><button id="keep-phone" type="button">Keep my phone copy</button> <button id="use-desktop" type="button">Use Hollycast copy</button></div>
-<details id="card-manager"><summary>Card files</summary><p id="card-summary">Open a mini-game to manage its card.</p><div id="card-files"></div><label>Import as <select id="card-import-type"><option value="data" selected>Save data</option><option value="game">Mini-game</option></select></label><label class="file">Import file<input id="card-import" type="file" accept=".vms,.bin"></label></details>
+</details>
+<details id="games-group"><summary>Mini-games</summary>
+<label class="file">Open VMU game<input id="game-file" type="file" accept=".vms,.bin,.vmu"></label><button id="restart" type="button" hidden>Restart mini-game</button>
 <button id="sound" type="button" aria-pressed="false">Sound off</button>
 <label for="speed">FF speed <select id="speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1× (Normal)</option><option value="2">2×</option><option value="3">3×</option><option value="4">4×</option><option value="5">5×</option><option value="6">6×</option><option value="7">7×</option><option value="8">8×</option><option value="9">9×</option><option value="10">10×</option></select></label>
 <p>FF toggles between the selected mini-game speed and normal speed.</p>
 <label class="file">Load VMU BIOS<input id="bios-file" type="file" accept=".bin"></label>
-<p>Mode opens the card's mini-game. Progress syncs to Hollycast automatically. Choose Return to Dreamcast to reconnect the card. Games opened from your phone stay local.</p>
 <p>Game files: .vms, .bin or .vmu. Optional BIOS: your own 64 KiB VMU firmware dump.</p>
+</details>
+<details id="memory-group"><summary>Memory card</summary>
+<button id="download" type="button" hidden>Download VMU copy</button><details id="card-manager"><summary>Card files</summary><p id="card-summary">Open a mini-game to manage its card.</p><div id="card-files"></div><label>Import as <select id="card-import-type"><option value="data" selected>Save data</option><option value="game">Mini-game</option></select></label><label class="file">Import file<input id="card-import" type="file" accept=".vms,.bin"></label></details>
+</details>
+<details id="link-group"><summary>VMU Link</summary>
+<p>Open two different cards. Start both games and reach their link screens. Create an invite on one VMU and join on the other. Keep both visible until both games say to disconnect.</p>
+<p id="vmu-link-status" role="status" hidden></p>
+<svg id="vmu-invite-qr" role="img" aria-label="Scan to join the VMU link" shape-rendering="crispEdges" hidden><path id="vmu-invite-path" fill="black"/></svg>
+<label id="vmu-invite-label" hidden>Copy invite <input id="vmu-invite" type="url" readonly></label>
+<button id="close-vmu-link" type="button" hidden>Disconnect VMU link</button>
+<button id="create-vmu-link" type="button" hidden>Create VMU link</button>
+<button id="join-vmu-link" type="button" hidden>Join VMU link</button>
+<p><a id="open-a1" target="_blank" rel="noopener">Open A1</a> · <a id="open-a2" target="_blank" rel="noopener">Open A2</a></p>
+</details>
 <details><summary>Credits and license</summary>VMU core: Bucanero's JavaScript port of Marcus Comstedt's SoftVMS 1.10. <a href="vmu-core.js">Source</a> · <a href="vmu-core.LICENSE">GPLv3 license</a>. Not cycle exact; some games may need the original VMU BIOS. Keep-awake media: Rich Tibbett's <a href="wake-media.js">NoSleep.js assets and MIT license</a>.</details>
 <button id="hide" type="button">Hide controls</button></aside>
-<script src="vmu-core.js"></script><script src="vmu-player.js"></script><script src="vmu-sync.js"></script><script src="vmu-link.js"></script><script src="wake-media.js"></script>
+<script src="vmu-core.js"></script><script src="vmu-player.js"></script><script src="vmu-display.js"></script><script src="vmu-sync.js"></script><script src="vmu-link.js"></script><script src="wake-media.js"></script>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -419,6 +529,7 @@ const frameEtags=new Map();
 function hideControls(){clearTimeout(controlsTimeout);controls.hidden=true;menu.setAttribute('aria-expanded','false');document.body.classList.add('controls-hidden');}
 function keepControlsOpen(){
  clearTimeout(controlsTimeout);
+ if(cardSync.blocked||cardSync.returning||reviewLink()||controls.querySelector?.('#display-group[open],#memory-group[open],#games-group[open]'))return;
  controlsTimeout=setTimeout(hideControls,$('vmu-invite-label').hidden?4000:10000);
 }
 function showControls(){
@@ -428,11 +539,22 @@ function showControls(){
  keepControlsOpen();
 }
 function notice(message,connected=false){status.textContent=message;document.body.classList.toggle('connected',connected);}
-function blank(height=32){frameEtags.delete(slot.value);if(lcd.height!==height)lcd.height=height;ctx.fillStyle='#9eb3a5';ctx.fillRect(0,0,48,height);}
+let blankRevision=0;
+const mirrorPixels=new Uint8Array(48*32),lcdImages=new Map();
+function blank(height=32){++blankRevision;frameEtags.delete(slot.value);if(lcd.height!==height)lcd.height=height;ctx.fillStyle='#9eb3a5';ctx.fillRect(0,0,48,height);}
 function draw(pixels,height){
  if(lcd.height!==height)lcd.height=height;
- const image=ctx.createImageData(48,height);
- for(let i=0;i<48*height;++i)image.data.set(pixels[i]?[35,57,46,255]:[158,179,165,255],i*4);
+ let image=lcdImages.get(height);
+ if(!image){
+  image=ctx.createImageData(48,height);
+  lcdImages.set(height,image);
+  for(let i=3;i<image.data.length;i+=4)image.data[i]=255;
+ }
+ const data=image.data;
+ for(let i=0,j=0;j<data.length;++i,j+=4){
+  const dark=pixels[i];
+  data[j]=dark?35:158;data[j+1]=dark?57:179;data[j+2]=dark?46:165;
+ }
  ctx.putImageData(image,0,0);
 }
 function tone(frequency){
@@ -489,13 +611,15 @@ function setSpeedEnabled(enabled){
 let progressStorage=null;try{progressStorage=window.sessionStorage;}catch(_){}
 )HTML"
 R"HTML(
+const displayPrefs=setupDisplay();
 const readInviteRoom=()=>window.location?.hash?.match(/^#vmu-link=([0-9a-f]{32})$/)?.[1];
-const readPairedSlot=()=>window.location?.hash?.match(/^#(A[12])$/)?.[1];
+const readPairedSlot=()=>window.location?.hash?.match(/^#([A-D][12])$/)?.[1];
 let inviteRoom=readInviteRoom(),pendingA1;
 const pairingUrl=window.location?.href?.split('#')[0];
 let pairedSlot=readPairedSlot()||(inviteRoom&&window.history?.state?.vmuRecoverySlot);
 const slotUrl=()=>pairingUrl+(pairedSlot?'#'+pairedSlot:'');
-if(pairedSlot)slot.value=pairedSlot==='A1'?'0':'1';
+const slotIndex=name=>String((name.charCodeAt(0)-65)*2+Number(name[1])-1);
+if(pairedSlot)slot.value=slotIndex(pairedSlot);
 $('open-a1').href=pairingUrl+'#A1';
 $('open-a2').href=pairingUrl+'#A2';
 const progressKey='hollycast-vmu-progress:'+pairingUrl;
@@ -504,6 +628,18 @@ const progressKey='hollycast-vmu-progress:'+pairingUrl;
 let recoveryRoom=window.history?.state?.vmuRecoveryRoom??inviteRoom;
 const recoveryKey=()=>pairedSlot?progressKey+'#'+pairedSlot:progressKey+(recoveryRoom?'#vmu-link='+recoveryRoom:'');
 const cardSync=new PhoneVmuSync(VMS,message=>{$('sync-status').textContent=message;updateMode();if(cardSync.blocked)showConflict();},progressStorage,recoveryKey());
+cardSync.storageWarning=()=>{
+ $('storage-warning').hidden=false;
+ $('storage-warning').textContent='Recovery after closing this tab is unavailable. Keep it open until Return to Dreamcast finishes or download a VMU copy.';
+};
+let journalReady;
+try{
+ if(window.indexedDB){
+  const journal=new PhoneVmuJournal(window.indexedDB,progressKey);
+  journalReady=journal.ready.then(()=>{cardSync.journal=journal;},cardSync.storageWarning);
+ }else cardSync.storageWarning();
+}catch(_){cardSync.storageWarning();}
+window.addEventListener('online',()=>{if(!loading&&cardSync.owner)cardSync.checkpoint();});
 function changeInvite(room,consumed=false){
  inviteRoom=room;
  if(!cardSync.owner&&!loading&&!consumed){recoveryRoom=room;cardSync.key=recoveryKey();}
@@ -513,8 +649,21 @@ function rememberRecoveryScope(url){
  window.history?.replaceState({...window.history.state,vmuRecoveryRoom:recoveryRoom||'',vmuRecoverySlot:pairedSlot||''},'',url);
 }
 let linkTimer=null;
-const vmuLink=new PhoneVmuLink(VMS,message=>{
+function reviewLink(){return cardSync.linkPending&&vmuLink.state==='closed';}
+const vmuLink=new PhoneVmuLink(VMS,(message,info={})=>{
  $('vmu-link-status').textContent=message;
+ if(info.kind==='quality')return;
+ $('link-group').open=true;
+ if(info.kind==='linked'&&cardSync.owner){
+  cardSync.linkPending=true;
+  cardSync.remember();
+  $('sync-status').textContent='Linked changes stay on this phone until you disconnect.';
+ }
+ if(info.kind==='paused'||reviewLink()){releaseAll();tone(-1);}
+ if(reviewLink()){
+  cardSync.remember();
+  $('sync-status').textContent='Check this transfer before syncing.';
+ }
  $('vmu-link-status').hidden=false;
  if(vmuLink.state!=='waiting'){
   $('vmu-invite-label').hidden=true;
@@ -528,15 +677,29 @@ const vmuLink=new PhoneVmuLink(VMS,message=>{
  }
  controls.scrollTop=0;
  updateLinkTimer();updateMode();showControls();
+ if(!reviewLink())$('vmu-link-status').scrollIntoView?.({block:'nearest'});
 },()=>player.applyInput());
 function linkAvailable(){
  return player.active&&!player.sleeping&&!VMS.halted&&!cardOpening()&&!cardSync.returning
   &&!cardSync.blocked&&!cardSync.resolution&&!cardEdited&&!resolvingConflict;
 }
+function finishLink(){
+ cardSync.linkPending=false;
+ closeVmuLink();
+ if(cardSync.owner){
+  cardSync.remember();
+  $('sync-status').textContent='Link closed. Checking progress…';
+  cardSync.checkpoint().then(ok=>{
+   if(ok&&cardSync.owner&&!cardSync.linkPending&&!cardSync.pending&&cardSync.saved?.every((b,i)=>b===VMS.flash[i]))
+    $('sync-status').textContent='Progress saved to Hollycast. Choose Return to Dreamcast when you finish.';
+  });
+ }
+ updateMode();
+}
 function closeVmuLink(){if(vmuLink.state!=='closed')vmuLink.close('VMU link disconnected.');}
-function cardEditsAllowed(){return vmuLink.state==='closed'&&player.active&&!cardOpening()&&!cardSync.returning&&!cardSync.blocked&&!cardSync.resolution&&!resolvingConflict;}
+function cardEditsAllowed(){return !reviewLink()&&vmuLink.state==='closed'&&player.active&&!cardOpening()&&!cardSync.returning&&!cardSync.blocked&&!cardSync.resolution&&!resolvingConflict;}
 function miniGamePaused(){
- return (document.hidden&&vmuLink.state!=='linked')||cardOpening()||cardSync.returning||cardEdited
+ return reviewLink()||(document.hidden&&vmuLink.state!=='linked')||cardOpening()||cardSync.returning||cardEdited
   ||cardSync.resolution||resolvingConflict;
 }
 function updateLinkTimer(){
@@ -603,9 +766,31 @@ const hardware=Array.from(document.querySelectorAll('[data-key]')),held=new Map(
 function releaseAll(){held.clear();player.releaseAll();hardware.forEach(button=>button.classList.remove('pressed'));}
 )HTML"
 R"HTML(
-function updateMode(){const resolving=!!cardSync.resolution||resolvingConflict;slot.disabled=player.active||loading;$('game-file').disabled=!!cardSync.owner||loading||cardEdited;$('mirror').disabled=cardOpening()||cardSync.returning||resolving;$('restart').disabled=cardOpening()||cardSync.returning||cardEdited||resolving;$('ff').disabled=vmuLink.state==='linked'||!player.active||cardOpening()||cardSync.returning||cardEdited||resolving||selectedSpeed===1;$('bios-file').disabled=cardOpening()||cardSync.returning||cardSync.blocked||cardEdited||resolving;$('card-import').disabled=!cardEditsAllowed();$('card-import-type').disabled=!cardEditsAllowed();$('keep-phone').disabled=!cardSync.blocked||resolving;$('use-desktop').disabled=!cardSync.blocked||resolving;if(!player.active&&speedEnabled)setSpeedEnabled(false);for(const id of ['mirror','restart','download'])$(id).hidden=!player.active;$('play').hidden=player.active;hardware.forEach(button=>{button.disabled=cardEdited||resolving||cardOpening()||cardSync.returning||(+button.dataset.key<6&&!player.active);});document.querySelectorAll('[data-card-edit]').forEach(button=>{button.disabled=!cardEditsAllowed();});
- const ready=linkAvailable()&&vmuLink.state==='closed';
+function updateMode(){
+ const review=reviewLink();
+ $('link-review').hidden=!review;
+ $('discard-link').disabled=$('accept-link').disabled=resolvingConflict;
+ const resolving=!!cardSync.resolution||resolvingConflict||review;
+ const busy=cardOpening()||cardSync.returning||resolving;
+ slot.disabled=player.active||loading;
+ $('game-file').disabled=!!cardSync.owner||loading||cardEdited;
+ $('mirror').disabled=cardSync.linkPending||busy;
+ $('restart').disabled=cardSync.linkPending||busy||cardEdited;
+ $('ff').disabled=vmuLink.state==='linked'||!player.active||busy||cardEdited||selectedSpeed===1;
+ $('bios-file').disabled=cardSync.linkPending||busy||cardSync.blocked||cardEdited;
+ $('card-import').disabled=$('card-import-type').disabled=!cardEditsAllowed();
+ $('keep-phone').disabled=$('use-desktop').disabled=!cardSync.blocked||resolving;
+ if(!player.active&&speedEnabled)setSpeedEnabled(false);
+ for(const id of ['mirror','restart','download'])$(id).hidden=!player.active;
+ $('play').hidden=player.active;
+ for(const button of hardware){
+  const key=+button.dataset.key;
+  button.disabled=(cardSync.linkPending&&key===7)||cardEdited||busy||(key<6&&!player.active);
+ }
+ document.querySelectorAll('[data-card-edit]').forEach(button=>{button.disabled=!cardEditsAllowed();});
+ const ready=!review&&linkAvailable()&&vmuLink.state==='closed';
  $('mirror').textContent=cardSync.owner||loading?'Return to Dreamcast':'Close local game';
+ if(inviteRoom||pendingA1)$('link-group').open=true;
  const joinA1=slot.value==='1'&&(pairedSlot==='A2'||!!pendingA1);
  $('create-vmu-link').hidden=!ready||!!inviteRoom||joinA1;
  $('join-vmu-link').hidden=!ready||(!inviteRoom&&!joinA1);
@@ -621,6 +806,20 @@ async function playCard(){
 R"HTML( if(loading||player.active)return;loading=true;updateMode();$('play').disabled=true;notice('Opening the VMU mini-game…');
  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),5000);
  try{
+  // A new tab has no sessionStorage. Offer the saved slot before fetching
+  // a fresh card, and still run the live-tab probe and lease rotation.
+  if(journalReady)await journalReady;
+  if(cardSync.journal){
+   await cardSync.writes;
+   let entry;
+   try{entry=await cardSync.journal.access(slot.value);}
+   catch(_){cardSync.storageWarning();throw new Error('Cannot check this card for pending progress. Retry before opening.');}
+   if(entry){
+    loading=false;
+    await recoverCard(entry.text);
+    return;
+   }
+  }
   const response=await fetch('card/'+slot.value,{cache:'no-store',signal:controller.signal});
   if(!response.ok)throw new Error('No VMU card is available in this slot. Start a game or open a VMU game file.');
   const revision=response.headers.get('ETag');if(!revision)throw new Error('Update Hollycast to enable automatic VMU progress sync.');
@@ -636,13 +835,13 @@ R"HTML( if(loading||player.active)return;loading=true;updateMode();$('play').dis
  finally{clearTimeout(timeout);loading=false;$('play').disabled=false;updateMode();}
 }
 function key(index,pressed,source){
- if(cardOpening()||cardSync.returning||cardEdited||cardSync.resolution||resolvingConflict)return;
+ if(reviewLink()||cardOpening()||cardSync.returning||cardEdited||cardSync.resolution||resolvingConflict)return;
  let sources=held.get(index);if(!sources){sources=new Set();held.set(index,sources);}
  const was=sources.size>0;if(pressed)sources.add(source);else sources.delete(source);
  const down=sources.size>0;if(was===down)return;
  const button=hardware.find(button=>+button.dataset.key===index);if(button)button.classList.toggle('pressed',down);
- if(pressed)startAudio();
- if(index===7){if(pressed){if(player.active){closeVmuLink();player.sleep();cardSync.checkpoint();updateMode();}else{mirrorSleeping=!mirrorSleeping;blank();notice(mirrorSleeping?'Sleeping. Press Sleep to wake the VMU.':'VMU waking…');}keepScreenAwake();}}
+ if(pressed){startAudio();if(displayPrefs.haptics&&typeof source==='number')navigator.vibrate?.(12);}
+ if(index===7){if(pressed&&!cardSync.linkPending){if(player.active){closeVmuLink();player.sleep();cardSync.checkpoint();updateMode();}else{mirrorSleeping=!mirrorSleeping;blank();notice(mirrorSleeping?'Sleeping. Press Sleep to wake the VMU.':'VMU waking…');}keepScreenAwake();}}
  else if(index===6&&!player.active){if(pressed)playCard();}
  else player.key(index,down);
 }
@@ -676,7 +875,7 @@ window.addEventListener('hashchange',()=>{
    return;
   }
   pairedSlot=nextSlot;
-  slot.value=pairedSlot==='A1'?'0':'1';
+  slot.value=slotIndex(pairedSlot);
   pendingA1=undefined;
   changeInvite(undefined);
   displaySelectedSlot();
@@ -687,16 +886,16 @@ window.addEventListener('hashchange',()=>{
  if(nextRoom===inviteRoom)return;
  closeVmuLink();changeInvite(nextRoom);updateMode();
 });
-window.addEventListener('blur',()=>{releaseAll();tone(-1);});window.addEventListener('pagehide',()=>{pageVisible=false;closeVmuLink();releaseAll();tone(-1);cardSync.remember();keepScreenAwake();});
+window.addEventListener('blur',()=>{releaseAll();tone(-1);});window.addEventListener('pagehide',()=>{pageVisible=false;closeVmuLink();releaseAll();tone(-1);cardSync.rememberChanges();keepScreenAwake();});
 window.addEventListener('pageshow',()=>{pageVisible=true;frameEtags.delete(slot.value);keepScreenAwake();});
-document.addEventListener('visibilitychange',()=>{if(document.hidden){releaseAll();tone(-1);if(!loading)cardSync.checkpoint();}else frameEtags.delete(slot.value);updateLinkTimer();keepScreenAwake();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){releaseAll();tone(-1);if(!loading){cardSync.rememberChanges();cardSync.autoCheckpoint();}}else frameEtags.delete(slot.value);updateLinkTimer();keepScreenAwake();});
 menu.addEventListener('click',showControls);menu.addEventListener('focus',showControls);
 // Renew the idle deadline on interaction even when a field keeps focus.
 for(const event of ['pointerdown','focusin','keydown','scroll'])
  controls.addEventListener(event,()=>{if(!controls.hidden)keepControlsOpen();});
 $('hide').addEventListener('click',hideControls);$('play').addEventListener('click',playCard);
 $('mirror').addEventListener('click',async()=>{
- if(!player.active||cardOpening()||cardSync.returning||cardSync.resolution||resolvingConflict)return;
+ if(!player.active||cardSync.linkPending||cardOpening()||cardSync.returning||cardSync.resolution||resolvingConflict)return;
  if(!cardSync.owner&&!confirm('Close this local game? To keep your progress, cancel and choose Download VMU copy first.'))return;
  closeVmuLink();releaseAll();$('mirror').disabled=true;
  try{if(await cardSync.checkpoint(true))returnToDisplay();else showControls();}
@@ -731,9 +930,11 @@ $('join-vmu-link').addEventListener('click',()=>{
  const room=inviteRoom||(slot.value==='1'?pendingA1:undefined);
  if(room&&linkAvailable()&&vmuLink.state==='closed')vmuLink.start(room,false);
 });
-$('close-vmu-link').addEventListener('click',closeVmuLink);
-$('layout').addEventListener('click',()=>{const only=document.body.classList.toggle('lcd-only');$('layout').textContent=only?'Show buttons':'LCD only';showControls();});
-$('rotate').addEventListener('click',()=>{$('rotate').setAttribute('aria-pressed',String(lcd.classList.toggle('rotated')));showControls();});
+$('close-vmu-link').addEventListener('click',()=>cardSync.linkPending&&vmuLink.canFinish()?finishLink():closeVmuLink());
+$('accept-link').addEventListener('click',()=>{if(reviewLink()&&!resolvingConflict)finishLink();});
+$('discard-link').addEventListener('click',()=>{
+ if(reviewLink()&&confirm('Discard ALL unsynced changes on this phone, including progress from before the link, and use the Hollycast card?'))discardPhoneCopy();
+});
 $('sound').addEventListener('click',()=>{muted=!muted;$('sound').textContent=muted?'Sound off':'Sound on';$('sound').setAttribute('aria-pressed',String(!muted));if(muted)tone(-1);else startAudio();saveGameSettings();showControls();});
 $('speed').addEventListener('change',()=>{selectedSpeed=Number($('speed').value);setSpeedEnabled(speedEnabled);updateMode();saveGameSettings();showControls();});
 $('ff').addEventListener('click',()=>{if($('ff').disabled)return;setSpeedEnabled(!speedEnabled);saveGameSettings();});
@@ -779,15 +980,16 @@ $('keep-phone').addEventListener('click',async()=>{
  catch(error){$('sync-status').textContent='Could not keep the phone copy. '+error.message;}
  finally{resolvingConflict=false;updateMode();showControls();}
 });
-$('use-desktop').addEventListener('click',async()=>{
- if(resolvingConflict||!cardSync.blocked)return;
+$('use-desktop').addEventListener('click',()=>{if(cardSync.blocked)return discardPhoneCopy();});
+async function discardPhoneCopy(){
+ if(resolvingConflict)return;
  resolvingConflict=true;updateMode();
  try{
   if(!await cardSync.discard())throw new Error('The phone copy was not discarded.');$('conflict').hidden=true;returnToDisplay();
   $('sync-status').textContent='Phone copy discarded. Reopen the mini-game to use the Hollycast card.';
  }catch(error){$('sync-status').textContent='Could not discard the phone copy. '+error.message;}
  finally{resolvingConflict=false;updateMode();showControls();}
-});
+}
 function renderCardFiles(){
  const summary=$('card-summary'),list=$('card-files');list.textContent='';
  if(!player.active){summary.textContent='Open a mini-game to manage its card.';return;}
@@ -829,37 +1031,64 @@ $('card-import').addEventListener('change',async event=>{
  }catch(error){$('card-summary').textContent=error.message;}
  showControls();
 });
+// A presence-only response cannot validate the pixels last drawn on the mirror.
+let mirrorDelay=50,presenceSlot,presenceEtag;
+async function pollPendingA1(selected,signal){
+ if(selected!=='1'||!linkAvailable()||vmuLink.state!=='closed'||inviteRoom){
+  if(pendingA1){pendingA1=undefined;updateMode();}
+  return;
+ }
+ let room;
+ try{
+  const response=await fetch('link/pending',{cache:'no-store',signal});
+  if(response.ok){
+   const code=await response.text();
+   if(/^[0-9a-f]{32}$/.test(code))room=code;
+  }
+ }catch(_){/* An unavailable invite does not interrupt the mini-game. */}
+ if(slot.value===selected&&linkAvailable()&&vmuLink.state==='closed'&&!inviteRoom&&pendingA1!==room){
+  pendingA1=room;updateMode();
+ }
+}
 async function poll(){
- let delay=player.active?1000:50;
- if(player.active&&!loading)cardSync.checkpoint();
- if(!document.hidden){
-  const selected=slot.value,controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),2500);
-  try{
-   if(selected==='1'&&linkAvailable()&&vmuLink.state==='closed'&&!inviteRoom){
-    let room;
-    try{
-     const response=await fetch('link/pending',{cache:'no-store',signal:controller.signal});
-     if(response.ok){
-      const code=await response.text();
-      if(/^[0-9a-f]{32}$/.test(code))room=code;
-     }
-    }catch(_){/* An unavailable invite does not interrupt the mini-game. */}
-    if(slot.value===selected&&pendingA1!==room){pendingA1=room;updateMode();}
-   }else if(pendingA1){pendingA1=undefined;updateMode();}
-   const known=frameEtags.get(selected);
-   const response=await fetch('frame/'+selected,{cache:'no-store',signal:controller.signal,headers:known?{'If-None-Match':known}:{}});
-   if(response.status===304){setTimeout(poll,delay);return;}
-   if(!response.ok)throw new Error('Disconnected');
-   const etag=response.headers.get('ETag');if(etag)frameEtags.set(selected,etag);else frameEtags.delete(selected);
-   const bytes=new Uint8Array(await response.arrayBuffer());if(bytes.length!==193)throw new Error('Invalid frame');
-   if(!player.active&&slot.value===selected&&!mirrorSleeping&&!loading){
-    const active=bytes[0]!==0,pixels=new Uint8Array(48*32);
-    for(let i=0;i<pixels.length;++i)pixels[i]=active&&(bytes[1+(i>>3)]&(1<<(i&7)))?1:0;
-    draw(pixels,32);notice(active?'VMU '+slot.selectedOptions[0].text+' connected':'Waiting for VMU '+slot.selectedOptions[0].text+'. Start a Dreamcast game, or open a VMU mini-game.',active);
+ if(player.active&&!loading)cardSync.autoCheckpoint();
+ if(document.hidden){mirrorDelay=50;setTimeout(poll,500);return;}
+ const selected=slot.value,revision=blankRevision,presenceOnly=player.active||mirrorSleeping||loading;
+ // Leave room for the one-second retry within the host's three-second presence window.
+ const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),1500);
+ const invite=pollPendingA1(selected,controller.signal);
+ let delay=presenceOnly?1000:50;
+ try{
+  const known=presenceOnly?(presenceSlot===selected?presenceEtag:undefined):frameEtags.get(selected);
+  const response=await fetch('frame/'+selected,{cache:'no-store',signal:controller.signal,headers:known?{'If-None-Match':known}:{}});
+  if(response.status===304){
+   if(!presenceOnly&&slot.value===selected&&revision===blankRevision&&frameEtags.get(selected)===known){
+    mirrorDelay=Math.min(250,mirrorDelay*2);
+    delay=mirrorDelay;
    }
-  }catch(_){if(!player.active){blank();notice('Connection lost. Keep Connect Phone enabled in Hollycast. Retrying…');}delay=1000;}
-  finally{clearTimeout(timeout);}
- }else delay=500;
+  }else{
+   if(!response.ok)throw new Error('Disconnected');
+   const etag=response.headers.get('ETag');
+   if(presenceOnly){presenceSlot=selected;presenceEtag=etag;}
+   if(!presenceOnly&&!player.active&&!mirrorSleeping&&!loading&&!document.hidden&&slot.value===selected&&revision===blankRevision){
+    const bytes=new Uint8Array(await response.arrayBuffer());
+    if(bytes.length!==193)throw new Error('Invalid frame');
+    if(!player.active&&!mirrorSleeping&&!loading&&!document.hidden&&slot.value===selected&&revision===blankRevision){
+     if(etag)frameEtags.set(selected,etag);else frameEtags.delete(selected);
+     const active=bytes[0]!==0;
+     for(let i=0;i<mirrorPixels.length;++i)mirrorPixels[i]=active&&(bytes[1+(i>>3)]&(1<<(i&7)))?1:0;
+     draw(mirrorPixels,32);notice(active?'VMU '+slot.selectedOptions[0].text+' connected':'Waiting for VMU '+slot.selectedOptions[0].text+'. Start a Dreamcast game, or open a VMU mini-game.',active);
+    }
+   }
+   mirrorDelay=50;
+  }
+ }catch(_){
+  if(!presenceOnly&&!player.active&&slot.value===selected&&revision===blankRevision){blank();notice('Connection lost. Keep Connect Phone enabled in Hollycast. Retrying…');}
+  mirrorDelay=50;delay=1000;
+ }finally{
+  await invite;
+  clearTimeout(timeout);
+ }
  setTimeout(poll,delay);
 }
 function tickMiniGame(time){
@@ -883,13 +1112,18 @@ if(ownerChannel)ownerChannel.onmessage=({data})=>{
    ownerChannel.postMessage({lease:data.lease,busy:data.probe});
  }else if(data.busy===vmuLink.client&&recoveryProbe?.lease===data.lease)recoveryProbe.finish(true);
 };
-async function recoverCard(){
+async function recoverCard(record){
  const key=cardSync.key;
  let lease;
- try{lease=JSON.parse(progressStorage?.getItem(key)||'null')?.owner?.lease;}catch(_){}
+ try{lease=JSON.parse(record??progressStorage?.getItem(key)??'null')?.owner?.lease;}catch(_){}
  if(!lease)return;
+ if(journalReady){
+  loading=true;updateMode();
+  await journalReady;
+  loading=false;
+ }
  if(ownerChannel){
-  loading=true;
+  loading=true;updateMode();
   const busy=await new Promise(resolve=>{
    const timer=setTimeout(()=>resolve(false),350);
    recoveryProbe={lease,finish:inUse=>{clearTimeout(timer);resolve(inUse);}};
@@ -898,15 +1132,22 @@ async function recoverCard(){
   recoveryProbe=null;loading=false;
   if(key!==cardSync.key){updateMode();return recoverCard();}
   if(busy){
-   try{progressStorage.removeItem(key);}catch(_){}
+   if(!record)try{progressStorage.removeItem(key);}catch(_){}
    $('sync-status').textContent='This card is open in another tab. Choose a different VMU slot.';
    updateMode();return;
   }
  }
- const recovered=cardSync.restore();
+ const recovered=cardSync.restore(record);
+ if(!recovered&&record){$('sync-status').textContent='Cannot read the saved phone copy. It has been kept for recovery.';showControls();}
  if(recovered){
-  try{slot.value=cardSync.owner.slot;openGame(recovered,'recovered-vmu.bin');$('sync-status').textContent='Recovered phone progress. Reconnecting to Hollycast…';}
-  catch(_){$('sync-status').textContent='Phone progress could not be reopened. Keep this page open.';}
+  try{slot.value=cardSync.owner.slot;openGame(recovered,'recovered-vmu.bin');$('sync-status').textContent=reviewLink()?'Linked progress recovered. Review before syncing.':'Recovered phone progress. Reconnecting to Hollycast…';}
+  catch(_){
+   // A card with its last game deleted is valid save data. Do not let
+   // autosave or pagehide capture the previous game's flash in its place.
+   VMS.flash.set(recovered);player.active=true;cardEdited=true;
+   renderCardFiles();showControls();
+   $('sync-status').textContent='Recovered card has no playable game. Download a copy or choose Return to Dreamcast.';
+  }
  }
  updateMode();
 }

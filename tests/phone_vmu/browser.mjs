@@ -17,7 +17,7 @@ const ids=Array.from(source.matchAll(/id="([^"]+)"/g),match=>match[1]);
 const elements=Object.fromEntries(ids.map(id=>[id,element()]));
 const hardware=Array.from({length:8},(_,index)=>Object.assign(element(),{dataset:{key:String(index)}}));
 const createdElements=[],frameRequests=[],localValues=new Map(),timers=new Map(),qrRequests=[];
-let drawn,drawCount=0,blanks=0,nextPoll,pending,requests=0,fail=false,animate,syncMode=false,remoteFlash,checkoutPending=false,settleCheckout;
+let drawn,drawCount=0,imageAllocations=0,frameBodyReads=0,blanks=0,nextPoll,pollDelay,pending,requests=0,fail=false,animate,syncMode=false,remoteFlash,checkoutPending=false,settleCheckout;
 let timerId=0;
 function runTimer(delay){
  const matching=[...timers].filter(([,timer])=>timer.delay===delay);
@@ -26,11 +26,11 @@ function runTimer(delay){
  timers.delete(id);
  timer.cb();
 }
-const ctx={createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),fillRect(){++blanks;},putImageData(image){drawn=[...image.data];++drawCount;}};
+const ctx={createImageData(w,h){++imageAllocations;return {data:new Uint8ClampedArray(w*h*4)};},fillRect(){++blanks;},putImageData(image){drawn=[...image.data];++drawCount;}};
 elements.lcd.getContext=()=>ctx;
 elements.slot.value='0'; elements.slot.selectedOptions=[{text:'A1'}];
 elements['vmu-invite-label'].hidden=elements['vmu-invite-qr'].hidden=true;
-const document={hidden:false,documentElement:{},callbacks:{},addEventListener(event,cb){this.callbacks[event]=cb;},body:{classList:classList()},getElementById:id=>elements[id],querySelectorAll(selector){if(selector==='[data-key]')return hardware;if(selector==='[data-card-edit]')return createdElements.filter(node=>node.dataset.cardEdit!==undefined);return [];},createElement(){const node=element();createdElements.push(node);return node;},createTextNode:text=>({text})};
+const document={hidden:false,documentElement:{},callbacks:{},addEventListener(event,cb){this.callbacks[event]=cb;},body:{...element(),style:{setProperty(name,value){this[name]=value;}}},getElementById:id=>elements[id],querySelectorAll(selector){if(selector==='[data-key]')return hardware;if(selector==='[data-card-edit]')return createdElements.filter(node=>node.dataset.cardEdit!==undefined);return [];},createElement(){const node=element();createdElements.push(node);return node;},createTextNode:text=>({text})};
 const window={callbacks:{},localStorage:{getItem:key=>localValues.get(key)??null,setItem:(key,value)=>localValues.set(key,String(value))},addEventListener(event,cb){this.callbacks[event]=cb;}};
 window.location={href:'http://192.168.1.2:8080/vmu/',hash:''};
 const tabValues=new Map();
@@ -39,18 +39,19 @@ window.history={state:null,replaceState(state,title,url){this.state=state;window
 let closeLocal=true;
 // The browser script owns the UI. Leave signaling pending until each case ends the session.
 class WaitingPeer {
- createDataChannel(){return {close(){}};}
+ connectionState='connected';
+ createDataChannel(){return {readyState:'open',close(){}};}
  createOffer(){return new Promise(()=>{});}
  close(){}
 }
-const context=vm.createContext({document,window,navigator:{},crypto:webcrypto,btoa,atob,Uint8Array,AbortController,RTCPeerConnection:WaitingPeer,
+const context=vm.createContext({document,window,navigator:{},performance,crypto:webcrypto,btoa,atob,Uint8Array,AbortController,RTCPeerConnection:WaitingPeer,
  confirm:()=>closeLocal,requestAnimationFrame:cb=>{animate=cb;},
  setTimeout(cb,delay){
   const id=++timerId;
   timers.set(id,{cb,delay});
   const run=()=>{if(timers.delete(id))cb();};
-  if(delay===100)queueMicrotask(run);
-  else if(![2500,4000,5000,10000,120000].includes(delay))nextPoll=run;
+  if(cb.name==='poll'){nextPoll=run;pollDelay=delay;}
+  else if(delay===100)queueMicrotask(run);
   return id;
  },
  clearTimeout(id){timers.delete(id);},
@@ -65,11 +66,11 @@ const context=vm.createContext({document,window,navigator:{},crypto:webcrypto,bt
    if(path.startsWith('sync/')&&options.method==='POST')remoteFlash=new Uint8Array(options.body);
    return Promise.resolve({ok:true,status:path.startsWith('sync/')&&options.method==='POST'?202:200});
   }
-  assert.equal(path,'frame/'+elements.slot.value);frameRequests.push({path,headers:options.headers||{}});if(fail)return Promise.reject(new Error('offline'));return new Promise(resolve=>{pending=(bytes,status=200,etag='"lcd"')=>resolve({ok:status===200,status,headers:{get:name=>name==='ETag'?etag:null},arrayBuffer:async()=>Uint8Array.from(bytes||[]).buffer});});
+  assert.equal(path,'frame/'+elements.slot.value);frameRequests.push({path,headers:options.headers||{}});if(fail)return Promise.reject(new Error('offline'));return new Promise(resolve=>{pending=(bytes,status=200,etag='"lcd"')=>resolve({ok:status===200,status,headers:{get:name=>name==='ETag'?etag:null},arrayBuffer:async()=>{++frameBodyReads;return Uint8Array.from(bytes||[]).buffer;}});});
  }});
 const {core}=engine(context);
 vm.runInContext(readAsset('../../core/network/phone_vmu_sync.h','VMUSYNC'),context);
-vm.runInContext(script,context);
+vm.runInContext(readAsset('../../core/network/phone_vmu_display.h','VMUDISPLAY'),context);vm.runInContext(script,context);
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 const frame=new Array(193).fill(0);frame[0]=1;frame[1]=1;frame[192]=128;
 pending(frame,200,'"a1-v1"');await flush();
@@ -107,10 +108,20 @@ const before=elements.status.textContent;pending(frame,200,'"a1-v1"');await flus
 nextPoll();assert.equal(frameRequests.at(-1).headers['If-None-Match'],undefined,'A blanked D2 slot must not reuse an ETag');
 pending(frame,200,'"d2-v1"');await flush();assert.equal(elements.status.textContent,'VMU D2 connected');
 const unchanged=drawCount;nextPoll();assert.equal(frameRequests.at(-1).headers['If-None-Match'],'"d2-v1"');pending(null,304);await flush();
+assert.equal(pollDelay,100);
+for(const delay of [200,250,250]){
+ nextPoll();pending(null,304);await flush();
+ assert.equal(pollDelay,delay,'Steady idle mirror requests must fall from 20 to 4 per second');
+}
 assert.equal(drawCount,unchanged,'An unchanged 304 frame must preserve the current LCD image');
+nextPoll();assert.equal(frameRequests.at(-1).headers['If-None-Match'],'"d2-v1"');
+pending(frame,200,'"d2-v2"');await flush();
+assert.equal(pollDelay,50,'A changed frame must resume fast polling');
+assert.equal(drawCount,unchanged+1,'An updated ETag must redraw after idle');
 elements.slot.value='0';elements.slot.selectedOptions=[{text:'A1'}];elements.slot.callbacks.change();
 const returnedToA1=drawCount;nextPoll();assert.equal(frameRequests.at(-1).headers['If-None-Match'],undefined,'Returning to a blanked slot must request a fresh frame');
 pending(frame,200,'"a1-v2"');await flush();assert.equal(drawCount,returnedToA1+1,'The fresh A1 response must redraw the LCD');
+assert.equal(imageAllocations,1,'Mirror draws must reuse their image buffer');
 fail=true;nextPoll();await flush();assert.match(elements.status.textContent,/Connection lost/);
 fail=false;nextPoll();assert.equal(frameRequests.at(-1).headers['If-None-Match'],undefined,'Reconnect after a blank must not send the stale ETag');
 const reconnectDraw=drawCount;pending(frame,200,'"a1-v3"');await flush();assert.equal(elements.status.textContent,'VMU A1 connected');assert.equal(drawCount,reconnectDraw+1);
@@ -129,6 +140,12 @@ const program=inputProgram();
 elements['game-file'].files=[{name:'INPUT.VMS',size:program.length,arrayBuffer:async()=>program.buffer}];
 await elements['game-file'].callbacks.change({target:elements['game-file']});
 assert.equal(elements.slot.disabled,true);assert.equal(elements.download.hidden,false);
+const localDraws=drawCount,localBodyReads=frameBodyReads;
+nextPoll();pending(frame,200,'"mini-presence"');await flush();
+assert.equal(pollDelay,1000,'A mini-game must keep host presence alive');
+nextPoll();assert.equal(frameRequests.at(-1).headers['If-None-Match'],'"mini-presence"');pending(null,304);await flush();
+assert.equal(drawCount,localDraws,'Mini-game presence must leave the local LCD alone');
+assert.equal(frameBodyReads,localBodyReads,'Mini-game presence must skip decoding mirror frames');
 assert.equal(elements.ff.disabled,true,'An unseen mini-game must start at normal speed with FF off');
 assert.equal(vm.runInContext('player.speed',context),1);
 let ffKeyPrevented=false;
@@ -357,12 +374,24 @@ function pairedPage(hash,state=null){
  }});
  engine(pageContext);
  vm.runInContext(readAsset('../../core/network/phone_vmu_sync.h','VMUSYNC'),pageContext);
- vm.runInContext(script,pageContext);
+ vm.runInContext(readAsset('../../core/network/phone_vmu_display.h','VMUDISPLAY'),pageContext);vm.runInContext(script,pageContext);
  return {nodes,page,recoveryReads,run:code=>vm.runInContext(code,pageContext),navigate(fragment){
   page.location.hash=fragment;page.location.href=pairing+fragment;page.callbacks.hashchange();
  }};
 }
+for(const [index,name] of ['A1','A2','B1','B2','C1','C2','D1','D2'].entries()){
+ const direct=pairedPage('#'+name);
+ assert.equal(direct.nodes.slot.value,String(index));
+ assert.equal(direct.run('cardSync.key'),hostKey+'#'+name);
+}
+elements['display-shell'].value='blue';
+elements['display-shell'].callbacks.change();
+elements['display-brightness'].value='115';
+elements['display-brightness'].callbacks.input();
+elements['display-brightness'].callbacks.change();
 const paired=pairedPage('#A2');
+assert.equal(paired.nodes['display-shell'].value,'blue');
+assert.equal(document.body.style['--lcd-brightness'],1.15);
 assert.equal(paired.nodes.slot.value,'1','An A2 pairing link must select A2 on first load');
 const pairedKey=paired.run('cardSync.key');
 assert.equal(pairedKey,hostKey+'#A2');
@@ -398,4 +427,14 @@ assert.equal(pairedReload.nodes.slot.value,'1');
 assert.deepEqual(pairedReload.recoveryReads,[pairedKey],'Reloading an invite in a paired pane must read the same recovery key');
 pairedReload.run('changeInvite(undefined,true)');
 assert.equal(pairedReload.page.location.hash,'#A2','A consumed invite must restore the pairing fragment');
+// A valid recovery can outlive the mini-game deleted from its directory.
+const filesOnly=pairedPage('#A1');
+const noGame=new Uint8Array(131072).fill(0xff);
+noGame[100]=42;
+const filesRecord=JSON.stringify({owner:{slot:'0',revision:'"1"',lease,ready:true,sequence:2},card:Buffer.from(noGame).toString('base64')});
+await filesOnly.run('recoverCard('+JSON.stringify(filesRecord)+')');
+assert.equal(filesOnly.run('cardEdited&&player.active&&VMS.flash[100]'),42,'An unplayable recovery must retain the exact card');
+assert.equal(filesOnly.nodes.download.hidden,false);
+assert.match(filesOnly.nodes['sync-status'].textContent,/Recovered card/);
+
 console.log('Phone browser rendering, overlay, multi-touch, cancellation, and mini-game checks passed');

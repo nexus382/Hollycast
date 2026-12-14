@@ -1,17 +1,18 @@
 // Portions Copyright 2026 The Hollycast Authors
 // Run with node tests/remoteplay/fishing_rod_test.mjs.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
+import {pageScripts} from './embedded_page.mjs';
 import vm from 'node:vm';
 
-const header = fs.readFileSync(new URL('../../core/ui/remoteplay/fishing_rod_page.h', import.meta.url), 'utf8');
-const page = Array.from(header.matchAll(/R"HTML\(([\s\S]*?)\)HTML"/g), match => match[1]).join('');
-const script = page.split('<script>')[1].split('</script>')[0];
+const script = pageScripts('fishing_rod_page', true).join('\n');
 
 function target(properties = {}) {
   const events = new Map();
   return {
-    dataset: {}, value: '', disabled: false,
+    dataset: {}, style:{setProperty() {}}, value: '', disabled: false,
+    focus() {},
+    replaceChildren(...children) { this.children = children; },
+    appendChild(child) { this.children.push(child); },
     addEventListener(type, handler) {
       if (!events.has(type)) events.set(type, new Set());
       events.get(type).add(handler);
@@ -41,7 +42,7 @@ function browser({secure = true, permission = 'granted', android = false, angle 
     if (!elements.has(id)) elements.set(id, target());
     return elements.get(id);
   };
-  const document = target({getElementById, querySelectorAll:() => [elements.get('up'), elements.get('reel-hold')],
+  const document = target({getElementById, createElement:() => target(), querySelectorAll:() => [elements.get('up'), elements.get('reel-hold')],
     hidden:false, hasFocus:() => true});
   const window = target({
     localStorage:{getItem:key => storage.get(key) ?? null, setItem:(key, value) => storage.set(key, value)},
@@ -53,6 +54,7 @@ function browser({secure = true, permission = 'granted', android = false, angle 
       this.url = url;
       this.readyState = WebSocket.OPEN;
       this.sent = [];
+      this.bufferedAmount = 0;
       Object.assign(this, target());
       sockets.push(this);
     }
@@ -60,7 +62,7 @@ function browser({secure = true, permission = 'granted', android = false, angle 
     close() { this.readyState = 3; return this.fire('close'); }
   }
   const context = vm.createContext({
-    document, window, WebSocket, URLSearchParams, screen:{orientation:{angle}},
+    document, window, AbortController, WebSocket, URLSearchParams, screen:{orientation:{angle}},
     navigator:{vibrate:duration => vibrations.push(duration)},
     location:{protocol:secure ? 'https:' : 'http:', host:'hollycast.test',
       pathname:'/rod', search:'?player=2', hash:'#pin=012345'},
@@ -83,10 +85,40 @@ function browser({secure = true, permission = 'granted', android = false, angle 
     },
     get login() { return login; }, get changedUrl() { return changedUrl; },
     get permissions() { return permissions; }, get timer() { return timer; },
-    getElementById, window, vibrations,
+    getElementById, window, document, vibrations,
     tick(ms) { now += ms; timer(); }
   };
 }
+
+const profileStorage = new Map();
+const profilePhone = browser({storage:profileStorage});
+const profileControl = profilePhone.getElementById;
+await profileControl('dead-threshold').fire('input', {target:{value:'25'}});
+await profileControl('sensitivity').fire('input', {target:{value:'145'}});
+profileControl('profile-name').value = 'Lake';
+await profileControl('profile-save').fire('click');
+await profileControl('dead-threshold').fire('input', {target:{value:'30'}});
+assert.deepEqual(JSON.parse(profileStorage.get('hollycast.rod.profiles')), [
+  {name:'Lake', settings:{thresholds:[25,45,75], steering:[145,20]}}
+], 'Adjusting live settings cannot mutate a saved profile');
+
+const profileReload = browser({storage:profileStorage}).getElementById;
+assert.deepEqual(profileReload('profile-list').children.map(option => option.value), ['', 'Lake']);
+profileReload('profile-list').value = 'Lake';
+await profileReload('profile-list').fire('change');
+await profileReload('profile-load').fire('click');
+assert.equal(profileReload('dead-threshold').value, 25);
+assert.equal(profileReload('sensitivity').value, 145);
+assert.deepEqual(JSON.parse(profileStorage.get('hollycast.rod.steering')), [145,20]);
+profileReload('profile-name').value = 'Lake';
+await profileReload('sensitivity').fire('input', {target:{value:'120'}});
+await profileReload('profile-save').fire('click');
+assert.deepEqual(JSON.parse(profileStorage.get('hollycast.rod.profiles')), [
+  {name:'Lake', settings:{thresholds:[25,45,75], steering:[120,20]}}
+]);
+await profileReload('profile-remove').fire('click');
+assert.deepEqual(JSON.parse(profileStorage.get('hollycast.rod.profiles')), []);
+assert.equal(profileReload('profile-load').disabled, true);
 
 const phone = browser();
 const socket = await phone.finishPairing();
@@ -153,7 +185,37 @@ assert.equal(socket.sent.at(-1).t, 'rod');
 await socket.close();
 assert.equal(phone.timer, undefined);
 assert.equal(phone.getElementById('controls').disabled, true);
-assert.match(phone.getElementById('status').textContent, /Rescan the QR code/);
+assert.match(phone.getElementById('status').textContent, /Reconnecting/);
+
+const touch = browser();
+const touchSocket = await touch.finishPairing();
+touch.getElementById('cast-power').value = 'long';
+await touch.getElementById('cast').fire('click');
+assert.deepEqual(touchSocket.sent.at(-1), {t:'cast', power:1});
+assert.equal(touch.getElementById('cast-feedback').textContent, 'Long cast');
+await touch.getElementById('reel-hold').fire('pointerdown', pointer(0, 0));
+assert.equal(touchSocket.sent.at(-1).reel, 0.65);
+touch.document.hidden = true;
+await touch.document.fire('visibilitychange');
+assert.equal(touchSocket.sent.at(-1).t, 'release');
+await touch.getElementById('cast').fire('click');
+touch.tick(120);
+assert.deepEqual(touchSocket.sent.at(-1), {t:'rod', x:0, y:0, z:0, reel:0});
+touch.document.hidden = false;
+await touch.document.fire('visibilitychange');
+const beforeCongestion = touchSocket.sent.length;
+touchSocket.bufferedAmount = 32;
+touch.tick(110);
+touch.tick(110);
+assert.equal(touchSocket.sent.length, beforeCongestion, 'Congestion skips queued analog samples');
+touchSocket.bufferedAmount = 0;
+touch.tick(34);
+assert.equal(touchSocket.sent.length, beforeCongestion + 1, 'Latest state retries when the queue drains');
+touchSocket.bufferedAmount = 32;
+touch.tick(34);
+touch.tick(250);
+assert.equal(touchSocket.readyState, 3);
+assert.match(touch.getElementById('status').textContent, /Reconnecting/);
 
 const noSensor = browser();
 await noSensor.finishPairing();
@@ -174,6 +236,23 @@ for (const options of [{secure:false}, {permission:'denied'}]) {
   await fallback.getElementById('hook').fire('click');
   assert.equal(connection.sent.at(-1).z, -1);
 }
+
+const partial = browser();
+const partialSocket = await partial.finishPairing();
+await partial.getElementById('motion').fire('click');
+for (let i = 0; i < 3; ++i) {
+  partial.tick(80);
+  await partial.window.fire('devicemotion', {rotationRate:{alpha:90, beta:0}});
+}
+assert.match(partial.getElementById('motion-status').textContent, /Keep still/);
+for (let i = 0; i < 3; ++i) {
+  partial.tick(80);
+  await partial.window.fire('devicemotion', {rotationRate:{alpha:15, beta:0}});
+}
+assert.match(partial.getElementById('motion-status').textContent, /Motion ready.*arrows to steer/);
+partial.tick(2100);
+assert.match(partial.getElementById('motion-status').textContent, /No usable motion data/);
+assert.deepEqual(partialSocket.sent.at(-1), {t:'rod', x:0, y:0, z:0, reel:0});
 
 for (const angle of [0, 90, 180, 270]) {
   const storage = new Map();
@@ -238,6 +317,10 @@ for (const angle of [0, 90, 180, 270]) {
     assert.match(byId('swing-result').textContent, /[0-9.]+% · Below cast threshold/);
     assert.equal(await sweep(430, 16), undefined);
     assert.match(byId('swing-result').textContent, /[0-9.]+% · Short cast/);
+    assert.ok(byId('swing-meter').value > 20);
+    await byId('sensitivity').fire('input', {target:{value:'150'}});
+    await byId('sensitivity').fire('change');
+    assert.equal(byId('sensitivity-output').textContent, '150%');
     await byId('dead-threshold').fire('input', {target:{value:'40'}});
     assert.match(byId('swing-result').textContent, /Below cast threshold/);
     await byId('dead-threshold').fire('input', {target:{value:'20'}});
@@ -276,9 +359,11 @@ for (const angle of [0, 90, 180, 270]) {
     await reopened.getElementById('motion').fire('click');
     await reopened.getElementById('swing-settings').fire('click');
     assert.equal(reopened.getElementById('medium-output').textContent, '25%');
+    assert.equal(reopened.getElementById('sensitivity-output').textContent, '150%');
     await byId('swing-settings').fire('click');
     await byId('swing-defaults').fire('click');
     assert.equal(byId('medium-output').textContent, '45%');
+    assert.equal(byId('sensitivity-output').textContent, '100%');
     await byId('swing-done').fire('click');
   }
 
@@ -314,3 +399,36 @@ for (const angle of [0, 90, 180, 270]) {
 }
 
 console.log('PASS: fishing rod pairing, permission, touch, reel, gesture strength, orientation, sample timing and release');
+
+// Exercise the same ordered handoff as a real input-only peer. Neither a
+// delayed fence response nor a closed channel may replay a cast.
+const directPhone = browser();
+const link = await directPhone.finishPairing();
+let peer;
+directPhone.window.RTCPeerConnection = class {
+  constructor(options) { assert.equal(options.iceServers.length, 0); peer = this; }
+  close() { this.closed = true; }
+};
+const received = t => link.fire('message', {data:JSON.stringify({t})});
+await received('rtc-ready');
+const channel = {label:'input', readyState:'open', sent:[], send(text) { this.sent.push(JSON.parse(text)); }};
+peer.ondatachannel({channel});
+assert.equal(link.sent.at(-1).t, 'rod-route-fence');
+await directPhone.getElementById('cast').fire('click');
+assert.equal(channel.sent.length, 0);
+await received('rod-route-ready');
+await received('rod-route-ready');
+assert.equal(channel.sent.filter(m => m.t === 'cast').length, 1);
+directPhone.tick(140);
+assert.equal(channel.sent.at(-1).t, 'rod');
+await received('phone-neutral');
+assert.equal(peer.closed, true);
+assert.deepEqual(link.sent.slice(-2), [{t:'phone-resume'}, {t:'release'}]);
+const sentDirect = channel.sent.length;
+channel.onclose();
+await received('rod-route-ready');
+directPhone.tick(110);
+assert.equal(channel.sent.length, sentDirect);
+assert.equal(link.sent.at(-1).t, 'rod');
+await directPhone.getElementById('disconnect').fire('click');
+assert.doesNotMatch(directPhone.getElementById('status').textContent, /Reconnecting/);

@@ -24,6 +24,8 @@
 #include "remote_play.h"
 #include "remote_play_page.h"
 #include "fishing_rod_page.h"
+#include "phone_input_route.h"
+#include "phone_controller_page.h"
 #include "remote_play_protocol.h"
 #include "cloudflare_tunnel.h"
 #include "cfg/option.h"
@@ -70,7 +72,6 @@ constexpr auto loginGuardDuration = std::chrono::minutes(1);
 constexpr auto joinTimeout = std::chrono::seconds(10);
 constexpr auto pingInterval = std::chrono::seconds(3);
 constexpr auto pongTimeout = std::chrono::seconds(8);
-constexpr auto phoneInputTimeout = std::chrono::seconds(3);
 constexpr auto rodRumbleInterval = std::chrono::milliseconds(50);
 
 std::atomic<bool> running { false };
@@ -575,12 +576,7 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	auto sendMutex = std::make_shared<std::mutex>();
 	auto alive = std::make_shared<std::atomic<bool>>(true);
 	auto inputMutex = std::make_shared<std::mutex>();
-	auto directInputActive = std::make_shared<bool>(!wheelMode);
-	auto applyInput = [pad, alive, inputMutex, directInputActive](const std::string& message) {
-		std::lock_guard<std::mutex> lock(*inputMutex);
-		RemoteInputEvent event;
-		if (*alive && *directInputActive && pad && parseRemoteInputMessage(message, event)) pad->applyEvent(event);
-	};
+	auto route = std::make_shared<PhoneInputRoute>(Clock::now());
 	auto sendFrame = [sock, sendMutex, alive](WsOpcode opcode, const std::string& payload) {
 		std::lock_guard<std::mutex> lock(*sendMutex);
 		if (!*alive)
@@ -594,10 +590,30 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	auto sendText = [sendFrame](const std::string& text) {
 		sendFrame(WsOpcode::Text, text);
 	};
-	if ((streaming && webrtcAvailable()) || (wheelMode && webrtcInputAvailable()))
+	auto applyInput = [pad, alive, inputMutex, route, rodMode, streaming, sendText](const std::string& message, bool direct) {
+		RemoteInputEvent event;
+		const bool heartbeat = !streaming && message == R"({"t":"keepalive"})";
+		if (!heartbeat)
+		{
+			if (!parseRemoteInputMessage(message, event, rodMode))
+				return;
+			if (event.type == RemoteInputEvent::Type::Ping)
+			{
+				if (!direct)
+					sendText(R"({"t":"pong"})");
+				return;
+			}
+		}
+		std::lock_guard<std::mutex> lock(*inputMutex);
+		if (!*alive || !pad || (!streaming && !route->accept(direct, Clock::now())))
+			return;
+		if (!heartbeat)
+			pad->applyEvent(event);
+	};
+	if ((streaming && webrtcAvailable()) || (!streaming && webrtcInputAvailable()))
 	{
 		sendText("{\"t\":\"rtc-ready\"}");
-		rtcSessionStart(player, sendText, applyInput, wheelMode);
+		rtcSessionStart(player, sendText, [applyInput](const std::string& message) { applyInput(message, true); }, !streaming);
 	}
 	std::string buffer;
 	std::string message;
@@ -606,7 +622,6 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	// depend on JavaScript timers, even when input is sent over WebRTC.
 	auto nextPing = Clock::now() + pingInterval;
 	auto pongDeadline = Clock::time_point::max();
-	auto inputDeadline = Clock::now() + phoneInputTimeout;
 	auto nextRumble = Clock::now();
 	unsigned pingSequence = 0;
 	std::string pendingPing;
@@ -614,8 +629,24 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	while (running && *alive)
 	{
 		const auto now = Clock::now();
-		if (now >= pongDeadline || (!streaming && now >= inputDeadline))
+		if (now >= pongDeadline)
 			break;
+		auto inputDeadline = Clock::time_point::max();
+		if (!streaming)
+		{
+			bool notify;
+			{
+				std::lock_guard<std::mutex> lock(*inputMutex);
+				if (route->expired(now))
+					break;
+				notify = route->suspendIfStale(now);
+				if (notify)
+					pad->releaseAll();
+				inputDeadline = route->deadline();
+			}
+			if (notify)
+				sendText(R"({"t":"phone-neutral"})");
+		}
 		if (rodMode && now >= nextRumble)
 		{
 			// The socket thread owns network writes. The Maple thread only
@@ -689,61 +720,36 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 				message.clear();
 				continue;
 			}
-			if (wheelMode && message.size() <= 128)
+			if (!streaming && message.size() <= 128 && (message.find("-route-") != std::string::npos
+					|| message == R"({"t":"phone-resume"})"))
 			{
 				std::string type;
-				if (detail::jsonString(message, "t", type) && type == "wheel-route-fence")
+				detail::jsonString(message, "t", type);
+				if (type == (wheelMode ? "wheel-route-fence" : "rod-route-fence"))
 				{
-					std::lock_guard<std::mutex> lock(*inputMutex);
-					*directInputActive = true;
-					sendText("{\"t\":\"wheel-route-ready\"}");
+					bool ready;
+					{
+						std::lock_guard<std::mutex> lock(*inputMutex);
+						ready = route->select(true);
+					}
+					if (ready)
+						sendText(wheelMode ? R"({"t":"wheel-route-ready"})" : R"({"t":"rod-route-ready"})");
 					message.clear();
 					continue;
 				}
-				if (type == "wheel-route-fallback")
+				if (type == (wheelMode ? "wheel-route-fallback" : "rod-route-fallback") || type == "phone-resume")
 				{
-					// Ignore late data-channel messages once the browser resumes
-					// WebSocket input, including delayed presses after a release.
 					std::lock_guard<std::mutex> lock(*inputMutex);
-					*directInputActive = false;
-					if (pad) pad->releaseAll();
+					if (type == "phone-resume" ? route->resume(Clock::now()) : route->select(false))
+						pad->releaseAll();
 					message.clear();
 					continue;
 				}
 			}
-			if ((streaming || wheelMode) && message.find("\"rtc\"") != std::string::npos && message.find("\"kind\"") != std::string::npos)
-			{
+			if (message.find("\"rtc\"") != std::string::npos && message.find("\"kind\"") != std::string::npos)
 				rtcSessionHandleMessage(player, message);
-				message.clear();
-				continue;
-			}
-			RemoteInputEvent event;
-			if (parseRemoteInputMessage(message, event, rodMode))
-			{
-				if (event.type == RemoteInputEvent::Type::Ping)
-					sendText("{\"t\":\"pong\"}");
-				else if (rodMode)
-				{
-					if (event.type == RemoteInputEvent::Type::Rod)
-						inputDeadline = Clock::now() + phoneInputTimeout;
-					pad->applyEvent(event);
-				}
-				else if (pad != nullptr)
-				{
-					if (wheelMode)
-						inputDeadline = Clock::now() + phoneInputTimeout;
-					std::lock_guard<std::mutex> lock(*inputMutex);
-					if (*alive)
-						pad->applyEvent(event);
-				}
-			}
-			else if (wheelMode && message.size() <= 512)
-			{
-				// Browser Pong replies can continue even if the page stops running.
-				std::string inputType;
-				if (detail::jsonString(message, "t", inputType) && inputType == "keepalive")
-					inputDeadline = Clock::now() + phoneInputTimeout;
-			}
+			else
+				applyInput(message, false);
 			message.clear();
 		}
 		if (dead)
@@ -753,8 +759,7 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 		std::lock_guard<std::mutex> lock(*sendMutex);
 		*alive = false;
 	}
-	if (streaming || wheelMode)
-		rtcSessionStop(player);
+	rtcSessionStop(player);
 	if (pad != nullptr)
 	{
 		std::lock_guard<std::mutex> lock(*inputMutex);
@@ -1015,12 +1020,12 @@ void handleClient(sock_t sock, std::string clientIp)
 		const bool wheelMode = sessionPhoneController == PhoneController::SteeringWheel;
 		const bool streaming = sessionPhoneController == PhoneController::None;
 		if (rodMode && req.method == "GET" && req.path == "/rod")
-			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", fishingRodPage);
+			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", phoneControllerPage(fishingRodPage));
 		else if (!streaming && (req.path == "/api/login" || req.path == "/ws") && !phoneOriginAllowed(req))
 			sendResponse(sock, 403, "Forbidden", "text/plain",
 					rodMode ? "Open the fishing rod page first." : "Open the steering wheel page first.");
 		else if (req.method == "GET" && ((streaming && req.path == "/") || (wheelMode && req.path == "/wheel")))
-			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", remotePlayPage());
+			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", wheelMode ? phoneControllerPage(remotePlayPage()) : remotePlayPage());
 		else if (req.method == "POST" && req.path == "/api/login")
 			handleLogin(sock, req);
 		else if (req.method == "GET" && req.path == "/api/status")

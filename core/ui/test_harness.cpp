@@ -262,6 +262,9 @@ static const char *settingsPageName()
 	case SettingsNew::SettingsTab::OnScreenDisplay: return "osd";
 	case SettingsNew::SettingsTab::Audio: return "audio";
 	case SettingsNew::SettingsTab::Controls: return "controls";
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+	case SettingsNew::SettingsTab::PhoneAccessories: return "phone";
+#endif
 	case SettingsNew::SettingsTab::Network: return "network";
 	case SettingsNew::SettingsTab::Advanced: return "advanced";
 	case SettingsNew::SettingsTab::About: return "about";
@@ -283,6 +286,9 @@ static SettingsNew::SettingsTab settingsTabFromName(const std::string& page)
 	if (page == "osd") return SettingsNew::SettingsTab::OnScreenDisplay;
 	if (page == "audio") return SettingsNew::SettingsTab::Audio;
 	if (page == "controls") return SettingsNew::SettingsTab::Controls;
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+	if (page == "phone") return SettingsNew::SettingsTab::PhoneAccessories;
+#endif
 	if (page == "network") return SettingsNew::SettingsTab::Network;
 	if (page == "advanced") return SettingsNew::SettingsTab::Advanced;
 	if (page == "about") return SettingsNew::SettingsTab::About;

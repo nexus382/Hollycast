@@ -1,10 +1,10 @@
+// Portions Copyright 2026 The Hollycast Authors
 // Run with node tests/remoteplay/client_audio_test.mjs.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
+import {pageScripts} from './embedded_page.mjs';
 import vm from 'node:vm';
 
-const source = fs.readFileSync(new URL('../../core/ui/remoteplay/remote_play_page.h', import.meta.url), 'utf8');
-const script = source.split('<script>')[1].split('</script>')[0];
+const [script] = pageScripts('remote_play_page');
 const elements = new Map();
 let audioAllowed = false;
 const element = key => {

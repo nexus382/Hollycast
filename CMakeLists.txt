@@ -438,6 +438,11 @@ if(UNIX AND NOT ANDROID AND NOT APPLE)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE PAGE_SIZE=${PAGE_SIZE})
 endif()
 
+if(MINGW)
+	# MinGW exposes _POSIX_THREADS depending on include order. Mixing Asio
+	# thread layouts can leave the timer thread running after server shutdown.
+	target_compile_definitions(${PROJECT_NAME} PRIVATE ASIO_HAS_PTHREADS=1)
+endif()
 target_include_directories(${PROJECT_NAME} PRIVATE core core/deps core/deps/stb core/deps/json core/deps/asio/asio/include)
 if(LIBRETRO)
 	target_include_directories(${PROJECT_NAME} PRIVATE shell/libretro)
