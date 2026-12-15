@@ -54,8 +54,8 @@ public:
 	};
  explicit LaunchBox(Transport transport = {}) : transport(std::move(transport)) {}
  ~LaunchBox() override;
- // LaunchBox has no composite miximage category. Other slots use native images.
- inline static constexpr u32 supportedMedia = artwork::allMedia & ~(1u << 1);
+ // LaunchBox maps neither Mix Image nor Box Texture.
+ inline static constexpr u32 supportedMedia = artwork::allMedia & ~((1u << 1) | (1u << 11));
  static bool needsMedia(const GameBoxart& item, u32 selection);
  bool initialize(const std::string& saveDirectory) override;
  bool ready() const override;
