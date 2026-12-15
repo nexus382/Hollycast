@@ -56,6 +56,17 @@ Stable releases are built from `master`. Find stable and development downloads o
 
 In standalone Hollycast, open **Help → Check for Updates** to read release notes and check for a new build. Startup checks are available in Settings. GitHub builds let you choose the stable or development track. Google Play manages updates for Play installations.
 
+## User guides
+
+These guides follow the **Master** branch. Features vary by platform. For an older version, select its tag in GitHub before opening a guide.
+
+- **Start here** — [Setup, updates and performance overlay](docs/Getting%20started.md) · [Library, artwork, DCnet and saves](docs/Library%20and%20saves.md) · [Controls and hotkeys](docs/Controls%20and%20Hotkeys.md)
+- **Play together** — [Choose a network mode](docs/Network%20modes.md) · [GGPO](docs/Playing%20together.md) · [Browser Remote Play](docs/remote-play.md) · [RetroAchievements](docs/RetroAchievements.md) · [Achievement sounds](docs/retroachievements-sounds.md) · [Discord presence](docs/Discord%20presence.md)
+- **Accessories and saves** — [Phone wheel, rod and VMU](docs/Phone%20Accessories.md) · [Phone VMU mini-games and linking](docs/Phone%20VMU.md) · [DreamLink](docs/DreamLink.md) · [DreamPotato](docs/DreamPotato%20Integrated%20Mode.md) · [Save-state backups](docs/Save-state%20backups.md) · [Rewind](docs/Rewind.md)
+- **Video and performance** — [Picture, speed and audio](docs/Video%20and%20audio.md) · [60 FPS and widescreen cheats](docs/Game%20cheats.md) · [Frame pacing and VRR](docs/Frame%20pacing.md) · [Shaders](docs/Shaders.md) · [Side-by-side 3D](docs/Side-by-Side%203D.md) · [MetalFX](docs/MetalFX.md) · [Native Metal](docs/Native%20Metal%20renderer.md)
+- **Artwork and themes** — [ScreenScraper](docs/screenscraper.md) · [LaunchBox](docs/launchbox-artwork.md) · [TheGamesDB](docs/thegamesdb.md) · [Library themes](docs/Themes.md) · [Custom UI themes](docs/Custom%20UI%20themes.md)
+- **Arcade and tools** — [Hikaru](docs/Hikaru.md) · [Texture replacement](docs/texture-sheet-replacements.md) · [Assembly debugger](docs/assembly-debugger.md)
+
 ## What Hollycast adds
 
 Hollycast builds on Flycast's RetroAchievements, resolution upscaling and widescreen support. The standalone app adds its own library, online dashboard and tools for players. RetroArch users can find the libretro core on the [Hollycast downloads page](https://nexus382.github.io/Hollycast/).

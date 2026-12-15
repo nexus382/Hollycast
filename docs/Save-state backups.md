@@ -3,6 +3,8 @@
 
 Current builds keep one previous save state per numbered manual slot. The backup is created when you save over an occupied slot. The first save into an empty slot has no previous state to keep.
 
+For in-game memory cards, see [VMU management](Library%20and%20saves.md).
+
 ## Load the previous save from a slot
 
 1. Open the in-game menu and choose **Save State**. Saving to an occupied **Save Slot** keeps the previous state as that slot’s backup.

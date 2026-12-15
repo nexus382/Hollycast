@@ -641,8 +641,9 @@ TEST_F(BoxartTest, LibraryRebuildKeepsManualMediaScopedToOriginalDiscSources)
 {
 	config::ArtworkProvider = 2;
 	config::FetchBoxart = true;
+	EXPECT_EQ(LaunchBox::supportedMedia & artwork::mediaBit("boxtexture"), 0u);
 	const u32 banner = artwork::mediaBit("banner");
-	const u32 boxTexture = artwork::mediaBit("boxtexture");
+	const u32 caseArt = artwork::mediaBit("case");
 	const u32 title = artwork::mediaBit("title");
 	GameMedia added = media;
 	added.path = (directory / "added" / media.fileName).string();
@@ -650,7 +651,7 @@ TEST_F(BoxartTest, LibraryRebuildKeepsManualMediaScopedToOriginalDiscSources)
 	later.path = (directory / "later" / media.fileName).string();
 
 	library::MediaBatch batch;
-	batch.rebuild({media}, banner, "Manual download", boxTexture);
+	batch.rebuild({media}, banner, "Manual download", caseArt);
 	// Rebuild before the manual request has been inventoried.
 	batch.rebuild({added, media}, artwork::coverMedia, "Theme", 0, "Queued library media");
 	EXPECT_EQ(batch.label, "Queued library media");
@@ -661,22 +662,22 @@ TEST_F(BoxartTest, LibraryRebuildKeepsManualMediaScopedToOriginalDiscSources)
 	// Refresh again after only the newly added source has been inventoried.
 	batch.rebuild({media, added, later}, title, "Theme");
 	ASSERT_EQ(batch.games.size(), 3u);
-	EXPECT_EQ(batch.games[0].media, artwork::metadataMedia | title | boxTexture);
+	EXPECT_EQ(batch.games[0].media, artwork::metadataMedia | title | caseArt);
 	EXPECT_EQ(batch.games[1].media, artwork::metadataMedia | title);
 	EXPECT_EQ(batch.games[2].media, artwork::metadataMedia | title);
 	EXPECT_EQ(batch.progress.total, 7u);
 	while (!batch.checked)
 		batch.advance(*boxart);
-	EXPECT_NE(boxart->getCachedBoxart(media).requestedMedia & boxTexture, 0u);
-	EXPECT_EQ(boxart->getCachedBoxart(added).requestedMedia & boxTexture, 0u);
-	EXPECT_EQ(boxart->getCachedBoxart(later).requestedMedia & boxTexture, 0u);
+	EXPECT_NE(boxart->getCachedBoxart(media).requestedMedia & caseArt, 0u);
+	EXPECT_EQ(boxart->getCachedBoxart(added).requestedMedia & caseArt, 0u);
+	EXPECT_EQ(boxart->getCachedBoxart(later).requestedMedia & caseArt, 0u);
 	EXPECT_EQ(batch.progress.ready + batch.progress.pending + batch.progress.unavailable, batch.progress.total);
 
 	// An explicit action now also applies to each of the newly added sources.
-	batch.rebuild({media, added, later}, title, "Manual download", boxTexture);
+	batch.rebuild({media, added, later}, title, "Manual download", caseArt);
 	EXPECT_EQ(batch.progress.total, 9u);
 	for (const auto& request : batch.games)
-		EXPECT_NE(request.media & boxTexture, 0u);
+		EXPECT_NE(request.media & caseArt, 0u);
 
 	// The next automatic rebuild no longer carries the selection once it has
 	// resolved, even if automatic work from the provider is still pending.

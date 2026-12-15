@@ -2,6 +2,8 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Use your phone as a VMU
 
+To manage cards and select the active slot, see [Library and saves](Library%20and%20saves.md).
+
 Standalone Hollycast on Windows, macOS, Linux and Android can share the Dreamcast
 VMU LCD and standalone VMU mini-games with another device's browser. No client
 app or internet connection is required.
@@ -86,8 +88,8 @@ Only one phone can use a card at a time, and the Dreamcast cannot access that ca
 while it is on the phone. Before the first update of each phone session, Hollycast
 saves the original card beside its VMU file as a timestamped
 `.phone-backup-YYYYMMDD-HHMMSS` snapshot, keeping the newest five per card. Stop
-emulation and use **Restore VMU … phone backup** in the Phone VMU settings to
-roll a card back to its newest snapshot. Loading
+emulation and check the filename beside **Restore VMU backup for** in Phone VMU
+settings. Selecting it immediately restores that card’s newest snapshot. Loading
 a save state, replacing the card, entering netplay or stopping sharing invalidates
 the phone's ownership. Sync then stops instead of overwriting desktop changes.
 Read-only cards and netplay do not support automatic sync.
