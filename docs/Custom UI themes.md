@@ -1,4 +1,7 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # Custom UI themes
+
+Open **Settings → General → UI Settings → UI Theme** to change the interface. Choosing a UI theme clears the active [library theme](Themes.md) selection so its palette no longer overrides your colors. You can select the library theme again under **Settings → Library → Library Themes**.
 
 Hollycast ships six immutable built-in presets. The **Create Theme** control duplicates the selected preset or custom theme into a new custom theme that you can edit. The **Edit Selected Theme** control edits custom themes; to customize a built-in preset, use **Create Theme**. The editor previews changes while the selected theme remains saved; **Save** writes a custom theme and selects it, while **Cancel** restores the selected theme. Editing a custom theme updates that file only after an explicit Save.
 
