@@ -1,6 +1,8 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Custom UI themes
 
+Open **Settings → General → UI Settings → UI Theme** to change the interface. Choosing a UI theme clears the active [library theme](Themes.md) selection so its palette no longer overrides your colors. You can select the library theme again under **Settings → Library → Library Themes**.
+
 Hollycast ships six immutable built-in presets. The **Create Theme** control duplicates the selected preset or custom theme into a new custom theme that you can edit. The **Edit Selected Theme** control edits custom themes; to customize a built-in preset, use **Create Theme**. The editor previews changes while the selected theme remains saved; **Save** writes a custom theme and selects it, while **Cancel** restores the selected theme. Editing a custom theme updates that file only after an explicit Save.
 
 The editor exposes ImGui colors, semantic and widget role colors, common style controls, layout controls, font and image references, background fit/opacity, and export. Font, background and icon paths are relative to the custom theme folder. Copy files there before entering paths; Save reports missing or unsafe references instead of writing a theme that silently drops them. Import and export copy referenced files alongside the JSON and rewrite imported references to a theme-specific `assets/` folder. Export refuses to overwrite existing files. Import chooses a unique theme filename if the same name already exists. Import/export use the app's file browser for the import source and a destination folder path for export.

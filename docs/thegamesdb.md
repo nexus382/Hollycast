@@ -5,7 +5,7 @@
 Select **Settings > Library > Artwork Downloads > Artwork Provider > TheGamesDB**.
 Hollycast uses its existing TheGamesDB API access; no ScreenScraper login or application credentials are needed.
 
-All three providers share image slots, manual selections, Download All Required Media,
+All three providers share image slots, manual selections, **Download All Media for All Themes**,
 Download Selected Media, Retry Unmatched / Unavailable Media, and queue progress.
 The media popup lists only types supported by the current provider. Selections
 use stable shared bits, so a screenshot remains a screenshot after switching providers.
@@ -31,8 +31,8 @@ Not every game has every supported category. One image per category is cached.
 Automatic browsing and completed content scans request covers only. The first
 TheGamesDB request upgrades an old thumbnail-only record into the new categorized
 cache. Manual downloads fetch the chosen categories for the Dreamcast library;
-choosing a theme never starts an expanded scrape. Download All Required Media
-requests all seven categories for TheGamesDB all ten for LaunchBox, and all eleven for ScreenScraper.
+choosing a theme never starts an expanded scrape. **Download All Media for All Themes**
+requests the media used across installed themes. To fetch specific types instead, choose them in the media popup and use **Download Selected Media**. Existing images are kept.
 
 Downloads prefer the API's original image size, then large, medium, small and
 thumbnail sizes when larger variants are absent. Separate images are saved under

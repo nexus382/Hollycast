@@ -1,0 +1,19 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
+# Set up the standalone app
+
+1. Get the [Master release](https://github.com/nexus382/Hollycast/releases/latest) for everyday play. Choose your platform, unpack ZIP archives and follow any package instructions. For a libretro core, use your frontend’s setup and update controls instead.
+2. In the **Ready to Play Checklist**, choose **Choose Game Folder**, or add folders under **Settings → General → Content Paths**. Keep a GDI or CUE file together with the tracks it references. A CHD contains the disc in a single file.
+3. Many Dreamcast games can use the built-in replacement BIOS. For your own Dreamcast firmware, put `dc_boot.bin` and `dc_flash.bin` in the data folder or add a BIOS folder under **General → Custom Paths → BIOS Folders**. Arcade games may require matching BIOS, parent and disc files. See [Hikaru](Hikaru.md) for its separate setup.
+4. [Map the controller](Controls%20and%20Hotkeys.md), then launch a game from **All Games**. If a game is missing, check folder access and that all tracks are present. For cover art or resuming a game, see [Library and saves](Library%20and%20saves.md).
+
+## Check for updates
+
+On supported builds, open **Help → Check for Updates**. Check **Update track** before choosing **Check now**. Read the changes, stop your game and follow the update prompt. Google Play installations use their Play enrollment and **Update through Google Play**. If your platform has no built-in installer, use the [download page](https://nexus382.github.io/Hollycast/).
+
+To check automatically, open **Settings → Advanced → Updates → Check for updates on startup**. If an update seems missing, compare the track and build in **Help → About Hollycast** with the published download. A branch may contain changes newer than the last complete build.
+
+## Check performance
+
+Open **Settings → On-screen display → Performance Overlay**. **Minimal** shows frame rates. Choose **Full** to select individual metrics. Game FPS counts rendered game frames, VPS tracks emulated video timing and Output FPS counts host presentations where available. A 30 FPS game can run at full speed with about 60 VPS on NTSC. Check emulation speed before changing resolution or [frame pacing](Frame%20pacing.md).
+
+For a reproducible problem, use **Help → Report Bug**. Include the build and track, platform, game revision, renderer, and steps to reproduce.
