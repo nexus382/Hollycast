@@ -993,6 +993,27 @@ void Boxart::setMediaBatchPending(bool pending)
 	artworkWake.notify_all();
 }
 
+void Boxart::cancelArtworkDownloads()
+{
+	std::lock_guard<std::mutex> guard(mutex);
+	++screenGeneration;
+	mediaBatchPending = false;
+	toFetch.clear();
+	for (auto& [key, record] : games)
+	{
+		if (!record.busy)
+			continue;
+		// Workers may still be returning from HTTP. Their results must not
+		// repopulate the queue or clear a new request for the same game.
+		record.workRevision = ++nextWorkRevision;
+		record.busy = false;
+		record.requestedMedia = 0;
+		record.requestedProvider = -1;
+		record.screenScraperDetails.reset();
+	}
+	artworkWake.notify_all();
+}
+
 void Boxart::startFetch()
 {
 	fetchBoxart();

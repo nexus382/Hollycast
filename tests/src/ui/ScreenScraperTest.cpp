@@ -676,6 +676,20 @@ TEST(ScreenScraperAccountTest, RejectsClosedOrMalformedGuestInfrastructure)
 	}
 }
 
+TEST(ScreenScraperAccountTest, SignsInWithVerifiedIdentityWithoutThreadLimit)
+{
+	Session session(credentials(), [&](const std::string&, std::vector<u8>& bytes, std::string&) {
+		auto account = user();
+		account.erase("maxthreads");
+		return reply(bytes, {{"ssuser", account}});
+	});
+	ASSERT_NO_THROW(session.login());
+	const auto account = session.status();
+	EXPECT_TRUE(account.connected);
+	EXPECT_TRUE(account.personalAccount);
+	EXPECT_EQ(account.maxThreads, 1);
+}
+
 TEST(ScreenScraperAccountTest, RefusesGuestFallbackAndDoesNotExposeTransportSecrets)
 {
 	Session guest(credentials(), [](const std::string&, std::vector<u8>& bytes, std::string&) {

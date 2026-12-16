@@ -79,6 +79,21 @@ TEST(BoxartWorkTest, AcceptsOnlyCurrentSourceRevision)
 	boxart.games.erase(request.sourceKey());
 	EXPECT_FALSE(boxart.isCurrentWork(request)) << "Removing a source must reject its previously matching request";
 	EXPECT_TRUE(boxart.isCurrentWork(arcadeRequest)) << "Removing one source must leave another source current";
+
+	// Cancelling a batch must release the item for a new request and reject
+	// results from the old worker even if its HTTP call finishes later.
+	auto& queued = boxart.games.at(arcadeRequest.sourceKey());
+	queued.busy = true;
+	queued.requestedMedia = artwork::coverMedia;
+	boxart.nextWorkRevision = queued.workRevision;
+	boxart.toFetch.push_back(queued);
+	boxart.setMediaBatchPending(true);
+	boxart.cancelArtworkDownloads();
+	EXPECT_TRUE(boxart.toFetch.empty());
+	EXPECT_FALSE(boxart.mediaBatchPending);
+	EXPECT_FALSE(queued.busy);
+	EXPECT_EQ(queued.requestedMedia, 0u);
+	EXPECT_FALSE(boxart.isCurrentWork(arcadeRequest));
 }
 
 class BoxartTestAccess
