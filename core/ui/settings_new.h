@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include "network/phone_vmu.h"
+
 namespace SettingsNew {
 
 // Settings tabs enumeration
@@ -32,6 +34,9 @@ enum class SettingsTab
 	OnScreenDisplay,
 	Audio,
 	Controls,
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+	PhoneAccessories,
+#endif
 	Network,
 #ifdef USE_RACHIEVEMENTS
 	RetroAchievements,
@@ -80,7 +85,15 @@ void closeShaderLiveTune();
 void renderOnScreenDisplayTab();
 void renderAudioTab();
 void renderControlsTab();
+#ifdef HAVE_PHONE_VMU
+void renderPhoneVmuSettings();
+#endif
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+void renderPhoneControllerSections();
+#endif
 void renderNetworkTab();
+void renderGgpoLocalAddresses(int port = 0);
+void renderGgpoInternetAddress(bool host);
 void renderAdvancedTab();
 void renderAboutTab();
 void focusBoxArtSection();

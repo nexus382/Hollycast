@@ -16,6 +16,8 @@ protected:
 	Sync sync{players};
 	using Inputs = std::array<char, 2 * PlayerBytes>;
 	std::vector<Inputs> replayed;
+	bool failSave = false;
+	bool failReplay = false;
 	inline static GgpoInputHistory *active;
 
 	void SetUp() override
@@ -26,6 +28,8 @@ protected:
 		config.input_size = PlayerBytes;
 		config.num_prediction_frames = GGPO_MAX_PREDICTION_FRAMES;
 		config.callbacks.save_game_state = [](unsigned char **buffer, int *len, int*, int) {
+			if (active->failSave)
+				return false;
 			static unsigned char state;
 			*buffer = &state;
 			*len = 1;
@@ -34,6 +38,8 @@ protected:
 		config.callbacks.load_game_state = [](unsigned char*, int) { return true; };
 		config.callbacks.free_buffer = [](void*) {};
 		config.callbacks.advance_frame = [](int) {
+			if (active->failReplay)
+				return false;
 			Inputs inputs{};
 			active->sync.SynchronizeInputs(inputs.data(), inputs.size());
 			active->replayed.push_back(inputs);
@@ -63,6 +69,36 @@ protected:
 
 using GgpoInputHistoryTest = GgpoInputHistory<1>;
 using GgpoDreamcastInputTest = GgpoInputHistory<ggpo::DreamcastInputSize>;
+
+TEST(GgpoMouseInputTest, AccumulatedMovementFitsEachAcceptedSample)
+{
+	ggpo::Inputs input{};
+	input.setMouseDeltas(40000.f, -40000.f, 1.6f);
+	EXPECT_EQ(input.u.relPos.x, 32767);
+	EXPECT_EQ(input.u.relPos.y, -32768);
+	EXPECT_EQ(input.u.relPos.wheel, 2);
+	input.setMouseDeltas(40000.f - input.u.relPos.x, -40000.f - input.u.relPos.y, 1.6f - input.u.relPos.wheel);
+	EXPECT_EQ(input.u.relPos.x, 7233);
+	EXPECT_EQ(input.u.relPos.y, -7232);
+	EXPECT_EQ(input.u.relPos.wheel, 0);
+}
+
+TEST_F(GgpoInputHistoryTest, FailedSnapshotStopsFrameAdvance)
+{
+	sync.IncrementFrame();
+	failSave = true;
+	EXPECT_THROW(sync.IncrementFrame(), GGPOException);
+}
+
+TEST_F(GgpoInputHistoryTest, FailedReplayStopsAtTheRestoredFrame)
+{
+	sync.IncrementFrame();
+	sync.IncrementFrame();
+	failReplay = true;
+	EXPECT_THROW(sync.AdjustSimulation(1), GGPOException);
+	EXPECT_FALSE(sync.InRollback());
+	EXPECT_EQ(sync.GetFrameCount(), 1);
+}
 
 TEST_F(GgpoInputHistoryTest, FirstControllerReadCanFollowSeveralConfirmedFrames)
 {

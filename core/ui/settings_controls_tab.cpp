@@ -32,6 +32,7 @@
 #include "theme.h"
 #include "theme_browser.h"
 #include "gui_util.h"
+#include "save_transfer.h"
 #ifdef HOLLYCAST_TEST_HARNESS
 #include "test_harness.h"
 #include "test_harness_ui.h"
@@ -1322,17 +1323,21 @@ static void renderVmuCardManager()
 	static std::string vmuOpError;
 	static std::vector<hostfs::FileInfo> cachedVmuFiles;
 	static bool refreshVmuList = true;
+	static unsigned transferGeneration = 0;
 
 	const bool perGameEnabled = static_cast<bool>(config::PerGameVmu);
 
 	ImGui::TextDisabled("%s", config::VMUPath.get().empty() ? T("Memory Cards (Data Folder)") : T("Memory Cards (VMU Folder)"));
+	if (save_transfer::available && !game_started && ImGui::Button(T("Transfer Saves")))
+		save_transfer::open();
 	if (perGameEnabled)
 		ImGui::TextDisabled("%s", T("Per Game VMU manages A1 automatically; other shared slots remain editable."));
 
-	if (refreshVmuList)
+	if (refreshVmuList || transferGeneration != save_transfer::generation())
 	{
 		listVmuCardFiles(cachedVmuFiles);
 		refreshVmuList = false;
+		transferGeneration = save_transfer::generation();
 	}
 
 	int selectedIndex = -1;
@@ -1825,6 +1830,58 @@ static void renderPhoneControllerSettings(int port, remoteplay::PhoneController 
 			ImGui::TextUnformatted(T("Phone connected"));
 		else if (state == remoteplay::PlayerState::Joining)
 			ImGui::TextUnformatted(T("Phone connecting..."));
+		else
+			ImGui::TextUnformatted(T("Waiting for phone"));
+	}
+}
+
+void renderPhoneControllerSections()
+{
+	using remoteplay::PhoneController;
+	const auto session = remoteplay::phoneServerStatus();
+	std::array<PhoneController, MAPLE_PORTS> controllers {};
+	for (int port = 0; port < MAPLE_PORTS; ++port)
+	{
+		const auto link = MapleLinkRegistry::GetMapleLink(port, MAPLE_MAIN_DEV_IDX);
+		if (!link || link->dreamlink->getIssueDescription() != nullptr)
+			controllers[port] = remoteplay::phoneControllerForPort(port);
+	}
+	for (const auto controller : { PhoneController::SteeringWheel, PhoneController::FishingRod })
+	{
+		const bool rod = controller == PhoneController::FishingRod;
+		const bool active = session.running && session.phoneController == controller
+				&& session.phonePort >= 0 && session.phonePort < MAPLE_PORTS;
+		const char* title = rod ? T("Phone Fishing Rod") : T("Phone Steering Wheel");
+		const bool expanded = RenderCollapsingHeader(rod ? "PhoneRodSection" : "PhoneWheelSection",
+				ICON_FA_GAMEPAD, title, ImGuiTreeNodeFlags_DefaultOpen);
+		if (!expanded)
+		{
+			if (active)
+			{
+				const auto state = session.players[session.phonePort];
+				ImGui::TextUnformatted(state == remoteplay::PlayerState::Connected ? T("Phone connected")
+						: state == remoteplay::PlayerState::Joining ? T("Phone connecting...") : T("Waiting for phone"));
+			}
+			else
+				ImGui::TextUnformatted(T("Off"));
+			continue;
+		}
+
+		ImguiID id(rod ? "PhoneRod" : "PhoneWheel");
+		bool hasPort = false;
+		for (int port = 0; port < MAPLE_PORTS; ++port)
+			if (controllers[port] == controller || (active && session.phonePort == port))
+			{
+				renderPhoneControllerSettings(port, controller);
+				hasPort = true;
+			}
+		if (!hasPort)
+		{
+			ImGui::TextWrapped("%s", rod ? T("Choose a Fishing Controller for a Dreamcast port in Controls.")
+					: T("Choose a Controller or Racing Controller for a Dreamcast port in Controls."));
+			if (ImGui::Button(T("Open Controls")))
+				openTab(SettingsTab::Controls);
+		}
 	}
 }
 #endif

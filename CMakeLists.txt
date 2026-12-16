@@ -112,6 +112,11 @@ if(NOT LIBRETRO AND NOT ANDROID AND NOT IOS AND NOT WEBOS AND NOT NINTENDO_SWITC
    AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
 	add_compile_definitions(HOLLYCAST_HAVE_STEREO_SBS)
 endif()
+# The save relay uses TLS independently of the video backend and Remote Play.
+if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND NOT WEBOS
+   AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux|FreeBSD|OpenBSD|NetBSD)$"))
+	set(HOLLYCAST_HAVE_SAVE_INTERNET ON)
+endif()
 set(USE_HIKARU_DEFAULT OFF)
 if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT WEBOS AND NOT IOS AND NOT NINTENDO_SWITCH
    AND USE_OPENGL AND NOT USE_VIDEOCORE AND NOT USE_GLES2
@@ -433,6 +438,11 @@ if(UNIX AND NOT ANDROID AND NOT APPLE)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE PAGE_SIZE=${PAGE_SIZE})
 endif()
 
+if(MINGW)
+	# MinGW exposes _POSIX_THREADS depending on include order. Mixing Asio
+	# thread layouts can leave the timer thread running after server shutdown.
+	target_compile_definitions(${PROJECT_NAME} PRIVATE ASIO_HAS_PTHREADS=1)
+endif()
 target_include_directories(${PROJECT_NAME} PRIVATE core core/deps core/deps/stb core/deps/json core/deps/asio/asio/include)
 if(LIBRETRO)
 	target_include_directories(${PROJECT_NAME} PRIVATE shell/libretro)

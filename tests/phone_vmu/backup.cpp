@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "network/phone_vmu_backup.h"
 
@@ -56,10 +57,28 @@ int main()
 		check(!phone_vmu::restoreCard(backups[1], now) && !fs::exists(backups[1].card),
 				"an incomplete snapshot must not create a card");
 		std::ofstream(card, std::ios::binary).write("current", 7);
+		const fs::path occupied = fs::path(card).concat(".phone-restore.tmp");
+		std::ofstream(occupied, std::ios::binary).put('x');
 		check(phone_vmu::restoreCard(backups[0], now) && read(card) == data, "restoring a valid card failed");
+		check(read(occupied) == std::vector<std::uint8_t>{'x'}, "restore replaced an existing temporary file");
 		backups = phone_vmu::newestBackups({dir});
 		const auto previous = read(backups[0].snapshot);
 		check(std::string(previous.begin(), previous.end()) == "current", "restore lost the original card contents");
+		const auto retained = phone_vmu::listBackups({dir, dir});
+		check(retained.size() == 6 && retained[4].card == card && retained[5].snapshot == legacy,
+				"retention must list five distinct snapshots for the original card");
+		const auto oldest = retained[4];
+		check(oldest.timestamp.find("(#3)") != std::string::npos && read(oldest.snapshot)[0] == 3,
+				"retained backups must list newest first with distinct timestamps");
+		phone_vmu::CardBackup mismatched = oldest;
+		mismatched.card = dir / "wrong-card.bin";
+		check(!phone_vmu::restoreCard(mismatched, now) && !fs::exists(mismatched.card),
+				"a snapshot must not replace a different card");
+		check(phone_vmu::restoreCard(oldest, now - 3600) && read(card) == read(oldest.snapshot),
+				"restoring the oldest retained backup failed");
+		const auto rotated = phone_vmu::listBackups({dir});
+		check(rotated.size() == 6 && rotated[4].card == card && read(rotated[4].snapshot) == data,
+				"rotation must preserve the pre-restore card even after the clock moves backward");
 	}
 	catch (const std::exception& error)
 	{

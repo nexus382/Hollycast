@@ -356,9 +356,10 @@ TransferResult serveGuest(sock_t tcp, sock_t udp, sockaddr_in& guest, u32 protoc
 			continue;
 		const auto bundleDeadline = steady_clock::now() + seconds(60);
 		u8 ack = 0;
-		if (!sendItems(tcp, items, bundleDeadline, stop)
-				|| !recvAll(tcp, &ack, 1, bundleDeadline, stop) || ack != 1 || stop)
+		if (!sendItems(tcp, items, bundleDeadline, stop))
 			return TransferResult::Retry;
+		if (!recvAll(tcp, &ack, 1, bundleDeadline, stop) || ack != 1 || stop)
+			return stop ? TransferResult::Retry : TransferResult::AdoptionUnconfirmed;
 		guest.sin_port = source.sin_port;
 		return TransferResult::Complete;
 	}

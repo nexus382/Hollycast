@@ -5,6 +5,7 @@
 
 #ifdef HAVE_PHONE_VMU
 #include "lan_addresses.h"
+#include "phone_vmu_display.h"
 #include "phone_vmu_link.h"
 #include "phone_vmu_page.h"
 #include "phone_vmu_player.h"
@@ -15,12 +16,14 @@
 #include "deps/nosleep/media.h"
 #include "deps/qrcodegen/qrcodegen.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <ctime>
 #include <cctype>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <thread>
 
@@ -110,11 +113,42 @@ public:
 		return { cards[index].data, cards[index].revision };
 	}
 
-	// Slot and local time of the last save-back that reached disk.
-	std::pair<int, std::string> lastSync()
+	bool hasCheckedOutCard()
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		return { lastSyncSlot, lastSyncTime };
+		return std::any_of(cards.begin(), cards.end(), [](const auto& card) { return card.detached; });
+	}
+
+	void readStatus(Status& status)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		status.lastSyncSlot = lastSyncSlot;
+		status.lastSyncTime = lastSyncTime;
+		static_assert(SlotLabels.size() == vmu_window::ScreenCount);
+		for (std::size_t index = 0; index < cards.size(); ++index)
+		{
+			const Card& card = cards[index];
+			SlotState& state = status.slots[index];
+			if (card.detached)
+			{
+				switch (card.state)
+				{
+				case Reply::accepted:
+					state = SlotState::SyncPending;
+					break;
+				case Reply::internal_server_error:
+					state = SlotState::SyncFailed;
+					break;
+				default:
+					state = SlotState::OnPhone;
+					break;
+				}
+			}
+			else if (card.data.empty())
+				state = SlotState::Empty;
+			else
+				state = card.writable ? SlotState::Available : SlotState::ReadOnly;
+		}
 	}
 
 	Reply::status_type checkout(int index, const std::string& revision, const std::string& lease,
@@ -548,6 +582,8 @@ public:
 				rep.setContent(standalonePlayer, "text/javascript; charset=utf-8");
 			else if (req.uri == path + "vmu-sync.js")
 				rep.setContent(cardSync, "text/javascript; charset=utf-8");
+			else if (req.uri == path + "vmu-display.js")
+				rep.setContent(displaySettings, "text/javascript; charset=utf-8");
 			else if (req.uri == path + "vmu-link.js")
 				rep.setContent(vmuLink, "text/javascript; charset=utf-8");
 			else if (req.uri.size() == qrPrefix.size() + 32 && req.uri.compare(0, qrPrefix.size(), qrPrefix) == 0
@@ -590,42 +626,19 @@ public:
 			else if (req.uri.size() == path.size() + 7 && req.uri.compare(0, path.size() + 6, path + "frame/") == 0
 					&& req.uri.back() >= '0' && req.uri.back() <= '7')
 			{
-				const auto frame = frames.snapshot()[req.uri.back() - '0'];
-				// Phones poll this endpoint continuously. A stable content hash
-				// lets an unchanged LCD answer 304 instead of resending the frame.
-				std::uint32_t hash = 2166136261u;
-				auto mix = [&hash](std::uint8_t byte) { hash = (hash ^ byte) * 16777619u; };
-				mix(frame.active ? 1 : 0);
-				for (const std::uint32_t pixel : frame.pixels)
-				{
-					mix(static_cast<std::uint8_t>(pixel));
-					mix(static_cast<std::uint8_t>(pixel >> 8));
-					mix(static_cast<std::uint8_t>(pixel >> 16));
-					mix(static_cast<std::uint8_t>(pixel >> 24));
-				}
-				const std::string etag = "\"f" + std::to_string(hash) + "\"";
-				rep.addHeader("ETag", etag);
-				if (header("if-none-match") == etag)
+				const int index = req.uri.back() - '0';
+				auto& cached = lcdCache[index];
+				if (const auto frame = frames.snapshotIfChanged(index, cached.revision))
+					cached.update(*frame);
+				rep.addHeader("ETag", cached.etag);
+				if (header("if-none-match") == cached.etag)
 				{
 					rep.setContent("");
 					rep.status = Reply::not_modified;
 					lastFrameRequest = nowMs();
 					return;
 				}
-				// Send top-down rows for the browser; LCD producers use bottom-up rows.
-				// A status byte followed by the 48x32 monochrome LCD, LSB first.
-				std::string data(1 + vmu_window::LcdWidth * vmu_window::LcdHeight / 8, '\0');
-				data[0] = frame.active ? 1 : 0;
-				if (frame.active)
-					for (int y = 0; y < vmu_window::LcdHeight; ++y)
-						for (int x = 0; x < vmu_window::LcdWidth; ++x)
-						{
-							const auto pixel = frame.pixels[(vmu_window::LcdHeight - 1 - y) * vmu_window::LcdWidth + x];
-							const int i = y * vmu_window::LcdWidth + x;
-							if ((pixel & 0x00ffffff) == 0 && (pixel & 0xff000000) != 0)
-								data[1 + i / 8] |= 1 << (i % 8);
-						}
-				rep.setContent(data, "application/octet-stream");
+				rep.setContent(cached.data, "application/octet-stream");
 				lastFrameRequest = nowMs();
 			}
 			else
@@ -656,14 +669,50 @@ public:
 	Status status()
 	{
 		std::lock_guard<std::mutex> lock(errorMutex);
-		const auto [slot, time] = cards.lastSync();
-		return { running.load(), lastFrameRequest != 0 && nowMs() - lastFrameRequest < 3000, urls, error, slot, time };
+		const auto lastRequest = lastFrameRequest.load();
+		return { running.load(), lastRequest != 0 && nowMs() - lastRequest < 3000, urls, error };
 	}
 
 private:
+	struct CachedLcd
+	{
+		void update(const vmu_window::Frame& frame)
+		{
+			constexpr int width = vmu_window::LcdWidth;
+			constexpr int height = vmu_window::LcdHeight;
+			// A status byte followed by top-down 48x32 monochrome rows, LSB first.
+			std::string packed(1 + width * height / 8, '\0');
+			packed[0] = frame.active ? 1 : 0;
+			if (frame.active)
+				for (int y = 0; y < height; ++y)
+					for (int x = 0; x < width; ++x)
+					{
+						const auto pixel = frame.pixels[(height - 1 - y) * width + x];
+						const int i = y * width + x;
+						if ((pixel & 0x00ffffff) == 0 && (pixel & 0xff000000) != 0)
+							packed[1 + i / 8] |= 1 << (i % 8);
+					}
+			// Use the bytes sent over HTTP so equivalent publishes retain their validator.
+			if (packed != data)
+			{
+				std::uint64_t hash = 14695981039346656037ull;
+				for (const unsigned char byte : packed)
+					hash = (hash ^ byte) * 1099511628211ull;
+				etag = "\"f" + std::to_string(hash) + "\"";
+				data = std::move(packed);
+			}
+			revision = frame.revision;
+		}
+
+		std::optional<std::uint64_t> revision;
+		std::string data;
+		std::string etag;
+	};
+
 	CardStore& cards;
-	// Signaling state is only accessed by the server's io thread.
+	// Signaling and LCD response state are only accessed by the server's io thread.
 	LinkRoom linkRoom;
+	std::array<CachedLcd, vmu_window::ScreenCount> lcdCache;
 	// Destroy the server and all outstanding operations before the context.
 	asio::io_context io;
 	std::unique_ptr<HttpServer> server;
@@ -715,6 +764,11 @@ void start()
 	catch (const std::exception& e) { service().error = e.what(); }
 }
 
+bool hasCheckedOutCard()
+{
+	return service().cards.hasCheckedOutCard();
+}
+
 void stop()
 {
 	service().session.reset();
@@ -734,9 +788,11 @@ std::string regeneratePairing()
 
 Status status()
 {
-	if (service().session)
-		return service().session->status();
-	return { false, false, {}, service().error };
+	if (!service().session)
+		return { false, false, {}, service().error };
+	auto result = service().session->status();
+	service().cards.readStatus(result);
+	return result;
 }
 
 void publishScreen(int index, const std::uint32_t *pixels, bool active)

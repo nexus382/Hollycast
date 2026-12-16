@@ -89,7 +89,7 @@ public:
 
 private:
 	struct GameFrameRateCheat;
-	enum class Support : u8 { No, Yes, Native };
+	enum class Support : u8 { No, Patch, Native, NativeAndPatch };
 	struct Availability
 	{
 		Support widescreen = Support::No;

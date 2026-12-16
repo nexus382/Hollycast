@@ -313,6 +313,9 @@ int main(int argc, char **argv)
 		check(wakeMedia.find("const PhoneVmuWakeMedia") != std::string::npos && wakeMedia.find("Copyright (c) Rich Tibbett") != std::string::npos,
 			"Offline keep-awake media or its license was not served");
 		check(html.find("media-src data:") != std::string::npos, "CSP blocked the local keep-awake video");
+		const auto displayScript = request(address, address.path + "vmu-display.js");
+		check(displayScript.find("HTTP/1.1 200") == 0 && header(displayScript, "Content-Type") == "text/javascript; charset=utf-8"
+				&& !body(displayScript).empty(), "Display preferences script was not served");
 		std::vector<std::uint8_t> card(131072, 0x55);
 		phone_vmu::publishCard(0, card.data(), card.size());
 		phone_vmu::updateCard(0, 100, reinterpret_cast<const std::uint8_t *>("abc"), 3);
@@ -322,6 +325,14 @@ int main(int argc, char **argv)
 		const auto copy = body(request(address, address.path + "card/0"));
 		check(copy.size() == 131072 && copy.substr(100, 3) == "abc" && copy.back() == 0x55, "Card snapshot or bounded updates failed");
 		check(request(address, address.path + "card/1").find("HTTP/1.1 404") == 0, "Empty slot exposed a card");
+		using phone_vmu::SlotState;
+		phone_vmu::publishCard(7, card.data(), card.size(), false);
+		const auto initialSlots = phone_vmu::status().slots;
+		check(initialSlots == std::array { SlotState::Available, SlotState::Empty, SlotState::Empty, SlotState::Empty,
+				SlotState::Empty, SlotState::Empty, SlotState::Empty, SlotState::ReadOnly },
+				"Pairing overview did not report eight independent VMU slots");
+		phone_vmu::unpublishCard(7, card.data());
+		check(phone_vmu::status().slots[7] == SlotState::Empty, "Removed VMU remained visible in the pairing overview");
 		const auto frame = body(request(address, address.path + "frame/0"));
 		check(frame.size() == 193 && frame[0] == 1, "Active frame has wrong status or size");
 		std::string expectedFrame(193, '\0');
@@ -339,8 +350,23 @@ int main(int argc, char **argv)
 		check(body(request(address, address.path + "frame/7")) == frame, "Slot reset changed another phone's display");
 		pixels.fill(0);
 		phone_vmu::publishScreen(7, pixels.data(), true);
-		check(body(request(address, address.path + "frame/7")) == std::string(1, '\1') + std::string(192, '\0'),
-			"Blanking did not reach an active VMU");
+		const std::string lcdPath = address.path + "frame/7";
+		const auto blankLcd = request(address, lcdPath);
+		const auto blankEtag = header(blankLcd, "ETag");
+		check(!blankEtag.empty() && body(blankLcd) == std::string(1, '\1') + std::string(192, '\0'),
+			"Blanking did not reach an active VMU with an ETag");
+		const std::string blankCondition = "If-None-Match: " + blankEtag + "\r\n";
+		phone_vmu::publishScreen(7, pixels.data(), true);
+		const auto repeatedLcd = request(address, lcdPath, "GET", "x", blankCondition);
+		check(repeatedLcd.find("HTTP/1.1 304") == 0 && header(repeatedLcd, "ETag") == blankEtag
+				&& body(repeatedLcd).empty(), "Republishing an identical LCD changed its ETag");
+		pixels.back() = 0xff000000;
+		phone_vmu::publishScreen(7, pixels.data(), true);
+		const auto changedLcd = request(address, lcdPath, "GET", "x", blankCondition);
+		std::string expectedChangedLcd = body(blankLcd);
+		expectedChangedLcd[6] = static_cast<char>(0x80);
+		check(changedLcd.find("HTTP/1.1 200") == 0 && header(changedLcd, "ETag") != blankEtag
+				&& body(changedLcd) == expectedChangedLcd, "A changed LCD left a stale cached frame or ETag");
 		for (const std::string& path : std::vector<std::string>{ "/", "/wrong/frame/0", address.path + "frame/8", address.path + "frame/-1",
 				address.path + "frame/0/extra", address.path + "frame/0?ignored", address.path + "extra" })
 		{
@@ -360,16 +386,21 @@ int main(int argc, char **argv)
 				"Stale checkout was accepted without force");
 		check(request(address, address.path + "checkout/0", "POST", "x", forceHeaders + "X-VMU-Force: 1\r\n").find("HTTP/1.1 200") == 0,
 				"Forced conflict resolution was refused");
+		check(phone_vmu::hasCheckedOutCard(), "Active checkout must warn before disconnect");
+		check(phone_vmu::status().slots[0] == SlotState::OnPhone, "Pairing overview did not report phone ownership");
 		const std::string operation(32, 'c'), pendingCard(131072, '\x66');
 		const std::string pendingHeaders = "Content-Type: application/octet-stream\r\nX-VMU-Lease: " + forceLease
 				+ "\r\nX-VMU-Operation: " + operation + "\r\n";
 		check(request(address, address.path + "sync/0", "POST", pendingCard, pendingHeaders).find("HTTP/1.1 202") == 0,
 				"Pending phone data was not queued before release");
+		check(phone_vmu::status().slots[0] == SlotState::SyncPending, "Pairing overview did not report a queued save");
 		const std::string releasePath = address.path + "release/0";
 		check(request(address, releasePath, "POST", "x", "Content-Type: application/octet-stream\r\nX-VMU-Lease: " + otherLease + "\r\n").find("HTTP/1.1 409") == 0,
 				"A different phone released the active lease");
 		check(request(address, releasePath, "POST", "x", "Content-Type: application/octet-stream\r\nX-VMU-Lease: " + forceLease + "\r\n").find("HTTP/1.1 200") == 0,
 				"The active phone could not release its VMU");
+		check(!phone_vmu::hasCheckedOutCard(), "Released card must not warn before disconnect");
+		check(phone_vmu::status().slots[0] == SlotState::Available, "Release did not clear ownership and pending status");
 		check(body(request(address, address.path + "card/0")) == copy,
 				"Discarding a phone copy changed the desktop card bytes");
 		check(request(address, address.path + "sync/0", "GET", "", pendingHeaders).find("HTTP/1.1 409") == 0,
@@ -423,6 +454,7 @@ int main(int argc, char **argv)
 		check(phone_vmu::syncCard(6, rotationCard.data(), rotationCard.size(), true, persistRotation)
 				&& !phone_vmu::syncCard(6, rotationCard.data(), rotationCard.size(), true, persistRotation) && writes == 1,
 			"Rotated lease did not save its queued return and reattach the card exactly once");
+		check(phone_vmu::status().slots[6] == SlotState::Available, "Saved return did not clear ownership and pending status");
 		check(request(address, rotationCheckout, "POST", "x", rotationHeaders(reopenLease, otherLease))
 				.find("HTTP/1.1 200") == 0, "A completed return could not rotate its lease");
 		check(request(address, rotationSync, "GET", "", leaseHeaders(reopenLease) + operationHeaders).find("HTTP/1.1 200") == 0
@@ -452,17 +484,36 @@ int main(int argc, char **argv)
 		check(static_cast<bool>(ec), "Listener remained open after disabling sharing");
 		phone_vmu::start();
 		status = phone_vmu::status();
-		check(status.running, "Sharing did not restart");
+		check(status.running && !status.urls.empty(), "Sharing did not restart");
 		const auto restarted = parse(status.urls.front());
 		// A restart must keep the pairing address so paired phones reconnect.
 		check(restarted.path == address.path, "Restart changed the pairing address");
-		check(body(request(restarted, restarted.path + "frame/7"))[0] == 1, "Pairing mid-game lost the latest LCD");
+		const auto restartedLcd = request(restarted, restarted.path + "frame/7");
+		check(body(restartedLcd) == expectedChangedLcd && header(restartedLcd, "ETag") == header(changedLcd, "ETag"),
+			"Pairing mid-game lost the latest LCD or its ETag");
 		// Only an explicit regenerate revokes previously paired phones.
 		const std::string rotated = phone_vmu::regeneratePairing();
 		check(rotated.size() == 32 && phone_vmu::pairingToken() == rotated, "Pairing was not regenerated");
-		const auto regenerated = parse(phone_vmu::status().urls.front());
+		status = phone_vmu::status();
+		check(status.running && !status.urls.empty(), "Regenerated listener did not start");
+		const auto regenerated = parse(status.urls.front());
 		check(regenerated.path != address.path, "Regenerate reused the old pairing token");
 		check(request(regenerated, address.path).find("HTTP/1.1 404") == 0, "Old pairing link remained authorized after regenerate");
+		// Exercise both a pending accept and a pending partial read across
+		// repeated restarts. Leave each client open until shutdown completes.
+		for (int cycle = 0; cycle < 12; ++cycle)
+		{
+			const auto current = parse(status.urls.front());
+			asio::ip::tcp::socket partial(io);
+			partial.connect({asio::ip::address_v4::loopback(), current.port});
+			asio::write(partial, asio::buffer("GET /", 5));
+			if (cycle % 2 == 0)
+				check(body(request(current, current.path + "frame/7")) == expectedChangedLcd,
+						"Restarted listener did not serve the active slot");
+			phone_vmu::start();
+			status = phone_vmu::status();
+			check(status.running && !status.urls.empty(), "Could not restart with a partial request");
+		}
 		phone_vmu::stop();
 		phone_vmu::stop();
 		std::cout << "Phone VMU server checks passed\n";

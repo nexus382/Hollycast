@@ -1,5 +1,6 @@
 /*
 	Copyright 2023 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -37,6 +38,7 @@ public:
 		jopenFile = env->GetMethodID(clazz, "openFile", "(Ljava/lang/String;Ljava/lang/String;)I");
 		jcreateTemporaryFile = env->GetMethodID(clazz, "createTemporaryFile", "(Ljava/lang/String;)Ljava/lang/String;");
 		jreplaceFile = env->GetMethodID(clazz, "replaceFile", "(Ljava/lang/String;Ljava/lang/String;)Z");
+		jpublishNewFile = env->GetMethodID(clazz, "publishNewFile", "(Ljava/lang/String;Ljava/lang/String;)Z");
 		jremoveFile = env->GetMethodID(clazz, "removeFile", "(Ljava/lang/String;)Z");
 		jlistContent = env->GetMethodID(clazz, "listContent", "(Ljava/lang/String;)[Lcom/hollycast/emulator/FileInfo;");
 		jgetParentUri = env->GetMethodID(clazz, "getParentUri", "(Ljava/lang/String;)Ljava/lang/String;");
@@ -104,6 +106,15 @@ public:
 		jni::String jtemporary(temporaryPath);
 		jni::String jdestination(destination);
 		bool result = jni::env()->CallBooleanMethod(jstorage, jreplaceFile, (jstring)jtemporary, (jstring)jdestination);
+		checkException();
+		return result;
+	}
+
+	bool publishNewFile(const std::string& temporaryPath, const std::string& destination) override
+	{
+		jni::String jtemporary(temporaryPath);
+		jni::String jdestination(destination);
+		bool result = jni::env()->CallBooleanMethod(jstorage, jpublishNewFile, (jstring)jtemporary, (jstring)jdestination);
 		checkException();
 		return result;
 	}
@@ -261,6 +272,7 @@ private:
 	jmethodID jopenFile;
 	jmethodID jcreateTemporaryFile;
 	jmethodID jreplaceFile;
+	jmethodID jpublishNewFile;
 	jmethodID jremoveFile;
 	jmethodID jlistContent;
 	jmethodID jgetParentUri;

@@ -28,13 +28,37 @@ namespace http {
     static jmethodID openUrlMid;
     static jmethodID postMid;
     static jmethodID postRawMid;
+#ifdef HOLLYCAST_HAVE_WEBRTC
+    static jmethodID postNoReplyMid;
+
+    int postNoReplyPlatform(const std::string& url, const std::string& payload, int timeoutMs)
+    {
+        if (HttpClient == nullptr || postNoReplyMid == nullptr)
+            return 0;
+        JNIEnv *env = jni::env();
+        jni::String jurl(url);
+        if (static_cast<jstring>(jurl) == nullptr) {
+            env->ExceptionClear();
+            return 0;
+        }
+        jni::ByteArray body(payload.size());
+        if (static_cast<jbyteArray>(body) == nullptr) {
+            env->ExceptionClear();
+            return 0;
+        }
+        body.setData(reinterpret_cast<const u8 *>(payload.data()));
+        return env->CallIntMethod(HttpClient, postNoReplyMid, static_cast<jstring>(jurl),
+            static_cast<jbyteArray>(body), static_cast<jint>(timeoutMs));
+    }
+#endif
 
     void init() {
     	jni::String juserAgent(getUserAgent());
     	jni::env()->CallVoidMethod(HttpClient, initMid, static_cast<jstring>(juserAgent));
     }
 
-    int get(const std::string &url, std::vector<u8> &content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
+    static int getImpl(const std::string &url, std::vector<u8> &content, const Headers *reqHeaders, Headers *respHeaders,
+        int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes, bool followRedirects)
     {
         content.clear();
         if (cancelled && cancelled->load()) return 499;
@@ -68,7 +92,8 @@ namespace http {
                 static_cast<jobjectArray>(respHeaderKeys),
                 static_cast<jobjectArray>(respHeaderValues),
                 static_cast<jint>(timeoutMs), reinterpret_cast<jlong>(cancelled),
-                static_cast<jlong>(maxBodyBytes == unlimitedBody ? std::numeric_limits<jlong>::max() : maxBodyBytes));
+                static_cast<jlong>(maxBodyBytes == unlimitedBody ? std::numeric_limits<jlong>::max() : maxBodyBytes),
+                static_cast<jboolean>(followRedirects));
 
         content.clear();
         if (httpStatus >= 200 && httpStatus < 300) {
@@ -85,6 +110,20 @@ namespace http {
 
         return httpStatus;
     }
+
+    int get(const std::string &url, std::vector<u8> &content, const Headers *reqHeaders, Headers *respHeaders,
+        int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
+    {
+        return getImpl(url, content, reqHeaders, respHeaders, timeoutMs, cancelled, maxBodyBytes, true);
+    }
+
+#ifdef HOLLYCAST_HAVE_WEBRTC
+    int getRoomSignalPlatform(const std::string& url, std::vector<u8>& content, const std::atomic<bool>& cancelled,
+        int timeoutMs, size_t maxBodyBytes)
+    {
+        return getImpl(url, content, nullptr, nullptr, timeoutMs, &cancelled, maxBodyBytes, false);
+    }
+#endif
 
     int post(const std::string &url, const char *payload, const char *contentType, std::vector<u8>& reply)
     {
@@ -141,10 +180,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_HttpClient_nat
     																		"[Ljava/lang/String;"	// req header values
     																		"[[Ljava/lang/String;"	// resp header names (out)
     																		"[[Ljava/lang/String;"	// resp header values (out)
-								"IJJ"					// network timeout (ms), cancellation token, body limit
+								"IJJZ"					// timeout (ms), cancellation token, body limit, redirects
     																		")I");
     http::postMid = env->GetMethodID(env->GetObjectClass(obj), "post", "(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)I");
     http::postRawMid = env->GetMethodID(env->GetObjectClass(obj), "post", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[[B)I");
+#ifdef HOLLYCAST_HAVE_WEBRTC
+    http::postNoReplyMid = env->GetMethodID(env->GetObjectClass(obj), "postNoReply", "(Ljava/lang/String;[BI)I");
+#endif
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_hollycast_emulator_emu_HttpClient_isCancelled(JNIEnv*, jclass, jlong token) {

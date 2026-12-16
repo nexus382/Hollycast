@@ -41,10 +41,10 @@ keeping the theme background visible without a separate prompt panel.
 
 Every bundled layout provides a visible **Play** button. Touching a game only
 selects it so its artwork and information can be inspected, including on a second
-tap. Swipe anywhere inside a list, grid, shelf or details pane to scroll it;
+tap. Swipe anywhere inside a list, grid or shelf to scroll it;
 orbit swipes turn the discs and paged-grid swipes change pages. Controller
 directions (D-pad or left stick) browse games and controls, confirm activates the focused item/button,
-and cancel leaves a details pane or popup. Mouse double-click and keyboard confirm
+and cancel leaves a popup. Mouse double-click and keyboard confirm
 remain available. The original icon and table views keep their activation rules.
 
 For theme development, an additional package folder may still be placed under
@@ -106,9 +106,9 @@ Each layout is an object. Unknown fields are errors. Required fields are `id`, `
 
 The library uses a General UI Scaling baseline of 100%, retaining platform/DPI
 scaling. Library Scale (also labelled Icon Size in the toolbar) controls browser
-artwork and the opposite cover/information column. That column scrolls when
-enlarged content exceeds the viewport; full-canvas backgrounds stay fixed.
-Rack cases remain bounded to fit a complete case and shelf on screen.
+items. The theme canvas, selected game artwork and information are sized
+from the available window. Rack cases remain bounded to fit a complete case
+and shelf on screen.
 
 | Field | Meaning and bounds |
 | --- | --- |
@@ -220,7 +220,7 @@ Every element is an object with required `type` and `rect`. Element rectangles u
 | `rounding` | For panels/images/artwork: logical-pixel corner radius, `0`–`48`, default `0`. For buttons: optional fraction of the smaller dimension, `0`–`0.5`; omit to inherit the app style. |
 | `fields` | Required for `details`: a nonempty array of unique supported metadata field names, in display order. Absent or empty game values are hidden. Description wraps below the other fields. Only valid on `details`. |
 | `columns` | Optional number of label/value pairs per `details` row, integer `1`–`3`; default `1`. Only valid on `details`. |
-| `autoFit` | Details only. `true` compacts label/value spacing and fits the complete metadata and description into the rectangle without scrolling. Reflow is cached until the text, font or viewport changes. Default `false` keeps normal scrolling, including finger dragging and controller scrolling. |
+| `autoFit` | Legacy details option. Existing boolean values are accepted. Details stay within their rectangle. Library Scale applies only to browser entries. |
 
 Element types:
 
@@ -230,10 +230,10 @@ Element types:
 - **`text`** draws the literal `text` value.
 - **`clock`** draws local system time using optional `text` as a strftime format (default `%H:%M`). It shares text styling and works without a selected game.
 - **`metadata`** draws the selected game's value for `source`; a missing value draws nothing. Supported fields: `title`, `description`, `developer`, `publisher`, `genre`, `players`, `releaseDate`, `productId`, `region`, `format`, `playTime`, `lastPlayed`, `size`, and `system`, which names the hardware a game runs on: `Dreamcast`, `Naomi`, `Naomi 2`, `Atomiswave`, or `System SP`.
-- **`details`** displays selected-game metadata with translated field labels in its own scrollable rectangle. `fields` chooses the content and order; `columns` controls density. Empty fields are omitted, long values wrap, and the panel scrolls back to the top when the selected game changes. It requires a nonnegative `zIndex`, and retains normal mouse, keyboard, and controller scrolling. Other themes have no details panel unless they add this element.
+- **`details`** displays selected-game metadata with translated labels. `fields` chooses the content and order. The renderer reduces the requested column count if labels or values would overlap, and can stack a label above its value. Empty fields are omitted. A nonnegative `zIndex` is required.
 - **`button`** uses the same normalized rectangles as other elements. `previous` and `next` wrap through filtered games; `up` and `down` move by the current grid column count (one row in a list). Navigation scrolls the selected game into view. `activate` launches it using the normal library path. An `artwork` button requires a named artwork `source` and switches `preview` elements to that source; unavailable choices are disabled with an explanatory tooltip. `favourite` toggles the selected game's persistent favourite state, including in the Favourites view. BIOS/device entries disable that action. Empty libraries disable the controls. `text` may be empty for an asset-backed hit region. Keyboard/controller activation and focus remain native ImGui widgets.
 
-Explicit `details` elements retain their own authored scrollable regions; layouts without them use the shared scaled cover/information column. The current selected item is shown in detail areas outside the browser rectangle. Put background panels there at a negative `zIndex`, and keep text and artwork in that area at `zIndex: 0` or greater. Elements above the browser are not clipped to the browser and can obscure its items.
+Details and wrapped metadata shrink to fit, down to 10 pixels when the panel permits. Longer text cycles through overlapping pages inside the same fixed rectangle. Allow enough height for at least two lines. Marquees retain their own timing. The current selected item is shown in detail areas outside the browser rectangle. Put background panels there at a negative `zIndex`, and keep text and artwork in that area at `zIndex: 0` or greater. Elements above the browser are not clipped to the browser and can obscure its items.
 
 Themes do not run scripts or load remote resources. Keep a package self-contained and use only package-relative paths for images and fonts. Every presentation extension above is optional; existing manifests keep their previous behavior. [Pocket Dimension](../themes/pocket-dimension/theme.json) demonstrates them together without any package-specific renderer code.
 

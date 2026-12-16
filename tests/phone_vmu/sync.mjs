@@ -285,4 +285,74 @@ for(const invalid of [[1,0,0],[1,255,255,1,1,5,5],[1,0,0,0,0,1,0,0,0,0,2],[2]]){
  legacy.storage.setItem('test',JSON.stringify(record));
  assert.equal(new legacy.Sync(legacy.core,()=>{},legacy.storage,'test').restore(),null,'Bad recovery range was accepted');
 }
+
+// A deferred retry must retain both the exact failed operation and the
+// newer local image, even if a completely new tab takes over.
+const durable=setup();
+let entry;
+const journal={async access(slot,expected,next){
+ assert.equal(slot,'0');
+ assert.equal(expected,entry?.version??null);
+ entry=next;
+}};
+durable.sync.journal=journal;
+await durable.sync.checkout('0','"1"',durable.lease);
+durable.server.failBefore=true;
+durable.core.flash[123]=92;
+assert.equal(await durable.sync.autoCheckpoint(),false);
+const requestCount=durable.server.requests;
+durable.core.flash[123]=93;
+await durable.sync.autoCheckpoint();
+await durable.sync.writes;
+assert.equal(durable.server.requests,requestCount);
+const reopenedCore={flash:new Uint8Array(131072)};
+const reopened=new durable.Sync(reopenedCore,()=>{},null,'test');
+reopened.journal=journal;
+reopenedCore.flash.set(reopened.restore(entry.text));
+assert.equal(reopened.pending.data[123],92);
+assert.equal(reopenedCore.flash[123],93);
+assert.equal(await reopened.checkpoint(true),true);
+await reopened.writes;
+assert.equal(durable.server.card[123],93);
+assert.equal(entry,null,'Only a confirmed return clears the recovery');
+
+// Reload after the desktop applied a delta but its acknowledgement was lost.
+const journalDelta=setup(true);
+journalDelta.sync.journal=journal;
+await journalDelta.sync.checkout('0','"1"',journalDelta.lease);
+assert.ok(await journalDelta.sync.checkpoint());
+journalDelta.core.flash[123]^=1;
+journalDelta.server.loseReply=true;
+assert.equal(await journalDelta.sync.autoCheckpoint(),false);
+assert.equal(journalDelta.server.uploads.at(-1).bytes,6);
+journalDelta.core.flash[124]^=1;
+await journalDelta.sync.autoCheckpoint();
+await journalDelta.sync.writes;
+const recoveredDelta=journalDelta.fork(entry.text);
+recoveredDelta.tab.journal=journal;
+assert.deepEqual(recoveredDelta.tab.pending.data,journalDelta.server.card);
+assert.deepEqual(recoveredDelta.flash,journalDelta.core.flash);
+assert.ok(await recoveredDelta.tab.checkpoint(true));
+assert.equal(journalDelta.server.writes,3,'Reload must not repeat the committed delta');
+assert.deepEqual(journalDelta.server.card,journalDelta.core.flash);
+assert.equal(entry,null);
+
+const denied=setup();
+denied.sync.journal={async access(){throw Object.assign(new Error('newer tab'),{journalConflict:true});}};
+await assert.rejects(denied.sync.checkout('0','"1"',denied.lease),/newer tab/);
+assert.equal(denied.server.requests,0,'A competing journal writer cannot claim the host card');
+
+const linked=setup();
+await linked.sync.checkout('0','"1"',linked.lease);
+linked.sync.linkPending=true;
+linked.core.flash[111]=44;
+await linked.sync.autoCheckpoint();
+assert.equal(linked.server.writes,0,'A partial link must stay local');
+const interrupted=linked.fork();
+assert.equal(await interrupted.tab.checkpoint(true),false,'Reload must preserve the link review decision');
+assert.equal(linked.server.writes,0);
+interrupted.tab.linkPending=false;
+assert.equal(await interrupted.tab.checkpoint(true),true);
+assert.equal(linked.server.card[111],44);
+
 console.log('Phone progress sync, VMU execution, retries, reload recovery, disk failures, and conflict checks passed');

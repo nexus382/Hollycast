@@ -581,6 +581,10 @@ static const char* GetTabHelpText(SettingsTab tab)
 		return T("Audio backend, latency, mixing, and output behavior. Highlight or select a setting for practical guidance before changing it.");
 	case SettingsTab::Controls:
 		return T("Controller devices, mappings, sensitivity, and input behavior. Highlight or select a setting to see setup tips and tradeoffs.");
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+	case SettingsTab::PhoneAccessories:
+		return T("Pair a phone, check its connection, and manage phone accessories.");
+#endif
 	case SettingsTab::Network:
 		return T("Online play, server, match code, and link features. Highlight or select a setting for connection details and recommendations.");
 #ifdef USE_RACHIEVEMENTS
@@ -1604,6 +1608,9 @@ static const SettingsTabInfo kSettingsTabs[] = {
 	{ "On-screen display", ICON_FA_RECTANGLE_LIST, "Overlays, VMU screens and in-game information." },
 	{ "Audio", ICON_FA_VOLUME_HIGH, "Sound output, mixing and latency." },
 	{ "Controls", ICON_FA_GAMEPAD, "Controllers, mappings and input behavior." },
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+	{ "Phone Accessories", ICON_FA_MOBILE_SCREEN, "Pair and manage phone accessories." },
+#endif
 	{ "Network", ICON_FA_SHARE_NODES, "Online play, servers and link features." },
 #ifdef USE_RACHIEVEMENTS
 	{ "RetroAchievements", ICON_FA_TROPHY, "Achievement tracking, sounds, and notifications." },
@@ -2211,6 +2218,19 @@ static void renderContentArea()
 	case SettingsTab::Controls:
 		renderControlsTab();
 		break;
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+	case SettingsTab::PhoneAccessories:
+	{
+		ScopedTwoLineRowStyle rowStyle(12.0f, true, 0.5f);
+#ifdef HAVE_PHONE_VMU
+		renderPhoneVmuSettings();
+#endif
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+		renderPhoneControllerSections();
+#endif
+		break;
+	}
+#endif
 	case SettingsTab::Network:
 		renderNetworkTab();
 		break;
@@ -3784,7 +3804,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 			iconSizeCfg.slider.maxValue = 200;
 			iconSizeCfg.slider.defaultValue = 100;
 			iconSizeCfg.slider.onApply = [] { config::LibraryIconScale.save(); };
-			RenderGeneralPopupSettingRow("ThemeIconSizeSetting", T("Set the library scale, including cover art and game information."), iconSizeCfg);
+			RenderGeneralPopupSettingRow("ThemeIconSizeSetting", T("Change the size of entries in the game list or grid."), iconSizeCfg);
 		}
 
 		if (const std::string& error = themes::error(); !error.empty())

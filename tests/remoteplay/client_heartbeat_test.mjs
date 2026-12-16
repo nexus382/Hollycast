@@ -2,11 +2,10 @@
 // Run with node tests/remoteplay/client_heartbeat_test.mjs.
 // Exercise the actual served client with deterministic browser/timer substitutes.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
+import {pageScripts} from './embedded_page.mjs';
 import vm from 'node:vm';
 
-const source = fs.readFileSync(new URL('../../core/ui/remoteplay/remote_play_page.h', import.meta.url), 'utf8');
-const script = source.split('<script>')[1].split('</script>')[0];
+const [script] = pageScripts('remote_play_page');
 const timers = new Map();
 let timerId = 0;
 const elements = new Map();
@@ -22,6 +21,7 @@ class WebSocket {
   static OPEN = 1;
   constructor() { this.readyState = 1; this.sent = []; sockets.push(this); }
   send(message) { this.sent.push(JSON.parse(message)); }
+  close() { this.readyState = 3; this.onclose(); }
 }
 class RTCPeerConnection {
   close() {}
@@ -52,7 +52,7 @@ assert.ok(vm.runInContext('inputChannel.sent.some(message => message.t === "ping
   'Latency probes must follow the direct controller connection');
 assert.ok(sockets[0].sent.length > 0,
   'The tunnel signaling socket needs traffic while controller input uses WebRTC');
-sockets[0].onclose();
+sockets[0].close();
 assert.equal(timers.size, 0, 'Disconnect must cancel timers before another login');
 
 function fireTimeout(delay) {
@@ -92,6 +92,6 @@ video.onloadeddata();
 assert.equal(element('#stream').src, undefined, 'The first RTC frame must release the fallback stream');
 assert.equal(video.style.display, '');
 assert.equal(element('#sound').hidden, false, 'The audio control returns with the RTC video');
-socket.onclose();
+socket.close();
 assert.equal(timers.size, 0);
 console.log('PASS: direct input probes, tunnel heartbeat, MJPEG fallback, late offer and disconnect cleanup');

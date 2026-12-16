@@ -21,6 +21,146 @@ export function inputProgram() {
   code.push(0x03,0x4c,0x51,0x13,0x80,0x21,loop>>8,loop&255);
   bytes.set(code,0x200); return bytes;
 }
+
+async function fakeLink() {
+  const reports=[], packets=[], runs=[], timers=new Map(), peers=[];
+  let now=0, timerId=0, detached=0;
+  class Peer {
+    constructor() {
+      this.connectionState='new';
+      this.channel={readyState:'connecting',send:data=>packets.push(data),close(){this.readyState='closed';}};
+      peers.push(this);
+    }
+    createDataChannel(label,options) {
+      assert.equal(label,'vmu');
+      assert.equal(options.ordered,true);
+      return this.channel;
+    }
+    createOffer() {return new Promise(()=>{});}
+    close() {this.connectionState='closed';}
+    state(state) {this.connectionState=state;this.onconnectionstatechange?.();}
+    open() {this.state('connected');this.channel.readyState='open';this.channel.onopen();}
+    receive(message) {this.channel.onmessage?.({data:JSON.stringify(message)});}
+  }
+  const context=vm.createContext({Uint8Array,AbortController,RTCPeerConnection:Peer,
+    crypto:{getRandomValues:bytes=>bytes},performance:{now:()=>now},
+    setTimeout(callback,delay){timers.set(++timerId,{callback,due:now+delay});return timerId;},
+    clearTimeout(id){timers.delete(id);}});
+  vm.runInContext(readAsset('../../core/network/phone_vmu_link.h','VMULINK'),context);
+  const Link=vm.runInContext('PhoneVmuLink',context);
+  const core={linkTicksPerSlice:10,connectSerial(callback){if(callback===null)++detached;},
+    alignLinkTimer(){},probeSerial(time){return {time,byte:null};},runSerialUntil(time){runs.push(time);}};
+  const link=new Link(core,(message,detail)=>reports.push({...detail,message}),()=>{});
+  async function start() {
+    link.start('a'.repeat(32),true,'0');
+    await Promise.resolve();
+    const peer=peers.at(-1);
+    peer.open();
+    return peer;
+  }
+  const peer=await start();
+  return {peer,link,start,reports,packets,runs,timers,
+    get detached(){return detached;},
+    time(time,runTimers=false){
+      now=time;
+      if(runTimers)for(const [id,{callback,due}] of [...timers]){
+        if(due<=now&&timers.delete(id))callback();
+      }
+    },
+    tick(time){now=time;link.tick(time);}};
+}
+
+async function checkLinkRecovery() {
+  const interrupted=await fakeLink();
+  const {link,peer,reports,packets,runs}=interrupted;
+  const originalChannel=peer.channel;
+  interrupted.tick(0);
+  interrupted.tick(20);
+  assert.equal(packets.length,1);
+  interrupted.time(25);
+  peer.state('disconnected');
+  assert.equal(link.canFinish(),false,'Disconnect during grace must not commit a partial transfer');
+  assert.equal(link.state,'linked','A transient outage must keep solo play paused');
+  assert.equal(reports.at(-1).kind,'paused');
+  peer.receive([0,0,20,null]);
+  interrupted.tick(2000);
+  assert.deepEqual(runs,[],'In-flight proposals must wait for the transport to resume');
+  assert.equal(packets.length,1);
+  peer.state('connecting');
+  assert.deepEqual(runs,[]);
+  peer.state('connected');
+  assert.deepEqual(runs,[20]);
+  assert.equal(peer.channel,originalChannel);
+  assert.equal(reports.at(-1).kind,'resumed');
+  interrupted.tick(2000);
+  interrupted.tick(2019);
+  assert.equal(packets.length,1,'Resuming must discard paused wall time');
+  interrupted.tick(2020);
+  assert.equal(packets.length,2);
+  link.close();
+  assert.equal(reports.at(-1).kind,'closed');
+  assert.equal(reports.at(-1).wasLinked,true);
+  assert.equal(interrupted.detached,1);
+  assert.equal(interrupted.timers.size,0);
+
+  const stalled=await fakeLink();
+  stalled.tick(0);
+  stalled.tick(20);
+  stalled.time(1520,true);
+  assert.equal(stalled.reports.at(-1).kind,'paused','The watchdog must detect stalled progress without animation frames');
+  assert.match(stalled.reports.at(-1).message,/foreground/i);
+  stalled.time(3020);
+  stalled.peer.receive([0,0,20,null]);
+  assert.equal(stalled.reports.at(-1).kind,'resumed');
+  assert.deepEqual(stalled.runs,[20]);
+  stalled.tick(3020);
+  stalled.tick(3040);
+  stalled.time(11040);
+  const staleMessage=stalled.peer.channel.onmessage;
+  const staleState=stalled.peer.onconnectionstatechange;
+  stalled.peer.receive([0,1,40,null]);
+  assert.equal(stalled.link.state,'closed','Late data must not revive an expired clock');
+  assert.equal(stalled.reports.at(-1).kind,'failed');
+  assert.equal(stalled.reports.at(-1).wasLinked,true);
+  assert.deepEqual(stalled.runs,[20]);
+  assert.equal(stalled.detached,1);
+  assert.equal(stalled.peer.channel.readyState,'closed');
+  assert.equal(stalled.peer.channel.onmessage,null);
+  assert.equal(stalled.peer.onconnectionstatechange,null);
+  assert.equal(stalled.timers.size,0);
+  const fresh=await stalled.start();
+  assert.notEqual(fresh.channel,stalled.peer.channel);
+  staleMessage({data:'invalid'});
+  staleState();
+  assert.equal(stalled.link.state,'linked','Events from a previous peer must leave a new session alone');
+  stalled.link.close();
+
+  const expired=await fakeLink();
+  expired.peer.state('disconnected');
+  expired.time(8000);
+  expired.peer.state('connected');
+  assert.equal(expired.link.state,'closed','Late recovery must respect the disconnect deadline even if timers were suspended');
+  assert.match(expired.reports.at(-1).message,/fresh invite/i);
+  assert.equal(expired.reports.at(-1).kind,'failed');
+
+  const slow=await fakeLink();
+  slow.tick(0);
+  slow.tick(20);
+  assert.equal(slow.reports.at(-1).kind,'linked');
+  slow.time(300);
+  slow.peer.receive([0,0,20,null]);
+  assert.equal(slow.reports.at(-1).kind,'quality');
+  assert.match(slow.reports.at(-1).message,/progress is slow/);
+  for(let round=1;round<=12;++round){
+    slow.tick(300+round*20);
+    slow.peer.receive([0,round,(round+1)*20,null]);
+  }
+  assert.equal(slow.reports.at(-1).kind,'quality');
+  assert.match(slow.reports.at(-1).message,/progress has recovered/);
+  assert.equal(slow.reports.filter(report=>report.kind==='quality').length,2);
+  slow.link.close();
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const {context,core,Player}=engine();
   const game=inputProgram(),original=game.slice();
@@ -148,6 +288,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   assert.deepEqual(first.flash.slice(0x3000,0x3004),Uint8Array.of(0x39,2,2,10));
   assert.deepEqual(second.flash.slice(0x3000,0x3004),Uint8Array.of(0xa6,2,2,10));
+  await checkLinkRecovery();
   player.sleep(); const before=core.flash.slice(); player.tick(50); player.tick(300);
   assert.deepEqual(core.flash,before,'Sleeping must pause execution');
   player.sleep(); player.key(0,true); player.tick(400); player.tick(420);

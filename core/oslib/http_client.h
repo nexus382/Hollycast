@@ -117,6 +117,14 @@ struct PostField
 int post(const std::string& url, const std::vector<PostField>& fields);
 int post(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply);
 
+#ifdef HOLLYCAST_HAVE_WEBRTC
+// Caller validates the endpoint. Send 1–16384 ASCII bytes as text/plain,
+// with a positive timeout and no redirects. Return the status or 0 on failure.
+int postNoReply(const std::string& url, const std::string& payload, int timeoutMs);
+// Read at most 16384 bytes, with a 3-second timeout and no redirects.
+int getRoomSignal(const std::string& url, std::vector<u8>& content, const std::atomic<bool>& cancelled);
+#endif
+
 static inline bool success(int status) {
 	return status >= 200 && status < 300;
 }
