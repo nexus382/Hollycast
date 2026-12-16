@@ -302,6 +302,29 @@ u32 Disc::ReadSectors(u32 FAD, u32 count, u8* dst, u32 fmt, bool stopOnMiss, Loa
 {
 	if (readError != nullptr)
 		*readError = false;
+	// Match readSector's reverse priority. Only take the direct path when
+	// the first overlapping track covers the entire request, including any
+	// stored pregap. Leave cancellation and per-sector conversion unchanged.
+	if (count > 1 && progress == nullptr && (fmt == 2048 || fmt == 2352))
+	{
+		const u64 last = static_cast<u64>(FAD) + count - 1;
+		if (last <= std::numeric_limits<u32>::max() && (!stopOnMiss || last < LeadOut.StartFAD))
+		{
+			for (auto it = tracks.rbegin(); it != tracks.rend(); ++it)
+			{
+				if (it->file == nullptr || it->readStart() > last || (it->EndFAD != 0 && it->EndFAD < FAD))
+					continue;
+				if (it->readStart() <= FAD && (it->EndFAD == 0 || last <= it->EndFAD)
+						&& it->file->ReadDirect(FAD, count, dst, fmt))
+				{
+					if (fmt == 2352)
+						memset(q_subchannel, 0, sizeof(q_subchannel));
+					return count;
+				}
+				break;
+			}
+		}
+	}
 	u8 temp[2448];
 	SectorFormat secfmt;
 	SubcodeFormat subfmt;

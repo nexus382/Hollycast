@@ -123,6 +123,8 @@ static void do_sqw_mmu_no_ex(u32 addr, Sh4Context *ctx, u32 pc)
 
 class Arm64Assembler : public MacroAssembler
 {
+	// shop_test through shop_setab, in SHIL order.
+	static constexpr Condition comparisonFlags[] = { eq, eq, ge, gt, hs, hi };
 	typedef void (MacroAssembler::*Arm64Op_RRO)(const Register&, const Register&, const Operand&);
 	typedef void (MacroAssembler::*Arm64Op_RROF)(const Register&, const Register&, const Operand&, enum FlagsUpdate);
 	typedef void (MacroAssembler::*Arm64Fop_RRR)(const VRegister&, const VRegister&, const VRegister&);
@@ -268,10 +270,15 @@ public:
 
 		// scheduler
 		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-		Cmp(w1, 0);
 		Label cycles_remaining;
 		// Match x64 in GGPO: a zero cycle budget has exhausted the timeslice.
-		B(&cycles_remaining, config::GGPOEnable ? gt : pl);
+		if (config::GGPOEnable)
+		{
+			Cmp(w1, 0);
+			B(&cycles_remaining, gt);
+		}
+		else
+			Tbz(w1, 31, &cycles_remaining);
 		Mov(w0, block->vaddr);
 		GenCall(arm64_intc_sched);
 		Mov(w1, w0);
@@ -660,9 +667,7 @@ public:
 							Cmp(rs1, regalloc.MapRegister(op.rs2));
 					}
 
-					static const Condition shop_conditions[] = { eq, eq, ge, gt, hs, hi };
-
-					Cset(regalloc.MapRegister(op.rd), shop_conditions[op.op - shop_test]);
+					Cset(regalloc.MapRegister(op.rd), comparisonFlags[op.op - shop_test]);
 				}
 				break;
 			case shop_setpeq:
@@ -1208,20 +1213,27 @@ public:
 		case BET_Cond_0:
 		case BET_Cond_1:
 			{
-				// next_pc = next_pc_value;
-				// if (*jdyn == 0)
-				//   next_pc = branch_pc_value;
-
-				if (block->has_jcond)
-					Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
+				// A final integer comparison already left NZCV live. CSET and
+				// register writeback preserve it. Still write T for the next block.
+				const shil_opcode *last = block->oplist.empty() ? nullptr : &block->oplist.back();
+				Condition taken;
+				if (!block->has_jcond && last && last->op >= shop_test && last->op <= shop_setab
+						&& last->rd.is_reg() && last->rd._reg == reg_sr_T)
+				{
+					const auto cond = comparisonFlags[last->op - shop_test];
+					taken = block->BlockType == BET_Cond_1 ? cond : InvertCondition(cond);
+				}
 				else
-					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
-
-				Cmp(w11, block->BlockType & 1);
-
+				{
+					if (block->has_jcond)
+						Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
+					else
+						Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
+					Cmp(w11, block->BlockType & 1);
+					taken = eq;
+				}
 				Label branch_not_taken;
-
-				B(ne, &branch_not_taken);
+				B(InvertCondition(taken), &branch_not_taken);
 #ifndef NO_BLOCK_LINKING
 				if (block->pBranchBlock != NULL)
 				{

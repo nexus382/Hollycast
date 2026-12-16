@@ -6,7 +6,7 @@ import {webcrypto} from 'node:crypto';
 import {readAsset} from './embedded_assets.mjs';
 import {engine,inputProgram} from './mini_game.mjs';
 
-function setup(){
+function setup(delta=false){
  const values=new Map(),storage={setItem:(k,v)=>values.set(k,v),getItem:k=>values.get(k),removeItem:k=>values.delete(k)};
  const server={owner:null,lease:null,revision:'"1"',operations:new Map(),requests:0,writes:0,uploads:[],rotations:[],paused:false,failBefore:false,loseReply:false,disk:false,conflict:false,card:new Uint8Array(131072).fill(0x55),checkoutPending:false,settleCheckout:null};
  const fetch=async(path,options={})=>{
@@ -40,17 +40,36 @@ function setup(){
    let entry=server.operations.get(operation);
    if(!entry&&options.method==='POST'){
     if(!server.owner)return {status:409,ok:false};
-    entry={data:new Uint8Array(options.body),returning:headers['X-VMU-Return']==='1',status:202};server.operations.set(operation,entry);
-    server.uploads.push({returning:entry.returning,data:new Uint8Array(entry.data)});
+    let data=new Uint8Array(options.body);
+    const base=headers['X-VMU-Base'];
+    if(base){
+     assert.ok(delta);
+     assert.equal(base,server.lastOperation);
+     const card=server.card.slice();
+     assert.equal(data[0],1);
+     for(let i=1;i<data.length;){
+      const offset=data[i]+256*data[i+1]+65536*data[i+2],size=data[i+3]+1;
+      i+=4;
+      assert.ok(i+size<=data.length);
+      card.set(data.subarray(i,i+size),offset);i+=size;
+     }
+     data=card;
+    }
+    assert.equal(data.length,131072);
+    entry={data,returning:headers['X-VMU-Return']==='1',status:202};server.operations.set(operation,entry);
+    server.uploads.push({returning:entry.returning,data:new Uint8Array(entry.data),bytes:options.body.length,base});
+   }else if(entry&&options.method==='POST'){
+    assert.deepEqual(new Uint8Array(options.body),entry.data,'Retry must send the full original operation');
    }
    if(entry?.status===202&&!server.paused){
     entry.status=server.disk?500:200;
+    server.lastOperation=operation;
     if(entry.status===200){server.card=entry.data;++server.writes;if(entry.returning)server.owner=null;}
    }
    status=entry?.status||404;
   }
   if(server.loseReply){server.loseReply=false;throw new Error('response lost after processing');}
-  return {status,ok:status>=200&&status<300};
+  return {status,ok:status>=200&&status<300,headers:{get:name=>delta&&name==='X-VMU-Delta'?'1':null}};
  };
  const context=vm.createContext({Uint8Array,crypto:webcrypto,btoa,atob,AbortController,fetch,
   setTimeout(cb,delay){if(delay===100)queueMicrotask(cb);return 1;},clearTimeout(){}});
@@ -218,6 +237,55 @@ assert.equal(lostReturn.server.card[123],86);
 
 const local=setup();assert.equal(await local.sync.checkpoint(),true);assert.equal(local.server.requests,0,'Local files must never be uploaded');
 
+const sparse=setup(true);
+await sparse.sync.checkout('0','"1"',sparse.lease);
+assert.ok(await sparse.sync.checkpoint());
+assert.equal(sparse.server.uploads.at(-1).bytes,131072);
+sparse.core.flash[131071]^=255;
+assert.ok(await sparse.sync.checkpoint());
+assert.equal(sparse.server.uploads.at(-1).bytes,6,'One changed byte needs one delta run');
+assert.deepEqual(sparse.server.card,sparse.core.flash);
+assert.ok(sparse.storage.getItem('test').length<4096,'Sparse recovery must stay compact');
+assert.deepEqual(sparse.fork().flash,sparse.core.flash);
+sparse.core.flash.fill(123,0,519);
+sparse.server.loseReply=true;
+assert.equal(await sparse.sync.checkpoint(),false);
+assert.deepEqual(sparse.server.card,sparse.core.flash,'Runs longer than 256 bytes must be split');
+const forked=sparse.fork();
+forked.flash[77]^=1;
+assert.notEqual(forked.tab.pending.data[77],forked.flash[77],'Recovery must not alias the in-flight image');
+sparse.core.flash[99]^=1;
+assert.ok(await sparse.sync.checkpoint());
+assert.equal(sparse.server.writes,4,'Full retry of a delta must not replay a committed write');
+assert.deepEqual(sparse.server.card,sparse.core.flash);
+sparse.core.flash[8]^=1;
+sparse.server.disk=true;
+assert.equal(await sparse.sync.checkpoint(),false);
+sparse.server.disk=false;
+assert.ok(await sparse.sync.checkpoint());
+assert.equal(sparse.server.uploads.at(-1).bytes,131072,'Disk failure invalidates the patch base');
+sparse.core.flash.fill(217);
+assert.ok(await sparse.sync.checkpoint());
+assert.equal(sparse.server.uploads.at(-1).bytes,131072,'Dense edits should use the original protocol');
+assert.deepEqual(sparse.fork().flash,sparse.core.flash);
+assert.ok(await sparse.sync.checkpoint(true));
+assert.equal(sparse.server.uploads.at(-1).bytes,1,'Unchanged return still needs a confirmed operation');
+
+const legacy=setup();
+const unaligned=new Uint8Array(131073).subarray(1);
+unaligned[131071]=0xa5;
+assert.equal(legacy.Sync.changes(unaligned,null,16384),null);
+assert.deepEqual(legacy.Sync.decode(legacy.Sync.encode(unaligned)),unaligned);
+await legacy.sync.checkout('0','"1"',legacy.lease);
+const record=JSON.parse(legacy.storage.getItem('test'));
+record.card=Buffer.from(legacy.core.flash).toString('base64');
+assert.deepEqual(legacy.fork(JSON.stringify(record)).flash,legacy.core.flash);
+for(const invalid of [[1,0,0],[1,255,255,1,1,5,5],[1,0,0,0,0,1,0,0,0,0,2],[2]]){
+ record.card='s1:'+Buffer.from(invalid).toString('base64');
+ legacy.storage.setItem('test',JSON.stringify(record));
+ assert.equal(new legacy.Sync(legacy.core,()=>{},legacy.storage,'test').restore(),null,'Bad recovery range was accepted');
+}
+
 // A deferred retry must retain both the exact failed operation and the
 // newer local image, even if a completely new tab takes over.
 const durable=setup();
@@ -247,6 +315,27 @@ assert.equal(await reopened.checkpoint(true),true);
 await reopened.writes;
 assert.equal(durable.server.card[123],93);
 assert.equal(entry,null,'Only a confirmed return clears the recovery');
+
+// Reload after the desktop applied a delta but its acknowledgement was lost.
+const journalDelta=setup(true);
+journalDelta.sync.journal=journal;
+await journalDelta.sync.checkout('0','"1"',journalDelta.lease);
+assert.ok(await journalDelta.sync.checkpoint());
+journalDelta.core.flash[123]^=1;
+journalDelta.server.loseReply=true;
+assert.equal(await journalDelta.sync.autoCheckpoint(),false);
+assert.equal(journalDelta.server.uploads.at(-1).bytes,6);
+journalDelta.core.flash[124]^=1;
+await journalDelta.sync.autoCheckpoint();
+await journalDelta.sync.writes;
+const recoveredDelta=journalDelta.fork(entry.text);
+recoveredDelta.tab.journal=journal;
+assert.deepEqual(recoveredDelta.tab.pending.data,journalDelta.server.card);
+assert.deepEqual(recoveredDelta.flash,journalDelta.core.flash);
+assert.ok(await recoveredDelta.tab.checkpoint(true));
+assert.equal(journalDelta.server.writes,3,'Reload must not repeat the committed delta');
+assert.deepEqual(journalDelta.server.card,journalDelta.core.flash);
+assert.equal(entry,null);
 
 const denied=setup();
 denied.sync.journal={async access(){throw Object.assign(new Error('newer tab'),{journalConflict:true});}};

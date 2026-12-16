@@ -82,6 +82,69 @@ std::string header(const std::string& response, const std::string& name)
 	const auto value = start + name.size() + 4;
 	return response.substr(value, response.find("\r\n", value) - value);
 }
+
+void testSparseCheckpoints(Address address)
+{
+	std::vector<std::uint8_t> live(phone_vmu::CardSize, 0x11);
+	phone_vmu::publishCard(5, live.data(), live.size());
+	const std::string path = address.path + "sync/5";
+	const std::string lease = "Content-Type: application/octet-stream\r\nX-VMU-Lease: " + std::string(32, 'f') + "\r\n";
+	const auto revision = header(request(address, address.path + "card/5"), "ETag");
+	check(request(address, address.path + "checkout/5", "POST", "x", lease + "If-Match: " + revision + "\r\n")
+			.find("HTTP/1.1 200") == 0, "Cannot check out the delta fixture");
+	const auto headers = [&](char operation, char base = 0) {
+		std::string result = lease + "X-VMU-Operation: " + std::string(32, operation) + "\r\n";
+		if (base != 0)
+			result += "X-VMU-Base: " + std::string(32, base) + "\r\n";
+		return result;
+	};
+	const auto post = [&](const std::string& bytes, const std::string& fields, int status) {
+		const auto response = request(address, path, "POST", bytes, fields);
+		check(response.find("HTTP/1.1 " + std::to_string(status)) == 0, "Unexpected delta sync response");
+	};
+	std::string expected(live.size(), '\x82');
+	int writes = 0;
+	const auto persist = [&](const std::uint8_t *data, std::size_t size, bool backup) {
+		check(size == expected.size() && std::memcmp(data, expected.data(), size) == 0, "Wrong reconstructed card");
+		check(backup == (writes == 0), "Delta sync changed backup behavior");
+		++writes;
+		return true;
+	};
+	const auto process = [&] { return phone_vmu::syncCard(5, live.data(), live.size(), true, persist); };
+	// Version, start offset 0, two bytes, final offset 131071, one byte.
+	const std::string patch("\x01\x00\x00\x00\x01\x12\x34\xff\xff\x01\x00\xfe", 12);
+	post(patch, headers('2', '1'), 409); // no base yet
+	post(expected, headers('1'), 202);
+	post(patch, headers('2', '1'), 409); // unconfirmed base
+	check(process() && process() && writes == 1, "Initial sync did not reach disk");
+	check(header(request(address, path, "GET", "", headers('1')), "X-VMU-Delta") == "1", "Missing delta capability");
+	const auto delta = headers('2', '1');
+	post(patch, headers('2', '0'), 409);
+	post(patch, headers('2'), 400);
+	post(patch, headers('2') + "X-VMU-Base: bad\r\n", 400);
+	post(std::string(16385, 1), delta, 400);
+	post(std::string(1, 2), delta, 400); // unknown version
+	post(patch.substr(0, 3), delta, 400);
+	post(patch.substr(0, 11), delta, 400); // missing last byte
+	post(patch + patch.substr(1), delta, 400); // overlapping offsets
+	post(std::string("\x01\xff\xff\x01\x01\x00\x00", 7), delta, 400); // past end
+	check(process() && writes == 1 && live[0] == 0x82, "Invalid patch mutated live flash");
+	post(patch, delta, 202);
+	post(patch, delta, 202);
+	post(patch.substr(0, 7), delta, 409);
+	expected[0] = 0x12;
+	expected[1] = 0x34;
+	expected.back() = static_cast<char>(0xfe);
+	post(expected, headers('2'), 202); // full retry after a lost POST
+	check(live[0] == 0x82 && process() && writes == 2 && live.back() == 0xfe, "Delta bypassed emulation-thread persistence");
+	post(patch, delta, 200);
+	post(expected, headers('2'), 200);
+	post(patch, headers('3', '1'), 409); // stale base
+	post(patch, headers('2', '1') + "X-VMU-Return: 1\r\n", 409);
+	post(std::string(1, 1), headers('3', '2') + "X-VMU-Return: 1\r\n", 202);
+	check(!process() && writes == 3, "Unchanged return was not persisted exactly once");
+	phone_vmu::unpublishCard(5, live.data());
+}
 }
 
 #include "maple_sync.inc"
@@ -403,6 +466,7 @@ int main(int argc, char **argv)
 
 		check(request(address, address.path, "POST").find("HTTP/1.1 405") == 0, "Write request was accepted");
 		check(request(address, address.path + "%2e%2e/").find("HTTP/1.1 400") == 0, "Traversal was accepted");
+		testSparseCheckpoints(address);
 		testMapleSync(address);
 
 		// Slow clients and ongoing producers must not prevent immediate shutdown.

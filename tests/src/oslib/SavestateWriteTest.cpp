@@ -349,6 +349,55 @@ TEST(SavestateWriteTest, FailedRzipOpenReleasesTheUnclaimedStreamOnce)
 	EXPECT_EQ(storage.state->fileDestructions, 1);
 }
 
+TEST(SavestateWriteTest, PartialAndDirectReadsCanShareAStream)
+{
+	auto state = std::make_shared<FakeStorageState>();
+	auto& bytes = state->files["chunks"];
+	std::vector<u8> payload(2 * RZipFile::WriterChunkSize + 77);
+	for (size_t i = 0; i < payload.size(); ++i)
+		payload[i] = static_cast<u8>(i ^ (i >> 11));
+	RZipFile archive;
+	ASSERT_TRUE(archive.Open(new FakeFile(state, bytes, false), true));
+	const size_t first = RZipFile::WriterChunkSize;
+	ASSERT_EQ(first, archive.Write(payload.data(), first));
+	ASSERT_EQ(payload.size() - first, archive.Write(payload.data() + first, payload.size() - first));
+	ASSERT_TRUE(archive.Finish());
+	ASSERT_TRUE(archive.Open(new FakeFile(state, bytes, true), false));
+	std::vector<u8> out(payload.size());
+	ASSERT_EQ(113u, archive.Read(out.data(), 113));
+	ASSERT_EQ(payload.size() - 113, archive.Read(out.data() + 113, out.size() - 113));
+	EXPECT_EQ(payload, out);
+	EXPECT_EQ(0u, archive.Read(out.data(), out.size()));
+	archive.Close();
+
+	bytes.pop_back();
+	ASSERT_TRUE(archive.Open(new FakeFile(state, bytes, true), false));
+	EXPECT_EQ(first * 2, archive.Read(out.data(), out.size()));
+	EXPECT_FALSE(archive.Finish());
+}
+
+TEST(SavestateWriteTest, ReopenAfterPartialReadUsesTheNewChunkLimit)
+{
+	auto state = std::make_shared<FakeStorageState>();
+	RZipFile reader;
+	for (u32 size : {1024u, RZipFile::WriterChunkSize})
+	{
+		auto& bytes = state->files[std::to_string(size)];
+		std::vector<u8> data(size, 53);
+		RZipFile writer;
+		ASSERT_TRUE(writer.Open(new FakeFile(state, bytes, false), true));
+		ASSERT_EQ(size, writer.Write(data.data(), size));
+		ASSERT_TRUE(writer.Finish());
+		// Emulate a legacy writer with a smaller maximum chunk size.
+		std::memcpy(bytes.data() + 8, &size, sizeof(size));
+		ASSERT_TRUE(reader.Open(new FakeFile(state, bytes, true), false));
+		u8 first = 0;
+		ASSERT_EQ(1u, reader.Read(&first, 1));
+		EXPECT_EQ(data.front(), first);
+		ASSERT_TRUE(reader.Finish());
+	}
+}
+
 TEST(SavestateWriteTest, RamStreamCompletesCheckedRzip)
 {
 #if defined(__APPLE__) || defined(__linux__)

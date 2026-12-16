@@ -175,11 +175,22 @@ Deserializer::Deserializer(const void *data, size_t limit, bool rollback, bool r
 Serializer::Serializer(void *data, size_t limit, bool rollback)
 	: SerializeBase(limit, rollback), data((u8 *)data)
 {
+	writeHeader();
+}
+
+Serializer::Serializer(Sink& sink, size_t limit)
+	: SerializeBase(limit, false), data(nullptr), sink(&sink)
+{
+	writeHeader();
+}
+
+void Serializer::writeHeader()
+{
 	// Keep the existing format for rollback and whenever there is no BBA
 	// placeholder to omit. The version identifies the layout on restore.
 	if (settings.platform.isHikaru())
 		_version = V64;
-	else if (!rollback && config::EmulateBBA && !bba_HasDevice())
+	else if (!rollback() && config::EmulateBBA && !bba_HasDevice())
 		_version = V65;
 	else
 		_version = V63;

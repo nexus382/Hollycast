@@ -2,6 +2,8 @@
 #include "gtest/gtest.h"
 #include "cfg/option.h"
 #include "emulator.h"
+#include "hw/mem/addrspace.h"
+#include "hw/sh4/sh4_mem.h"
 #include "oslib/oslib.h"
 #include "oslib/storage.h"
 #include "stdclass.h"
@@ -334,6 +336,59 @@ TEST_F(LibrarySavestateTest, RuntimeResolverUsesCurrentContentRootForSameBasenam
 	EXPECT_EQ(firstState.string(), hostfs::getSavestatePath(0, false));
 	settings.content.path = secondGame.string();
 	EXPECT_EQ(secondState.string(), hostfs::getSavestatePath(0, false));
+}
+
+TEST_F(LibrarySavestateTest, RamSlotRoundTripsWithoutWritingOrInvalidatingDiskSlots)
+{
+	ASSERT_TRUE(addrspace::reserve());
+	emu.init();
+	emu.dc_reset(true);
+	ASSERT_TRUE(dc_savestateAllowed());
+	const auto path = hostfs::getSavestatePath(-2, true);
+	const auto revision = dc_getSavestateGeneration();
+	mem_b[0x2000] = 0x51;
+	ASSERT_TRUE(dc_savestate(-2));
+	EXPECT_FALSE(std::filesystem::exists(path));
+	EXPECT_EQ(revision, dc_getSavestateGeneration());
+
+	mem_b[0x2000] = 0x62;
+	settings.content.path = "different-game.cdi";
+	EXPECT_EQ(StateLoadResult::Rejected, dc_loadstateResult(-2));
+	EXPECT_EQ(0x62, mem_b[0x2000]);
+	settings.content.path = contentPath.string();
+	settings.network.online = true;
+	EXPECT_FALSE(dc_savestate(-2)); // Disallowed saves leave the previous image intact.
+	settings.network.online = false;
+	EXPECT_EQ(StateLoadResult::Loaded, dc_loadstateResult(-2));
+	EXPECT_EQ(0x51, mem_b[0x2000]);
+
+	mem_b[0x2000] = 0x73;
+	ASSERT_TRUE(dc_savestate(-2));
+	mem_b[0x2000] = 0;
+	EXPECT_EQ(StateLoadResult::Loaded, dc_loadstateResult(-2));
+	EXPECT_EQ(0x73, mem_b[0x2000]);
+	EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(LibrarySavestateTest, DiskSaveRefreshesCachedSlotAndPreservesThePreviousImage)
+{
+	ASSERT_TRUE(addrspace::reserve());
+	emu.init();
+	emu.dc_reset(true);
+	ASSERT_TRUE(dc_savestateAllowed());
+	const auto revision = dc_getSavestateGeneration();
+	ASSERT_EQ(0, dc_getStateCreationDate(4));
+	mem_b[0x2000] = 0x45;
+	ASSERT_TRUE(dc_savestate(4));
+	EXPECT_GT(dc_getSavestateGeneration(), revision);
+	EXPECT_GT(dc_getStateCreationDate(4), 0);
+	mem_b[0x2000] = 0x46;
+	ASSERT_TRUE(dc_savestate(4));
+	mem_b[0x2000] = 0;
+	ASSERT_EQ(StateLoadResult::Loaded, dc_loadstateForPathResult(hostfs::getSavestatePath(4, false, true)));
+	EXPECT_EQ(0x45, mem_b[0x2000]);
+	ASSERT_EQ(StateLoadResult::Loaded, dc_loadstateResult(4));
+	EXPECT_EQ(0x46, mem_b[0x2000]);
 }
 
 TEST_F(LibrarySavestateTest, ExplicitMissingResumeStateReportsFailure)
