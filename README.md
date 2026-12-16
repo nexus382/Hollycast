@@ -215,6 +215,15 @@ If the build hangs or fails, run these commands and then try again:
 ./gradlew clean
 ```
 
+### Numbered master releases
+
+When dispatching **Full build batch** from `master` for a numbered release, enter
+the planned version (for example, `1.4.6`) in `release_version`. This embeds the
+number in About and the updater even when the batch builds a PR candidate before
+the release tag exists. Leave it blank for ordinary builds. A rebuild from an
+exact `v1.4.6` tag also picks up the number. Tagging an existing binary cannot
+change its embedded label.
+
 ## Debugging
 
 ### Segmentation faults (SIGSEGV) and access violations

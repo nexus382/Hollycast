@@ -3,6 +3,13 @@ name: Linux, macOS, Windows
 
 on:
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Master release number (e.g. 1.4.6). Leave blank for ordinary builds.'
+        type: string
+
+env:
+  HOLLYCAST_RELEASE_VERSION: ${{ inputs.release_version }}
 
 jobs:
   build:

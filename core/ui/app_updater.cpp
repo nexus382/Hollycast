@@ -119,6 +119,11 @@ void preferences() {
 }
 }
 
+const std::string& currentVersion() {
+    static const auto label = detail::versionLabel(HOLLYCAST_UPDATE_CHANNEL, GIT_HASH, HOLLYCAST_RELEASE_VERSION);
+    return label;
+}
+
 void open() {
     state.dismissed = false;
     state.requested = true;
@@ -296,7 +301,7 @@ void draw(bool idle) {
     if (state.play && !state.playInstalledVersion.empty())
         ImGui::TextWrapped("%s: %s (%d)", T("Current version"), state.playInstalledVersion.c_str(), state.playInstalledCode);
     else
-        ImGui::TextWrapped("%s: %s", T("Current version"), detail::versionLabel(HOLLYCAST_UPDATE_CHANNEL, GIT_HASH).c_str());
+        ImGui::TextWrapped("%s: %s", T("Current version"), currentVersion().c_str());
     ImGui::TextWrapped("%s: %s", T("Build date"), BUILD_DATE);
 #if defined(__ANDROID__) || defined(HOLLYCAST_TEST_PLAY_UPDATES)
     if (state.play) {
