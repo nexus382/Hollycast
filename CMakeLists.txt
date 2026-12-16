@@ -235,18 +235,18 @@ if(WINDOWS_STORE)
 	endif()
 endif()
 
-# Official branch builds retain their update track even when checkout is detached.
-set(HOLLYCAST_UPDATE_CHANNEL "dev")
-if("$ENV{GITHUB_REF_NAME}" STREQUAL "master"
-        OR ("$ENV{GITHUB_REF_TYPE}" STREQUAL "tag" AND NOT "$ENV{GITHUB_REF_NAME}" MATCHES "[Dd][Ee][Vv]"))
-    set(HOLLYCAST_UPDATE_CHANNEL "master")
-elseif(GIT_FOUND)
-    execute_process(COMMAND ${GIT_EXECUTABLE} branch --show-current
-        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} OUTPUT_VARIABLE UPDATE_BRANCH OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(UPDATE_BRANCH STREQUAL "master")
-        set(HOLLYCAST_UPDATE_CHANNEL "master")
+include(HollycastVersion)
+set(UPDATE_REF "$ENV{GITHUB_REF_NAME}")
+set(HEAD_TAGS "")
+if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    if(UPDATE_REF STREQUAL "")
+        execute_process(COMMAND ${GIT_EXECUTABLE} branch --show-current
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE UPDATE_REF OUTPUT_STRIP_TRAILING_WHITESPACE)
     endif()
+    execute_process(COMMAND ${GIT_EXECUTABLE} tag --points-at HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE HEAD_TAGS OUTPUT_STRIP_TRAILING_WHITESPACE)
 endif()
+hollycast_build_version("${UPDATE_REF}" "$ENV{GITHUB_REF_TYPE}" "$ENV{HOLLYCAST_RELEASE_VERSION}" "${HEAD_TAGS}")
 string(TIMESTAMP BUILD_TIMESTAMP UTC)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/core/version.h.in" "${CMAKE_CURRENT_SOURCE_DIR}/core/version.h" @ONLY)
 

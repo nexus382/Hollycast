@@ -4,6 +4,9 @@ name: Full build batch
 on:
   workflow_dispatch:
     inputs:
+      release_version:
+        description: 'Master release number (e.g. 1.4.6). Leave blank for ordinary builds.'
+        type: string
       pr_number:
         description: 'Same-repo PR number to build from its GitHub merge commit'
         required: false
@@ -23,6 +26,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
           PR_NUMBER: ${{ inputs.pr_number }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
@@ -32,6 +36,10 @@ jobs:
           }
 
           $ref = $env:GITHUB_REF_NAME
+          if ($env:RELEASE_VERSION -and ($ref -cne 'master' -or
+              $env:RELEASE_VERSION -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z')) {
+            throw 'Release numbers require the master branch and an X.Y.Z version.'
+          }
           if ($env:PR_NUMBER) {
             if ($env:PR_NUMBER -cnotmatch '\A[1-9][0-9]*\z') {
               throw 'Enter a positive PR number.'
@@ -125,7 +133,11 @@ jobs:
           $workflows = 'c-cpp', 'android', 'bsd', 'switch', 'uwp', 'linux-arm64', 'text-shaping', 'vmu-regressions'
           $failed = $false
           foreach ($workflow in $workflows) {
-            gh api --method POST "repos/$env:GITHUB_REPOSITORY/actions/workflows/$workflow.yml/dispatches" -f "ref=$ref" --silent
+            $fields = @('-f', "ref=$ref")
+            if ($env:RELEASE_VERSION -and $workflow -in 'c-cpp', 'android', 'switch', 'uwp', 'linux-arm64') {
+              $fields += @('-f', "inputs[release_version]=$env:RELEASE_VERSION")
+            }
+            gh api --method POST "repos/$env:GITHUB_REPOSITORY/actions/workflows/$workflow.yml/dispatches" @fields --silent
             if ($LASTEXITCODE -eq 0) {
               Write-Output "Queued $workflow on $ref."
             } else {
