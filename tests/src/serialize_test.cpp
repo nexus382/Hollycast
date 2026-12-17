@@ -327,6 +327,35 @@ TEST_F(SerializeTest, HikaruHeaderIsTaggedV64)
 }
 #endif
 
+TEST_F(SerializeTest, GdromAbortedDmaReadReturnsToPause)
+{
+	// Start a DMA read without transferring its data, then cancel it as the BIOS
+	// does after stopping the G1 DMA channel during a movie skip.
+	const u16 read[6] = { SPI_CD_READ | (0x20 << 8), 0, 150, 0, 0, 1 };
+	WriteMem_gdrom(GD_FEATURES_Write, 1, 1);
+	gdromCommand(read);
+	ASSERT_EQ(GD_PLAY, ReadMem_gdrom(GD_SECTNUM, 1) & 0xf);
+
+	WriteMem_gdrom(GD_COMMAND_Write, ATA_NOP, 1);
+	EXPECT_NE(0u, ReadMem_gdrom(GD_STATUS_Read, 1) & 1);
+	advanceMilliseconds(70);
+	EXPECT_EQ(GD_PAUSE, ReadMem_gdrom(GD_SECTNUM, 1) & 0xf);
+}
+
+TEST_F(SerializeTest, GdromNewReadCancelsAbortedReadPause)
+{
+	const u16 read[6] = { SPI_CD_READ | (0x20 << 8), 0, 150, 0, 0, 1 };
+	WriteMem_gdrom(GD_FEATURES_Write, 1, 1);
+	gdromCommand(read);
+	WriteMem_gdrom(GD_COMMAND_Write, ATA_NOP, 1);
+	ReadMem_gdrom(GD_STATUS_Read, 1);
+
+	// A replacement command owns the drive even after the old timer would fire.
+	gdromCommand(read);
+	advanceMilliseconds(70);
+	EXPECT_EQ(GD_PLAY, ReadMem_gdrom(GD_SECTNUM, 1) & 0xf);
+}
+
 TEST_F(SerializeTest, GdromPendingSeekSurvivesSaveLoad)
 {
 	const u16 seek[6] = { SPI_CD_SEEK | (1 << 8), 0, 150, 0, 0, 0 };
