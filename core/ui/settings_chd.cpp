@@ -764,6 +764,10 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 			if (lowSpace && !allowLowSpace)
 			{
 				plan.canRunNow = false;
+				// A blocked retry must remain selectable after the user enables the override.
+				if (job == Job::Retry)
+					for (auto& entry : entries)
+						entry.failed = !entry.skip;
 				plan.probe.summary += " Space may be insufficient. Enable the low-space override to proceed.";
 			}
 		}
