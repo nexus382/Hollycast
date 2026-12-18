@@ -45,7 +45,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 public class AndroidStorage {
     public static final int ADD_STORAGE_ACTIVITY_REQUEST = 15012010;
@@ -55,6 +60,9 @@ public class AndroidStorage {
     private Activity activity;
     // Older providers do not always implement findDocumentPath for opaque document IDs.
     private final android.util.LruCache<String, String> transactionParents = new android.util.LruCache<>(128);
+    // Retain complete directory listings so later tracks cannot evict their own descriptor.
+    private final android.util.LruCache<String, Set<String>> discFolders = new android.util.LruCache<>(8);
+    private final Map<String, String> chdTemporaryNames = new HashMap<>();
 
     private List<String> storageDirectories;
     private int storageIntentPerms;
@@ -132,7 +140,12 @@ public class AndroidStorage {
                 return "";
             // Staging is shared by replacements and new transfers. Recover
             // replacements when they publish, before changing the live slot.
-            return journal().createNamedChild(parent, SaveSlotJournal.temporaryName(documentName(destination)));
+            String name = documentName(destination);
+            String temporaryName = SaveSlotJournal.temporaryName(name);
+            String temporary = journal().createNamedChild(parent, temporaryName);
+            if (name.toLowerCase(Locale.ROOT).endsWith(".chd"))
+                chdTemporaryNames.put(temporary, temporaryName);
+            return temporary;
         } catch (Exception e) {
             Log.w("Flycast", "Could not create save-state staging document", e);
             return "";
@@ -154,6 +167,9 @@ public class AndroidStorage {
             // Only an unresolved child address can be a new destination.
             if (pendingParent(uri) == null || pendingName(uri) == null)
                 return false;
+            String name = pendingName(uri);
+            if (name.toLowerCase(Locale.ROOT).endsWith(".chd"))
+                return publishChd(temporary, pendingParent(uri), name);
             return journal().publishNew(temporary, destination);
         } catch (IOException | RuntimeException e) {
             Log.w("Flycast", "Could not publish a new document", e);
@@ -161,8 +177,44 @@ public class AndroidStorage {
         }
     }
 
+    private boolean publishChd(String temporary, String parent, String name) throws IOException {
+        String temporaryName = chdTemporaryNames.get(temporary);
+        if (temporaryName == null || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0)
+            return false;
+        Uri source = Uri.parse(temporary);
+        ContentResolver resolver = activity.getContentResolver();
+        try (Cursor cursor = resolver.query(source,
+                new String[] { DocumentsContract.Document.COLUMN_FLAGS }, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst()
+                    || (cursor.getInt(0) & DocumentsContract.Document.FLAG_SUPPORTS_RENAME) == 0)
+                return false;
+        }
+
+        // SAF has no exclusive rename flag. Reject collisions immediately before the
+        // rename and verify the resulting document instead of copying a visible partial CHD.
+        boolean found = false;
+        for (SaveSlotJournal.Child child : listChildUris(parent)) {
+            if (name.equalsIgnoreCase(child.name))
+                return false;
+            if (temporary.equals(child.uri) && temporaryName.equals(child.name))
+                found = true;
+        }
+        if (!found)
+            return false;
+        Uri result = DocumentsContract.renameDocument(resolver, source, name);
+        if (result == null || !result.toString().equals(findChild(parent, name))
+                || !name.equals(queryDocumentName(result.toString())))
+            return false;
+        chdTemporaryNames.remove(temporary);
+        return true;
+    }
+
     public synchronized boolean removeFile(String uri) {
         try {
+            // A provider may keep the same ID even after an unconfirmed rename.
+            String stagedName = chdTemporaryNames.remove(uri);
+            if (stagedName != null && !stagedName.equals(queryDocumentName(uri)))
+                return false;
             recoverKnownTransaction(uri);
             Uri resolved = resolveExisting(uri);
             return deleteDocument(resolved);
@@ -415,9 +467,6 @@ public class AndroidStorage {
         String pending = pendingParent(uri);
         if (pending != null)
             return pending;
-        String knownParent = transactionParents.get(uriString);
-        if (knownParent != null)
-            return knownParent;
         try {
             String parent = getParentUri(uriString);
             if (!parent.isEmpty())
@@ -505,6 +554,7 @@ public class AndroidStorage {
         final Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(docUri,
                 DocumentsContract.getDocumentId(docUri));
         final ArrayList<FileInfo> results = new ArrayList<>();
+        Set<String> discFiles = new HashSet<>();
 
         Cursor c = null;
         try {
@@ -522,6 +572,10 @@ public class AndroidStorage {
                 info.setName(c.getString(1));
                 if (isTransactionalName(info.getName()))
                     transactionParents.put(childUri.toString(), treeUri.toString());
+                String name = info.getName() == null ? "" : info.getName().toLowerCase(Locale.ROOT);
+                if (name.endsWith(".cue") || name.endsWith(".gdi") || name.endsWith(".bin")
+                        || name.endsWith(".iso") || name.endsWith(".chd"))
+                    discFiles.add(childUri.toString());
                 info.setDirectory(DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2)));
                 results.add(info);
             }
@@ -538,6 +592,10 @@ public class AndroidStorage {
                 }
             }
         }
+        if (discFiles.isEmpty())
+            discFolders.remove(treeUri.toString());
+        else
+            discFolders.put(treeUri.toString(), discFiles);
         return results.toArray(new FileInfo[results.size()]);
      }
 
@@ -547,17 +605,22 @@ public class AndroidStorage {
         String pendingParent = pendingParent(Uri.parse(uriString));
         if (pendingParent != null)
             return pendingParent;
+        // Directory listings know the actual parent even when document IDs are opaque.
+        String knownParent = transactionParents.get(uriString);
+        if (knownParent != null)
+            return knownParent;
+        for (Map.Entry<String, Set<String>> folder : discFolders.snapshot().entrySet())
+            if (folder.getValue().contains(uriString))
+                return folder.getKey();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 Uri uri = Uri.parse(uriString);
                 DocumentsContract.Path path = DocumentsContract.findDocumentPath(activity.getContentResolver(), uri);
-                List<String> comps = path.getPath();
-                if (comps.size() > 1)
+                List<String> comps = path == null ? null : path.getPath();
+                if (comps != null && comps.size() > 1)
                     return DocumentsContract.buildDocumentUriUsingTree(uri, comps.get(comps.size() - 2)).toString();
-            } catch (IllegalArgumentException e) {
-                // Happens for root storage uri:
-                // DocumentsContract: Failed to find path: Invalid URI: content://com.android.externalstorage.documents/tree/primary%3AFlycast
-                return "";
+            } catch (FileNotFoundException | RuntimeException e) {
+                // Some providers implement tree listings but not findDocumentPath.
             }
         }
         // Hack the uri manually

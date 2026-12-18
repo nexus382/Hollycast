@@ -47,6 +47,8 @@ SettingsNew::SettingsTab toSettingsNewTab(GuiSettingsTab tab)
 		return SettingsNew::SettingsTab::Network;
 	case GuiSettingsTab::Advanced:
 		return SettingsNew::SettingsTab::Advanced;
+	case GuiSettingsTab::ChdSystem:
+		return SettingsNew::SettingsTab::ChdSystem;
 	case GuiSettingsTab::About:
 		return SettingsNew::SettingsTab::About;
 	default:

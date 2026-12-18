@@ -1,0 +1,288 @@
+// Portions Copyright 2026 The Hollycast Authors
+#include "gtest/gtest.h"
+#include "chdconvert/chdconvert.h"
+#include <libchdr/chd.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <set>
+
+namespace {
+namespace fs = std::filesystem;
+
+class ChdConversionTest : public ::testing::Test
+{
+protected:
+	fs::path root;
+	chdconvert::ConversionOptions options;
+	std::unique_ptr<chd_file, decltype(&chd_close)> image{nullptr, chd_close};
+	std::string bytes;
+
+	void SetUp() override
+	{
+		const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+		const auto path = fs::temp_directory_path() / ("hollycast-chd-" + std::to_string(nonce));
+		ASSERT_TRUE(fs::create_directory(path));
+		root = path;
+		ASSERT_TRUE(fs::create_directory(root / "output"));
+		options.outputDirectory = (root / "output").string();
+		options.compressionProfile = chdconvert::CompressionProfile::Fast;
+	}
+
+	void TearDown() override
+	{
+		image.reset();
+		if (!root.empty())
+		{
+			std::error_code error;
+			fs::remove_all(root, error);
+			EXPECT_FALSE(error) << error.message();
+		}
+	}
+
+	void writeFile(const char *name, const std::string& data)
+	{
+		std::ofstream file(root / name, std::ios::binary);
+		file.write(data.data(), data.size());
+		file.close();
+		ASSERT_TRUE(file.good()) << name;
+	}
+
+	chdconvert::ConversionResult convert(const char *name)
+	{
+		return chdconvert::runSingleConversion((root / name).string(), options);
+	}
+
+	void readBack(const char *source)
+	{
+		const auto result = convert(source);
+		ASSERT_TRUE(result.success) << result.message;
+		chd_file *file = nullptr;
+		ASSERT_EQ(CHDERR_NONE, chd_open(result.outputPath.c_str(), CHD_OPEN_READ, nullptr, &file));
+		image.reset(file);
+		const auto *header = chd_get_header(file);
+		ASSERT_NE(nullptr, header);
+		ASSERT_GT(header->hunkbytes, 0u);
+		ASSERT_LE(header->hunkbytes, 1024u * 1024);
+		ASSERT_LE(header->logicalbytes, 8u * 1024 * 1024);
+		std::vector<char> hunk(header->hunkbytes);
+		for (uint32_t i = 0; bytes.size() < header->logicalbytes; ++i)
+		{
+			ASSERT_EQ(CHDERR_NONE, chd_read(file, i, hunk.data()));
+			bytes.append(hunk.data(), std::min<size_t>(hunk.size(), header->logicalbytes - bytes.size()));
+		}
+	}
+
+	void checkTrack(uint32_t tag, uint32_t index, const char *expected)
+	{
+		char metadata[256]{};
+		ASSERT_EQ(CHDERR_NONE, chd_get_metadata(image.get(), tag, index, metadata, sizeof(metadata) - 1,
+				nullptr, nullptr, nullptr));
+		EXPECT_NE(std::string::npos, std::string(metadata).find(expected)) << metadata;
+	}
+};
+
+TEST_F(ChdConversionTest, MissingFinalGdiTrack)
+{
+	writeFile("track.bin", std::string(2048, 'a'));
+	writeFile("disc.gdi", "2\n1 0 4 2048 track.bin 0\n2 1 4 2048 missing.bin 0\n");
+	EXPECT_FALSE(convert("disc.gdi").success);
+	EXPECT_TRUE(fs::is_empty(root / "output"));
+}
+
+TEST_F(ChdConversionTest, GdiSkipsPrefixAndCountsOnlyPayload)
+{
+	const std::string payload(2048, 'b');
+	writeFile("track.bin", std::string(2048, 'a') + payload);
+	writeFile("disc.gdi", "1\n1 0 4 2048 track.bin 2048\n");
+	ASSERT_NO_FATAL_FAILURE(readBack("disc.gdi"));
+	EXPECT_EQ(payload, bytes.substr(0, payload.size()));
+	checkTrack(GDROM_TRACK_METADATA_TAG, 0, "FRAMES:1 PAD:0 ");
+}
+
+TEST_F(ChdConversionTest, BinMustBeReferencedByCue)
+{
+	writeFile("audio.bin", std::string(2352, 'a'));
+	writeFile("other.bin", std::string(2352, 'b'));
+	writeFile("disc.cue", "FILE \"audio.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
+	EXPECT_TRUE(chdconvert::planConversion((root / "audio.bin").string()).canRunNow);
+	EXPECT_FALSE(chdconvert::planConversion((root / "other.bin").string()).canRunNow);
+	EXPECT_FALSE(convert("other.bin").success);
+	EXPECT_TRUE(fs::is_empty(root / "output"));
+}
+
+TEST_F(ChdConversionTest, FolderSkipsTrackFiles)
+{
+	writeFile("disc.bin", std::string(2352, 'a'));
+	writeFile("disc.cue", "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
+	writeFile("data.iso", std::string(2048, 'd'));
+	writeFile("data.cue", "FILE \"data.iso\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n");
+	writeFile("dvd.iso", std::string(2048, 'b'));
+	writeFile("other.bin", std::string(2352, 'c'));
+	for (bool recursive : {false, true})
+	{
+		const auto sources = chdconvert::collectConvertibleSources(root.string(), recursive);
+		std::set<std::string> names;
+		for (const auto& path : sources)
+			names.insert(fs::path(path).filename().string());
+		EXPECT_EQ(3u, sources.size());
+		EXPECT_EQ((std::set<std::string>{"data.cue", "disc.cue", "dvd.iso"}), names);
+	}
+}
+
+TEST_F(ChdConversionTest, AmbiguousBinRequiresExplicitCue)
+{
+	writeFile("track.bin", std::string(2352, 't'));
+	for (const auto *name : {"first.cue", "second.cue"})
+		writeFile(name, "FILE \"track.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
+	EXPECT_FALSE(convert("track.bin").success);
+	EXPECT_TRUE(fs::is_empty(root / "output"));
+}
+
+TEST_F(ChdConversionTest, CancelledScanReturnsNoPartialBatch)
+{
+	writeFile("a.iso", std::string(2048, 'a'));
+	writeFile("b.iso", std::string(2048, 'b'));
+	int calls = 0;
+	const auto sources = chdconvert::collectConvertibleSources(root.string(), false, [&] { return ++calls == 2; });
+	EXPECT_EQ(2, calls);
+	EXPECT_TRUE(sources.empty());
+}
+
+TEST_F(ChdConversionTest, GdiPreservesTrackGap)
+{
+	writeFile("first.bin", std::string(2048, 'a'));
+	writeFile("last.bin", std::string(2048, 'b'));
+	writeFile("disc.gdi", "2\n1 0 4 2048 first.bin 0\n2 4 4 2048 last.bin 0\n");
+	ASSERT_NO_FATAL_FAILURE(readBack("disc.gdi"));
+	checkTrack(GDROM_TRACK_METADATA_TAG, 0, "FRAMES:4 PAD:3 ");
+	ASSERT_GE(bytes.size(), 5u * 2448);
+	EXPECT_EQ('a', bytes[0]);
+	EXPECT_EQ(std::string(3 * 2448, '\0'), bytes.substr(2448, 3 * 2448));
+	EXPECT_EQ('b', bytes[4 * 2448]);
+}
+
+TEST_F(ChdConversionTest, EmbeddedAudioPregap)
+{
+	writeFile("audio.bin", std::string(4 * 2352, 'a') + std::string(2352, 'p') + std::string(2352, 'b'));
+	writeFile("disc.cue", "FILE \"audio.bin\" BINARY\n"
+			"  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n"
+			"  TRACK 02 AUDIO\n    INDEX 00 00:00:04\n    INDEX 01 00:00:05\n");
+	ASSERT_NO_FATAL_FAILURE(readBack("disc.cue"));
+	checkTrack(CDROM_TRACK_METADATA2_TAG, 1, "PREGAP:1 PGTYPE:VAUDIO ");
+	// CD CHDs use 2352 data bytes and 96 subchannel bytes per frame.
+	ASSERT_GE(bytes.size(), 6u * 2448);
+	EXPECT_EQ('p', bytes[4 * 2448]);
+	EXPECT_EQ('b', bytes[5 * 2448]);
+}
+
+TEST_F(ChdConversionTest, EmptyIso)
+{
+	writeFile("disc.iso", "");
+	EXPECT_FALSE(convert("disc.iso").success);
+	EXPECT_TRUE(fs::is_empty(root / "output"));
+}
+
+TEST_F(ChdConversionTest, IsoRoundTripWithPartialFinalHunk)
+{
+	std::string data(9 * 2048, '\0');
+	for (size_t i = 0; i < data.size(); ++i)
+		data[i] = static_cast<char>(i % 251);
+	writeFile("disc.iso", data);
+	ASSERT_NO_FATAL_FAILURE(readBack("disc.iso"));
+	EXPECT_EQ(data, bytes);
+}
+
+TEST_F(ChdConversionTest, AllProfilesRoundTrip)
+{
+	std::string data(17 * 2048, '\0');
+	for (size_t i = 0; i < data.size(); ++i)
+		data[i] = static_cast<char>(i % 47);
+	writeFile("disc.iso", data);
+	for (auto profile : {chdconvert::CompressionProfile::Fast, chdconvert::CompressionProfile::Balanced,
+			chdconvert::CompressionProfile::HighCompression, chdconvert::CompressionProfile::MaxArchive})
+	{
+		SCOPED_TRACE(chdconvert::describeCompressionProfile(profile));
+		options.compressionProfile = profile;
+		options.outputFileSuffix = "-" + std::to_string(static_cast<int>(profile));
+		bytes.clear();
+		ASSERT_NO_FATAL_FAILURE(readBack("disc.iso"));
+		EXPECT_EQ(data, bytes);
+	}
+}
+
+TEST_F(ChdConversionTest, ReusedHunkBuffersPreserveFinalSector)
+{
+	// Cross the 256-hunk work ring and end on a half hunk.
+	std::string data(515 * 2048, '\0');
+	for (size_t i = 0; i < data.size(); ++i)
+		data[i] = static_cast<char>((i / 2048 + i % 31) % 251);
+	writeFile("disc.iso", data);
+	ASSERT_NO_FATAL_FAILURE(readBack("disc.iso"));
+	EXPECT_TRUE(bytes == data);
+}
+
+TEST_F(ChdConversionTest, StandaloneDataCd)
+{
+	options.isoAsCd = true;
+	writeFile("data.iso", std::string(2048, 'c'));
+	ASSERT_NO_FATAL_FAILURE(readBack("data.iso"));
+	checkTrack(CDROM_TRACK_METADATA2_TAG, 0, "TYPE:MODE1 ");
+	EXPECT_EQ(std::string(2048, 'c'), bytes.substr(0, 2048));
+}
+
+TEST_F(ChdConversionTest, CancelBeforePublication)
+{
+	writeFile("disc.iso", std::string(2048, 'a'));
+	std::atomic<bool> cancel{false};
+	options.progressCallback = [&](double fraction, double, const std::string&) { cancel = fraction == 1; };
+	options.cancelCallback = [&]() { return cancel.load(); };
+	const auto result = convert("disc.iso");
+	EXPECT_TRUE(cancel.load());
+	EXPECT_FALSE(result.success);
+	EXPECT_TRUE(fs::is_empty(root / "output"));
+}
+
+TEST_F(ChdConversionTest, ExistingOutputIsPreserved)
+{
+	writeFile("disc.iso", std::string(2048, 'a'));
+	writeFile("output/disc.chd", "original");
+	EXPECT_FALSE(convert("disc.iso").success);
+	std::ifstream file(root / "output/disc.chd", std::ios::binary);
+	std::string contents;
+	std::getline(file, contents, '\0');
+	EXPECT_EQ("original", contents);
+	EXPECT_EQ(8u, fs::file_size(root / "output/disc.chd"));
+}
+
+TEST_F(ChdConversionTest, OutputCreatedDuringCompressionIsPreserved)
+{
+	writeFile("disc.iso", std::string(2048, 'a'));
+	options.progressCallback = [&](double fraction, double, const std::string&) {
+		if (fraction == 1)
+			writeFile("output/disc.chd", "created elsewhere");
+	};
+	EXPECT_FALSE(convert("disc.iso").success);
+	std::ifstream file(root / "output/disc.chd", std::ios::binary);
+	std::string contents;
+	std::getline(file, contents, '\0');
+	EXPECT_EQ("created elsewhere", contents);
+	EXPECT_EQ(1, std::distance(fs::directory_iterator(root / "output"), fs::directory_iterator()));
+}
+
+TEST_F(ChdConversionTest, CancellationAfterCompressionStartsRemovesPartialOutput)
+{
+	writeFile("disc.iso", std::string(1024 * 2048, 'a'));
+	std::atomic<bool> cancel{false};
+	options.progressCallback = [&](double, double, const std::string& phase) { cancel = phase == "Compressing..."; };
+	options.cancelCallback = [&]() { return cancel.load(); };
+	const auto result = convert("disc.iso");
+	EXPECT_TRUE(cancel.load());
+	EXPECT_FALSE(result.success);
+	EXPECT_EQ(-4, result.exitCode);
+	EXPECT_TRUE(fs::is_empty(root / "output"));
+}
+} // namespace
