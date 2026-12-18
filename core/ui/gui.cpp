@@ -3307,7 +3307,7 @@ static void drawThemedLibrary(const themes::Theme& theme, const themes::Layout& 
 			{
 				const time_t latestStateDate = view == library::View::ContinuePlaying && !game.device
 						? librarySavestateCache.peek(game.path).creationDate : 0;
-				libraryEntries.push_back({game.path, game.name, latestStateDate, game.device});
+				libraryEntries.push_back({game.path, game.name, latestStateDate, game.device, library::systemView(game.system)});
 			}
 		}
 
@@ -3639,7 +3639,7 @@ static void gui_display_content()
 	bool openSearch = false, openMenu = false;
 	themes::LibraryActions themeActions;
 	themeActions.selectedView = themedDcnet ? "dcnet" : libraryView == library::View::All ? "allGames"
-			: libraryView == library::View::ContinuePlaying ? "continuePlaying" : "favourites";
+			: libraryView == library::View::ContinuePlaying ? "continuePlaying" : libraryView == library::View::Favourites ? "favourites" : "";
 	themeActions.dispatch = [&](const std::string& action) {
 		if (action == "settings") gui_setState(GuiState::Settings);
 		else if (action == "dcnet") themedDcnet = true;
@@ -3767,6 +3767,17 @@ static void gui_display_content()
 		return;
 	}
 
+	const struct { const char* label; library::View view; } filters[] = {
+		{T("All Games"), library::View::All},
+		{T("Continue Playing"), library::View::ContinuePlaying},
+		{T("Favourites"), library::View::Favourites},
+		{"Dreamcast", library::View::Dreamcast},
+		{"Naomi 1", library::View::Naomi},
+		{"Naomi 2", library::View::Naomi2},
+		{"Atomiswave", library::View::Atomiswave},
+		{"System SP", library::View::SystemSP},
+		{"Hikaru", library::View::Hikaru},
+	};
 	if (customLayout != nullptr && customLayout->themedChrome())
 	{
 		// Compact chrome is a shared layout option, independent of package identity.
@@ -3804,20 +3815,19 @@ static void gui_display_content()
 				ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), controlsY));
 			}
 		};
-		const char* labels[] = {T("All Games"), T("Continue Playing"), T("Favourites")};
-		const library::View views[] = {library::View::All, library::View::ContinuePlaying, library::View::Favourites};
 		const float spacing = ImGui::GetStyle().ItemSpacing.x;
 		float controlsWidth = ImGui::CalcTextSize(ICON_FA_MAGNIFYING_GLASS).x + ImGui::CalcTextSize(ICON_FA_GEAR).x
-				+ ImGui::GetStyle().FramePadding.x * 10 + spacing * 6;
-		for (const char* label : labels) controlsWidth += ImGui::CalcTextSize(label).x;
+				+ ImGui::GetStyle().FramePadding.x * 4 + spacing * 3;
+		for (const auto& item : filters)
+			controlsWidth += ImGui::CalcTextSize(item.label).x + ImGui::GetStyle().FramePadding.x * 2 + spacing;
 		const float startX = ImGui::GetWindowContentRegionMax().x - controlsWidth;
 		const bool alignRight = ImGui::GetItemRectMax().x + spacing < ImGui::GetWindowPos().x + startX;
-		for (int i = 0; i < 3; ++i)
+		for (size_t i = 0; i < std::size(filters); ++i)
 		{
 			if (i == 0 && alignRight) ImGui::SameLine(startX);
-			else placeInline(labels[i]);
+			else placeInline(filters[i].label);
 			if (i == 0 && alignRight) ImGui::SetCursorPosY(controlsY);
-			const bool selected = libraryView == views[i];
+			const bool selected = libraryView == filters[i].view;
 			if (selected)
 			{
 				// The selected fill holds on hover: its text color was chosen to suit this fill alone.
@@ -3831,9 +3841,9 @@ static void gui_display_content()
 							((rgba >> 8) & 255) / 255.f, (rgba & 255) / 255.f));
 				}
 			}
-			const bool pressed = ImGui::Button(labels[i]);
+			const bool pressed = ImGui::Button(filters[i].label);
 			if (selected) ImGui::PopStyleColor(toolbarLayout.toolbarSelectedTextColor ? 3 : 2);
-			if (pressed) { libraryView = views[i]; librarySavestateCacheInvalidated = true; }
+			if (pressed) { libraryView = filters[i].view; librarySavestateCacheInvalidated = true; }
 		}
 		static bool showFilter = false;
 		placeInline(ICON_FA_MAGNIFYING_GLASS);
@@ -3920,23 +3930,21 @@ static void gui_display_content()
 
 	if (gui_state != GuiState::SelectDisk)
 	{
-		const char *viewLabels[] = { T("All Games"), T("Continue Playing"), T("Favourites") };
-		const library::View viewValues[] = { library::View::All, library::View::ContinuePlaying, library::View::Favourites };
-		for (int i = 0; i < 3; i++)
+		for (const auto& item : filters)
 		{
 			ImGui::SameLine(0.0f, uiScaled(8.0f));
-			const float width = ImGui::CalcTextSize(viewLabels[i]).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+			const float width = ImGui::CalcTextSize(item.label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
 			if (ImGui::GetCursorPosX() + width > ImGui::GetWindowContentRegionMax().x)
 			{
 				ImGui::NewLine();
 				ImGui::SetCursorPosX(ImGui::GetStyle().WindowPadding.x + uiScaled(10.0f));
 			}
-			const bool selected = libraryView == viewValues[i];
+			const bool selected = libraryView == item.view;
 			if (selected)
 				ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
-			if (ImGui::Button(viewLabels[i]))
+			if (ImGui::Button(item.label))
 			{
-				libraryView = viewValues[i];
+				libraryView = item.view;
 				librarySavestateCacheInvalidated = true;
 			}
 			if (selected)
@@ -4170,7 +4178,7 @@ static void gui_display_content()
 				for (const GameMedia& game : gameList)
 					libraryEntries.push_back({ game.path, game.name,
 							visibleView == library::View::ContinuePlaying && !game.device
-									? librarySavestateCache.peek(game.path).creationDate : 0, game.device });
+									? librarySavestateCache.peek(game.path).creationDate : 0, game.device, library::systemView(game.system) });
 				visibleGames = library::selectGames(libraryEntries, visibleView, favourites);
 				previousSelectionKey = selectionKey;
 				selectionCacheValid = true;
