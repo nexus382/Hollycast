@@ -36,6 +36,7 @@
 #include <string>
 #include <system_error>
 #include <tuple>
+#include <vector>
 
 namespace chdwriter_mame {
 namespace {
@@ -397,10 +398,57 @@ static std::error_condition compress(chd_file_compressor& writer,
 	}
 }
 
+// Verify the closed staging file before publishing it. Include only the logical
+// data in the digest, never the zero padding in the final hunk.
+static bool verifyStaged(hostfs::File& stream, uint64_t size, std::string& message,
+	const std::function<void(double, double, const std::string&)>& progress,
+	const std::function<bool()>& cancelled)
+{
+	chd_file reader;
+	if (reader.open(std::make_unique<StagedOutput>(stream)) || reader.logical_bytes() != size)
+	{
+		message = "Cannot reopen the temporary CHD or its size changed.";
+		return false;
+	}
+	util::sha1_creator digest;
+	std::vector<uint8_t> data(reader.hunk_bytes());
+	uint64_t remaining = size;
+	auto next = std::chrono::steady_clock::now();
+	for (uint32_t i = 0; i < reader.hunk_count(); ++i)
+	{
+		if (cancelled && cancelled())
+		{
+			message = "Verification cancelled.";
+			return false;
+		}
+		if (const auto err = reader.read_hunk(i, data.data()))
+		{
+			message = "Verification failed at hunk " + std::to_string(i) + ": " + err.message();
+			return false;
+		}
+		const auto count = std::min<uint64_t>(remaining, data.size());
+		digest.append(data.data(), (uint32_t)count);
+		remaining -= count;
+		const auto now = std::chrono::steady_clock::now();
+		if (progress && now >= next)
+		{
+			progress(0.8 + 0.2 * (1.0 - double(remaining) / size), 0, "Verifying CHD...");
+			next = now + std::chrono::milliseconds(100);
+		}
+	}
+	const auto raw = digest.finish();
+	if (remaining || reader.raw_sha1() != raw || reader.compute_overall_sha1(raw) != reader.sha1())
+	{
+		message = "CHD data or metadata checksum mismatch. The output was discarded.";
+		return false;
+	}
+	return true;
+}
+
 static bool convert(Mode mode, const std::string& inputPath, const std::string& outputPath,
 	std::string& message, CompressionProfile profile,
 	const std::function<void(double, double, const std::string&)>& progress,
-	const std::function<bool()>& cancelled)
+	const std::function<bool()>& cancelled, bool preview, bool verify)
 {
 	auto& storage = hostfs::storage();
 	if (storage.exists(outputPath))
@@ -424,25 +472,44 @@ static bool convert(Mode mode, const std::string& inputPath, const std::string& 
 	{
 		// A SAF document ID need not contain the display name or its extension.
 		const auto ext = get_file_extension(storage.getFileInfo(inputPath).name);
-		auto error = ext == "gdi" ? cdrom_file::parse_gdi(inputPath, toc, tracks)
+		auto error = ext == "gdi" ? cdrom_file::parse_gdi(inputPath, toc, tracks, cancelled)
 								: ext == "iso" ? cdrom_file::parse_iso(inputPath, toc, tracks)
-								: cdrom_file::parse_cue(inputPath, toc, tracks);
+								: cdrom_file::parse_cue(inputPath, toc, tracks, cancelled);
 		if (error || !toc.numtrks || toc.numtrks > cdrom_file::MAX_TRACKS)
 		{
-			message = "Invalid disc layout or missing track. Check the descriptor and its track files.";
+			if (error == std::errc::operation_canceled)
+			{
+				message = "Scan cancelled.";
+				return false;
+			}
+			// A parser can fail before it finalizes the track count.
+			for (const auto& source : tracks.track)
+			{
+				if (!source.fname.empty() && !storage.exists(source.fname))
+				{
+					message = "Missing track: " + source.fname;
+					return false;
+				}
+			}
+			message = "Invalid disc layout. Check track order, sector sizes and file lengths.";
 			return false;
 		}
 		unitSize = cdrom_file::FRAME_SIZE;
 		hunkSize = cdrom_file::FRAMES_PER_HUNK * unitSize;
 		for (uint32_t i = 0; i < toc.numtrks; ++i)
 		{
+			if (cancelled && cancelled())
+			{
+				message = "Scan cancelled.";
+				return false;
+			}
 			auto& track = toc.tracks[i];
 			const uint64_t stride = uint64_t(track.datasize) + track.subsize;
 			const uint64_t padding = uint64_t(track.padframes) + track.splitframes;
 			if (!track.frames || padding >= track.frames || !stride || stride > unitSize
 					|| track.frames > INT32_MAX || track.pregap > INT32_MAX)
 			{
-				message = "Invalid track length or padding.";
+				message = "Invalid length or padding on track " + std::to_string(i + 1) + ".";
 				return false;
 			}
 			const auto& source = tracks.track[i];
@@ -482,9 +549,18 @@ static bool convert(Mode mode, const std::string& inputPath, const std::string& 
 	std::unique_ptr<hostfs::File> stream(output.takeFile());
 	if (!stream)
 	{
-		message = "Unable to create temporary CHD in the output folder.";
+		message = "Cannot stage a CHD. Choose a writable folder with free space and rename support.";
 		return false;
 	}
+
+	// Some document providers return pipes. CHD headers require random access.
+	if (stream->seek(0, SEEK_SET) != 0 || stream->tell() != 0)
+	{
+		message = "This folder does not support seeking. Choose local storage.";
+		return false;
+	}
+	if (preview)
+		return true;
 
 	std::unique_ptr<chd_file_compressor> writer;
 	if (cd)
@@ -496,12 +572,31 @@ static bool convert(Mode mode, const std::string& inputPath, const std::string& 
 	if (!error)
 		error = cd ? cdrom_file::write_metadata(writer.get(), toc) : writer->write_metadata(DVD_METADATA_TAG, 0, "");
 	if (!error)
-		error = compress(*writer, progress, cancelled);
-	writer.reset();
-	if (error || !stream->flush() || !stream->close())
 	{
-		message = error ? error.message() : "Failed to flush or close the CHD.";
+		auto scaled = [&](double fraction, double ratio, const std::string& phase) {
+			if (progress)
+				progress(verify ? fraction * 0.8 : fraction, ratio, phase);
+		};
+		error = compress(*writer, scaled, cancelled);
+	}
+	writer.reset();
+	if (error || stream->error() || !stream->flush() || !stream->close())
+	{
+		message = error ? error.message() : "Failed to flush or close the CHD. Check free space and storage access.";
+		if (error == std::errc::no_space_on_device || error == std::errc::io_error)
+			message += " Check free space and read/write access.";
 		return false;
+	}
+	if (verify)
+	{
+		std::unique_ptr<hostfs::File> staged(storage.openFile(output.temporaryPath(), "rb"));
+		if (!staged)
+		{
+			message = "Cannot read the temporary CHD for verification.";
+			return false;
+		}
+		if (!verifyStaged(*staged, size, message, progress, cancelled))
+			return false;
 	}
 	if (progress)
 		progress(1, 0, "Finalizing CHD...");
@@ -548,11 +643,11 @@ const char *describeCompressionStack(Mode mode, CompressionProfile profile)
 bool runConversion(Mode mode, const std::string& inputPath, const std::string& outputPath, std::string& errorMessage,
 	const std::function<void(double complete, double ratio, const std::string& phase)>& progressCallback,
 	CompressionProfile compressionProfile,
-	const std::function<bool()>& cancelCallback)
+	const std::function<bool()>& cancelCallback, bool preview, bool verify)
 {
 	try
 	{
-		return convert(mode, inputPath, outputPath, errorMessage, compressionProfile, progressCallback, cancelCallback);
+		return convert(mode, inputPath, outputPath, errorMessage, compressionProfile, progressCallback, cancelCallback, preview, verify);
 	}
 	catch (const std::error_condition& e)
 	{

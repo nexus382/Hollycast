@@ -101,6 +101,11 @@ set_property(SOURCE ${writer_sources} DIRECTORY ${PROJECT_SOURCE_DIR} APPEND PRO
 	HOLLYCAST_CHD_NO_AVHUFF=1
 )
 
+# MAME's hash code needs the target byte order to emit standard CHD digests.
+if(CMAKE_CXX_BYTE_ORDER STREQUAL "LITTLE_ENDIAN")
+	set_property(SOURCE ${writer_sources} DIRECTORY ${PROJECT_SOURCE_DIR} APPEND PROPERTY COMPILE_DEFINITIONS LSB_FIRST)
+endif()
+
 set_property(SOURCE ${writer_sources} DIRECTORY ${PROJECT_SOURCE_DIR} APPEND PROPERTY INCLUDE_DIRECTORIES
 	${CMAKE_CURRENT_SOURCE_DIR}
 	${writer_dir}/src/lib

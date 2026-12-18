@@ -130,11 +130,23 @@
 -	memset(m_map, 0, sizeof(m_map));
 +	for (auto &bucket : m_map)
 +		bucket = nullptr;
+--- a/src/lib/util/cdrom.h
++++ b/src/lib/util/cdrom.h
+@@ -35,0 +36 @@
++#include <functional>
+@@ -184,2 +185,2 @@
+-	static std::error_condition parse_gdi(std::string_view tocfname, toc &outtoc, track_input_info &outinfo);
+-	static std::error_condition parse_cue(std::string_view tocfname, toc &outtoc, track_input_info &outinfo);
++	static std::error_condition parse_gdi(std::string_view tocfname, toc &outtoc, track_input_info &outinfo, const std::function<bool()>& cancelled = {});
++	static std::error_condition parse_cue(std::string_view tocfname, toc &outtoc, track_input_info &outinfo, const std::function<bool()>& cancelled = {});
 --- a/src/lib/util/cdrom.cpp
 +++ b/src/lib/util/cdrom.cpp
 @@ -2069 +2069 @@
 -		return std::error_condition(errno, std::generic_category());
 +		return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -2150 +2150 @@
+-std::error_condition cdrom_file::parse_gdi(std::string_view tocfname, toc &outtoc, track_input_info &outinfo)
++std::error_condition cdrom_file::parse_gdi(std::string_view tocfname, toc &outtoc, track_input_info &outinfo, const std::function<bool()>& cancelled)
 @@ -2158 +2158 @@
 -	hostfs::File *infile = hostfs::storage().openFile(path, "rt");
 +	std::unique_ptr<hostfs::File> infile(hostfs::storage().openFile(path, "rt"));
@@ -154,12 +166,15 @@
 -		osd_printf_error("GDI header specifies no tracks\n");
 -		return chd_file::error::INVALID_DATA;
 -	}
-@@ -2215,3 +2206 @@
+@@ -2199,0 +2191,2 @@
++		if (cancelled && cancelled())
++			return std::errc::operation_canceled;
+@@ -2215,3 +2208 @@
 -		if (trknum < 0 || trknum > std::size(outinfo.track) || trknum + 1 > numtracks)
 -		{
 -			osd_printf_error("Track %d is out of expected range of 1 to %d\n", trknum + 1, numtracks);
 +		if (trknum != trackcnt || trknum >= numtracks)
-@@ -2219,6 +2208 @@
+@@ -2219,6 +2210 @@
 -		}
 -
 -		if (outtoc.tracks[trknum].datasize != 0)
@@ -167,10 +182,10 @@
 -		else
 -			trackcnt++;
 +		++trackcnt;
-@@ -2259 +2243 @@
+@@ -2259 +2245 @@
 -		else if (trktype == 0)
 +		else if (trktype == 0 && trksize == 2352)
-@@ -2288,11 +2271,0 @@
+@@ -2288,11 +2273,0 @@
 -		const uint64_t sz = get_file_size(outinfo.track[trknum].fname);
 -		outtoc.tracks[trknum].frames = sz / trksize;
 -		outtoc.tracks[trknum].padframes = 0;
@@ -182,7 +197,7 @@
 -			outtoc.tracks[trknum-1].padframes = dif;
 -		}
 -
-@@ -2300,3 +2273,19 @@
+@@ -2300,3 +2275,19 @@
 -		// offset parameter, not used
 -		if (token[0])
 -			paramcnt++;
@@ -205,55 +220,61 @@
 +			prev.padframes = start - previousEnd;
 +			prev.frames += prev.padframes;
 +		}
-@@ -2319 +2308 @@
+@@ -2319 +2310 @@
 -	bool missing_tracks = trackcnt != numtracks;
 +	bool missing_tracks = trackcnt != numtracks || infile->error();
-@@ -2341,2 +2330 @@
+@@ -2341,2 +2332 @@
 -	/* close the input TOC */
 -	delete infile;
 +	infile.reset();
-@@ -2383 +2371 @@
+@@ -2371 +2361 @@
+-std::error_condition cdrom_file::parse_cue(std::string_view tocfname, toc &outtoc, track_input_info &outinfo)
++std::error_condition cdrom_file::parse_cue(std::string_view tocfname, toc &outtoc, track_input_info &outinfo, const std::function<bool()>& cancelled)
+@@ -2383 +2373 @@
 -	hostfs::File *infile = hostfs::storage().openFile(path, "rt");
 +	std::unique_ptr<hostfs::File> infile(hostfs::storage().openFile(path, "rt"));
-@@ -2386 +2374 @@
+@@ -2386 +2376 @@
 -		return std::error_condition(errno, std::generic_category());
 +		return std::error_condition(errno ? errno : EIO, std::generic_category());
-@@ -2417,0 +2406,3 @@
+@@ -2409,0 +2400,2 @@
++		if (cancelled && cancelled())
++			return std::errc::operation_canceled;
+@@ -2417,0 +2410,3 @@
 +		if (trknum < 0 && (!strcmp(token, "INDEX") || !strcmp(token, "PREGAP")
 +				|| !strcmp(token, "POSTGAP") || !strcmp(token, "FLAGS")))
 +			return chd_file::error::INVALID_DATA;
-@@ -2463,0 +2455,2 @@
+@@ -2463,0 +2459,2 @@
 +				if (trknum < 0)
 +					return chd_file::error::INVALID_DATA;
-@@ -2491 +2484,2 @@
+@@ -2491 +2488,2 @@
 -			/* found the data file for a track */
 +			if (trknum + 1 >= MAX_TRACKS)
 +				return chd_file::error::INVALID_DATA;
-@@ -2522 +2515,0 @@
+@@ -2522 +2519,0 @@
 -					delete infile;
-@@ -2529 +2521,0 @@
+@@ -2529 +2525,0 @@
 -				delete infile;
-@@ -2538 +2530,4 @@
+@@ -2538 +2534,4 @@
 -			trknum = strtoul(token, nullptr, 10) - 1;
 +			const auto number = strtoul(token, nullptr, 10);
 +			if (number > MAX_TRACKS || number != trknum + 2 || lastfname.empty())
 +				return chd_file::error::INVALID_DATA;
 +			++trknum;
-@@ -2596 +2590,0 @@
+@@ -2596 +2594,0 @@
 -				delete infile;
-@@ -2684,2 +2678,3 @@
+@@ -2684,2 +2682,3 @@
 -	/* close the input CUE */
 -	delete infile;
 +	if (infile->error() || trknum < 0)
 +		return chd_file::error::INVALID_DATA;
 +	infile.reset();
-@@ -2723,0 +2719,2 @@
+@@ -2723,0 +2723,2 @@
 +			if (tlen <= outinfo.track[trknum].offset || (tlen - outinfo.track[trknum].offset) % (outtoc.tracks[trknum].datasize + outtoc.tracks[trknum].subsize))
 +				return chd_file::error::INVALID_DATA;
-@@ -2731 +2728 @@
+@@ -2731 +2732 @@
 -			if (outtoc.tracks[trknum].frames == 0)
 +			if (outinfo.track[trknum+1].idx[0] <= outinfo.track[trknum].idx[0])
-@@ -2752,0 +2750,2 @@
+@@ -2752,0 +2754,2 @@
 +			if (tlen % (outtoc.tracks[trknum].datasize + outtoc.tracks[trknum].subsize))
 +				return chd_file::error::INVALID_DATA;
 --- a/src/osd/modules/file/stdfile.cpp

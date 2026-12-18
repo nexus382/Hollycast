@@ -66,6 +66,7 @@ struct ConversionOptions
 	std::string outputDirectory;
 	std::string outputFileSuffix;
 	bool isoAsCd = false;
+	bool verify = false;
 	CompressionProfile compressionProfile = kDefaultCompressionProfile;
 	std::function<bool()> cancelCallback;
 	std::function<void(double complete, double ratio, const std::string& phase)> progressCallback;
@@ -82,10 +83,11 @@ struct ConversionResult
 
 SourceProbe probeSource(const std::string& path);
 ConversionPlan planConversion(const std::string& path);
+ConversionResult preflight(const std::string& path, const ConversionOptions& options);
 ConversionResult runSingleConversion(const std::string& path, const ConversionOptions& options);
 std::vector<std::string> collectConvertibleSources(const std::string& path, bool scanSubdirectories,
 	const std::function<bool()>& cancelled = {});
-std::vector<std::string> collectSourceSetPaths(const std::string& path);
+std::vector<std::string> collectSourceSetPaths(const std::string& path, const std::function<bool()>& cancelled = {});
 const char *describeSourceKind(SourceKind kind);
 const char *describeCompressionProfile(CompressionProfile profile);
 const char *describeCompressionStack(SourceKind kind, CompressionProfile profile);

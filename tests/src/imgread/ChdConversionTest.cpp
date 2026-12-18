@@ -89,7 +89,9 @@ TEST_F(ChdConversionTest, MissingFinalGdiTrack)
 {
 	writeFile("track.bin", std::string(2048, 'a'));
 	writeFile("disc.gdi", "2\n1 0 4 2048 track.bin 0\n2 1 4 2048 missing.bin 0\n");
-	EXPECT_FALSE(convert("disc.gdi").success);
+	const auto result = convert("disc.gdi");
+	EXPECT_FALSE(result.success);
+	EXPECT_NE(std::string::npos, result.message.find("missing.bin")) << result.message;
 	EXPECT_TRUE(fs::is_empty(root / "output"));
 }
 
@@ -179,6 +181,72 @@ TEST_F(ChdConversionTest, EmbeddedAudioPregap)
 	EXPECT_EQ('b', bytes[5 * 2448]);
 }
 
+TEST_F(ChdConversionTest, PreflightValidatesTracksWithoutPublishing)
+{
+	writeFile("bad.gdi", "1\n1 0 4 2048 missing.bin 0\n");
+	writeFile("bad.iso", std::string(2049, 'x'));
+	writeFile("good.iso", std::string(2048, 'x'));
+	EXPECT_FALSE(chdconvert::preflight((root / "bad.gdi").string(), options).success);
+	EXPECT_FALSE(chdconvert::preflight((root / "bad.iso").string(), options).success);
+	EXPECT_TRUE(chdconvert::preflight((root / "good.iso").string(), options).success);
+	EXPECT_TRUE(fs::is_empty(root / "output"));
+}
+
+TEST_F(ChdConversionTest, CancelWhileParsingCue)
+{
+	std::string cue;
+	for (int i = 0; i < 1000; ++i)
+		cue += "REM comment\n";
+	writeFile("long.cue", cue + "FILE \"audio.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
+	writeFile("audio.bin", std::string(2352, 'a'));
+	int polls = 0;
+	options.cancelCallback = [&] { return ++polls >= 25; };
+	EXPECT_EQ(-4, chdconvert::preflight((root / "long.cue").string(), options).exitCode);
+	EXPECT_TRUE(fs::is_empty(root / "output"));
+}
+
+TEST_F(ChdConversionTest, MixedFolderSkipsUnrelatedFilesAndPreservesAbandonedOutput)
+{
+	const auto abandoned = root / "output" / "disc.chd.tmp-123-456";
+	std::ofstream(abandoned) << "preserve";
+	for (int i = 0; i < 32; ++i)
+	{
+		const auto name = "game" + std::to_string(i);
+		writeFile((name + ".iso").c_str(), std::string(2048, 'b'));
+		writeFile((name + ".txt").c_str(), "notes");
+	}
+	writeFile("track.bin", std::string(2048, 'a'));
+	writeFile("disc.gdi", "1\n1 0 4 2048 track.bin 0\n");
+	writeFile("audio.bin", std::string(2352, 'a'));
+	writeFile("music.cue", "FILE \"audio.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
+	const auto sources = chdconvert::collectConvertibleSources(root.string(), false);
+	ASSERT_EQ(34u, sources.size());
+	options.verify = true;
+	for (const auto& source : sources)
+	{
+		ASSERT_TRUE(chdconvert::preflight(source, options).success) << source;
+		const auto result = chdconvert::runSingleConversion(source, options);
+		ASSERT_TRUE(result.success) << result.message;
+		EXPECT_TRUE(fs::exists(source));
+	}
+	EXPECT_EQ(8u, fs::file_size(abandoned));
+}
+
+TEST_F(ChdConversionTest, CancelVerificationRemovesStagingFile)
+{
+	writeFile("verify.iso", std::string(129 * 2048, 'x'));
+	options.verify = true;
+	std::atomic<bool> cancel{false};
+	options.progressCallback = [&](double, double, const std::string& phase) {
+		if (phase == "Verifying CHD...")
+			cancel = true;
+	};
+	options.cancelCallback = [&]() { return cancel.load(); };
+	EXPECT_EQ(-4, convert("verify.iso").exitCode);
+	EXPECT_TRUE(cancel.load());
+	EXPECT_TRUE(fs::is_empty(root / "output"));
+}
+
 TEST_F(ChdConversionTest, EmptyIso)
 {
 	writeFile("disc.iso", "");
@@ -194,6 +262,12 @@ TEST_F(ChdConversionTest, IsoRoundTripWithPartialFinalHunk)
 	writeFile("disc.iso", data);
 	ASSERT_NO_FATAL_FAILURE(readBack("disc.iso"));
 	EXPECT_EQ(data, bytes);
+	// SHA-1 of the original 18,432 bytes, excluding the last hunk's padding.
+	const uint8_t expected[] = {
+		0xa1, 0x5e, 0xd5, 0xa8, 0xe5, 0x41, 0x2e, 0xa9, 0x65, 0x52,
+		0x62, 0xb1, 0x14, 0x46, 0xed, 0x08, 0xdd, 0x39, 0xf8, 0xac
+	};
+	EXPECT_TRUE(std::equal(std::begin(expected), std::end(expected), chd_get_header(image.get())->rawsha1));
 }
 
 TEST_F(ChdConversionTest, AllProfilesRoundTrip)
@@ -206,6 +280,7 @@ TEST_F(ChdConversionTest, AllProfilesRoundTrip)
 			chdconvert::CompressionProfile::HighCompression, chdconvert::CompressionProfile::MaxArchive})
 	{
 		SCOPED_TRACE(chdconvert::describeCompressionProfile(profile));
+		options.verify = true;
 		options.compressionProfile = profile;
 		options.outputFileSuffix = "-" + std::to_string(static_cast<int>(profile));
 		bytes.clear();
@@ -227,6 +302,7 @@ TEST_F(ChdConversionTest, ReusedHunkBuffersPreserveFinalSector)
 
 TEST_F(ChdConversionTest, StandaloneDataCd)
 {
+	options.verify = true;
 	options.isoAsCd = true;
 	writeFile("data.iso", std::string(2048, 'c'));
 	ASSERT_NO_FATAL_FAILURE(readBack("data.iso"));

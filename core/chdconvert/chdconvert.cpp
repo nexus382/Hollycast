@@ -245,7 +245,7 @@ ConversionPlan planConversion(const std::string& path)
 	return plan;
 }
 
-ConversionResult runSingleConversion(const std::string& path, const ConversionOptions& options)
+static ConversionResult processSource(const std::string& path, const ConversionOptions& options, bool preview)
 {
 	ConversionResult result;
 	try
@@ -283,10 +283,10 @@ ConversionResult runSingleConversion(const std::string& path, const ConversionOp
 
 		std::string error;
 		result.success = chdwriter_mame::runConversion(mode, plan.probe.primaryFile, result.outputPath, error,
-			options.progressCallback, compressionProfile, options.cancelCallback);
+			options.progressCallback, compressionProfile, options.cancelCallback, preview, options.verify);
 		result.exitCode = result.success ? 0 : (options.cancelCallback && options.cancelCallback() ? -4 : -2);
 		result.message = result.success
-			? strprintf("Conversion complete: %s", result.outputPath.c_str())
+			? (preview ? "Ready" : strprintf("Conversion complete: %s", result.outputPath.c_str()))
 			: (error.empty() ? "Internal CHD conversion failed." : error);
 		if (!result.success && result.exitCode != -4)
 			ERROR_LOG(COMMON, "CHD convert failed: input='%s' output='%s' message='%s'",
@@ -307,6 +307,16 @@ ConversionResult runSingleConversion(const std::string& path, const ConversionOp
 			result.sourcePath.c_str(), result.message.c_str());
 	}
 	return result;
+}
+
+ConversionResult preflight(const std::string& path, const ConversionOptions& options)
+{
+	return processSource(path, options, true);
+}
+
+ConversionResult runSingleConversion(const std::string& path, const ConversionOptions& options)
+{
+	return processSource(path, options, false);
 }
 
 std::vector<std::string> collectConvertibleSources(const std::string& path, bool scanSubdirectories,
@@ -357,7 +367,7 @@ std::vector<std::string> collectConvertibleSources(const std::string& path, bool
 		{
 			if (cancelled && cancelled())
 				return {};
-			for (const auto& track : collectSourceSetPaths(source))
+			for (const auto& track : collectSourceSetPaths(source, cancelled))
 				if (track != source)
 					tracks.insert(pathKey(track));
 		}
@@ -369,7 +379,7 @@ std::vector<std::string> collectConvertibleSources(const std::string& path, bool
 	return result;
 }
 
-std::vector<std::string> collectSourceSetPaths(const std::string& path)
+std::vector<std::string> collectSourceSetPaths(const std::string& path, const std::function<bool()>& cancelled)
 {
 	std::vector<std::string> result;
 	std::set<std::string> uniquePaths;
@@ -393,8 +403,10 @@ std::vector<std::string> collectSourceSetPaths(const std::string& path)
 		cdrom_file::toc toc{};
 		cdrom_file::track_input_info trackInfo;
 		const auto err = plan.probe.kind == SourceKind::DreamcastGdi
-				? cdrom_file::parse_gdi(plan.probe.primaryFile, toc, trackInfo)
-				: cdrom_file::parse_cue(plan.probe.primaryFile, toc, trackInfo);
+				? cdrom_file::parse_gdi(plan.probe.primaryFile, toc, trackInfo, cancelled)
+				: cdrom_file::parse_cue(plan.probe.primaryFile, toc, trackInfo, cancelled);
+		if (err == std::errc::operation_canceled)
+			return {};
 		if (err)
 		{
 			WARN_LOG(COMMON, "CHD source-set path parse failed: source='%s' message='%s'",

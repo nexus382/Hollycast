@@ -143,8 +143,20 @@ public class AndroidStorage {
             String name = documentName(destination);
             String temporaryName = SaveSlotJournal.temporaryName(name);
             String temporary = journal().createNamedChild(parent, temporaryName);
-            if (name.toLowerCase(Locale.ROOT).endsWith(".chd"))
+            if (name.toLowerCase(Locale.ROOT).endsWith(".chd")) {
                 chdTemporaryNames.put(temporary, temporaryName);
+                // Probe the actual staging document. Directory flags alone do not
+                // guarantee that files can be renamed after compression.
+                boolean supported = false;
+                try {
+                    supported = supportsRename(Uri.parse(temporary));
+                } finally {
+                    if (!supported)
+                        removeFile(temporary);
+                }
+                if (!supported)
+                    return "";
+            }
             return temporary;
         } catch (Exception e) {
             Log.w("Flycast", "Could not create save-state staging document", e);
@@ -177,18 +189,22 @@ public class AndroidStorage {
         }
     }
 
+    private boolean supportsRename(Uri source) {
+        try (Cursor cursor = activity.getContentResolver().query(source,
+                new String[] { DocumentsContract.Document.COLUMN_FLAGS }, null, null, null)) {
+            return cursor != null && cursor.moveToFirst()
+                    && (cursor.getInt(0) & DocumentsContract.Document.FLAG_SUPPORTS_RENAME) != 0;
+        }
+    }
+
     private boolean publishChd(String temporary, String parent, String name) throws IOException {
         String temporaryName = chdTemporaryNames.get(temporary);
         if (temporaryName == null || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0)
             return false;
         Uri source = Uri.parse(temporary);
         ContentResolver resolver = activity.getContentResolver();
-        try (Cursor cursor = resolver.query(source,
-                new String[] { DocumentsContract.Document.COLUMN_FLAGS }, null, null, null)) {
-            if (cursor == null || !cursor.moveToFirst()
-                    || (cursor.getInt(0) & DocumentsContract.Document.FLAG_SUPPORTS_RENAME) == 0)
-                return false;
-        }
+        if (!supportsRename(source))
+            return false;
 
         // SAF has no exclusive rename flag. Reject collisions immediately before the
         // rename and verify the resulting document instead of copying a visible partial CHD.

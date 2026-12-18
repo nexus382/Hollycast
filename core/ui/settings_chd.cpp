@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <ctime>
 #include <future>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -117,6 +118,20 @@ static int s_compressionProfile = (int)chdconvert::CompressionProfile::Balanced;
 
 static int s_scope = 0;
 static bool s_isoAsCd = false;
+static bool s_verify = true;
+static bool s_allowLowSpace = false;
+struct QueueEntry
+{
+	std::string source;
+	std::string name;
+	std::string status;
+	uint64_t bytes = 0;
+	bool ready = false;
+	bool skip = false;
+	bool failed = false;
+};
+
+static std::vector<QueueEntry> s_queue;
 static std::string s_sourcePath;
 static std::string s_outputPath;
 static std::string s_sourcePathText;
@@ -302,6 +317,16 @@ static std::string formatBytes(uint64_t bytes)
 	return strprintf("%.2f %s", value, units[unit]);
 }
 
+static std::string savings(uint64_t input, uint64_t output)
+{
+	if (!input)
+		return "--";
+	const bool larger = output > input;
+	const auto difference = larger ? output - input : input - output;
+	return strprintf("%s%s (%.2f%%)", larger ? "-" : "", formatBytes(difference).c_str(),
+		100.0 * ((double)input - (double)output) / input);
+}
+
 static std::string formatDuration(uint64_t ms)
 {
 	const uint64_t minutes = ms / 60000;
@@ -312,12 +337,13 @@ static std::string formatDuration(uint64_t ms)
 	return strprintf("%llus %03llums", (unsigned long long)seconds, (unsigned long long)millis);
 }
 
-static std::string formatSavedRate(uint64_t savedBytes, uint64_t elapsedMs)
+static std::string formatSavedRate(uint64_t input, uint64_t output, uint64_t elapsedMs)
 {
-	if (savedBytes == 0 || elapsedMs == 0)
+	if (!input || !output || !elapsedMs)
 		return "--";
-	const uint64_t bytesPerMinute = (uint64_t)((double)savedBytes * 60000.0 / (double)elapsedMs);
-	return strprintf("%s/min", formatBytes(bytesPerMinute).c_str());
+	const auto difference = input > output ? input - output : output - input;
+	const auto perMinute = (uint64_t)((double)difference * 60000.0 / elapsedMs);
+	return strprintf("%s%s/min", output > input ? "-" : "", formatBytes(perMinute).c_str());
 }
 
 static void addTrace(const std::string& stage, const std::string& message)
@@ -362,10 +388,10 @@ static std::string fileNameForUi(const std::string& path)
 static uint64_t measureSourceBytes(const std::string& sourcePath)
 {
 	uint64_t bytes = 0;
-	for (const std::string& path : chdconvert::collectSourceSetPaths(sourcePath))
+	for (const std::string& path : chdconvert::collectSourceSetPaths(sourcePath, conversionCancelled))
 	{
 		const auto info = hostfs::storage().getFileInfo(path);
-		if (info.isDirectory || info.size == 0)
+		if (conversionCancelled() || info.isDirectory || info.size == 0)
 			return 0;
 		bytes += info.size;
 	}
@@ -374,6 +400,10 @@ static uint64_t measureSourceBytes(const std::string& sourcePath)
 
 static void assignSourcePath(const std::string& path)
 {
+	if (s_conversionRunning.load())
+		return;
+	s_queue.clear();
+	s_allowLowSpace = false;
 	s_sourcePath = path;
 	s_sourcePathText = pathTextForUi(path);
 	s_hasPlan = false;
@@ -381,6 +411,11 @@ static void assignSourcePath(const std::string& path)
 
 static void assignOutputPath(const std::string& path)
 {
+	if (s_conversionRunning.load())
+		return;
+	s_hasPlan = false;
+	s_allowLowSpace = false;
+	s_queue.clear();
 	s_outputPath = path;
 	s_outputPathText = pathTextForUi(path);
 }
@@ -619,10 +654,11 @@ static const char* currentCompressionStack()
 			? chdconvert::SourceKind::CueBin : kind, currentCompressionProfile());
 }
 
-enum class Job { Preview, Convert, Benchmark };
+enum class Job { Preview, Convert, Benchmark, Retry };
 
 static void runJob(Job job, const std::string& path, int scope, const std::string& outputDirectory,
-		chdconvert::CompressionProfile selectedProfile, bool isoAsCd)
+		chdconvert::CompressionProfile selectedProfile, bool isoAsCd, bool verify, bool allowLowSpace,
+		std::vector<std::string> retry)
 {
 	using namespace std::chrono;
 	const auto start = steady_clock::now();
@@ -630,30 +666,147 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 		return duration_cast<milliseconds>(steady_clock::now() - since).count();
 	};
 	const bool benchmark = job == Job::Benchmark;
-	const auto sources = collectSourcesForScope(path, scope);
+	const auto sources = job == Job::Retry ? std::move(retry) : collectSourcesForScope(path, scope);
+	if (conversionCancelled())
+		return markConversionCancelled("Scan");
+
+	const size_t profileCount = benchmark ? compressionProfileCountForScope(scope) : 1;
+	const auto runId = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+	auto suffix = [&](size_t index) -> std::string {
+		if (!benchmark)
+			return {};
+		return std::string("-bench-") + compressionProfileSuffixAt(index) + "-" + std::to_string(runId);
+	};
+
+	// Resolve collisions before creating any output, including the first file in a pair.
+	std::unordered_map<std::string, int> counts;
+	std::vector<std::string> stems;
+	std::vector<QueueEntry> entries;
+	for (const auto& source : sources)
+	{
+		if (conversionCancelled())
+			return markConversionCancelled("Scan");
+		const auto name = fileNameForUi(source);
+		auto stem = get_file_basename(name);
+		for (char& c : stem)
+			c = (char)std::tolower((unsigned char)c);
+		++counts[stem];
+		stems.push_back(std::move(stem));
+		entries.push_back({source, name, "Checking..."});
+	}
+
+	uint64_t totalInput = 0;
+	unsigned ready = 0, existing = 0;
+	for (size_t i = 0; i < sources.size(); ++i)
+	{
+		if (conversionCancelled())
+			return markConversionCancelled("Scan");
+		auto& entry = entries[i];
+		try
+		{
+			if (counts.at(stems[i]) > 1)
+			{
+				entry.status = "Duplicate output name. Convert to separate folders.";
+				continue;
+			}
+			const auto output = hostfs::storage().getSubPath(outputDirectory,
+					get_file_basename(entry.name) + suffix(0) + ".chd");
+			if (!benchmark && hostfs::storage().exists(output))
+			{
+				entry.status = "Skipped (already exists)";
+				entry.skip = true;
+				++existing;
+				continue;
+			}
+			chdconvert::ConversionOptions options;
+			options.outputDirectory = outputDirectory;
+			options.outputFileSuffix = suffix(0);
+			options.isoAsCd = isoAsCd;
+			options.cancelCallback = conversionCancelled;
+			const auto check = chdconvert::preflight(entry.source, options);
+			entry.status = check.message;
+			if (!check.success)
+				continue;
+			entry.bytes = measureSourceBytes(entry.source);
+			totalInput += entry.bytes;
+			entry.ready = true;
+			++ready;
+		}
+		catch (const std::exception& e)
+		{
+			entry.status = e.what();
+		}
+	}
 	if (conversionCancelled())
 		return markConversionCancelled("Scan");
 
 	chdconvert::ConversionPlan plan;
 	if (sources.empty())
-		plan.probe.summary = "No supported sources match the selected scope. Check the file or folder selection.";
+		plan.probe.summary = "No supported sources match the selected scope.";
 	else
 	{
 		plan = chdconvert::planConversion(sources.front());
-		plan.probe.summary = strprintf("%zu source(s). First: %s. %s", sources.size(),
-			fileNameForUi(sources.front()).c_str(), plan.probe.summary.c_str());
+		plan.canRunNow = ready != 0;
+		plan.probe.summary = strprintf("%zu selected, %u ready, %u existing, %zu invalid. Ready input %s.",
+			sources.size(), ready, existing, sources.size() - ready - existing, formatBytes(totalInput).c_str());
+	}
+	bool lowSpace = false;
+	if (outputDirectory.rfind("content://", 0) != 0)
+	{
+		std::error_code error;
+		const auto space = std::filesystem::space(std::filesystem::u8path(outputDirectory), error);
+		if (!error && space.available != uintmax_t(-1))
+		{
+			plan.probe.summary += " Available " + formatBytes(space.available) + ".";
+			// Compressed sizes are unknown. Warn using input size per profile, never
+			// reject a conversion solely because compression may be needed to fit.
+			lowSpace = ready && space.available / profileCount < totalInput;
+			if (lowSpace && !allowLowSpace)
+			{
+				plan.canRunNow = false;
+				plan.probe.summary += " Space may be insufficient. Enable the low-space override to proceed.";
+			}
+		}
+	}
+	else
+		plan.probe.summary += " Check available space in your storage provider.";
+	if (benchmark)
+		plan.probe.summary += " Benchmark writes one copy per profile.";
+	// A name alone cannot distinguish a crashed job from another active process.
+	// Report candidates but never delete or promote another writer's staging file.
+	if (job == Job::Preview && outputDirectory.rfind("content://", 0) != 0)
+	{
+		std::error_code ec;
+		std::filesystem::directory_iterator it(std::filesystem::u8path(outputDirectory), ec), end;
+		unsigned partials = 0;
+		for (; !ec && it != end; it.increment(ec))
+		{
+			if (conversionCancelled())
+				return markConversionCancelled("Scan");
+			const auto utf8 = it->path().filename().u8string();
+			const std::string name(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+			const auto marker = name.rfind(".chd.tmp-");
+			if (marker != std::string::npos && marker + 9 < name.size()
+					&& name.find_first_not_of("0123456789-", marker + 9) == std::string::npos)
+			{
+				++partials;
+				addTrace("TEMP", name);
+			}
+		}
+		if (partials)
+			plan.probe.summary += strprintf(" %u possible unfinished files left untouched. See trace.", partials);
 	}
 	addTrace("SCAN", plan.probe.summary);
 	{
 		std::lock_guard<std::mutex> lock(s_conversionMutex);
+		s_queue = entries;
 		s_pendingStatusUpdate = plan.probe.summary;
 		s_pendingPlan = std::move(plan);
 		s_planReady = true;
 	}
-	if (job == Job::Preview || sources.empty())
+	if (job == Job::Preview || sources.empty() || (lowSpace && !allowLowSpace))
 		return;
 
-	const size_t profileCount = benchmark ? compressionProfileCountForScope(scope) : 1;
 	ConversionRunStats stats;
 	stats.total = (int)(sources.size() * profileCount);
 	s_conversionTotal.store(stats.total);
@@ -661,20 +814,6 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 	std::vector<BenchmarkGameRow> games;
 	if (benchmark)
 		games.reserve(sources.size());
-	const auto runId = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
-	std::unordered_map<std::string, int> counts;
-	std::vector<std::string> stems;
-	// Reject both sides of a collision before either source can claim the destination.
-	for (const auto& source : sources)
-	{
-		if (conversionCancelled())
-			return markConversionCancelled("Scan");
-		auto stem = get_file_basename(fileNameForUi(source));
-		for (char& c : stem)
-			c = (char)std::tolower((unsigned char)c);
-		++counts[stem];
-		stems.push_back(std::move(stem));
-	}
 
 	int done = 0;
 	for (size_t i = 0; i < sources.size(); ++i)
@@ -682,16 +821,9 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 		if (conversionCancelled())
 			break;
 		const auto& source = sources[i];
-		const auto sourceName = fileNameForUi(source);
-		uint64_t input = 0;
-		try
-		{
-			input = measureSourceBytes(source);
-		}
-		catch (...)
-		{
-			addTrace("WARN", "Could not measure source: " + source);
-		}
+		const auto& entry = entries[i];
+		const auto& sourceName = entry.name;
+		const auto input = entry.bytes;
 		if (benchmark)
 		{
 			games.emplace_back();
@@ -708,11 +840,13 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 			options.compressionProfile = row.profile;
 			options.isoAsCd = isoAsCd;
 			options.cancelCallback = conversionCancelled;
-			if (benchmark)
-				options.outputFileSuffix = std::string("-bench-") + compressionProfileSuffixAt(index) + "-" + std::to_string(runId);
+			options.verify = verify;
+			options.outputFileSuffix = suffix(index);
 			options.progressCallback = [&, done](double fraction, double ratio, const std::string& phase) {
 				const double progress = (done + std::clamp(fraction, 0.0, 1.0)) / stats.total;
 				std::lock_guard<std::mutex> lock(s_conversionMutex);
+				s_queue[i].status = strprintf("%s  %.0f%%  %s", chdconvert::describeCompressionProfile(row.profile),
+					fraction * 100, phase.c_str());
 				s_lastRunStats.active = true;
 				s_lastRunStats.progress = progress;
 				s_lastRunStats.etaMs = progress > 0 ? (uint64_t)(elapsed(start) * (1 - progress) / progress) : 0;
@@ -727,8 +861,11 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 			bool skipped = false;
 			try
 			{
-				if (counts.at(stems[i]) > 1)
-					item.message = "Duplicate output name. Convert to separate folders.";
+				if (!entry.ready)
+				{
+					skipped = entry.skip;
+					item.message = entry.status;
+				}
 				else
 				{
 					const auto name = get_file_basename(sourceName) + options.outputFileSuffix + ".chd";
@@ -775,6 +912,13 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 				item.message = "Unexpected file or conversion error.";
 			}
 			item.elapsedMs = elapsed(itemStart);
+			{
+				std::lock_guard<std::mutex> lock(s_conversionMutex);
+				auto& current = s_queue[i];
+				current.failed |= !item.success && !skipped && !conversionCancelled();
+				current.status = item.success ? (current.failed ? "Some profiles failed" : "Completed")
+					: conversionCancelled() ? "Cancelled" : item.message;
+			}
 			if (!item.success && !skipped && conversionCancelled())
 				break;
 			if (skipped)
@@ -809,6 +953,9 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 		addTrace("CANCEL", message);
 		std::lock_guard<std::mutex> lock(s_conversionMutex);
 		s_lastRunStats.active = false;
+		for (auto& entry : s_queue)
+			if (entry.ready && entry.status == "Ready")
+				entry.status = "Not started (cancelled)";
 		s_conversionPhase = message;
 		s_pendingStatusUpdate = message;
 		return;
@@ -835,8 +982,18 @@ static void startJob(Job job)
 	flushAsyncStatus();
 	if (s_sourcePath.empty())
 		return setStatus("Select a source first.");
-	if (job != Job::Preview && s_outputPath.empty())
+	if (s_outputPath.empty())
 		return setStatus("Select an output folder before converting.");
+	std::vector<std::string> retry;
+	if (job == Job::Retry)
+	{
+		for (const auto& item : s_queue)
+			if (item.failed)
+				retry.push_back(item.source);
+		if (retry.empty())
+			return setStatus("No failed conversions to retry.");
+	}
+	s_queue.clear();
 	s_cancelRequested.store(false);
 	s_conversionRunning.store(true);
 	s_conversionTotal.store(0);
@@ -851,7 +1008,7 @@ static void startJob(Job job)
 	try
 	{
 		s_conversionFuture = std::async(std::launch::async, runJob, job, s_sourcePath, normalizedScope(),
-			s_outputPath, currentCompressionProfile(), s_isoAsCd);
+			s_outputPath, currentCompressionProfile(), s_isoAsCd, s_verify, s_allowLowSpace, std::move(retry));
 	}
 	catch (const std::exception& e)
 	{
@@ -956,10 +1113,12 @@ static void renderConverterTab()
 {
 	renderStoragePickers();
 
-	if (ImGui::BeginTable("CHDConverterLayout", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings))
+	const bool narrow = ImGui::GetContentRegionAvail().x < uiScaled(740.0f);
+	if (ImGui::BeginTable("CHDConverterLayout", narrow ? 1 : 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings))
 	{
 		ImGui::TableSetupColumn("CHDConverterLeft", ImGuiTableColumnFlags_WidthStretch, 0.58f);
-		ImGui::TableSetupColumn("CHDConverterRight", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+		if (!narrow)
+			ImGui::TableSetupColumn("CHDConverterRight", ImGuiTableColumnFlags_WidthStretch, 0.42f);
 		ImGui::TableNextColumn();
 		ImGui::BeginDisabled(s_conversionRunning.load());
 		header("Source and Output");
@@ -971,10 +1130,15 @@ static void renderConverterTab()
 			const int maxProfileIndex = (int)activeCompressionProfileCount() - 1;
 			s_compressionProfile = std::clamp(s_compressionProfile, 0, maxProfileIndex);
 			s_hasPlan = false;
+			s_queue.clear();
 			setStatus("Scope updated.");
 		}
 		ImGui::TextWrapped("%s", scopeDescription(s_scope));
-		ImGui::Checkbox("Treat standalone ISO files as data CDs", &s_isoAsCd);
+		if (ImGui::Checkbox("Treat standalone ISO files as data CDs", &s_isoAsCd))
+		{
+			s_hasPlan = false;
+			s_queue.clear();
+		}
 		ImGui::TextWrapped("Leave unchecked for DVDs intended for other systems. Use a CUE sheet for mixed-mode CDs.");
 
 		ImGui::Spacing();
@@ -1022,10 +1186,20 @@ static void renderConverterTab()
 			}
 			ImGui::EndCombo();
 		}
+		static constexpr const char *profileHelp[] = {
+			"Fast uses fewer codecs to minimize conversion time.",
+			"Balanced tries additional codecs for everyday use.",
+			"High adds slower compression to reduce output size.",
+			"Archive tries the most codecs. Expect higher CPU use and longer conversions."
+		};
+		ImGui::TextWrapped("%s", profileHelp[static_cast<size_t>(currentCompressionProfile())]);
 		ImGui::TextWrapped("Stack for detected media: %s", currentCompressionStack());
 
 		ImGui::Spacing();
 		header("File Handling");
+		ImGui::Checkbox("Verify CHD before saving", &s_verify);
+		ImGui::TextWrapped("Reads the entire result and checks data and metadata before publishing.");
+		ImGui::Checkbox("Allow conversion with a low-space warning", &s_allowLowSpace);
 		ImGui::TextWrapped("Original files are preserved. Existing outputs are skipped.");
 		ImGui::TextWrapped("Extract .zip or .7z archives before converting.");
 
@@ -1059,7 +1233,7 @@ static void renderConverterTab()
 		if (s_hasPlan)
 		{
 			ImGui::Text("Plan mode: %s", s_lastPlan.mode.c_str());
-			ImGui::Text("Recognized source: %s", s_lastPlan.canRunNow ? "Yes" : "No");
+			ImGui::Text("Ready to convert: %s", s_lastPlan.canRunNow ? "Yes" : "No");
 			ImGui::TextWrapped("%s", s_lastPlan.probe.summary.c_str());
 		}
 		ImGui::EndChild();
@@ -1070,6 +1244,48 @@ static void renderConverterTab()
 		if (ImGui::Button("Benchmark all profiles", ImVec2(-1, uiScaled(34.0f))))
 			startJob(Job::Benchmark);
 		ImGui::EndDisabled();
+
+		bool canRetry = false;
+		{
+			std::lock_guard<std::mutex> lock(s_conversionMutex);
+			if (!s_queue.empty())
+			{
+				ImGui::Text("Queue (%zu)", s_queue.size());
+				ImGui::BeginChild("CHDQueue", ImVec2(0, uiScaled(150.0f)), true,
+					ImGuiWindowFlags_DragScrolling | ImGuiWindowFlags_HorizontalScrollbar);
+				// Keep work under the progress lock proportional to visible rows.
+				ImGuiListClipper clipper;
+				clipper.Begin((int)s_queue.size());
+				while (clipper.Step())
+				{
+					for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+					{
+						const auto& entry = s_queue[i];
+						ImGui::Text("%s  %s", entry.name.c_str(), entry.status.c_str());
+						if (ImGui::IsItemHovered())
+							ImGui::SetTooltip("%s\n%s", entry.name.c_str(), entry.status.c_str());
+					}
+				}
+				if (!s_conversionRunning.load())
+					canRetry = std::any_of(s_queue.begin(), s_queue.end(), [](const QueueEntry& entry) { return entry.failed; });
+				ImGui::EndChild();
+			}
+		}
+		if (!s_conversionRunning.load() && !s_lastRunWasBenchmark && canRetry
+				&& ImGui::Button("Retry failed conversions", ImVec2(-1, 0)))
+			startJob(Job::Retry);
+#if !defined(__ANDROID__) && !defined(TARGET_IPHONE)
+		auto& platform = ImGui::GetPlatformIO();
+		if (!s_conversionRunning.load() && !s_outputPath.empty() && platform.Platform_OpenInShellFn
+				&& ImGui::Button("Open output folder", ImVec2(-1, 0)))
+		{
+			std::error_code error;
+			const auto folder = std::filesystem::absolute(std::filesystem::u8path(s_outputPath), error);
+			if (error || !std::filesystem::is_directory(folder, error)
+					|| !platform.Platform_OpenInShellFn(ImGui::GetCurrentContext(), reinterpret_cast<const char*>(folder.u8string().c_str())))
+				setStatus("Could not open the selected output folder.");
+		}
+#endif
 
 		if (s_conversionRunning.load())
 		{
@@ -1132,8 +1348,6 @@ static void renderConverterTab()
 						ImGui::TableHeadersRow();
 						for (const BenchmarkProfileStats& row : benchmarkStats)
 						{
-							const uint64_t savedBytes = row.inputBytes > row.outputBytes ? (row.inputBytes - row.outputBytes) : 0;
-							const double savedPct = row.inputBytes > 0 ? (double)savedBytes * 100.0 / (double)row.inputBytes : 0.0;
 							const double ratio = row.inputBytes > 0 ? (double)row.outputBytes / (double)row.inputBytes : 0.0;
 							ImGui::TableNextColumn(); ImGui::TextUnformatted(chdconvert::describeCompressionProfile(row.profile));
 							ImGui::TableNextColumn(); ImGui::TextWrapped("%s (%d/%d successes measured)", row.stack.c_str(), row.measured, row.ok);
@@ -1148,8 +1362,8 @@ static void renderConverterTab()
 							}
 							ImGui::TableNextColumn(); ImGui::TextUnformatted(formatDuration(row.elapsedMs).c_str());
 							ImGui::TableNextColumn(); ImGui::Text("%s  %.3f", formatBytes(row.outputBytes).c_str(), ratio);
-							ImGui::TableNextColumn(); ImGui::Text("%s  %.2f%%", formatBytes(savedBytes).c_str(), savedPct);
-							ImGui::TableNextColumn(); ImGui::TextUnformatted(formatSavedRate(savedBytes, row.elapsedMs).c_str());
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(savings(row.inputBytes, row.outputBytes).c_str());
+							ImGui::TableNextColumn(); ImGui::TextUnformatted(formatSavedRate(row.inputBytes, row.outputBytes, row.elapsedMs).c_str());
 						}
 						ImGui::EndTable();
 					}
@@ -1176,12 +1390,6 @@ static void renderConverterTab()
 							for (const auto& item : gameRow.profiles)
 							{
 								ImGui::TableNextColumn();
-								const uint64_t savedBytes = item.inputBytes > item.outputBytes
-									? item.inputBytes - item.outputBytes
-									: 0;
-								const double savedPct = item.inputBytes > 0
-									? (double)savedBytes * 100.0 / (double)item.inputBytes
-									: 0.0;
 								const double ratio = item.inputBytes > 0
 									? (double)item.outputBytes / (double)item.inputBytes
 									: 0.0;
@@ -1198,10 +1406,8 @@ static void renderConverterTab()
 								{
 									const std::string statusText = formatDuration(item.elapsedMs);
 									const std::string outputText = item.outputBytes > 0 ? formatBytes(item.outputBytes) : "--";
-									const std::string savedText = savedBytes > 0
-										? strprintf("%s  %.1f%%", formatBytes(savedBytes).c_str(), savedPct)
-										: "--";
-									const std::string rateText = formatSavedRate(savedBytes, item.elapsedMs);
+									const auto savedText = savings(item.inputBytes, item.outputBytes);
+									const std::string rateText = formatSavedRate(item.inputBytes, item.outputBytes, item.elapsedMs);
 									ImGui::TextWrapped("Time: %s\nOut: %s\nSaved: %s\nRate: %s\nRatio: %.3f",
 										statusText.c_str(),
 										outputText.c_str(),
@@ -1226,8 +1432,6 @@ static void renderConverterTab()
 				}
 				else
 				{
-					const uint64_t savedBytes = stats.inputBytes > stats.outputBytes ? (stats.inputBytes - stats.outputBytes) : 0;
-					const double savedPct = stats.inputBytes > 0 ? (double)savedBytes * 100.0 / (double)stats.inputBytes : 0.0;
 					ImGui::Text("Run Results (%d/%d successes measured)", stats.measured, stats.ok);
 					if (ImGui::BeginTable("CHDRunStats", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings))
 					{
@@ -1238,7 +1442,7 @@ static void renderConverterTab()
 						ImGui::TableNextColumn(); ImGui::TextUnformatted("Output Size");
 						ImGui::TableNextColumn(); ImGui::TextUnformatted(stats.measured ? formatBytes(stats.outputBytes).c_str() : "--");
 						ImGui::TableNextColumn(); ImGui::TextUnformatted("Space Saved");
-						ImGui::TableNextColumn(); ImGui::TextUnformatted(stats.measured ? strprintf("%s (%.2f%%)", formatBytes(savedBytes).c_str(), savedPct).c_str() : "--");
+						ImGui::TableNextColumn(); ImGui::TextUnformatted(savings(stats.inputBytes, stats.outputBytes).c_str());
 						ImGui::TableNextColumn(); ImGui::TextUnformatted("Succeeded");
 						ImGui::TableNextColumn(); ImGui::TextUnformatted(strprintf("%d", stats.ok).c_str());
 						ImGui::TableNextColumn(); ImGui::TextUnformatted("Skipped");
