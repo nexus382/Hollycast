@@ -93,6 +93,7 @@ target_sources(${PROJECT_NAME} PRIVATE
 if(LIBRETRO)
     target_sources(${PROJECT_NAME} PRIVATE ../core/ui/dcnet_status.cpp)
 elseif(NOT ANDROID AND NOT IOS AND NOT NINTENDO_SWITCH AND NOT WINDOWS_STORE)
+    target_sources(${PROJECT_NAME} PRIVATE src/imgread/ChdConversionTest.cpp)
     # The desktop test executable can install a frontend VFS for this suite.
     # With no frontend installed, AllStorage continues to use native files.
     set(storage_test_source ${CMAKE_CURRENT_SOURCE_DIR}/src/LibretroStorageTest.cpp)
@@ -103,6 +104,9 @@ elseif(NOT ANDROID AND NOT IOS AND NOT NINTENDO_SWITCH AND NOT WINDOWS_STORE)
     set_property(SOURCE ${PROJECT_SOURCE_DIR}/core/oslib/storage.cpp ${vfs_backend_source} ${libretro_vfs_sources}
         DIRECTORY ${PROJECT_SOURCE_DIR} APPEND PROPERTY COMPILE_DEFINITIONS LIBRETRO)
     if(ENABLE_CTEST)
+        add_test(NAME chd_conversion
+            COMMAND $<TARGET_FILE:${PROJECT_NAME}> --gtest_filter=ChdConversionTest.*)
+        set_tests_properties(chd_conversion PROPERTIES TIMEOUT 120)
         # Build with: cmake --build <build-dir> --target Hollycast
         # Run with: ctest --test-dir <build-dir> -R '^libretro_storage$' --output-on-failure
         add_test(NAME libretro_storage

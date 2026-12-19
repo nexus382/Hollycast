@@ -5783,6 +5783,7 @@ void gui_cancel_load() {
 
 void gui_term()
 {
+	SettingsNew::shutdownChdConversionWorker();
 	save_transfer::stop();
 #ifdef USE_GGPO
 	netplayLobby = {};

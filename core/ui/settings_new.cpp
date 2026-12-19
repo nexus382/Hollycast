@@ -593,6 +593,8 @@ static const char* GetTabHelpText(SettingsTab tab)
 #endif
 	case SettingsTab::Advanced:
 		return T("Power-user options, debugging, underclocking, overlays, and developer tools. Highlight or select a setting for deeper explanations.");
+	case SettingsTab::ChdSystem:
+		return T("Convert extracted disc images to CHD or compare compression profiles.");
 	case SettingsTab::About:
 		return T("Project information, links, license details, and credits.");
 	case SettingsTab::Count:
@@ -1259,7 +1261,7 @@ static void manageSinglePath(const char* label, config::Option<std::string, fals
 #ifdef __ANDROID__
 	if (openPopup)
 	{
-		const char *mimeType = extension == ".xml" ? "application/xml" : "*/*";
+		const char *mimeType = extension == "xml" ? "application/xml" : "*/*";
 		const StoragePopupResult storageResult = select_storage_popup(!selectFile, false, popupName, [&pathOption](bool cancelled, const std::string& selection) {
 			if (!cancelled)
 			{
@@ -1616,6 +1618,7 @@ static const SettingsTabInfo kSettingsTabs[] = {
 	{ "RetroAchievements", ICON_FA_TROPHY, "Achievement tracking, sounds, and notifications." },
 #endif
 	{ "Advanced", ICON_FA_SLIDERS, "Power-user and developer options." },
+	{ "CHD Convert", ICON_FA_COMPACT_DISC, "Convert disc images and compare compression profiles." },
 	{ "About", ICON_FA_CIRCLE_INFO, "Version, credits and project information." },
 };
 #ifdef USE_RACHIEVEMENTS
@@ -2241,6 +2244,9 @@ static void renderContentArea()
 #endif
 	case SettingsTab::Advanced:
 		renderAdvancedTab();
+		break;
+	case SettingsTab::ChdSystem:
+		renderChdSystemTab();
 		break;
 	case SettingsTab::About:
 		renderAboutTab();

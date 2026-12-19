@@ -263,7 +263,7 @@ bool createUwpTemporaryFile(const std::string& destination, const std::string& t
 		error = ERROR_NOT_ENOUGH_MEMORY;
 		return false;
 	}
-	*file = _fdopen(fd, "wb");
+	*file = _fdopen(fd, "w+b");
 	if (*file == nullptr)
 	{
 		_close(fd);
@@ -759,7 +759,7 @@ public:
 					| _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
 			if (fd >= 0)
 			{
-				file = _fdopen(fd, "wb");
+				file = _fdopen(fd, "w+b");
 				if (file == nullptr)
 				{
 					_close(fd);
@@ -776,7 +776,7 @@ public:
 			int fd = open(temporaryPath.c_str(), flags, 0600);
 			if (fd >= 0)
 			{
-				file = fdopen(fd, "wb");
+				file = fdopen(fd, "w+b");
 				if (file == nullptr)
 				{
 					close(fd);
