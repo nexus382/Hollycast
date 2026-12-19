@@ -100,6 +100,7 @@ does not run:
 
 - on Hikaru or System SP;
 - in RetroAchievements hardcore mode;
+- while the GDB server is enabled;
 - during online play, Capcom Direct matchmaking, rollback (GGPO), Battle
   Cable, or linked-cabinet play;
 - with a NetDIMM cartridge, arcade card reader, or medal hopper;

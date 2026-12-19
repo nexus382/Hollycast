@@ -6,6 +6,10 @@ another player, including between Android and desktop. It is separate from
 games' own online modes and DCnet Buddy. Connections and synchronization can
 still fail; use compatible builds and matching game files on both devices.
 
+A room code joins a game. To move your own VMUs or states between devices,
+stop the game and use [Transfer Saves](Transfer%20Saves.md). To stream one
+copy to a browser, use [Remote Play](remote-play.md) and its separate PIN.
+
 ## Play Online from the library
 
 Enable **Settings > Network > GGPO rollback**, return to the library and
@@ -35,7 +39,7 @@ player's identity.
 ### During a match
 
 Play Online temporarily uses two standard controllers, full left-stick
-input and a single A1 VMU. Widescreen game hacks are disabled for the match
+input and a single A1 VMU. Dreamcast trigger pressure is carried independently of the stick axes, so partial throttle and braking work with analog bindings. Widescreen game hacks are disabled for the match
 because they change game memory. **Player 1 shares their console flash and the
 entire A1 card** with Player 2. Player 2 uses temporary copies. The connection
 test automatically sets delay. The small overlay shows ping in milliseconds
