@@ -24,6 +24,7 @@
 #include "util/cdrom.h"
 #include "util/chd.h"
 #include "util/corefile.h"
+#include "util/worker_thread.h"
 #include "upstream/src/osd/osdfile.h"
 
 #include <algorithm>
@@ -121,15 +122,36 @@ static CompressionStack compressionStackForProfile(Mode mode, CompressionProfile
 class StagedOutput final : public util::random_read_write
 {
 public:
-	explicit StagedOutput(hostfs::File& file) : file(file) {}
+	enum class Access { Write, Verify };
+
+	StagedOutput(hostfs::File& file, Access access) : file(file), access(access) {}
 
 	std::error_condition seek(int64_t offset, int whence) noexcept override
 	{
-		return file.seek(offset, whence) == 0 ? std::error_condition{} : std::errc::io_error;
+		// The writer seeks to EOF before every append. Verification seeks to
+		// each hunk in turn. Avoid flushing/discarding stdio buffers when the
+		// private staging handle is already at the requested position.
+		const bool append = access == Access::Write && whence == SEEK_END && offset == 0;
+		const bool read = access == Access::Verify && whence == SEEK_SET;
+		if (sequentialOffset >= 0 && (append || (read && offset == sequentialOffset)))
+			return {};
+		sequentialOffset = -1;
+		if (file.seek(offset, whence) != 0)
+			return std::errc::io_error;
+		if (append)
+			sequentialOffset = file.tell();
+		else if (read)
+			sequentialOffset = offset;
+		return {};
 	}
 
 	std::error_condition tell(uint64_t& result) noexcept override
 	{
+		if (sequentialOffset >= 0)
+		{
+			result = sequentialOffset;
+			return {};
+		}
 		const auto pos = file.tell();
 		if (pos < 0)
 			return std::errc::io_error;
@@ -149,12 +171,14 @@ public:
 	std::error_condition read_some(void *buffer, size_t length, size_t& actual) noexcept override
 	{
 		actual = file.read(buffer, 1, length);
+		advance(Access::Verify, actual, length);
 		return file.error() ? std::errc::io_error : std::error_condition{};
 	}
 
 	std::error_condition write_some(const void *buffer, size_t length, size_t& actual) noexcept override
 	{
 		actual = file.write(buffer, 1, length);
+		advance(Access::Write, actual, length);
 		return actual == length ? std::error_condition{} : std::errc::io_error;
 	}
 
@@ -176,9 +200,19 @@ public:
 	std::error_condition finalize() noexcept override { return flush(); }
 
 private:
+	void advance(Access operation, size_t actual, size_t requested) noexcept
+	{
+		if (operation == access && sequentialOffset >= 0 && actual == requested
+				&& actual <= uint64_t(INT64_MAX - sequentialOffset))
+			sequentialOffset += actual;
+		else
+			sequentialOffset = -1;
+	}
+
 	template<typename Operation>
 	std::error_condition at(uint64_t offset, size_t& actual, Operation operation) noexcept
 	{
+		sequentialOffset = -1;
 		actual = 0;
 		const auto pos = file.tell();
 		if (pos < 0 || offset > INT64_MAX || file.seek(offset, SEEK_SET) != 0)
@@ -188,6 +222,8 @@ private:
 	}
 
 	hostfs::File& file;
+	const Access access;
+	int64_t sequentialOffset = -1;
 };
 
 class rawfile_compressor : public chd_file_compressor
@@ -405,13 +441,26 @@ static bool verifyStaged(hostfs::File& stream, uint64_t size, std::string& messa
 	const std::function<bool()>& cancelled)
 {
 	chd_file reader;
-	if (reader.open(std::make_unique<StagedOutput>(stream)) || reader.logical_bytes() != size)
+	if (reader.open(std::make_unique<StagedOutput>(stream, StagedOutput::Access::Verify)) || reader.logical_bytes() != size)
 	{
 		message = "Cannot reopen the temporary CHD or its size changed.";
 		return false;
 	}
 	util::sha1_creator digest;
-	std::vector<uint8_t> data(reader.hunk_bytes());
+	// Decompress the next batch while a single worker hashes the previous
+	// one in disc order. Its destructor joins before either buffer or the
+	// digest can be destroyed on cancellation or a failed read.
+	const size_t hunk = reader.hunk_bytes();
+	if (!hunk || reader.hunk_count() != (size - 1) / hunk + 1)
+	{
+		message = "Invalid CHD hunk count.";
+		return false;
+	}
+	const size_t batchSize = std::max<size_t>(1, (512 * 1024) / hunk) * hunk;
+	std::vector<uint8_t> data(batchSize), pending(batchSize);
+	WorkerThread verifier("CHD verify");
+	std::future<void> hashed;
+	size_t used = 0;
 	uint64_t remaining = size;
 	auto next = std::chrono::steady_clock::now();
 	for (uint32_t i = 0; i < reader.hunk_count(); ++i)
@@ -421,14 +470,24 @@ static bool verifyStaged(hostfs::File& stream, uint64_t size, std::string& messa
 			message = "Verification cancelled.";
 			return false;
 		}
-		if (const auto err = reader.read_hunk(i, data.data()))
+		if (const auto err = reader.read_hunk(i, data.data() + used))
 		{
 			message = "Verification failed at hunk " + std::to_string(i) + ": " + err.message();
 			return false;
 		}
-		const auto count = std::min<uint64_t>(remaining, data.size());
-		digest.append(data.data(), (uint32_t)count);
+		const auto count = std::min<uint64_t>(remaining, hunk);
+		used += count;
 		remaining -= count;
+		if (used == batchSize && remaining != 0)
+		{
+			if (hashed.valid())
+				hashed.get();
+			data.swap(pending);
+			hashed = verifier.runFuture([&digest, &pending] {
+				digest.append(pending.data(), static_cast<uint32_t>(pending.size()));
+			});
+			used = 0;
+		}
 		const auto now = std::chrono::steady_clock::now();
 		if (progress && now >= next)
 		{
@@ -436,6 +495,9 @@ static bool verifyStaged(hostfs::File& stream, uint64_t size, std::string& messa
 			next = now + std::chrono::milliseconds(100);
 		}
 	}
+	if (hashed.valid())
+		hashed.get();
+	digest.append(data.data(), static_cast<uint32_t>(used));
 	const auto raw = digest.finish();
 	if (remaining || reader.raw_sha1() != raw || reader.compute_overall_sha1(raw) != reader.sha1())
 	{
@@ -568,7 +630,7 @@ static bool convert(Mode mode, const std::string& inputPath, const std::string& 
 	else
 		writer = std::make_unique<rawfile_compressor>(*input, cancelled, 0, size);
 	const auto stack = compressionStackForProfile(mode, profile);
-	auto error = writer->create(std::make_unique<StagedOutput>(*stream), size, hunkSize, unitSize, stack.codecs);
+	auto error = writer->create(std::make_unique<StagedOutput>(*stream, StagedOutput::Access::Write), size, hunkSize, unitSize, stack.codecs);
 	if (!error)
 		error = cd ? cdrom_file::write_metadata(writer.get(), toc) : writer->write_metadata(DVD_METADATA_TAG, 0, "");
 	if (!error)
