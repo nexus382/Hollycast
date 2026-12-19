@@ -70,6 +70,7 @@ struct ConversionOptions
 	CompressionProfile compressionProfile = kDefaultCompressionProfile;
 	std::function<bool()> cancelCallback;
 	std::function<void(double complete, double ratio, const std::string& phase)> progressCallback;
+	unsigned compressionThreads = 0; // Zero uses the normal single-game budget.
 };
 
 struct ConversionResult

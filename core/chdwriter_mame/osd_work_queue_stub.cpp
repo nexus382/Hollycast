@@ -31,7 +31,9 @@
 #include <thread>
 #include <vector>
 
-int osd_num_processors = 0;
+namespace chdwriter_mame {
+thread_local unsigned compressionThreads = 0;
+}
 
 struct osd_work_queue
 {
@@ -70,7 +72,9 @@ static unsigned workerCountForFlags(int flags)
 {
 	if (flags & WORK_QUEUE_FLAG_MULTI)
 	{
-		unsigned count = osd_num_processors > 0 ? (unsigned)osd_num_processors : std::thread::hardware_concurrency();
+		unsigned count = chdwriter_mame::compressionThreads;
+		if (!count)
+			count = std::thread::hardware_concurrency();
 		if (count == 0)
 			count = 1;
 #ifdef __ANDROID__

@@ -49,6 +49,7 @@ const char *describeCompressionStack(Mode mode, CompressionProfile profile);
 bool runConversion(Mode mode, const std::string& inputPath, const std::string& outputPath, std::string& errorMessage,
 	const std::function<void(double complete, double ratio, const std::string& phase)>& progressCallback = {},
 	CompressionProfile compressionProfile = kDefaultCompressionProfile,
-	const std::function<bool()>& cancelCallback = {}, bool preview = false, bool verify = false);
+	const std::function<bool()>& cancelCallback = {}, bool preview = false, bool verify = false,
+	unsigned compressionThreads = 0);
 
 } // namespace chdwriter_mame

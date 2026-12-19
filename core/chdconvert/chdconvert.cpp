@@ -283,7 +283,8 @@ static ConversionResult processSource(const std::string& path, const ConversionO
 
 		std::string error;
 		result.success = chdwriter_mame::runConversion(mode, plan.probe.primaryFile, result.outputPath, error,
-			options.progressCallback, compressionProfile, options.cancelCallback, preview, options.verify);
+			options.progressCallback, compressionProfile, options.cancelCallback, preview, options.verify,
+			options.compressionThreads);
 		result.exitCode = result.success ? 0 : (options.cancelCallback && options.cancelCallback() ? -4 : -2);
 		result.message = result.success
 			? (preview ? "Ready" : strprintf("Conversion complete: %s", result.outputPath.c_str()))

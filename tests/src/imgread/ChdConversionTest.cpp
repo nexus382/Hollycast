@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <set>
 
@@ -308,6 +309,31 @@ TEST_F(ChdConversionTest, StandaloneDataCd)
 	ASSERT_NO_FATAL_FAILURE(readBack("data.iso"));
 	checkTrack(CDROM_TRACK_METADATA2_TAG, 0, "TYPE:MODE1 ");
 	EXPECT_EQ(std::string(2048, 'c'), bytes.substr(0, 2048));
+}
+
+TEST_F(ChdConversionTest, ConcurrentGamesKeepVerificationAndCancellationSeparate)
+{
+	options.verify = true;
+	options.compressionThreads = 2;
+	const std::string data(1024 * 1024 + 2048, 'a');
+	writeFile("first.iso", data);
+	writeFile("second.iso", std::string(data.size(), 'b'));
+
+	auto cancelled = std::async(std::launch::async, [&] {
+		auto other = options;
+		std::atomic<bool> cancel{false};
+		other.cancelCallback = [&] { return cancel.load(); };
+		other.progressCallback = [&](double, double, const std::string& phase) {
+			if (phase == "Verifying CHD...")
+				cancel.store(true);
+		};
+		return chdconvert::runSingleConversion((root / "second.iso").string(), other);
+	});
+	ASSERT_NO_FATAL_FAILURE(readBack("first.iso"));
+	EXPECT_EQ(data, bytes);
+	EXPECT_EQ(-4, cancelled.get().exitCode);
+	for (const auto& entry : fs::directory_iterator(root / "output"))
+		EXPECT_EQ("first.chd", entry.path().filename().string());
 }
 
 TEST_F(ChdConversionTest, CancelBeforePublication)

@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <cctype>
 #include <utility>
@@ -83,10 +84,11 @@ static constexpr std::array<const char*, 3> kBenchmarkProfileColumns = {{
 static constexpr const char *kCompressionProfileSummary = "Fast, High Compression, and Max / Archive profiles.";
 static int s_compressionProfile = 0;
 #else
-static constexpr std::array<const char*, 3> kScopes = {{
+static constexpr std::array<const char*, 4> kScopes = {{
 	"Single ROM",
 	"Single ROM Folder",
 	"Whole Folder",
+	"Game Folders",
 }};
 static constexpr std::array<const char*, 4> kCompressionProfiles = {{
 	"Fast",
@@ -119,6 +121,11 @@ static int s_compressionProfile = (int)chdconvert::CompressionProfile::Balanced;
 static int s_scope = 0;
 static bool s_isoAsCd = false;
 static bool s_verify = true;
+#ifdef __ANDROID__
+static constexpr bool s_parallelGames = false;
+#else
+static bool s_parallelGames = true;
+#endif
 static bool s_allowLowSpace = false;
 struct QueueEntry
 {
@@ -534,7 +541,7 @@ static const char* scopeLabel(int scope)
 #ifndef __ANDROID__
 static bool isWholeFolderScope(int scope)
 {
-	return std::clamp(scope, 0, (int)kScopes.size() - 1) == 2;
+	return scope == 2 || scope == 3;
 }
 #endif
 
@@ -576,7 +583,11 @@ static const char* scopeDescription(int scope)
 		return "Pick one folder and convert every supported ROM set found directly inside it.";
 #endif
 	case 3:
+#ifdef __ANDROID__
 		return "Pick one folder and convert every supported GDI or CUE/BIN set found directly inside it. ISO files are skipped here.";
+#else
+		return "Pick a library folder to convert disc images in its immediate game subfolders.";
+#endif
 	default:
 		return "";
 	}
@@ -586,6 +597,24 @@ static std::vector<std::string> collectSourcesForScope(const std::string& path, 
 {
 	if (hostfs::storage().getFileInfo(path).isDirectory != (scope != 0))
 		return {};
+#ifndef __ANDROID__
+	if (scope == 3)
+	{
+		// Scan one level only. Each game's descriptor owns its companion tracks.
+		std::vector<std::string> games;
+		for (const auto& entry : hostfs::storage().listContent(path))
+		{
+			if (conversionCancelled())
+				return {};
+			if (!entry.isDirectory)
+				continue;
+			auto files = chdconvert::collectConvertibleSources(entry.path, false, conversionCancelled);
+			games.insert(games.end(), files.begin(), files.end());
+		}
+		std::sort(games.begin(), games.end());
+		return games;
+	}
+#endif
 	auto sources = chdconvert::collectConvertibleSources(path, false, conversionCancelled);
 #ifdef __ANDROID__
 	sources.erase(std::remove_if(sources.begin(), sources.end(), [scope](const std::string& source) {
@@ -662,7 +691,7 @@ static const char* currentCompressionStack()
 enum class Job { Preview, Convert, Benchmark, Retry };
 
 static void runJob(Job job, const std::string& path, int scope, const std::string& outputDirectory,
-		chdconvert::CompressionProfile selectedProfile, bool isoAsCd, bool verify, bool allowLowSpace,
+		chdconvert::CompressionProfile selectedProfile, bool isoAsCd, bool verify, bool allowLowSpace, bool parallelGames,
 		std::vector<std::string> retry)
 {
 	using namespace std::chrono;
@@ -779,8 +808,14 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 	}
 	else
 		plan.probe.summary += " Check available space in your storage provider.";
+	// Keep benchmark timings comparable and avoid competing staging files
+	// when the user has overridden a low-space warning.
+	const unsigned cpuCount = std::thread::hardware_concurrency();
+	const bool parallel = parallelGames && !benchmark && !lowSpace && ready > 1 && cpuCount >= 4;
 	if (benchmark)
 		plan.probe.summary += " Benchmark writes one copy per profile.";
+	else if (parallel)
+		plan.probe.summary += " Two games at a time.";
 	// A name alone cannot distinguish a crashed job from another active process.
 	// Report candidates but never delete or promote another writer's staging file.
 	if (job == Job::Preview && outputDirectory.rfind("content://", 0) != 0)
@@ -824,11 +859,12 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 	if (benchmark)
 		games.reserve(sources.size());
 
+	for (size_t index = 0; index < profileCount; ++index)
+		profiles[index].profile = benchmark ? compressionProfileAt(index) : selectedProfile;
+
 	int done = 0;
-	for (size_t i = 0; i < sources.size(); ++i)
-	{
-		if (conversionCancelled())
-			break;
+	std::array<double, 2> fractions{};
+	auto convertGame = [&](size_t i, unsigned lane) {
 		const auto& source = sources[i];
 		const auto& entry = entries[i];
 		const auto& sourceName = entry.name;
@@ -843,24 +879,27 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 		for (size_t index = 0; index < profileCount && !conversionCancelled(); ++index)
 		{
 			auto& row = profiles[index];
-			row.profile = benchmark ? compressionProfileAt(index) : selectedProfile;
 			chdconvert::ConversionOptions options;
+			if (parallel)
+				options.compressionThreads = cpuCount / 2;
 			options.outputDirectory = outputDirectory;
 			options.compressionProfile = row.profile;
 			options.isoAsCd = isoAsCd;
 			options.cancelCallback = conversionCancelled;
 			options.verify = verify;
 			options.outputFileSuffix = suffix(index);
-			options.progressCallback = [&, done](double fraction, double ratio, const std::string& phase) {
-				const double progress = (done + std::clamp(fraction, 0.0, 1.0)) / stats.total;
+			options.progressCallback = [&](double fraction, double ratio, const std::string& phase) {
 				std::lock_guard<std::mutex> lock(s_conversionMutex);
+				fractions[lane] = std::clamp(fraction, 0.0, 1.0);
+				const double progress = (done + fractions[0] + fractions[1]) / stats.total;
 				s_queue[i].status = strprintf("%s  %.0f%%  %s", chdconvert::describeCompressionProfile(row.profile),
 					fraction * 100, phase.c_str());
 				s_lastRunStats.active = true;
 				s_lastRunStats.progress = progress;
 				s_lastRunStats.etaMs = progress > 0 ? (uint64_t)(elapsed(start) * (1 - progress) / progress) : 0;
 				s_lastRunStats.ratio = ratio;
-				s_conversionPhase = strprintf("%d / %d  %s  %s", done + 1, stats.total,
+				s_conversionPhase = parallel ? strprintf("%s  %s", sourceName.c_str(), phase.c_str())
+					: strprintf("%d / %d  %s  %s", done + 1, stats.total,
 					chdconvert::describeCompressionProfile(row.profile), phase.c_str());
 			};
 			options.progressCallback(0, 0, sourceName);
@@ -921,14 +960,13 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 				item.message = "Unexpected file or conversion error.";
 			}
 			item.elapsedMs = elapsed(itemStart);
-			{
-				std::lock_guard<std::mutex> lock(s_conversionMutex);
-				auto& current = s_queue[i];
-				current.failed |= !item.success && !skipped && !conversionCancelled();
-				current.status = item.success ? (current.failed ? "Some profiles failed" : "Completed")
-					: conversionCancelled() ? "Cancelled" : item.message;
-			}
-			if (!item.success && !skipped && conversionCancelled())
+			std::unique_lock<std::mutex> lock(s_conversionMutex);
+			auto& current = s_queue[i];
+			const bool cancelled = !item.success && !skipped && conversionCancelled();
+			current.failed |= !item.success && !skipped && !cancelled;
+			current.status = item.success ? (current.failed ? "Some profiles failed" : "Completed")
+				: cancelled ? "Cancelled" : item.message;
+			if (cancelled)
 				break;
 			if (skipped)
 				++stats.skipped;
@@ -949,12 +987,38 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 				else
 					item.message += " Output published, size comparison unavailable.";
 			}
+			fractions[lane] = 0;
+			s_conversionDone.store(++done);
+			lock.unlock();
 			addTrace(item.success ? "OK" : skipped ? "SKIP" : "FAIL", source + ": " + item.message);
 			if (benchmark)
 				games.back().profiles.push_back(std::move(item));
-			s_conversionDone.store(++done);
+		}
+	};
+
+	std::atomic<size_t> next{0};
+	auto consume = [&](unsigned lane) {
+		while (!conversionCancelled())
+		{
+			const size_t i = next.fetch_add(1);
+			if (i >= sources.size())
+				break;
+			convertGame(i, lane);
+		}
+	};
+	std::future<void> second;
+	if (parallel)
+	{
+		try {
+			second = std::async(std::launch::async, consume, 1);
+		} catch (const std::system_error&) {
+			addTrace("QUEUE", "Could not start a second worker. Continuing one game at a time.");
 		}
 	}
+	consume(0);
+	if (second.valid())
+		second.get();
+
 	if (done < stats.total)
 	{
 		const auto message = strprintf("%s cancelled. %d of %d finished, %d succeeded, %d skipped.",
@@ -1017,7 +1081,7 @@ static void startJob(Job job)
 	try
 	{
 		s_conversionFuture = std::async(std::launch::async, runJob, job, s_sourcePath, normalizedScope(),
-			s_outputPath, currentCompressionProfile(), s_isoAsCd, s_verify, s_allowLowSpace, std::move(retry));
+			s_outputPath, currentCompressionProfile(), s_isoAsCd, s_verify, s_allowLowSpace, s_parallelGames, std::move(retry));
 	}
 	catch (const std::exception& e)
 	{
@@ -1143,6 +1207,14 @@ static void renderConverterTab()
 			setStatus("Scope updated.");
 		}
 		ImGui::TextWrapped("%s", scopeDescription(s_scope));
+#ifndef __ANDROID__
+		if (isWholeFolderScope(s_scope) && std::thread::hardware_concurrency() >= 4)
+		{
+			if (ImGui::Checkbox("Convert two games at once", &s_parallelGames))
+				s_hasPlan = false;
+			ImGui::TextWrapped("Benchmarks and low-space conversions run one at a time.");
+		}
+#endif
 		if (ImGui::Checkbox("Treat standalone ISO files as data CDs", &s_isoAsCd))
 		{
 			s_hasPlan = false;

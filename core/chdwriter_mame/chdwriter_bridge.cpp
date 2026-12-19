@@ -40,6 +40,9 @@
 #include <vector>
 
 namespace chdwriter_mame {
+// MAME creates its queues synchronously without a caller context. Keep
+// the worker budget local to the submitting thread, including nested calls.
+extern thread_local unsigned compressionThreads;
 namespace {
 
 struct CompressionStack
@@ -705,8 +708,14 @@ const char *describeCompressionStack(Mode mode, CompressionProfile profile)
 bool runConversion(Mode mode, const std::string& inputPath, const std::string& outputPath, std::string& errorMessage,
 	const std::function<void(double complete, double ratio, const std::string& phase)>& progressCallback,
 	CompressionProfile compressionProfile,
-	const std::function<bool()>& cancelCallback, bool preview, bool verify)
+	const std::function<bool()>& cancelCallback, bool preview, bool verify, unsigned threadLimit)
 {
+	struct RestoreBudget
+	{
+		unsigned previous = compressionThreads;
+		~RestoreBudget() { compressionThreads = previous; }
+	} restore;
+	compressionThreads = threadLimit;
 	try
 	{
 		return convert(mode, inputPath, outputPath, errorMessage, compressionProfile, progressCallback, cancelCallback, preview, verify);
