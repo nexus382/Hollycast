@@ -1261,7 +1261,7 @@ static void manageSinglePath(const char* label, config::Option<std::string, fals
 #ifdef __ANDROID__
 	if (openPopup)
 	{
-		const char *mimeType = extension == ".xml" ? "application/xml" : "*/*";
+		const char *mimeType = extension == "xml" ? "application/xml" : "*/*";
 		const StoragePopupResult storageResult = select_storage_popup(!selectFile, false, popupName, [&pathOption](bool cancelled, const std::string& selection) {
 			if (!cancelled)
 			{

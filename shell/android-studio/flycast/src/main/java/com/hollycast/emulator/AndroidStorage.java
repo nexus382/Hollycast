@@ -66,6 +66,7 @@ public class AndroidStorage {
 
     private List<String> storageDirectories;
     private int storageIntentPerms;
+    private String requestedMimeType = "";
 
     public AndroidStorage(Activity activity) {
         this.activity = activity;
@@ -89,9 +90,20 @@ public class AndroidStorage {
         }
         else {
             try {
+                // Let users browse every document, but reject a mismatched import
+                // before persisting access or handing it to the caller.
+                if (!requestedMimeType.isEmpty() && !"*/*".equals(requestedMimeType)
+                        && !requestedMimeType.equalsIgnoreCase(activity.getContentResolver().getType(uri))) {
+                    String extension = android.webkit.MimeTypeMap.getSingleton()
+                            .getExtensionFromMimeType(requestedMimeType);
+                    if (extension == null || !queryDocumentName(uri.toString()).toLowerCase(Locale.ROOT).endsWith("." + extension)) {
+                        addStorageCallback(null);
+                        return;
+                    }
+                }
                 activity.getContentResolver().takePersistableUriPermission(uri, storageIntentPerms);
-            } catch (SecurityException e) {
-                Log.w("Flycast", "takePersistableUriPermission failed", e);
+            } catch (IOException | RuntimeException e) {
+                Log.w("Flycast", "Could not access selected document", e);
                 AlertDialog.Builder dlgAlert  = new AlertDialog.Builder(activity);
                 dlgAlert.setMessage(R.string.folder_permissions);
                 dlgAlert.setTitle(R.string.storage_error);
@@ -743,11 +755,9 @@ public class AndroidStorage {
         Intent intent = new Intent(isDirectory ? Intent.ACTION_OPEN_DOCUMENT_TREE : Intent.ACTION_OPEN_DOCUMENT);
         if (!isDirectory) {
             intent.addCategory(Intent.CATEGORY_OPENABLE);
-            if (!mimeType.isEmpty())
-                intent.setType(mimeType);
-            else
-                intent.setType("application/*");
+            intent.setType("*/*");
         }
+        requestedMimeType = isDirectory ? "" : mimeType;
         intent = Intent.createChooser(intent, description);
         storageIntentPerms = Intent.FLAG_GRANT_READ_URI_PERMISSION | (writeAccess ? Intent.FLAG_GRANT_WRITE_URI_PERMISSION : 0);
         intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | storageIntentPerms);

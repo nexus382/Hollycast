@@ -82,7 +82,40 @@ LibraryUiScope::~LibraryUiScope()
 
 static std::string select_current_directory = "**home**";
 static std::vector<hostfs::FileInfo> subfolders;
-static std::vector<hostfs::FileInfo> folderFiles;
+
+struct PickerFile
+{
+	hostfs::FileInfo info;
+	std::string sizeText;
+
+	// Some directory listings omit metadata. Cache it only for visible rows
+	// so opening a large library doesn't require a stat for every file.
+	void loadMetadata()
+	{
+		if (!sizeText.empty())
+			return;
+		try {
+			if (info.size == 0 && info.updateTime == 0)
+			{
+				const auto metadata = hostfs::storage().getFileInfo(info.path);
+				info.size = metadata.size;
+				info.updateTime = metadata.updateTime;
+			}
+			static constexpr const char* units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
+			double size = static_cast<double>(info.size);
+			size_t unit = 0;
+			while (size >= 1024 && unit + 1 < std::size(units))
+			{
+				size /= 1024;
+				++unit;
+			}
+			sizeText = strprintf(unit == 0 ? "%.0f %s" : "%.2f %s", size, units[unit]);
+		} catch (const hostfs::StorageException&) {
+			sizeText = "---";
+		}
+	}
+};
+static std::vector<PickerFile> folderFiles;
 bool subfolders_read;
 static char fileInputText[1024] = {};
 static bool fileInputIsDirectory;
@@ -131,6 +164,18 @@ namespace hostfs
 	bool operator<(const FileInfo& a, const FileInfo& b) {
 		return locale()(a.name, b.name);
 	}
+}
+
+// An empty filter is the ROM picker. Other callers specify a single
+// extension or a semicolon-delimited list, e.g. ";gdi;cue;bin;iso;".
+static bool acceptsPickerFile(const std::string& extension, const std::string& filter)
+{
+	if (filter.empty())
+		return extension == "zip" || extension == "7z" || discimage::supportsExtension(extension)
+				|| (!config::HideLegacyNaomiRoms
+					&& (extension == "bin" || extension == "lst" || extension == "dat"));
+	return !extension.empty() && extension.find(';') == std::string::npos
+			&& (extension == filter || filter.find(";" + extension + ";") != std::string::npos);
 }
 
 void select_file_popup(const char *prompt, const StringCallback& callback,
@@ -194,6 +239,7 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 
 		if (ImGui::IsWindowAppearing())
 		{
+			subfolders_read = false;
 			fileSearchText[0] = '\0';
 			select_back_history.clear();
 			select_forward_history.clear();
@@ -209,7 +255,11 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 				{
 					const std::string path = isAbsolutePath(selection)
 							? selection : hostfs::storage().getSubPath(select_current_directory, selection);
-					if (!fileInputIsDirectory)
+					// Browse all files. Apply the caller's format requirement equally to
+					// typed paths and list selections, including double-clicks.
+					if (!fileInputIsDirectory && !acceptsPickerFile(get_file_extension(path), selectExtension))
+						error_message = T("Unsupported file type");
+					else if (!fileInputIsDirectory)
 						success = callback && callback(false, path);
 				}
 			}
@@ -239,41 +289,22 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
             folderFiles.clear();
 			error_message.clear();
 
-			auto isSupportedGameExtension = [](const std::string& extension) {
-				return extension == "zip" || extension == "7z" || discimage::supportsExtension(extension)
-						|| (!config::HideLegacyNaomiRoms
-								&& (extension == "bin" || extension == "lst" || extension == "dat"));
-			};
-
 			try {
-				for (const hostfs::FileInfo& entry : hostfs::storage().listContent(select_current_directory))
+				for (auto& entry : hostfs::storage().listContent(select_current_directory))
 				{
 					if (entry.isDirectory)
-					{
-						subfolders.push_back(entry);
-					}
+						subfolders.push_back(std::move(entry));
 					else
-					{
-						std::string extension = get_file_extension(entry.name);
-						if (selectFile)
-						{
-							// Semicolon-delimited filters let package pickers expose several
-							// entry-point types without changing the single-extension API.
-							if ((selectExtension.empty() && isSupportedGameExtension(extension))
-									|| extension == selectExtension
-									|| selectExtension.find(";" + extension + ";") != std::string::npos)
-								folderFiles.push_back(entry);
-						}
-						else
-							folderFiles.push_back(entry);
-					}
+						folderFiles.push_back({ std::move(entry), {} });
 				}
 			} catch (const hostfs::StorageException& e) {
 				error_message = e.what();
 			}
 
 			std::sort(subfolders.begin(), subfolders.end());
-			std::sort(folderFiles.begin(), folderFiles.end());
+			std::sort(folderFiles.begin(), folderFiles.end(), [](const PickerFile& a, const PickerFile& b) {
+				return a.info < b.info;
+			});
 			subfolders_read = true;
 		}
 		if (prompt != nullptr) {
@@ -543,12 +574,6 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 #endif
 			drawBrowserItemLabel(ICON_FA_FILE, entry.name, rowPos, false, 0.0f);
 			ImGui::PopID();
-
-			ImGui::TableSetColumnIndex(1);
-			ImGui::TextUnformatted(formatTimestamp(entry.updateTime).c_str());
-
-			ImGui::TableSetColumnIndex(2);
-			ImGui::Text("%.3f KiB", entry.size / 1024.0f);
 		};
 
 		ImGui::Separator();
@@ -702,8 +727,9 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 						FolderNode(entry, true, 0);
 					}
 
-					for (const auto& entry : folderFiles)
+					for (auto& file : folderFiles)
 					{
+						auto& entry = file.info;
 						if (!matchesSearch(entry.name))
 							continue;
 						if (selectFile)
@@ -712,12 +738,15 @@ void select_file_popup(const char *prompt, const StringCallback& callback,
 							ImGui::TableNextRow();
 							ImGui::TableSetColumnIndex(0);
 							drawBrowserItemLabel(ICON_FA_FILE, entry.name, ImGui::GetCursorScreenPos(), true, 0.0f);
-							ImGui::Dummy(ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing()));
-							ImGui::TableSetColumnIndex(1);
-							ImGui::TextUnformatted(formatTimestamp(entry.updateTime).c_str());
-							ImGui::TableSetColumnIndex(2);
-							ImGui::Text("%.3f KiB", entry.size / 1024.0f);
+							ImGui::Dummy(ImVec2(1.0f, ImGui::GetTextLineHeightWithSpacing()));
 						}
+						if (!ImGui::IsItemVisible())
+							continue;
+						file.loadMetadata();
+						ImGui::TableSetColumnIndex(1);
+						ImGui::TextUnformatted(formatTimestamp(entry.updateTime).c_str());
+						ImGui::TableSetColumnIndex(2);
+						ImGui::TextUnformatted(file.sizeText.c_str());
 					}
 
 					ImGui::EndTable();

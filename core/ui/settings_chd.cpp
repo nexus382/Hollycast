@@ -150,6 +150,11 @@ static std::vector<std::string> s_traceLines;
 static bool s_openSourcePicker = false;
 static bool s_openOutputPicker = false;
 static bool s_sourcePickerSelectFile = false;
+#ifdef __ANDROID__
+static constexpr const char* kSourceExtensions = "iso";
+#else
+static constexpr const char* kSourceExtensions = ";iso;gdi;cue;bin;";
+#endif
 static std::string s_sourcePickerMimeType;
 struct ConversionRunStats
 {
@@ -448,7 +453,7 @@ static void renderStoragePickers()
 			setStatus("Source picker cancelled.");
 		}
 		return true;
-	}, s_sourcePickerSelectFile, "");
+	}, s_sourcePickerSelectFile, kSourceExtensions);
 
 	select_file_popup(outputPopupTitle, [](bool cancelled, const std::string& selection) {
 		if (!cancelled)
