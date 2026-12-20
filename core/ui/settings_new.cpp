@@ -3654,6 +3654,16 @@ static void renderSettingsContentTab(SettingsTab tab)
 	// Library Section
 	// ========================================
 	RenderGeneralToggleSettingRow(
+		"LibraryShowSystemSelectors",
+		ICON_FA_GAMEPAD,
+		T("Show system selectors"),
+		T("Show a separate filter button for each system in the game library."),
+		config::LibraryShowSystemSelectors.get(),
+		[](bool enabled) { config::LibraryShowSystemSelectors.set(enabled); SaveSettings(); },
+		T("Show system selectors\n"
+			"Leave this off to see ROMs from every system together in All Games. "
+			"Search, Continue Playing and Favourites are always available."));
+	RenderGeneralToggleSettingRow(
 		"LibraryScanOnStartup",
 		ICON_FA_ARROWS_ROTATE,
 		T("Scan for ROMs on startup"),

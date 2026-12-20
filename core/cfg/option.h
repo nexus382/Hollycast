@@ -436,6 +436,7 @@ enum class VmuIconPlaybackMode
 	Active = 1,
 };
 
+extern Option<bool, false> LibraryShowSystemSelectors;
 extern Option<bool, false> LibraryScanOnStartup;
 extern Option<int, false> LibraryDisplayStyle;
 extern Option<int, false> LibraryGameInfoHoverDelay; // Seconds (1-10); 11 disables hover panels.

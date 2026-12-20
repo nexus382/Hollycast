@@ -3810,7 +3810,9 @@ static void gui_display_content()
 	ImguiStyleVar contentPadding(ImGuiStyleVar_WindowPadding, customChrome ? ImVec2(0, 0) : ImGui::GetStyle().WindowPadding);
 
     ImGui::Begin("##main", nullptr, ImGuiWindowFlags_NoDecoration);
-	static library::View libraryView = library::View::All;
+	static library::ViewSelection selection;
+	const bool showSystemSelectors = config::LibraryShowSystemSelectors.get();
+	library::View& libraryView = selection.active(showSystemSelectors);
 	static bool themedDcnet = false;
 	static SettingsUI::TextFilter filter;
 	bool openSearch = false, openMenu = false;
@@ -3944,7 +3946,8 @@ static void gui_display_content()
 		return;
 	}
 
-	const struct { const char* label; library::View view; } filters[] = {
+	constexpr int generalFilterCount = 3;
+	const struct LibraryFilter { const char* label; library::View view; } allFilters[] = {
 		{T("All Games"), library::View::All},
 		{T("Continue Playing"), library::View::ContinuePlaying},
 		{T("Favourites"), library::View::Favourites},
@@ -3955,6 +3958,7 @@ static void gui_display_content()
 		{"System SP", library::View::SystemSP},
 		{"Hikaru", library::View::Hikaru},
 	};
+	const ImSpan<const LibraryFilter> filters(allFilters, showSystemSelectors ? IM_COUNTOF(allFilters) : generalFilterCount);
 	if (customLayout != nullptr && customLayout->themedChrome())
 	{
 		// Compact chrome is a shared layout option, independent of package identity.
@@ -3999,7 +4003,7 @@ static void gui_display_content()
 			controlsWidth += ImGui::CalcTextSize(item.label).x + ImGui::GetStyle().FramePadding.x * 2 + spacing;
 		const float startX = ImGui::GetWindowContentRegionMax().x - controlsWidth;
 		const bool alignRight = ImGui::GetItemRectMax().x + spacing < ImGui::GetWindowPos().x + startX;
-		for (size_t i = 0; i < std::size(filters); ++i)
+		for (int i = 0; i < filters.size(); ++i)
 		{
 			if (i == 0 && alignRight) ImGui::SameLine(startX);
 			else placeInline(filters[i].label);
@@ -4055,21 +4059,19 @@ static void gui_display_content()
 				const float navY = windowPos.y + rect.y * windowSize.y;
 				const float navW = rect.w * windowSize.x;
 				const float rowStep = ImGui::GetFrameHeight() + uiScaled(6);
-				const char* navLabels[] = {T("All Games"), T("Continue Playing"), T("Favourites")};
-				const library::View navViews[] = {library::View::All, library::View::ContinuePlaying, library::View::Favourites};
-				for (int i = 0; i < 3; i++)
+				for (int i = 0; i < generalFilterCount; i++)
 				{
 					ImGui::SetCursorScreenPos(ImVec2(navX, navY + i * rowStep));
-					const bool selected = libraryView == navViews[i];
+					const bool selected = libraryView == filters[i].view;
 					if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
-					if (ImGui::Button(navLabels[i], ImVec2(navW, 0)))
+					if (ImGui::Button(filters[i].label, ImVec2(navW, 0)))
 					{
-						libraryView = navViews[i];
+						libraryView = filters[i].view;
 						librarySavestateCacheInvalidated = true;
 					}
 					if (selected) ImGui::PopStyleColor();
 				}
-				ImGui::SetCursorScreenPos(ImVec2(navX, navY + 3 * rowStep + uiScaled(6)));
+				ImGui::SetCursorScreenPos(ImVec2(navX, navY + generalFilterCount * rowStep + uiScaled(6)));
 				if (ImGui::Button(ICON_FA_GEAR "##themeSettingsHidden", ImVec2(navW, 0)))
 					gui_setState(GuiState::Settings);
 			}

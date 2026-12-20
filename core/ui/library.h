@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <ctime>
 #include <locale>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -33,6 +34,27 @@ class LibrarySavestateCache;
 namespace library {
 
 enum class View { All, ContinuePlaying, Favourites, Discs, Dreamcast, Naomi, Naomi2, Atomiswave, SystemSP, Hikaru };
+
+class ViewSelection {
+public:
+	View& active(bool showSystemSelectors)
+	{
+		// Remember the selection while the system buttons are hidden, but never
+		// leave the combined library restricted to an invisible system filter.
+		if (showSystemSelectors)
+		{
+			combined.reset();
+			return selected;
+		}
+		if (!combined)
+			combined = View::All;
+		return *combined;
+	}
+
+private:
+	View selected = View::All;
+	std::optional<View> combined;
+};
 
 inline View systemView(const std::string& system)
 {
