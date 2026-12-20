@@ -89,6 +89,20 @@ int main() {
 #if (defined(_WIN32) && !defined(_M_ARM64) && !defined(__aarch64__)) \
     || (defined(__linux__) && defined(__x86_64__)) || defined(__ANDROID__) || defined(__APPLE__) || defined(__SWITCH__)
         reset(); result = run(); expect(result.available && result.package.size == 42, "New matching build missing");
+        // Only Android consumes the direct file. Linux still installs from a ZIP.
+        for (auto& file : catalogue["builds"][0]["files"])
+            file["direct"] = {{"url", url + "Hollycast-android.apk"}};
+        auto direct = release["assets"][0];
+        direct["name"] = "Hollycast-android.apk";
+        direct["browser_download_url"] = url + "Hollycast-android.apk";
+        direct["size"] = 84;
+        release["assets"].push_back(direct);
+#if defined(__ANDROID__)
+        expect(run().package.size == 84, "Direct Android APK not selected");
+#else
+        expect(run().package.size == 42, "Desktop ZIP replaced by direct download");
+#endif
+        reset();
         expect(!check("dev", newSha, false, cancelled, fetch).available, "Current build offered again");
         total = 101; result = run();
         expect(result.changelog.find("change-100") < result.changelog.find("change-99"), "History pagination order wrong");

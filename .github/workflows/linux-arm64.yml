@@ -30,7 +30,7 @@ jobs:
       - name: Set up build environment
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils ccache cmake g++ libcdio-dev libcurl4-openssl-dev libgles2-mesa-dev ninja-build pkg-config python3 unzip zip
+          sudo apt-get install -y binutils ccache cmake g++ libcdio-dev libcurl4-openssl-dev libgles2-mesa-dev ninja-build pkg-config python3
 
       - uses: actions/cache@v6
         with:
@@ -86,13 +86,12 @@ jobs:
           revision=$(git rev-parse HEAD)
           printf 'Source: https://github.com/%s/commit/%s\nTarget: Linux aarch64, OpenGL ES 3\nBuild: Ubuntu 22.04 (glibc 2.35)\n' \
             "$GITHUB_REPOSITORY" "$revision" > artifact/SOURCE.txt
-          zip -j artifact/Hollycast-linux-libretro-arm64.zip \
-            artifact/lib/libretro/Hollycast_libretro.so LICENSE artifact/SOURCE.txt
-          unzip -t artifact/Hollycast-linux-libretro-arm64.zip
+          # Let upload-artifact create the only ZIP, keeping the core and notices at its root.
+          mkdir artifact/package
+          cp artifact/lib/libretro/Hollycast_libretro.so LICENSE artifact/SOURCE.txt artifact/package/
 
       - uses: actions/upload-artifact@v7
         with:
           name: Hollycast-libretro-aarch64-pc-linux-gnu
-          compression-level: 0
           if-no-files-found: error
-          path: artifact/Hollycast-linux-libretro-arm64.zip
+          path: artifact/package

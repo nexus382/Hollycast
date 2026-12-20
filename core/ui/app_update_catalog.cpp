@@ -147,8 +147,12 @@ Check check(const std::string& channel, const std::string& current, bool switchT
     return result;
 #endif
     std::string fileUrl;
-    for (const auto& file : latest.at("files"))
-        if (file.value("platform", "") == platform() && !file.value("support", false)) fileUrl = file.value("url", "");
+    for (const auto& file : latest.at("files")) {
+        if (file.value("platform", "") != platform() || file.value("support", false)) continue;
+        // Older Android clients and the Linux installer still read the ZIP URL.
+        const auto& package = platform() == "Android" && file.contains("direct") ? file.at("direct") : file;
+        fileUrl = package.value("url", "");
+    }
     require(fileUrl.rfind(downloadPrefix, 0) == 0, "No official update package is available for this platform.");
     const size_t slash = fileUrl.find('/', downloadPrefix.size());
     require(slash != std::string::npos, "Invalid release download URL.");

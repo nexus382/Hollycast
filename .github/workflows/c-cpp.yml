@@ -310,6 +310,18 @@ jobs:
           ctest --test-dir build --output-on-failure -R '^updater_linux_install$'
         if: matrix.config.name == 'x86_64-pc-linux-gnu'
 
+      # The desktop updater still consumes the ZIP uploaded by the matrix below.
+      - name: Stage direct AppImage
+        if: matrix.config.name == 'x86_64-pc-linux-gnu'
+        run: cp artifact/bin/Hollycast-x86_64.AppImage direct-Hollycast-linux-x64.AppImage
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.config.name == 'x86_64-pc-linux-gnu'
+        with:
+          archive: false
+          path: direct-Hollycast-linux-x64.AppImage
+          if-no-files-found: error
+
       - name: Package app (macos)
         run: |
           cd artifact/bin
