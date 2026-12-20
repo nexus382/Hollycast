@@ -53,6 +53,7 @@ Option<std::string, false> ScreenScraperUser("ScreenScraperUser");
 Option<int, false> ScreenScraperMedia("ScreenScraperMedia", 4095); // Manual selections; automatic media follows the baseline and selected theme.
 Option<bool, false> BoxartDisplayMode("BoxartDisplayMode", true);
 Option<int, false> BoxartSourceMode("BoxartSourceMode", 0);
+Option<bool, false> LibraryScanOnStartup("LibraryScanOnStartup", true, "ui");
 Option<int, false> LibraryDisplayStyle("Dreamcast.LibraryDisplayStyle", 0);
 Option<int, false> LibraryGameInfoHoverDelay("Dreamcast.LibraryGameInfoHoverDelay", 4);
 Option<int, false> LibraryImageSource("Dreamcast.LibraryImageSource", 0);

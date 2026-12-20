@@ -3653,6 +3653,19 @@ static void renderSettingsContentTab(SettingsTab tab)
 	// ========================================
 	// Library Section
 	// ========================================
+	RenderGeneralToggleSettingRow(
+		"LibraryScanOnStartup",
+		ICON_FA_ARROWS_ROTATE,
+		T("Scan for ROMs on startup"),
+		T("Check content folders for new ROMs when Hollycast opens."),
+		config::LibraryScanOnStartup.get(),
+		[](bool enabled) { config::LibraryScanOnStartup.set(enabled); SaveSettings(); },
+		T("Scan for ROMs on startup\n"
+			"Turn this off to open the library from the last completed scan. Use Rescan Content to find new ROMs "
+			"or populate the library if there is no saved scan. Takes effect the next time you open Hollycast."));
+	if (ImGui::Button(T("Rescan Content")))
+		gui_refresh_files();
+
 	if (RenderCollapsingHeader("LibraryThemeSection", ICON_FA_SWATCHBOOK, T("Library Themes"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		// Installed library themes package a palette and a library layout. These controls affect
@@ -5207,7 +5220,10 @@ void renderAdvancedTab()
 			T("Log to File"),
 			T("Save log output to file"),
 			logToFileValue,
-			[](bool enabled) { cfgSaveBool("log", "LogToFile", enabled); },
+			[](bool enabled) {
+				cfgSaveBool("log", "LogToFile", enabled);
+				SaveSettings();
+			},
 			T(
 				"Log to File\n"
 				"Saves log output to a file on disk.\n\n"
