@@ -1,0 +1,340 @@
+# Portions Copyright 2026 The Hollycast Authors
+--- a/src/lib/util/chd.h
++++ b/src/lib/util/chd.h
+@@ -2,0 +3 @@
++// Portions Copyright 2026 The Hollycast Authors
+@@ -19,0 +21 @@
++#include <mutex>
+@@ -450,0 +453 @@
++	void drain_workers();
+@@ -494 +497 @@
+-		entry_t *           m_map[65536];           // map, hashed by CRC-16
++		std::atomic<entry_t *> m_map[65536];           // map, hashed by CRC-16
+@@ -503,0 +507 @@
++		WS_FAILED,
+@@ -529 +533 @@
+-		osd_work_item *     m_osd;              // OSD work item running on this block
++		std::atomic<osd_work_item *> m_osd;              // OSD work item running on this block
+@@ -553 +557 @@
+-	uint64_t                m_total_in;         // total bytes in
++	std::atomic<uint64_t>   m_total_in;         // total bytes in
+@@ -564,0 +569 @@
++	std::mutex              m_error_mutex;
+--- a/src/lib/util/chd.cpp
++++ b/src/lib/util/chd.cpp
+@@ -2196,2 +2196,5 @@
+-		int nbits_needed = (8*16) + (12 + std::max<int>({lengthbits+16, selfbits, parentbits}))*m_hunkcount;
+-		std::vector<uint8_t> compressed(nbits_needed / 8 + 1);
++		// Small maps still need room for the 16-symbol Huffman tree and header.
++		const uint64_t bits = uint64_t(12 + std::max<int>({lengthbits+16, selfbits, parentbits})) * m_hunkcount;
++		if (bits / 8 > UINT32_MAX - 145)
++			return error::COMPRESSION_ERROR;
++		std::vector<uint8_t> compressed(16 + 128 + (bits + 7) / 8);
+@@ -2279 +2282,2 @@
+-		assert(!bitbuf.overflow());
++		if (bitbuf.overflow())
++			return error::COMPRESSION_ERROR;
+@@ -2990,3 +2994 @@
+-	// free the work queues
+-	osd_work_queue_free(m_read_queue);
+-	osd_work_queue_free(m_work_queue);
++	drain_workers();
+@@ -3005,0 +3008,12 @@
++
++void chd_file_compressor::drain_workers()
++{
++	// Reads enqueue compression. Join in producer order while derived input state still exists.
++	osd_work_queue_free(m_read_queue);
++	m_read_queue = nullptr;
++	osd_work_queue_free(m_work_queue);
++	m_work_queue = nullptr;
++	for (auto &item : m_work_item)
++		if (auto *handle = item.m_osd.exchange(nullptr))
++			osd_work_item_release(handle);
++}
+@@ -3064,2 +3078,5 @@
+-	if (UNEXPECTED(m_read_error))
+-		return m_read_error;
++	{
++		std::lock_guard<std::mutex> lock(m_error_mutex);
++		if (m_read_error)
++			return m_read_error;
++	}
+@@ -3098,6 +3115,5 @@
+-		// free any OSD work item
+-		if (item.m_osd)
+-		{
+-			osd_work_item_release(item.m_osd);
+-			item.m_osd = nullptr;
+-		}
++		// A very fast worker can finish before the reader publishes its handle.
++		auto *handle = item.m_osd.exchange(nullptr);
++		if (!handle)
++			break;
++		osd_work_item_release(handle);
+@@ -3173 +3189 @@
+-				osd_work_queue_wait(m_read_queue, 30 * osd_ticks_per_second());
++				while (!osd_work_queue_wait(m_read_queue, osd_ticks_per_second())) { }
+@@ -3191,6 +3207,8 @@
+-	// if we're waiting for work, wait
+-	// sometimes code can get here with .m_status == WS_READY and .m_osd != nullptr, TODO find out why this happens
+-	while ((m_work_item[m_write_hunk % WORK_BUFFER_HUNKS].m_status != WS_READY) &&
+-			(m_work_item[m_write_hunk % WORK_BUFFER_HUNKS].m_status != WS_COMPLETE) &&
+-			m_work_item[m_write_hunk % WORK_BUFFER_HUNKS].m_osd)
+-		osd_work_item_wait(m_work_item[m_write_hunk % WORK_BUFFER_HUNKS].m_osd, osd_ticks_per_second());
++	// Bound the wait to allow cancellation and progress while I/O is outstanding.
++	auto &next = m_work_item[m_write_hunk % WORK_BUFFER_HUNKS];
++	if (next.m_status == WS_FAILED)
++		return error::COMPRESSION_ERROR;
++	if (auto *handle = next.m_osd.load())
++		osd_work_item_wait(handle, osd_ticks_per_second() / 20);
++	else if (next.m_status == WS_READING)
++		osd_work_queue_wait(m_read_queue, osd_ticks_per_second() / 1000);
+@@ -3259 +3277,8 @@
+-	item->m_compressor->async_compress_hunk(*item, threadid);
++	try
++	{
++		item->m_compressor->async_compress_hunk(*item, threadid);
++	}
++	catch (...)
++	{
++		item->m_status = WS_FAILED;
++	}
+@@ -3286 +3311 @@
+-	// TODO: data race
++	// The writer publishes immutable bucket entries only after initialization.
+@@ -3323,2 +3348,5 @@
+-	if (UNEXPECTED(m_read_error))
+-		return;
++	{
++		std::lock_guard<std::mutex> lock(m_error_mutex);
++		if (m_read_error)
++			return;
++	}
+@@ -3360 +3388,5 @@
+-			read_data(dest, m_read_done_offset, numbytes);
++			if (read_data(dest, m_read_done_offset, numbytes) != numbytes)
++				throw std::make_error_condition(std::errc::io_error);
++			// The last hunk may reuse a buffer from a previous read.
++			if (numbytes % hunk_bytes())
++				memset(dest + numbytes, 0, hunk_bytes() - numbytes % hunk_bytes());
+@@ -3387,0 +3420 @@
++		std::lock_guard<std::mutex> lock(m_error_mutex);
+@@ -3392,0 +3426 @@
++		std::lock_guard<std::mutex> lock(m_error_mutex);
+@@ -3415 +3449,2 @@
+-	memset(m_map, 0, sizeof(m_map));
++	for (auto &bucket : m_map)
++		bucket = nullptr;
+@@ -3452 +3487,2 @@
+-	memset(m_map, 0, sizeof(m_map));
++	for (auto &bucket : m_map)
++		bucket = nullptr;
+--- a/src/lib/util/cdrom.h
++++ b/src/lib/util/cdrom.h
+@@ -35,0 +36 @@
++#include <functional>
+@@ -184,2 +185,2 @@
+-	static std::error_condition parse_gdi(std::string_view tocfname, toc &outtoc, track_input_info &outinfo);
+-	static std::error_condition parse_cue(std::string_view tocfname, toc &outtoc, track_input_info &outinfo);
++	static std::error_condition parse_gdi(std::string_view tocfname, toc &outtoc, track_input_info &outinfo, const std::function<bool()>& cancelled = {});
++	static std::error_condition parse_cue(std::string_view tocfname, toc &outtoc, track_input_info &outinfo, const std::function<bool()>& cancelled = {});
+--- a/src/lib/util/cdrom.cpp
++++ b/src/lib/util/cdrom.cpp
+@@ -2069 +2069 @@
+-		return std::error_condition(errno, std::generic_category());
++		return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -2150 +2150 @@
+-std::error_condition cdrom_file::parse_gdi(std::string_view tocfname, toc &outtoc, track_input_info &outinfo)
++std::error_condition cdrom_file::parse_gdi(std::string_view tocfname, toc &outtoc, track_input_info &outinfo, const std::function<bool()>& cancelled)
+@@ -2158 +2158 @@
+-	hostfs::File *infile = hostfs::storage().openFile(path, "rt");
++	std::unique_ptr<hostfs::File> infile(hostfs::storage().openFile(path, "rt"));
+@@ -2161 +2161 @@
+-		return std::error_condition(errno, std::generic_category());
++		return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -2186,3 +2186 @@
+-	if (numtracks > 0 && numtracks - 1 > std::size(outinfo.track))
+-	{
+-		osd_printf_error("GDI expects too many tracks. Expected %d tracks but only up to %zu tracks allowed\n", numtracks, std::size(outinfo.track) + 1);
++	if (numtracks <= 0 || numtracks > MAX_TRACKS)
+@@ -2190,7 +2187,0 @@
+-	}
+-
+-	if (numtracks == 0)
+-	{
+-		osd_printf_error("GDI header specifies no tracks\n");
+-		return chd_file::error::INVALID_DATA;
+-	}
+@@ -2199,0 +2191,2 @@
++		if (cancelled && cancelled())
++			return std::errc::operation_canceled;
+@@ -2215,3 +2208 @@
+-		if (trknum < 0 || trknum > std::size(outinfo.track) || trknum + 1 > numtracks)
+-		{
+-			osd_printf_error("Track %d is out of expected range of 1 to %d\n", trknum + 1, numtracks);
++		if (trknum != trackcnt || trknum >= numtracks)
+@@ -2219,6 +2210 @@
+-		}
+-
+-		if (outtoc.tracks[trknum].datasize != 0)
+-			osd_printf_warning("Track %d defined multiple times?\n", trknum + 1);
+-		else
+-			trackcnt++;
++		++trackcnt;
+@@ -2259 +2245 @@
+-		else if (trktype == 0)
++		else if (trktype == 0 && trksize == 2352)
+@@ -2288,11 +2273,0 @@
+-		const uint64_t sz = get_file_size(outinfo.track[trknum].fname);
+-		outtoc.tracks[trknum].frames = sz / trksize;
+-		outtoc.tracks[trknum].padframes = 0;
+-
+-		if (trknum != 0)
+-		{
+-			const int dif = outtoc.tracks[trknum].physframeofs - (outtoc.tracks[trknum-1].frames + outtoc.tracks[trknum-1].physframeofs);
+-			outtoc.tracks[trknum-1].frames += dif;
+-			outtoc.tracks[trknum-1].padframes = dif;
+-		}
+-
+@@ -2300,3 +2275,19 @@
+-		// offset parameter, not used
+-		if (token[0])
+-			paramcnt++;
++		char *end = nullptr;
++		const uint64_t offset = strtoull(token, &end, 10);
++		const uint64_t size = get_file_size(outinfo.track[trknum].fname);
++		if (!token[0] || *end || offset > UINT32_MAX || size <= offset
++				|| (size - offset) % trksize || (size - offset) / trksize > UINT32_MAX)
++			return chd_file::error::INVALID_DATA;
++		++paramcnt;
++		outinfo.track[trknum].offset = offset;
++		outtoc.tracks[trknum].frames = (size - offset) / trksize;
++		if (trknum)
++		{
++			auto &prev = outtoc.tracks[trknum - 1];
++			const uint64_t start = outtoc.tracks[trknum].physframeofs;
++			const uint64_t previousEnd = uint64_t(prev.physframeofs) + prev.frames;
++			if (start < previousEnd)
++				return chd_file::error::INVALID_DATA;
++			prev.padframes = start - previousEnd;
++			prev.frames += prev.padframes;
++		}
+@@ -2319 +2310 @@
+-	bool missing_tracks = trackcnt != numtracks;
++	bool missing_tracks = trackcnt != numtracks || infile->error();
+@@ -2341,2 +2332 @@
+-	/* close the input TOC */
+-	delete infile;
++	infile.reset();
+@@ -2371 +2361 @@
+-std::error_condition cdrom_file::parse_cue(std::string_view tocfname, toc &outtoc, track_input_info &outinfo)
++std::error_condition cdrom_file::parse_cue(std::string_view tocfname, toc &outtoc, track_input_info &outinfo, const std::function<bool()>& cancelled)
+@@ -2383 +2373 @@
+-	hostfs::File *infile = hostfs::storage().openFile(path, "rt");
++	std::unique_ptr<hostfs::File> infile(hostfs::storage().openFile(path, "rt"));
+@@ -2386 +2376 @@
+-		return std::error_condition(errno, std::generic_category());
++		return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -2409,0 +2400,2 @@
++		if (cancelled && cancelled())
++			return std::errc::operation_canceled;
+@@ -2417,0 +2410,3 @@
++		if (trknum < 0 && (!strcmp(token, "INDEX") || !strcmp(token, "PREGAP")
++				|| !strcmp(token, "POSTGAP") || !strcmp(token, "FLAGS")))
++			return chd_file::error::INVALID_DATA;
+@@ -2463,0 +2459,2 @@
++				if (trknum < 0)
++					return chd_file::error::INVALID_DATA;
+@@ -2491 +2488,2 @@
+-			/* found the data file for a track */
++			if (trknum + 1 >= MAX_TRACKS)
++				return chd_file::error::INVALID_DATA;
+@@ -2522 +2519,0 @@
+-					delete infile;
+@@ -2529 +2525,0 @@
+-				delete infile;
+@@ -2538 +2534,4 @@
+-			trknum = strtoul(token, nullptr, 10) - 1;
++			const auto number = strtoul(token, nullptr, 10);
++			if (number > MAX_TRACKS || number != trknum + 2 || lastfname.empty())
++				return chd_file::error::INVALID_DATA;
++			++trknum;
+@@ -2596 +2594,0 @@
+-				delete infile;
+@@ -2684,2 +2682,3 @@
+-	/* close the input CUE */
+-	delete infile;
++	if (infile->error() || trknum < 0)
++		return chd_file::error::INVALID_DATA;
++	infile.reset();
+@@ -2723,0 +2723,2 @@
++			if (tlen <= outinfo.track[trknum].offset || (tlen - outinfo.track[trknum].offset) % (outtoc.tracks[trknum].datasize + outtoc.tracks[trknum].subsize))
++				return chd_file::error::INVALID_DATA;
+@@ -2731 +2732 @@
+-			if (outtoc.tracks[trknum].frames == 0)
++			if (outinfo.track[trknum+1].idx[0] <= outinfo.track[trknum].idx[0])
+@@ -2752,0 +2754,2 @@
++			if (tlen % (outtoc.tracks[trknum].datasize + outtoc.tracks[trknum].subsize))
++				return chd_file::error::INVALID_DATA;
+--- a/src/osd/modules/file/stdfile.cpp
++++ b/src/osd/modules/file/stdfile.cpp
+@@ -86 +86 @@
+-			return std::error_condition(errno, std::generic_category());
++			return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -95 +95 @@
+-			return std::error_condition(errno, std::generic_category());
++			return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -112 +112 @@
+-			return std::error_condition(errno, std::generic_category());
++			return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -121 +121 @@
+-			return std::error_condition(errno, std::generic_category());
++			return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -138 +138 @@
+-			return std::error_condition(errno, std::generic_category());
++			return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -149 +149 @@
+-		if (!m_file->flush())
++		if (m_file->flush())
+@@ -152 +152 @@
+-			return std::error_condition(errno, std::generic_category());
++			return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -188 +188 @@
+-		return std::error_condition(errno, std::generic_category());
++		return std::error_condition(errno ? errno : EIO, std::generic_category());
+@@ -233 +233 @@
+-		return std::error_condition(errno, std::generic_category());
++		return std::error_condition(errno ? errno : EIO, std::generic_category());
+--- a/src/lib/util/chdcodec.cpp
++++ b/src/lib/util/chdcodec.cpp
+@@ -324 +323,0 @@ private:
+-	flac_encoder        m_encoder;
+@@ -1631,6 +1629,0 @@ chd_cd_flac_compressor::chd_cd_flac_compressor(chd_file &chd, uint32_t hunkbytes
+-	// configure the encoder
+-	m_encoder.set_sample_rate(44100);
+-	m_encoder.set_num_channels(2);
+-	m_encoder.set_block_size(blocksize((hunkbytes / cdrom_file::FRAME_SIZE) * cdrom_file::MAX_SECTOR_DATA));
+-	m_encoder.set_strip_metadata(true);
+-
+@@ -1676,4 +1669,10 @@ uint32_t chd_cd_flac_compressor::compress(const uint8_t *src, uint32_t srclen, u
+-	// reset and encode the audio portion
+-	m_encoder.reset(dest, hunkbytes());
+-	uint8_t *buffer = &m_buffer[0];
+-	if (!m_encoder.encode_interleaved(reinterpret_cast<int16_t *>(buffer), frames * cdrom_file::MAX_SECTOR_DATA/4, m_swap_endian))
++	// The bundled libFLAC allocates a new 32 KiB bitwriter buffer on each
++	// initialization but only frees it on encoder deletion. Keep the encoder
++	// local to this hunk so repeated conversions cannot accumulate buffers.
++	flac_encoder encoder;
++	encoder.set_sample_rate(44100);
++	encoder.set_num_channels(2);
++	encoder.set_block_size(blocksize(frames * cdrom_file::MAX_SECTOR_DATA));
++	encoder.set_strip_metadata(true);
++	if (!encoder.reset(dest, hunkbytes())
++			|| !encoder.encode_interleaved(reinterpret_cast<int16_t *>(m_buffer.data()), frames * cdrom_file::MAX_SECTOR_DATA / 4, m_swap_endian))
+@@ -1682,2 +1681,3 @@ uint32_t chd_cd_flac_compressor::compress(const uint8_t *src, uint32_t srclen, u
+-	// finish up
+-	uint32_t complen = m_encoder.finish();
++	uint32_t complen = encoder.finish();
++	if (!complen || complen >= hunkbytes())
++		throw std::error_condition(chd_file::error::COMPRESSION_ERROR);

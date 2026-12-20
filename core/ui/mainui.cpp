@@ -178,9 +178,6 @@ bool mainui_rend_frame()
 			forceReinit = true;
 			return false;
 		}
-#ifndef TARGET_IPHONE
-		std::this_thread::sleep_for(std::chrono::milliseconds(16));
-#endif
 	}
 	else
 	{
@@ -273,6 +270,10 @@ void mainui_loop(bool forceStart)
 		const bool measure = traceHikaru && settings.platform.isHikaru() && !gui_is_open();
 		const auto frameStart = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 #endif
+		// Only the standalone loop needs a timer. iOS already uses a 60 Hz display link.
+		using Clock = std::chrono::steady_clock;
+		constexpr auto menuPeriod = std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1)) / 60;
+		const auto menuDeadline = gui_is_open() ? Clock::now() + menuPeriod : Clock::time_point{};
 		const bool rendered = mainui_rend_frame();
 #ifdef USE_HIKARU
 		const auto renderEnd = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -329,6 +330,10 @@ void mainui_loop(bool forceStart)
 			int newApi = renderApi(config::RendererType);
 			if (newApi != prevApi || forceReinit)
 			{
+#if defined(__ANDROID__) && defined(USE_VULKAN) && defined(USE_OPENGL)
+				// initRenderApi already tries both APIs while it still has the native window.
+				switchRenderApi();
+#else
 				try {
 					switchRenderApi();
 				} catch (const FlycastException& e) {
@@ -346,6 +351,7 @@ void mainui_loop(bool forceStart)
 						throw;
 					}
 				}
+#endif
 			}
 			mainui_init();
 			if (!gui_is_open() && custom_texture.needsRefresh())
@@ -363,6 +369,9 @@ void mainui_loop(bool forceStart)
 		}
 
 		fc_profiler::endThread(config::ProfilerFrameWarningTime);
+		// Presentation can already have waited for VSync. Only idle for the unused budget.
+		if (rendered && mainui_enabled && gui_is_open() && Clock::now() < menuDeadline)
+			gui_wait_for_menu_input(menuDeadline);
 	}
 
 	mainui_term();

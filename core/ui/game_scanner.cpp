@@ -18,6 +18,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "game_scanner.h"
+#include "json.hpp"
 #include "hw/naomi/naomi_roms.h"
 #include "imgread/disc_image.h"
 #include "stdclass.h"
@@ -42,7 +43,80 @@ static bool operator<(const GameMedia &left, const GameMedia &right)
 			|| (left.arcade == right.arcade && i18n::locale()(left.name, right.name));
 }
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(GameMedia, name, path, fileName, gameName, desc, developer,
+		publisher, genre, players, releaseDate, manualPath, arcade, device, system, size)
+
 namespace {
+
+// One JSON record per line keeps large libraries from needing a second full
+// in-memory copy as a JSON tree. Only a complete, atomically published scan is reusable.
+constexpr int LibraryCacheVersion = 1;
+constexpr size_t MaxCacheRecord = 4 * 1024 * 1024;
+
+bool loadLibraryCache(const std::string& path, const nlohmann::json& settings,
+		std::vector<GameMedia>& games, const std::atomic<bool>& running)
+{
+	try {
+		std::unique_ptr<hostfs::File> file(hostfs::storage().openFile(path, "rb"));
+		if (!file)
+			return false;
+		std::string line;
+		const auto readRecord = [&]() {
+			char chunk[4096];
+			line.clear();
+			while (running && file->gets(chunk, sizeof(chunk)))
+			{
+				line += chunk;
+				if (line.size() > MaxCacheRecord)
+					break;
+				if (!line.empty() && line.back() == '\n')
+					return nlohmann::json::parse(line);
+			}
+			return nlohmann::json();
+		};
+		const auto header = readRecord();
+		if (header.at("version") != LibraryCacheVersion || header.at("settings") != settings
+				|| !header.at("count").is_number_unsigned())
+			return false;
+		const auto count = header.at("count").get<u64>();
+		while (games.size() < count && running)
+		{
+			GameMedia game = readRecord().get<GameMedia>();
+			if (game.path.empty() || game.device)
+				return false;
+			games.push_back(std::move(game));
+		}
+		return running && file->tell() == file->size();
+	} catch (const nlohmann::json::exception&) {
+		// A stale or truncated snapshot must never publish a partial library.
+	} catch (const hostfs::StorageException&) {
+	}
+	return false;
+}
+
+bool saveLibraryCache(const std::string& path, const nlohmann::json& settings,
+		const std::vector<GameMedia>& games, const std::atomic<bool>& running)
+{
+	try {
+		hostfs::AtomicFile staging(hostfs::storage(), path);
+		std::unique_ptr<hostfs::File> file(staging.takeFile());
+		const auto writeRecord = [&](const nlohmann::json& record) {
+			std::string line = record.dump();
+			line += '\n';
+			return line.size() <= MaxCacheRecord && file->write(line.data(), 1, line.size()) == line.size();
+		};
+		if (!file || !writeRecord({{"version", LibraryCacheVersion}, {"settings", settings}, {"count", games.size()}}))
+			return false;
+		for (const auto& game : games)
+			if (!running || !writeRecord(game))
+				return false;
+		return file->close() && running && staging.publish();
+	} catch (const nlohmann::json::exception&) {
+		// Preserve the previous snapshot if a file name cannot be encoded as UTF-8.
+	} catch (const hostfs::StorageException&) {
+	}
+	return false;
+}
 
 std::string trimAndUnescapeXml(const std::string& value)
 {
@@ -485,68 +559,94 @@ void GameScanner::fetch_game_list()
 		return;
 	if (scan_thread && scan_thread->joinable())
 		scan_thread->join();
+	const bool scanContent = config::LibraryScanOnStartup.get() || rescanRequested;
 	running = true;
 	// A scan owns its configuration and working list. Sort and publish in batches
 	// so large libraries do not shift thousands of rich records for every file.
-	scan_thread = std::make_unique<std::thread>([this, paths = config::ContentPath.get(),
+	scan_thread = std::make_unique<std::thread>([this, scanContent, paths = config::ContentPath.get(),
+			cachePath = get_writable_data_path("library-scan.jsonl"),
 			gamelistPath = config::GameListPath.get(), artworkPath = config::BoxartPath.get(),
 			hideLegacy = config::HideLegacyNaomiRoms.get(),
 			hideDrives = config::loadBool("config", "HideCdromDrives", false)]()
 		{
 			ThreadName _("GameScanner");
-			if (arcade_games.empty())
-				for (int gameid = 0; Games[gameid].name != nullptr; gameid++)
-				{
-					const Game *game = &Games[gameid];
-					arcade_games[game->name] = game;
-					if (game->gdrom_name != nullptr)
-						arcade_gdroms.insert(game->gdrom_name);
-				}
+			const nlohmann::json cacheSettings = {
+				{ "paths", paths }, { "gamelistPath", gamelistPath }, { "artworkPath", artworkPath },
+				{ "hideLegacy", hideLegacy }
+			};
 			std::vector<GameMedia> result;
-			for (const auto& path : paths)
+			if (!scanContent)
 			{
-				try {
-					add_game_directory(path, hideLegacy, result);
-				} catch (const hostfs::StorageException& e) {
-					// ignore
+				if (!loadLibraryCache(cachePath, cacheSettings, result, running))
+				{
+					result.clear();
+					if (running && !paths.empty())
+						os_notify(i18n::T("No saved library available. Use Rescan Content in Library settings."), 6000);
+				}
+			}
+			else
+			{
+				bool cacheable = true;
+				if (arcade_games.empty())
+					for (int gameid = 0; Games[gameid].name != nullptr; gameid++)
+					{
+						const Game *game = &Games[gameid];
+						arcade_games[game->name] = game;
+						if (game->gdrom_name != nullptr)
+							arcade_gdroms.insert(game->gdrom_name);
+					}
+				for (const auto& path : paths)
+				{
+					try {
+						add_game_directory(path, hideLegacy, result);
+					} catch (const hostfs::StorageException&) {
+						cacheable = false;
+					}
+					if (!running)
+						break;
 				}
 				if (!running)
-					break;
+					return;
+				bool initialSnapshot = false;
+				if (!result.empty())
+				{
+					LockGuard _(mutex);
+					initialSnapshot = std::none_of(game_list.begin(), game_list.end(), [](const GameMedia& game) {
+						return !game.device && !game.path.empty();
+					});
+				}
+				if (initialSnapshot)
+				{
+					// Cold metadata/manual storage and optical-drive probing can take seconds.
+					// Show configured games first; refreshes retain their previous
+					// complete snapshot until all enrichment and device discovery finish.
+					std::stable_sort(result.begin(), result.end());
+					LockGuard _(mutex);
+					if (!running)
+						return;
+					game_list = result;
+					++generation;
+				}
+				const GameListMetadataMap metadata = parseGamelistMetadata(gamelistPath);
+				if (!running)
+					return;
+				const std::unordered_map<std::string, std::string> manualIndex = buildManualPathIndex(artworkPath);
+				for (GameMedia& game : result)
+				{
+					if (!running)
+						return;
+					populateMetadata(game, metadata, manualIndex, gamelistPath);
+				}
+				if (!initialSnapshot || !metadata.empty())
+					std::stable_sort(result.begin(), result.end());
+				// Cache ROMs only. BIOS and optical drives are discovered each session.
+				if (cacheable && running && !paths.empty())
+					cacheable = saveLibraryCache(cachePath, cacheSettings, result, running);
+				if (!cacheable && running)
+					os_notify(i18n::T("Library could not be saved. Check your folders and rescan."), 6000);
 			}
 			if (!running)
 				return;
-			bool initialSnapshot = false;
-			if (!result.empty())
-			{
-				LockGuard _(mutex);
-				initialSnapshot = std::none_of(game_list.begin(), game_list.end(), [](const GameMedia& game) {
-					return !game.device && !game.path.empty();
-				});
-			}
-			if (initialSnapshot)
-			{
-				// Cold metadata/manual storage and optical-drive probing can take seconds.
-				// Show configured games first; refreshes retain their previous
-				// complete snapshot until all enrichment and device discovery finish.
-				std::stable_sort(result.begin(), result.end());
-				LockGuard _(mutex);
-				if (!running)
-					return;
-				game_list = result;
-				++generation;
-			}
-			const GameListMetadataMap metadata = parseGamelistMetadata(gamelistPath);
-			if (!running)
-				return;
-			const std::unordered_map<std::string, std::string> manualIndex = buildManualPathIndex(artworkPath);
-			for (GameMedia& game : result)
-			{
-				if (!running)
-					return;
-				populateMetadata(game, metadata, manualIndex, gamelistPath);
-			}
-			if (!initialSnapshot || !metadata.empty())
-				std::stable_sort(result.begin(), result.end());
 			std::string dcbios = hostfs::findFlash("dc_", "%bios.bin;%boot.bin");
 			{
 				if (!hideDrives)

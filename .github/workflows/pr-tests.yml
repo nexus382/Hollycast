@@ -50,6 +50,9 @@ jobs:
       - name: Run project CTest checks
         run: LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build-unit-tests-debug --output-on-failure --no-tests=error -R '^(hikaru_|updater_|libretro_storage)' -E '^updater_linux_install$'
 
+      - name: Run CHD converter tests
+        run: LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build-unit-tests-debug --output-on-failure --no-tests=error -R '^chd_conversion$'
+
   macos-unit-tests:
     runs-on: macos-latest
     steps:
@@ -78,3 +81,6 @@ jobs:
 
       - name: Run project CTest checks
         run: ctest --test-dir build-unit-tests-debug -C Debug --output-on-failure --parallel 4 --no-tests=error -R '^(hikaru_|updater_|libretro_storage)'
+
+      - name: Run CHD converter tests
+        run: ctest --test-dir build-unit-tests-debug -C Debug --output-on-failure --no-tests=error -R '^chd_conversion$'

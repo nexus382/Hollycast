@@ -3,6 +3,7 @@
 #include "ui/game_scanner.h"
 #include "cfg/option.h"
 #include "oslib/oslib.h"
+#include "stdclass.h"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -19,14 +20,18 @@ protected:
 		oldGamelist = config::GameListPath.get();
 		oldArtwork = config::BoxartPath.get();
 		oldHideLegacy = config::HideLegacyNaomiRoms.get();
+		oldScanOnStartup = config::LibraryScanOnStartup.get();
+		oldDataPath = get_writable_data_path("");
 		oldHideDrives = config::loadStr("config", "HideCdromDrives");
 		directory = std::filesystem::temp_directory_path()
 				/ ("hollycast-scan-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-		std::filesystem::create_directories(directory);
+		std::filesystem::create_directories(directory / "data");
+		set_user_data_dir((directory / "data").string());
 		config::ContentPath = std::vector<std::string>{directory.string()};
 		config::GameListPath = "";
 		config::BoxartPath = "";
 		config::HideLegacyNaomiRoms = true;
+		config::LibraryScanOnStartup = true;
 		config::saveBool("config", "HideCdromDrives", false);
 	}
 	void TearDown() override {
@@ -35,11 +40,14 @@ protected:
 		config::GameListPath = oldGamelist;
 		config::BoxartPath = oldArtwork;
 		config::HideLegacyNaomiRoms = oldHideLegacy;
+		config::LibraryScanOnStartup = oldScanOnStartup;
+		set_user_data_dir(oldDataPath.empty() ? "." : oldDataPath);
 		if (oldHideDrives.empty()) config::deleteEntry("config", "HideCdromDrives");
 		else config::saveStr("config", "HideCdromDrives", oldHideDrives);
 		std::filesystem::remove_all(directory);
 	}
-	std::vector<GameMedia> games() {
+	std::vector<GameMedia> games() { return games(scanner); }
+	static std::vector<GameMedia> games(GameScanner& scanner) {
 		std::lock_guard<std::mutex> lock(scanner.get_mutex());
 		std::vector<GameMedia> result;
 		for (const auto& game : scanner.get_game_list())
@@ -49,8 +57,8 @@ protected:
 	GameScanner scanner{[] { return std::vector<std::string>{}; }};
 	std::filesystem::path directory;
 	std::vector<std::string> oldPaths;
-	std::string oldGamelist, oldArtwork, oldHideDrives;
-	bool oldHideLegacy;
+	std::string oldGamelist, oldArtwork, oldHideDrives, oldDataPath;
+	bool oldHideLegacy, oldScanOnStartup;
 };
 
 TEST_F(GameScannerTest, LabelsGamesByTheHardwareTheyRunOn)
@@ -104,6 +112,42 @@ TEST_F(GameScannerTest, RefreshFindsNewAndRemovedGamesEvenWhenTheCountIsUnchange
 	ASSERT_EQ(2u, refreshed.size());
 	EXPECT_EQ("Beta.gdi", refreshed.front().fileName);
 	EXPECT_GT(scanner.get_generation(), generation);
+}
+
+TEST_F(GameScannerTest, DisabledStartupUsesTheLastScanUntilManualRescan)
+{
+	const auto startLibrary = [](GameScanner& scanner) {
+		scanner.fetch_game_list();
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (scanner.is_scanning() && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		return !scanner.is_scanning();
+	};
+	config::saveBool("config", "HideCdromDrives", true);
+	std::ofstream(directory / "First.chd") << "fixture";
+	config::LibraryScanOnStartup = false;
+	ASSERT_TRUE(startLibrary(scanner));
+	EXPECT_TRUE(games().empty());
+
+	// A rescan from an empty library builds the first snapshot even with startup scanning disabled.
+	scanner.fetch_game_list_sync();
+	ASSERT_EQ(1u, games().size());
+	std::ofstream(directory / "Second.chd") << "fixture";
+
+	GameScanner reopened;
+	ASSERT_TRUE(startLibrary(reopened));
+	const auto cached = games(reopened);
+	ASSERT_EQ(1u, cached.size());
+	EXPECT_EQ("First.chd", cached.front().fileName);
+
+	reopened.fetch_game_list_sync();
+	ASSERT_EQ(2u, games(reopened).size());
+
+	GameScanner reopenedAfterRescan;
+	ASSERT_TRUE(startLibrary(reopenedAfterRescan));
+	const auto refreshed = games(reopenedAfterRescan);
+	ASSERT_EQ(2u, refreshed.size());
+	EXPECT_EQ("Second.chd", refreshed.back().fileName);
 }
 
 TEST_F(GameScannerTest, LargeNestedLibraryPublishesEveryGameAndACompletedGeneration)

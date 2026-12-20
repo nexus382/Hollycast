@@ -31,6 +31,7 @@
 #include "rend/osd.h"
 #include "rend/stereo_sbs.h"
 #include "cfg/cfg.h"
+#include "log/LogManager.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_stdlib.h"
@@ -110,6 +111,7 @@ using namespace i18n;
 #include <unistd.h>
 #endif
 #include <mutex>
+#include <condition_variable>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -238,16 +240,43 @@ struct MouseButtonEdge
 	ImVec2 position;
 	int button;
 	bool pressed;
+	bool touchscreen;
+	u64 receivedMs;
 };
 
-static std::mutex mouseInputMutex;
+struct PadButtonEdge
+{
+	ImGuiKey key;
+	bool pressed;
+	u64 receivedMs;
+};
+
+static constexpr struct {
+	u32 button;
+	ImGuiKey key;
+} menuPadBindings[] = {
+	{DC_BTN_B, ImGuiKey_GamepadFaceRight},
+	{DC_BTN_Y, ImGuiKey_GamepadFaceUp},
+	{DC_BTN_A, ImGuiKey_GamepadFaceDown},
+	{DC_DPAD_LEFT, ImGuiKey_GamepadDpadLeft},
+	{DC_DPAD_RIGHT, ImGuiKey_GamepadDpadRight},
+	{DC_DPAD_UP, ImGuiKey_GamepadDpadUp},
+	{DC_DPAD_DOWN, ImGuiKey_GamepadDpadDown},
+};
+
+static std::mutex menuInputMutex;
+static std::condition_variable menuInputReady;
+static bool menuInputPending;
+static u32 heldPadButtons;
+static u32 suppressedPadButtons;
+static std::vector<PadButtonEdge> padButtonEdges;
 static ImVec2 mousePosition;
 static u32 mouseButtons;
 static u32 suppressedMouseButtons;
 static float mouseWheel;
 static bool mouseInputTouchscreen;
-static bool mouseInputMenuOpen = true;
-static bool discardMouseEdges;
+static bool menuInputOpen = true;
+static bool discardMenuEdges;
 static bool cancelMouseInput;
 static std::vector<MouseButtonEdge> mouseButtonEdges;
 static bool mouseTouchscreen;
@@ -281,6 +310,9 @@ static std::atomic<PendingRestart> pendingRestart{PendingRestart::Idle};
 GameScanner scanner;
 static BackgroundGameLoader gameLoader;
 static LibrarySavestateCache librarySavestateCache;
+// The selected slot must not wait behind an inventory of the whole library.
+static LibrarySavestateCache pauseSlotCache;
+static std::atomic<bool> refreshPauseSlot{true};
 static std::future<bool> networkStatus;
 static Boxart boxart;
 
@@ -648,6 +680,67 @@ bool gui_mouse_captured() {
 	return io.WantCaptureMouse;
 }
 
+void gui_wait_for_menu_input(std::chrono::steady_clock::time_point deadline)
+{
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	// Native window messages are dispatched by os_DoEvents on this same thread.
+	const auto remaining = deadline - std::chrono::steady_clock::now();
+	if (remaining > std::chrono::steady_clock::duration::zero())
+		MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count()),
+				QS_KEY | QS_MOUSEBUTTON, MWMO_INPUTAVAILABLE);
+	return;
+#elif defined(USE_SDL)
+	// SDL pumps input on this thread. A null event leaves it queued for input_sdl_handle.
+	if (SDL_WasInit(SDL_INIT_VIDEO))
+	{
+		const auto remaining = deadline - std::chrono::steady_clock::now();
+		if (remaining <= std::chrono::steady_clock::duration::zero()
+				|| !SDL_WaitEventTimeout(nullptr, static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count())))
+			return;
+		// Motion and noisy axes must not uncap menu rendering.
+		if (SDL_HasEvents(SDL_KEYDOWN, SDL_KEYUP) || SDL_HasEvents(SDL_MOUSEBUTTONDOWN, SDL_MOUSEWHEEL)
+				|| SDL_HasEvents(SDL_JOYHATMOTION, SDL_JOYBUTTONUP) || SDL_HasEvents(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLERBUTTONUP)
+				|| SDL_HasEvents(SDL_FINGERDOWN, SDL_FINGERUP) || SDL_HasEvent(SDL_QUIT))
+			return;
+	}
+#endif
+	std::unique_lock lock(menuInputMutex);
+	menuInputReady.wait_until(lock, deadline, [] { return menuInputPending || !menuInputOpen; });
+}
+
+// Call with the input lock held. A press can arrive during presentation, before the wait starts.
+static void wakeMenu()
+{
+	menuInputPending = true;
+	menuInputReady.notify_one();
+}
+
+void gui_gamepad_button(u32 button, bool pressed)
+{
+	for (const auto& binding : menuPadBindings)
+	{
+		if (binding.button != button)
+			continue;
+		std::lock_guard lock(menuInputMutex);
+		// The Android input thread may run between two frames. Sample held state
+		// under the same lock as the queue, independently of the emulated pad.
+		if (((heldPadButtons & button) != 0) == pressed)
+			return;
+		if (pressed)
+			heldPadButtons |= button;
+		else
+			heldPadButtons &= ~button;
+		if (menuInputOpen && !(suppressedPadButtons & button))
+		{
+			padButtonEdges.push_back({binding.key, pressed, getTimeMs()});
+			wakeMenu();
+		}
+		if (!pressed)
+			suppressedPadButtons &= ~button;
+		break;
+	}
+}
+
 void gui_set_mouse_position(int x, int y, bool touchscreen, bool harnessInput)
 {
 	// Keep desktop activity outside disposable native sessions. The harness
@@ -656,10 +749,11 @@ void gui_set_mouse_position(int x, int y, bool touchscreen, bool harnessInput)
 		return;
 	// Native UI observations already use the framebuffer coordinates ImGui consumes.
 	const float scale = harnessInput ? 1.f : settings.display.pointScale;
-	std::lock_guard lock(mouseInputMutex);
+	std::lock_guard lock(menuInputMutex);
 	mousePosition = {std::round(x * scale), std::round(y * scale)};
 	mouseInputTouchscreen = touchscreen;
-	if (touchscreen && settingsTouchInputActive.load(std::memory_order_relaxed) && (mouseButtons & 1) != 0)
+	if (touchscreen && (mouseButtons & ~suppressedMouseButtons & 1) != 0
+			&& settingsTouchInputActive.load(std::memory_order_relaxed))
 		queueSettingsTouchSample(mousePosition, true);
 #ifndef LIBRETRO
 	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
@@ -682,11 +776,19 @@ void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harne
 		return;
 	if (button < 0 || button >= 32)
 		return;
-	std::lock_guard lock(mouseInputMutex);
+	std::lock_guard lock(menuInputMutex);
 	const u32 mask = 1u << button;
-	if (mouseInputMenuOpen && !touchscreen && button <= 3 && (suppressedMouseButtons & mask) == 0
+	const bool settingsTouch = touchscreen && button == 0 && settingsTouchInputActive.load(std::memory_order_relaxed);
+	if (menuInputOpen && button <= 3 && (suppressedMouseButtons & mask) == 0
 			&& ((mouseButtons & mask) != 0) != pressed)
-		mouseButtonEdges.push_back({mousePosition, button, pressed});
+	{
+		// Settings has a separate gesture queue to distinguish taps from scrolling.
+		if (settingsTouch)
+			queueSettingsTouchSample(mousePosition, pressed);
+		else
+			mouseButtonEdges.push_back({mousePosition, button, pressed, touchscreen, getTimeMs()});
+		wakeMenu();
+	}
 	if (pressed)
 		mouseButtons |= mask;
 	else
@@ -695,8 +797,6 @@ void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harne
 		suppressedMouseButtons &= ~mask;
 	}
 	mouseInputTouchscreen = touchscreen;
-	if (touchscreen && button == 0 && settingsTouchInputActive.load(std::memory_order_relaxed))
-		queueSettingsTouchSample(mousePosition, pressed);
 #ifndef LIBRETRO
 	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
 #endif
@@ -705,8 +805,10 @@ void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harne
 void gui_set_mouse_wheel(float delta) {
 	if (test_harness::controllerInputOwned())
 		return;
-	std::lock_guard lock(mouseInputMutex);
+	std::lock_guard lock(menuInputMutex);
 	mouseWheel += delta;
+	if (menuInputOpen)
+		wakeMenu();
 #ifndef LIBRETRO
 	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons, delta);
 #endif
@@ -717,7 +819,7 @@ void gui_cancel_mouse_input()
 {
 	if (test_harness::controllerInputOwned())
 		return;
-	std::lock_guard lock(mouseInputMutex);
+	std::lock_guard lock(menuInputMutex);
 	mouseButtonEdges.clear();
 	mousePosition = {-1.f, -1.f};
 	mouseButtons = suppressedMouseButtons = 0;
@@ -727,6 +829,13 @@ void gui_cancel_mouse_input()
 #ifndef LIBRETRO
 	postprocess::setShaderHostMouse(mousePosition.x, mousePosition.y, mouseButtons);
 #endif
+}
+
+// Limit diagnostics to the pause menu. Never trace typed input or library contents.
+static bool tracePauseInput()
+{
+	const auto logger = LogManager::GetInstance();
+	return gui_state == GuiState::Commands && logger && logger->IsListenerEnabled(LogListener::FILE_LISTENER);
 }
 
 static void gui_newFrame()
@@ -741,14 +850,19 @@ static void gui_newFrame()
 	float wheel = 0.f;
 	bool discardEdges, cancelInput;
 	std::vector<MouseButtonEdge> edges;
+	std::vector<PadButtonEdge> padEdges;
+	u32 padButtons;
 	{
-		std::lock_guard lock(mouseInputMutex);
+		std::lock_guard lock(menuInputMutex);
 		position = mousePosition;
 		mouseTouchscreen = mouseInputTouchscreen;
-		buttons = mouseButtons & ~(mouseTouchscreen ? 0u : suppressedMouseButtons);
+		buttons = mouseButtons & ~suppressedMouseButtons;
+		padButtons = heldPadButtons & ~suppressedPadButtons;
+		padEdges.swap(padButtonEdges);
+		menuInputPending = false;
 		if (io.WantCaptureMouse)
 			wheel = std::exchange(mouseWheel, 0.f);
-		discardEdges = std::exchange(discardMouseEdges, false);
+		discardEdges = std::exchange(discardMenuEdges, false);
 		cancelInput = std::exchange(cancelMouseInput, false);
 		edges.swap(mouseButtonEdges);
 	}
@@ -760,39 +874,42 @@ static void gui_newFrame()
 		auto& queue = GImGui->InputEventsQueue;
 		if (!queue.empty())
 		{
-			const auto end = std::remove_if(queue.begin(), queue.end(), [cancelInput](const ImGuiInputEvent& event) {
-				switch (event.Type)
-				{
-				case ImGuiInputEventType_MouseButton:
-					return cancelInput || event.MouseButton.MouseSource == ImGuiMouseSource_Mouse;
-				case ImGuiInputEventType_MousePos:
-					return cancelInput || event.MousePos.MouseSource == ImGuiMouseSource_Mouse;
-				case ImGuiInputEventType_MouseWheel:
-					return cancelInput || event.MouseWheel.MouseSource == ImGuiMouseSource_Mouse;
-				default:
-					return false;
-				}
+			const auto end = std::remove_if(queue.begin(), queue.end(), [discardEdges](const ImGuiInputEvent& event) {
+				return event.Type == ImGuiInputEventType_MouseButton || event.Type == ImGuiInputEventType_MousePos
+						|| event.Type == ImGuiInputEventType_MouseWheel
+						|| (discardEdges && event.Type == ImGuiInputEventType_Key && ImGui::IsGamepadKey(event.Key.Key));
 			});
 			if (end != queue.end())
 				queue.erase(end, queue.end());
 		}
-		if (cancelInput || io.MouseSource == ImGuiMouseSource_Mouse)
-		{
-			if (GImGui->ActiveIdSource == ImGuiInputSource_Mouse && ImGui::IsAnyMouseDown())
-				ImGui::ClearActiveID();
-			io.ClearInputMouse();
-			io.MouseCtrlLeftAsRightClick = false;
-		}
+		if (GImGui->ActiveIdSource == ImGuiInputSource_Mouse && ImGui::IsAnyMouseDown())
+			ImGui::ClearActiveID();
+		io.ClearInputMouse();
+		io.MouseCtrlLeftAsRightClick = false;
 	}
 
 	const auto mapPosition = [&](const ImVec2& point) {
 		return point.x >= 0 && point.x < settings.display.width && point.y >= 0 && point.y < settings.display.height
 				? imguiDriver->mapPointerPosition(point) : ImVec2(-FLT_MAX, -FLT_MAX);
 	};
+	// Trace on the render thread after releasing the input lock. ImGui may
+	// spread multiple presses from this batch across subsequent frames.
+	if ((!edges.empty() || !padEdges.empty()) && tracePauseInput())
+	{
+		const u64 now = getTimeMs();
+		const int frame = ImGui::GetFrameCount() + 1;
+		for (const auto& edge : edges)
+			NOTICE_LOG(INPUT, "[MenuInput] queued frame=%d %s button=%d down=%d x=%.0f y=%.0f age_ms=%u",
+					frame, edge.touchscreen ? "touch" : "mouse", edge.button, edge.pressed,
+					edge.position.x, edge.position.y, (unsigned)(now - edge.receivedMs));
+		for (const auto& edge : padEdges)
+			NOTICE_LOG(INPUT, "[MenuInput] queued frame=%d pad=%s down=%d age_ms=%u",
+					frame, ImGui::GetKeyName(edge.key), edge.pressed, (unsigned)(now - edge.receivedMs));
+	}
 	// Submit each button with its event position so ImGui can trickle fast clicks.
-	io.AddMouseSourceEvent(ImGuiMouseSource_Mouse);
 	for (const MouseButtonEdge& edge : edges)
 	{
+		io.AddMouseSourceEvent(edge.touchscreen ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
 		const ImVec2 point = mapPosition(edge.position);
 		io.AddMousePosEvent(point.x, point.y);
 		io.AddMouseButtonEvent(edge.button, edge.pressed);
@@ -823,13 +940,12 @@ static void gui_newFrame()
 	// bar while playing. Explicit native UI keys/mouse remain independent, and
 	// controller navigation is available after opening the emulator menu.
 	const bool padNavigation = !test_harness::controllerInputOwned() || gui_is_open();
-	io.AddKeyEvent(ImGuiKey_GamepadFaceRight, padNavigation && ((kcode[0] & DC_BTN_B) == 0));
-	io.AddKeyEvent(ImGuiKey_GamepadFaceUp, padNavigation && ((kcode[0] & DC_BTN_Y) == 0));
-	io.AddKeyEvent(ImGuiKey_GamepadFaceDown, padNavigation && ((kcode[0] & DC_BTN_A) == 0));
-	io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, padNavigation && ((kcode[0] & DC_DPAD_LEFT) == 0));
-	io.AddKeyEvent(ImGuiKey_GamepadDpadRight, padNavigation && ((kcode[0] & DC_DPAD_RIGHT) == 0));
-	io.AddKeyEvent(ImGuiKey_GamepadDpadUp, padNavigation && ((kcode[0] & DC_DPAD_UP) == 0));
-	io.AddKeyEvent(ImGuiKey_GamepadDpadDown, padNavigation && ((kcode[0] & DC_DPAD_DOWN) == 0));
+	if (padNavigation)
+		for (const auto& edge : padEdges)
+			io.AddKeyEvent(edge.key, edge.pressed);
+	// Reconcile held state after the edges, including input supplied by the harness.
+	for (const auto& binding : menuPadBindings)
+		io.AddKeyEvent(binding.key, padNavigation && (padButtons & binding.button) != 0);
 
 	float analog;
 	analog = padNavigation && joyx[0] < 0 ? -(float)joyx[0] / 32768.f : 0.f;
@@ -1499,6 +1615,34 @@ static void render_auto_load_dialog()
 	}
 }
 
+static const SavestateInfo *pauseSlotInfo(int slot, bool trace)
+{
+	static int lastSlot = -1;
+	static u64 lastGeneration = 0;
+	const u64 generation = dc_getSavestateGeneration();
+	if (refreshPauseSlot.exchange(false) || lastSlot != slot || lastGeneration != generation)
+	{
+		lastSlot = slot;
+		lastGeneration = generation;
+		// A missing state can require enumerating the ROM directory via Android's
+		// document provider. Share one background lookup (including misses) between
+		// the date and preview. A reset discards any late result for the previous slot.
+		pauseSlotCache.reset([slot, folders = hostfs::getSavestateFolders(), trace](
+				const std::string& path, const std::string& fileName) {
+			const u64 start = getTimeMs();
+			SavestateInfo state;
+			state.path = hostfs::getSavestatePathForGame(path, fileName, slot, folders);
+			if (!state.path.empty())
+				state.creationDate = dc_getStateCreationDateForPath(state.path);
+			if (trace)
+				NOTICE_LOG(INPUT, "[MenuInput] slot_lookup_ms=%u found=%d", (unsigned)(getTimeMs() - start), state.creationDate != 0);
+			return state;
+		});
+	}
+	const auto& state = pauseSlotCache.get(settings.content.path, settings.content.fileName);
+	return pauseSlotCache.busy() ? nullptr : &state;
+}
+
 static void gui_display_commands()
 {
 	fullScreenWindow(false);
@@ -1564,10 +1708,39 @@ static void gui_display_commands()
 		ImguiStyleVar _1{ImGuiStyleVar_FramePadding, ScaledVec2(12.f, 3.f)};
 
 		// Resume
-		if (IconButton(ICON_FA_PLAY, T("Resume"), ScaledVec2(buttonWidth, 50)).realize())
+		const bool resume = IconButton(ICON_FA_PLAY, T("Resume"), ScaledVec2(buttonWidth, 50)).realize();
+		const bool trace = tracePauseInput();
+		if (trace)
+		{
+			static int previousFrame = -1;
+			static u64 previousMs = 0;
+			const int frame = ImGui::GetFrameCount();
+			const u64 now = getTimeMs();
+			const bool touchDown = ImGui::IsMouseClicked(0);
+			const bool touchUp = ImGui::IsMouseReleased(0);
+			const bool padDown = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false);
+			const bool padUp = ImGui::IsKeyReleased(ImGuiKey_GamepadFaceDown);
+			if (previousFrame != frame - 1 || touchDown || touchUp || padDown || padUp || resume)
+			{
+				const ImVec2 pos = ImGui::GetMousePos();
+				const ImVec2 minPos = ImGui::GetItemRectMin();
+				const ImVec2 maxPos = ImGui::GetItemRectMax();
+				NOTICE_LOG(INPUT, "[MenuInput] frame=%d gap_ms=%u pointer_down=%d up=%d xy=%.0f,%.0f pad_down=%d up=%d "
+						"Resume rect=%.0f,%.0f-%.0f,%.0f hovered=%d focused=%d active=%d activated=%d",
+						frame, previousFrame == frame - 1 ? (unsigned)(now - previousMs) : 0,
+						touchDown, touchUp, ImGui::IsMousePosValid(&pos) ? pos.x : -1.f, ImGui::IsMousePosValid(&pos) ? pos.y : -1.f,
+						padDown, padUp, minPos.x, minPos.y, maxPos.x, maxPos.y,
+						ImGui::IsItemHovered(), ImGui::IsItemFocused(), ImGui::IsItemActive(), resume);
+			}
+			previousFrame = frame;
+			previousMs = now;
+		}
+		if (resume)
 		{
 			GamepadDevice::load_system_mappings();
-			gui_resume_game();
+			const bool resumed = gui_resume_game();
+			if (trace)
+				NOTICE_LOG(INPUT, "[MenuInput] resumed=%d loading=%d", resumed, gui_state == GuiState::Loading);
 		}
 		// Cheats
 		{
@@ -1657,9 +1830,11 @@ static void gui_display_commands()
 			else if (config::RewindEnable && !canStepBack)
 				ImGui::TextWrapped("%s", T("No earlier rewind snapshot available. Play a little longer to record history."));
 
-			DisabledScope _{!dc_savestateAllowed()};
-			ImguiStateTexture savestatePic;
-			time_t savestateDate = dc_getStateCreationDate(config::SavestateSlot);
+			const bool allowed = dc_savestateAllowed();
+			DisabledScope _{!allowed};
+			const int selectedSlot = config::SavestateSlot;
+			const SavestateInfo *state = allowed && gui_state == GuiState::Commands ? pauseSlotInfo(selectedSlot, trace) : nullptr;
+			const time_t savestateDate = state ? state->creationDate : 0;
 
 			// Load State
 			{
@@ -1689,13 +1864,15 @@ static void gui_display_commands()
 			ImGui::SameLine(0, spacingW);
 			if (ImGui::ArrowButton("##next-slot", ImGuiDir_Right))
 				gui_cycleSaveStateSlot(1);
+			if (allowed && (!state || selectedSlot != config::SavestateSlot))
+				ImGui::TextDisabled("%s", T("Loading..."));
+			else if (savestateDate == 0)
+				ImGui::TextDisabled("%s", T("Empty"));
+			else
 			{
-				if (savestateDate == 0)
-					ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "%s", T("Empty"));
-				else
-					ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "%s", timeToShortDateTimeString(savestateDate).c_str());
+				ImGui::TextDisabled("%s", timeToShortDateTimeString(savestateDate).c_str());
+				ImguiStateTexture(selectedSlot, state->path).draw(ScaledVec2(buttonWidth, 0.f));
 			}
-			savestatePic.draw(ScaledVec2(buttonWidth, 0.f));
 		}
 
 		ImGui::Columns(1, nullptr, false);
@@ -3633,7 +3810,9 @@ static void gui_display_content()
 	ImguiStyleVar contentPadding(ImGuiStyleVar_WindowPadding, customChrome ? ImVec2(0, 0) : ImGui::GetStyle().WindowPadding);
 
     ImGui::Begin("##main", nullptr, ImGuiWindowFlags_NoDecoration);
-	static library::View libraryView = library::View::All;
+	static library::ViewSelection selection;
+	const bool showSystemSelectors = config::LibraryShowSystemSelectors.get();
+	library::View& libraryView = selection.active(showSystemSelectors);
 	static bool themedDcnet = false;
 	static SettingsUI::TextFilter filter;
 	bool openSearch = false, openMenu = false;
@@ -3767,7 +3946,8 @@ static void gui_display_content()
 		return;
 	}
 
-	const struct { const char* label; library::View view; } filters[] = {
+	constexpr int generalFilterCount = 3;
+	const struct LibraryFilter { const char* label; library::View view; } allFilters[] = {
 		{T("All Games"), library::View::All},
 		{T("Continue Playing"), library::View::ContinuePlaying},
 		{T("Favourites"), library::View::Favourites},
@@ -3778,6 +3958,7 @@ static void gui_display_content()
 		{"System SP", library::View::SystemSP},
 		{"Hikaru", library::View::Hikaru},
 	};
+	const ImSpan<const LibraryFilter> filters(allFilters, showSystemSelectors ? IM_COUNTOF(allFilters) : generalFilterCount);
 	if (customLayout != nullptr && customLayout->themedChrome())
 	{
 		// Compact chrome is a shared layout option, independent of package identity.
@@ -3822,7 +4003,7 @@ static void gui_display_content()
 			controlsWidth += ImGui::CalcTextSize(item.label).x + ImGui::GetStyle().FramePadding.x * 2 + spacing;
 		const float startX = ImGui::GetWindowContentRegionMax().x - controlsWidth;
 		const bool alignRight = ImGui::GetItemRectMax().x + spacing < ImGui::GetWindowPos().x + startX;
-		for (size_t i = 0; i < std::size(filters); ++i)
+		for (int i = 0; i < filters.size(); ++i)
 		{
 			if (i == 0 && alignRight) ImGui::SameLine(startX);
 			else placeInline(filters[i].label);
@@ -3878,21 +4059,19 @@ static void gui_display_content()
 				const float navY = windowPos.y + rect.y * windowSize.y;
 				const float navW = rect.w * windowSize.x;
 				const float rowStep = ImGui::GetFrameHeight() + uiScaled(6);
-				const char* navLabels[] = {T("All Games"), T("Continue Playing"), T("Favourites")};
-				const library::View navViews[] = {library::View::All, library::View::ContinuePlaying, library::View::Favourites};
-				for (int i = 0; i < 3; i++)
+				for (int i = 0; i < generalFilterCount; i++)
 				{
 					ImGui::SetCursorScreenPos(ImVec2(navX, navY + i * rowStep));
-					const bool selected = libraryView == navViews[i];
+					const bool selected = libraryView == filters[i].view;
 					if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
-					if (ImGui::Button(navLabels[i], ImVec2(navW, 0)))
+					if (ImGui::Button(filters[i].label, ImVec2(navW, 0)))
 					{
-						libraryView = navViews[i];
+						libraryView = filters[i].view;
 						librarySavestateCacheInvalidated = true;
 					}
 					if (selected) ImGui::PopStyleColor();
 				}
-				ImGui::SetCursorScreenPos(ImVec2(navX, navY + 3 * rowStep + uiScaled(6)));
+				ImGui::SetCursorScreenPos(ImVec2(navX, navY + generalFilterCount * rowStep + uiScaled(6)));
 				if (ImGui::Button(ICON_FA_GEAR "##themeSettingsHidden", ImVec2(navW, 0)))
 					gui_setState(GuiState::Settings);
 			}
@@ -5783,6 +5962,7 @@ void gui_cancel_load() {
 
 void gui_term()
 {
+	SettingsNew::shutdownChdConversionWorker();
 	save_transfer::stop();
 #ifdef USE_GGPO
 	netplayLobby = {};
@@ -5802,6 +5982,7 @@ void gui_term()
 		themes::stopBrowser();
 		scanner.stop();
 		librarySavestateCache.stop();
+		pauseSlotCache.stop();
 		ImguiFileTexture::stopImageLoader();
 		clearThumbnailCache();
 		gui_resetFontReferences();
@@ -6000,6 +6181,8 @@ void gui_setState(GuiState newState)
 		pendingRackLaunch.reset();
 	if (gui_state != newState)
 	{
+		if (newState == GuiState::Commands)
+			refreshPauseSlot = true;
 		if (gui_state == GuiState::VJoyEditCommands)
 			// Menu navigation cancels unsaved edits; Done has already ended the session.
 			vgamepad::stopEditing(true);
@@ -6009,16 +6192,17 @@ void gui_setState(GuiState newState)
 		resetLibraryGameInfoHover();
 	}
 	{
-		std::lock_guard lock(mouseInputMutex);
-		const bool menuOpen = newState != GuiState::Closed;
-		if (mouseInputMenuOpen != menuOpen)
+		std::lock_guard lock(menuInputMutex);
+		if (gui_state != newState)
 		{
-			mouseInputMenuOpen = menuOpen;
+			menuInputOpen = newState != GuiState::Closed;
 			mouseButtonEdges.clear();
-			discardMouseEdges = true;
-			// A button held across the gameplay boundary belongs to the old UI.
-			if (!mouseInputTouchscreen)
-				suppressedMouseButtons = mouseButtons;
+			padButtonEdges.clear();
+			discardMenuEdges = true;
+			// Neither queued clicks nor held buttons should activate the next screen.
+			suppressedMouseButtons = mouseButtons;
+			suppressedPadButtons = heldPadButtons;
+			wakeMenu();
 		}
 		gui_state = newState;
 		settingsTouchInputActive.store(newState == GuiState::Settings, std::memory_order_relaxed);
