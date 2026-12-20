@@ -54,13 +54,19 @@ enum class ChdPage
 	Converter,
 };
 
+static constexpr const char *kScopes[] = {
 #ifdef __ANDROID__
-static constexpr std::array<const char*, 4> kScopes = {{
-	"ISO",
-	"ISO Folder",
-	"GDI/CUE Folder",
-	"GDI/CUE Whole Folder",
-}};
+	"Single ROM (ISO or CDI)",
+#else
+	"Single ROM",
+#endif
+	"Folder of mixed roms",
+#ifdef __ANDROID__
+	"One CUE/BIN or GDI game folder",
+#endif
+};
+
+#ifdef __ANDROID__
 static constexpr std::array<const char*, 3> kCompressionProfiles = {{
 	"Fast",
 	"High Compression",
@@ -84,12 +90,6 @@ static constexpr std::array<const char*, 3> kBenchmarkProfileColumns = {{
 static constexpr const char *kCompressionProfileSummary = "Fast, High Compression, and Max / Archive profiles.";
 static int s_compressionProfile = 0;
 #else
-static constexpr std::array<const char*, 4> kScopes = {{
-	"Single ROM",
-	"Single ROM Folder",
-	"Whole Folder",
-	"Game Folders",
-}};
 static constexpr std::array<const char*, 4> kCompressionProfiles = {{
 	"Fast",
 	"Balanced / Recommended",
@@ -530,109 +530,52 @@ static void renderStoragePickers()
 
 static int normalizedScope()
 {
-	return std::clamp(s_scope, 0, (int)kScopes.size() - 1);
+	return std::clamp(s_scope, 0, (int)std::size(kScopes) - 1);
 }
 
 static const char* scopeLabel(int scope)
 {
-	return kScopes[std::clamp(scope, 0, (int)kScopes.size() - 1)];
+	return kScopes[std::clamp(scope, 0, (int)std::size(kScopes) - 1)];
 }
-
-#ifndef __ANDROID__
-static bool isWholeFolderScope(int scope)
-{
-	return scope == 2 || scope == 3;
-}
-#endif
-
-#ifdef __ANDROID__
-static bool isIsoConversionScope(int scope)
-{
-	const int normalized = std::clamp(scope, 0, (int)kScopes.size() - 1);
-	return normalized == 0 || normalized == 1;
-}
-
-static bool isFolderScanScope(int scope)
-{
-	const int normalized = std::clamp(scope, 0, (int)kScopes.size() - 1);
-	return normalized == 1 || normalized == 3;
-}
-
-#endif
 
 static const char* scopeDescription(int scope)
 {
-	switch (std::clamp(scope, 0, (int)kScopes.size() - 1))
-	{
-	case 0:
+	if (scope == 1)
+		return "Convert all ISO, CDI, CUE and GDI images in this folder and its subfolders. Companion tracks stay with their game.";
 #ifdef __ANDROID__
-		return "Pick one ISO. For GDI or CUE images, select the containing folder instead.";
+	if (scope == 2)
+		return "Select the folder containing one CUE or GDI and its tracks. For multiple games, use Folder of mixed roms.";
+	return "Select one ISO or CDI file. For games with separate tracks, choose the CUE/BIN or GDI folder option.";
 #else
-		return "Pick one ISO, CUE, BIN, or GDI file. Companion track files are resolved from the same folder.";
+	return "Select an ISO, CDI, CUE or GDI file. For games with separate tracks, select the CUE or GDI and Hollycast will find the tracks.";
 #endif
-	case 1:
-#ifdef __ANDROID__
-		return "Pick one folder and convert only ISO files found directly inside it.";
-#else
-		return "Pick one game folder and convert the first supported ROM set found inside it.";
-#endif
-	case 2:
-#ifdef __ANDROID__
-		return "Pick one game folder and convert the first supported GDI or CUE/BIN set found inside it. ISO files are skipped here.";
-#else
-		return "Pick one folder and convert every supported ROM set found directly inside it.";
-#endif
-	case 3:
-#ifdef __ANDROID__
-		return "Pick one folder and convert every supported GDI or CUE/BIN set found directly inside it. ISO files are skipped here.";
-#else
-		return "Pick a library folder to convert disc images in its immediate game subfolders.";
-#endif
-	default:
-		return "";
-	}
 }
 
 static std::vector<std::string> collectSourcesForScope(const std::string& path, int scope)
 {
 	if (hostfs::storage().getFileInfo(path).isDirectory != (scope != 0))
 		return {};
-#ifndef __ANDROID__
-	if (scope == 3)
+	auto sources = chdconvert::collectConvertibleSources(path, scope == 1, conversionCancelled);
+#ifdef __ANDROID__
+	if (scope != 1)
 	{
-		// Scan one level only. Each game's descriptor owns its companion tracks.
-		std::vector<std::string> games;
-		for (const auto& entry : hostfs::storage().listContent(path))
-		{
-			if (conversionCancelled())
-				return {};
-			if (!entry.isDirectory)
-				continue;
-			auto files = chdconvert::collectConvertibleSources(entry.path, false, conversionCancelled);
-			games.insert(games.end(), files.begin(), files.end());
-		}
-		std::sort(games.begin(), games.end());
-		return games;
+		// A document grant covers one file. Companion tracks require a tree grant.
+		sources.erase(std::remove_if(sources.begin(), sources.end(), [scope](const std::string& source) {
+			const auto kind = chdconvert::probeSource(source).kind;
+			const bool standalone = kind == chdconvert::SourceKind::Iso || kind == chdconvert::SourceKind::Cdi;
+			return standalone != (scope == 0);
+		}), sources.end());
+		if (sources.size() > 1)
+			throw std::runtime_error("Multiple disc images found. Choose Folder of mixed roms.");
 	}
 #endif
-	auto sources = chdconvert::collectConvertibleSources(path, false, conversionCancelled);
-#ifdef __ANDROID__
-	sources.erase(std::remove_if(sources.begin(), sources.end(), [scope](const std::string& source) {
-		return (chdconvert::probeSource(source).kind == chdconvert::SourceKind::Iso) != isIsoConversionScope(scope);
-	}), sources.end());
-	const bool single = !isFolderScanScope(scope);
-#else
-	const bool single = !isWholeFolderScope(scope);
-#endif
-	if (single && sources.size() > 1)
-		sources.resize(1);
 	return sources;
 }
 
 static size_t compressionProfileCountForScope(int scope)
 {
 #ifdef __ANDROID__
-	if (isIsoConversionScope(scope))
+	if (scope == 0)
 		return 2;
 #endif
 	return kCompressionProfileValues.size();
@@ -677,13 +620,9 @@ static chdconvert::CompressionProfile currentCompressionProfile()
 
 static const char* currentCompressionStack()
 {
-#ifdef __ANDROID__
-	const chdconvert::SourceKind kind = isIsoConversionScope(normalizedScope()) ? chdconvert::SourceKind::Iso :
-		(s_hasPlan && s_lastPlan.probe.kind != chdconvert::SourceKind::Iso ? s_lastPlan.probe.kind : chdconvert::SourceKind::CueBin);
-#else
-	const chdconvert::SourceKind kind = s_hasPlan ? s_lastPlan.probe.kind :
-		chdconvert::SourceKind::CueBin;
-#endif
+	const auto kind = s_hasPlan ? s_lastPlan.probe.kind : chdconvert::SourceKind::Unknown;
+	if (kind == chdconvert::SourceKind::Unknown || normalizedScope() == 1)
+		return "Selected automatically for each disc";
 	return chdconvert::describeCompressionStack(s_isoAsCd && kind == chdconvert::SourceKind::Iso
 			? chdconvert::SourceKind::CueBin : kind, currentCompressionProfile());
 }
@@ -776,7 +715,7 @@ static void runJob(Job job, const std::string& path, int scope, const std::strin
 
 	chdconvert::ConversionPlan plan;
 	if (sources.empty())
-		plan.probe.summary = "No supported sources match the selected scope.";
+		plan.probe.summary = "No supported disc images found. Check the ROM input and source path.";
 	else
 	{
 		plan = chdconvert::planConversion(sources.front());
@@ -1113,7 +1052,7 @@ static void renderHeroCard()
 	ImGui::PopFont();
 
 	ImGui::PushFont(settingsTitleFont != nullptr ? settingsTitleFont : ImGui::GetFont());
-	ImGui::TextWrapped("Convert GDI and CUE disc sets to CHD. For standalone ISOs, choose DVD or data CD. Use a CUE sheet for mixed-mode CDs.");
+	ImGui::TextWrapped("Convert CDI, GDI and CUE disc images to CHD. For standalone ISOs, choose DVD or data CD. Use a CUE sheet for mixed-mode CDs.");
 	ImGui::PopFont();
 	ImGui::Spacing();
 	ImGui::TextDisabled("%s", s_statusText.c_str());
@@ -1124,7 +1063,7 @@ static void renderHeroCard()
 		ImGui::TableNextColumn();
 		ImGui::BeginGroup();
 		header("Input Support");
-		ImGui::TextWrapped(".gdi, .cue/.bin, and .iso.");
+		ImGui::TextWrapped(".iso, .cdi, .cue/.bin and .gdi.");
 		ImGui::EndGroup();
 
 		ImGui::TableNextColumn();
@@ -1156,7 +1095,7 @@ static void renderOverviewTab()
 		header("Conversion");
 		ImGui::BulletText("Select extracted disc images and a writable output folder.");
 		ImGui::BulletText("Original files and existing outputs are preserved.");
-		ImGui::BulletText("CDI images and compressed archives are unsupported.");
+		ImGui::BulletText("Use Preconvert check to verify CDI layouts. Extract archives first.");
 
 		ImGui::TableNextColumn();
 		header("Benchmarks");
@@ -1182,6 +1121,25 @@ static void requestChdConversionCancel()
 	addTrace("CANCEL", "Cancellation requested.");
 }
 
+static void conversionHelp(const char *text)
+{
+	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)
+			&& ImGui::BeginTooltip())
+	{
+		ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24);
+		ImGui::TextUnformatted(text);
+		ImGui::PopTextWrapPos();
+		ImGui::EndTooltip();
+	}
+}
+
+static bool conversionButton(const char *label, const char *help, float height = 0)
+{
+	const bool pressed = ImGui::Button(label, ImVec2(-1, height));
+	conversionHelp(help);
+	return pressed;
+}
+
 static void renderConverterTab()
 {
 	renderStoragePickers();
@@ -1196,22 +1154,35 @@ static void renderConverterTab()
 		ImGui::BeginDisabled(s_conversionRunning.load());
 		header("Source and Output");
 
-		ImGui::TextUnformatted("Conversion scope");
+		ImGui::TextUnformatted("ROM input");
 		ImGui::SetNextItemWidth(-1.0f);
-		if (ImGui::Combo("##chd_scope", &s_scope, kScopes.data(), (int)kScopes.size()))
+		const bool scopeOpen = ImGui::BeginCombo("##chd_scope", currentScopeLabel());
+		if (scopeOpen)
 		{
-			const int maxProfileIndex = (int)activeCompressionProfileCount() - 1;
-			s_compressionProfile = std::clamp(s_compressionProfile, 0, maxProfileIndex);
-			s_hasPlan = false;
-			s_queue.clear();
-			setStatus("Scope updated.");
+			for (int i = 0; i < (int)std::size(kScopes); ++i)
+			{
+				const bool selected = i == s_scope;
+				if (ImGui::Selectable(kScopes[i], selected) && !selected)
+				{
+					s_scope = i;
+					assignSourcePath("");
+					setStatus("Select a source.");
+				}
+				conversionHelp(scopeDescription(i));
+				if (selected)
+					ImGui::SetItemDefaultFocus();
+			}
+			ImGui::EndCombo();
 		}
+		else
+			conversionHelp(scopeDescription(s_scope));
 		ImGui::TextWrapped("%s", scopeDescription(s_scope));
 #ifndef __ANDROID__
-		if (isWholeFolderScope(s_scope) && std::thread::hardware_concurrency() >= 4)
+		if (s_scope == 1 && std::thread::hardware_concurrency() >= 4)
 		{
 			if (ImGui::Checkbox("Convert two games at once", &s_parallelGames))
 				s_hasPlan = false;
+			conversionHelp("Share CPU workers between two games to speed up batches. Turn off to convert one at a time.");
 			ImGui::TextWrapped("Benchmarks and low-space conversions run one at a time.");
 		}
 #endif
@@ -1220,6 +1191,7 @@ static void renderConverterTab()
 			s_hasPlan = false;
 			s_queue.clear();
 		}
+		conversionHelp("Enable only for standalone data CD images. Leave off for DVD ISOs. CUE, GDI and CDI use their own layouts.");
 		ImGui::TextWrapped("Leave unchecked for DVDs intended for other systems. Use a CUE sheet for mixed-mode CDs.");
 
 		ImGui::Spacing();
@@ -1227,12 +1199,13 @@ static void renderConverterTab()
 		ImGui::SetNextItemWidth(-1.0f);
 		if (ImGui::InputText("##chd_source", &s_sourcePathText))
 			assignSourcePath(s_sourcePathText);
-		if (ImGui::Button("Browse source", ImVec2(-1, 0)))
+		conversionHelp("Enter the path to the selected file or folder, or use Browse source.");
+		if (conversionButton("Browse source", "Choose the game or folder to convert using the selected ROM input."))
 		{
 			setStatus("Opening source picker...");
 			requestSourcePicker();
 		}
-		if (ImGui::Button("Preconvert check", ImVec2(-1, 0)))
+		if (conversionButton("Preconvert check", "Scan for missing tracks, duplicate names, existing outputs and available space before converting."))
 			startJob(Job::Preview);
 
 		ImGui::Spacing();
@@ -1240,7 +1213,8 @@ static void renderConverterTab()
 		ImGui::SetNextItemWidth(-1.0f);
 		if (ImGui::InputText("##chd_output", &s_outputPathText))
 			assignOutputPath(s_outputPathText);
-		if (ImGui::Button("Browse output", ImVec2(-1, 0)))
+		conversionHelp("Enter a writable folder for the converted games.");
+		if (conversionButton("Browse output", "Choose where to save the CHD files. Existing files are preserved."))
 		{
 			setStatus("Opening output picker...");
 			requestOutputPicker();
@@ -1252,6 +1226,12 @@ static void renderConverterTab()
 		const size_t activeProfileCount = activeCompressionProfileCount();
 		const int maxProfileIndex = (int)activeProfileCount - 1;
 		s_compressionProfile = std::clamp(s_compressionProfile, 0, maxProfileIndex);
+		static constexpr const char *profileHelp[] = {
+			"Fast uses fewer codecs to minimize conversion time.",
+			"Balanced tries additional codecs for everyday use.",
+			"High adds slower compression to reduce output size.",
+			"Archive tries the most codecs. Expect higher CPU use and longer conversions."
+		};
 		if (ImGui::BeginCombo("##chd_compression_profile", compressionProfileLabelAt((size_t)s_compressionProfile)))
 		{
 			for (size_t profileIndex = 0; profileIndex < activeProfileCount; profileIndex++)
@@ -1262,25 +1242,24 @@ static void renderConverterTab()
 					s_compressionProfile = (int)profileIndex;
 					setStatus("Compression profile updated.");
 				}
+				conversionHelp(profileHelp[static_cast<size_t>(compressionProfileAt(profileIndex))]);
 				if (selected)
 					ImGui::SetItemDefaultFocus();
 			}
 			ImGui::EndCombo();
 		}
-		static constexpr const char *profileHelp[] = {
-			"Fast uses fewer codecs to minimize conversion time.",
-			"Balanced tries additional codecs for everyday use.",
-			"High adds slower compression to reduce output size.",
-			"Archive tries the most codecs. Expect higher CPU use and longer conversions."
-		};
+		else
+			conversionHelp(profileHelp[static_cast<size_t>(currentCompressionProfile())]);
 		ImGui::TextWrapped("%s", profileHelp[static_cast<size_t>(currentCompressionProfile())]);
 		ImGui::TextWrapped("Stack for detected media: %s", currentCompressionStack());
 
 		ImGui::Spacing();
 		header("File Handling");
 		ImGui::Checkbox("Verify CHD before saving", &s_verify);
+		conversionHelp("Read back the complete CHD and check its contents before keeping it. This adds time.");
 		ImGui::TextWrapped("Reads the entire result and checks data and metadata before publishing.");
 		ImGui::Checkbox("Allow conversion with a low-space warning", &s_allowLowSpace);
+		conversionHelp("Proceed even if estimated space is low. Conversion can fail if the drive fills up.");
 		ImGui::TextWrapped("Original files are preserved. Existing outputs are skipped.");
 		ImGui::TextWrapped("Extract .zip or .7z archives before converting.");
 
@@ -1298,15 +1277,10 @@ static void renderConverterTab()
 		ImGui::Spacing();
 		ImGui::TextUnformatted("Current configuration");
 		ImGui::Separator();
-		ImGui::Text("Scope: %s", currentScopeLabel());
+		ImGui::Text("ROM input: %s", currentScopeLabel());
 		ImGui::Text("Compression: %s", chdconvert::describeCompressionProfile(currentCompressionProfile()));
 		ImGui::Text("Compression stack: %s", currentCompressionStack());
 		ImGui::TextUnformatted("Original files: preserved");
-#ifdef __ANDROID__
-		ImGui::Text("Folder scan: %s", isFolderScanScope(s_scope) ? "Yes" : "No");
-#else
-		ImGui::Text("Whole folder scan: %s", isWholeFolderScope(s_scope) ? "Yes" : "No");
-#endif
 		ImGui::TextWrapped("Source: %s", s_sourcePathText.empty() ? "not selected" : s_sourcePathText.c_str());
 		ImGui::TextWrapped("Output: %s", s_outputPathText.empty() ? "not selected" : s_outputPathText.c_str());
 		ImGui::Spacing();
@@ -1320,9 +1294,9 @@ static void renderConverterTab()
 		ImGui::EndChild();
 
 		ImGui::Spacing();
-		if (ImGui::Button("Run conversion now", ImVec2(-1, uiScaled(34.0f))))
+		if (conversionButton("Run conversion now", "Convert ready games with the selected compression profile. Original files are kept.", uiScaled(34.0f)))
 			startJob(Job::Convert);
-		if (ImGui::Button("Benchmark all profiles", ImVec2(-1, uiScaled(34.0f))))
+		if (conversionButton("Benchmark all profiles", "Write a separate CHD for every profile to compare size and time. This needs extra disk space.", uiScaled(34.0f)))
 			startJob(Job::Benchmark);
 		ImGui::EndDisabled();
 
@@ -1353,12 +1327,12 @@ static void renderConverterTab()
 			}
 		}
 		if (!s_conversionRunning.load() && !s_lastRunWasBenchmark && canRetry
-				&& ImGui::Button("Retry failed conversions", ImVec2(-1, 0)))
+				&& conversionButton("Retry failed conversions", "Run only the failed games again after fixing their files or freeing disk space."))
 			startJob(Job::Retry);
 #if !defined(__ANDROID__) && !defined(TARGET_IPHONE)
 		auto& platform = ImGui::GetPlatformIO();
 		if (!s_conversionRunning.load() && !s_outputPath.empty() && platform.Platform_OpenInShellFn
-				&& ImGui::Button("Open output folder", ImVec2(-1, 0)))
+				&& conversionButton("Open output folder", "Show the selected destination in your file manager."))
 		{
 			std::error_code error;
 			const auto folder = std::filesystem::absolute(std::filesystem::u8path(s_outputPath), error);
@@ -1370,7 +1344,7 @@ static void renderConverterTab()
 
 		if (s_conversionRunning.load())
 		{
-			if (ImGui::Button("Cancel conversion", ImVec2(-1, uiScaled(34.0f))))
+			if (conversionButton("Cancel conversion", "Stop active and queued conversions. Finished files are kept and unfinished outputs are discarded.", uiScaled(34.0f)))
 				requestChdConversionCancel();
 		}
 
@@ -1537,7 +1511,7 @@ static void renderConverterTab()
 		}
 		ImGui::Spacing();
 		ImGui::TextUnformatted("Trace");
-		if (ImGui::Button("Clear trace", ImVec2(-1, 0)))
+		if (conversionButton("Clear trace", "Clear the messages below. Files and conversion progress are unaffected."))
 		{
 			std::lock_guard<std::mutex> lock(s_conversionMutex);
 			s_traceLines.clear();
@@ -1563,12 +1537,16 @@ void renderChdSystemTab()
 	flushAsyncStatus();
 	if (ImGui::BeginTabBar("CHDSystemTabs", ImGuiTabBarFlags_NoTooltip | ImGuiTabBarFlags_FittingPolicyScroll))
 	{
-		if (ImGui::BeginTabItem(pageName(ChdPage::Overview)))
+		const bool showOverview = ImGui::BeginTabItem(pageName(ChdPage::Overview));
+		conversionHelp("Learn about supported disc images and compression options.");
+		if (showOverview)
 		{
 			renderOverviewTab();
 			ImGui::EndTabItem();
 		}
-		if (ImGui::BeginTabItem(pageName(ChdPage::Converter)))
+		const bool showConverter = ImGui::BeginTabItem(pageName(ChdPage::Converter));
+		conversionHelp("Choose games, convert them to CHD and compare compression profiles.");
+		if (showConverter)
 		{
 			renderConverterTab();
 			ImGui::EndTabItem();

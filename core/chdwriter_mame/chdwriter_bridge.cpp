@@ -18,6 +18,7 @@
  */
 #include "chdwriter_bridge.h"
 
+#include "../deps/chdpsr/cdipsr.h"
 #include "log/Log.h"
 #include "oslib/storage.h"
 #include "stdclass.h"
@@ -510,6 +511,79 @@ static bool verifyStaged(hostfs::File& stream, uint64_t size, std::string& messa
 	return true;
 }
 
+static std::error_condition parseCdi(const std::string& path, cdrom_file::toc& toc,
+		cdrom_file::track_input_info& tracks, const std::function<bool()>& cancelled)
+{
+	const auto invalid = std::make_error_condition(std::errc::invalid_argument);
+	std::unique_ptr<hostfs::File> file(hostfs::storage().openFile(path, "rb"));
+	image_s image{};
+	if (!file || hostfs::storage().getFileInfo(path).size > INT32_MAX
+			|| !CDI_init(file.get(), &image, path.c_str()) || image.header_offset <= 0
+			|| image.header_offset > image.length - 8 || !CDI_get_sessions(file.get(), &image)
+			|| !image.sessions || image.sessions > 2)
+		return invalid;
+
+	const auto header = file->tell() - 2;
+	uint64_t offset = 0;
+	uint64_t nextFad = 150;
+	for (unsigned session = 0; session < image.sessions; ++session)
+	{
+		if (!CDI_get_tracks(file.get(), &image) || !image.tracks
+				|| image.tracks > cdrom_file::MAX_TRACKS - toc.numtrks || (session && image.tracks != 1))
+			return invalid;
+		for (unsigned i = 0; i < image.tracks; ++i)
+		{
+			if (cancelled && cancelled())
+				return std::make_error_condition(std::errc::operation_canceled);
+			track_s src{};
+			if (!CDI_read_track(file.get(), &image, &src) || file->tell() > image.length - 8
+					|| src.length <= 0 || src.pregap_length < 0 || src.total_length <= 0
+					|| uint64_t(src.length) + src.pregap_length != uint64_t(src.total_length))
+				return invalid;
+
+			// CHD starts at FAD 150. Its reader reconstructs the MIL-CD session gap
+			// before the final data track, so reject layouts that would shift sectors.
+			const uint32_t gap = src.pregap_length;
+			if (toc.numtrks)
+				nextFad += session ? std::max(11400u, gap + 11250u) : gap;
+			if (uint64_t(src.start_lba) + gap != nextFad)
+				return invalid;
+			nextFad += src.length;
+
+			auto& track = toc.tracks[toc.numtrks];
+			auto& input = tracks.track[toc.numtrks];
+			if (src.mode == 0 && src.sector_size == 2352)
+				track.trktype = cdrom_file::CD_TRACK_AUDIO;
+			else if (src.mode == 1 && (src.sector_size == 2048 || src.sector_size == 2352))
+				track.trktype = src.sector_size == 2048 ? cdrom_file::CD_TRACK_MODE1 : cdrom_file::CD_TRACK_MODE1_RAW;
+			else if (src.mode == 2 && (src.sector_size == 2336 || src.sector_size == 2352))
+				track.trktype = src.sector_size == 2336 ? cdrom_file::CD_TRACK_MODE2 : cdrom_file::CD_TRACK_MODE2_RAW;
+			else
+				return invalid;
+
+			const uint64_t end = offset + uint64_t(src.total_length) * src.sector_size;
+			if (end > uint64_t(header))
+				return invalid;
+			input.fname = path;
+			input.swap = src.mode == 0;
+			input.offset = offset + (toc.numtrks ? 0 : gap * src.sector_size);
+			track.frames = toc.numtrks ? src.total_length : src.length;
+			track.datasize = src.sector_size;
+			track.subtype = track.pgsub = cdrom_file::CD_SUB_NONE;
+			track.pregap = toc.numtrks ? gap : 0;
+			track.pgtype = track.trktype;
+			track.pgdatasize = track.pregap ? track.datasize : 0;
+			offset = end;
+			++toc.numtrks;
+		}
+		CDI_skip_next_session(file.get(), &image);
+	}
+	const bool milCd = toc.numtrks > 1 && toc.tracks[toc.numtrks - 1].trktype != cdrom_file::CD_TRACK_AUDIO;
+	if (milCd != (image.sessions == 2) || offset != uint64_t(header))
+		return invalid;
+	return {};
+}
+
 static bool convert(Mode mode, const std::string& inputPath, const std::string& outputPath,
 	std::string& message, CompressionProfile profile,
 	const std::function<void(double, double, const std::string&)>& progress,
@@ -537,7 +611,8 @@ static bool convert(Mode mode, const std::string& inputPath, const std::string& 
 	{
 		// A SAF document ID need not contain the display name or its extension.
 		const auto ext = get_file_extension(storage.getFileInfo(inputPath).name);
-		auto error = ext == "gdi" ? cdrom_file::parse_gdi(inputPath, toc, tracks, cancelled)
+		auto error = ext == "cdi" ? parseCdi(inputPath, toc, tracks, cancelled)
+								: ext == "gdi" ? cdrom_file::parse_gdi(inputPath, toc, tracks, cancelled)
 								: ext == "iso" ? cdrom_file::parse_iso(inputPath, toc, tracks)
 								: cdrom_file::parse_cue(inputPath, toc, tracks, cancelled);
 		if (error || !toc.numtrks || toc.numtrks > cdrom_file::MAX_TRACKS)
@@ -545,6 +620,11 @@ static bool convert(Mode mode, const std::string& inputPath, const std::string& 
 			if (error == std::errc::operation_canceled)
 			{
 				message = "Scan cancelled.";
+				return false;
+			}
+			if (ext == "cdi")
+			{
+				message = "Invalid CDI or unsupported session layout or sector size.";
 				return false;
 			}
 			// A parser can fail before it finalizes the track count.

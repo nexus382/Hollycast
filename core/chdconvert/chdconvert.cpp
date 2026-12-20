@@ -59,6 +59,8 @@ static SourceKind kindForExtension(const std::string& ext)
 		return SourceKind::CueBin;
 	if (ext == "iso")
 		return SourceKind::Iso;
+	if (ext == "cdi")
+		return SourceKind::Cdi;
 	return SourceKind::Unknown;
 }
 
@@ -178,6 +180,8 @@ const char *describeSourceKind(SourceKind kind)
 		return "GDI";
 	case SourceKind::CueBin:
 		return "CUE/BIN";
+	case SourceKind::Cdi:
+		return "CDI";
 	case SourceKind::Iso:
 		return "ISO";
 	case SourceKind::Unknown:
@@ -223,7 +227,7 @@ SourceProbe probeSource(const std::string& path)
 		}
 		if (probe.kind == SourceKind::Unknown)
 		{
-			probe.summary = "Select a GDI, CUE, BIN with a CUE sheet, or ISO.";
+			probe.summary = "Select an ISO, CDI, CUE or GDI file.";
 			return probe;
 		}
 		probe.summary = strprintf("Detected %s source: %s", describeSourceKind(probe.kind), info.name.c_str());
@@ -350,7 +354,7 @@ std::vector<std::string> collectConvertibleSources(const std::string& path, bool
 				continue;
 			if (ext == "iso")
 				hasIso = true;
-			else
+			else if (ext != "cdi")
 				descriptors.push_back(entry.path);
 			sources.insert(entry.path);
 		}
@@ -395,7 +399,7 @@ std::vector<std::string> collectSourceSetPaths(const std::string& path, const st
 		const ConversionPlan plan = planConversion(path);
 		if (!plan.canRunNow || plan.probe.primaryFile.empty())
 			return result;
-		if (plan.probe.kind == SourceKind::Iso)
+		if (plan.probe.kind == SourceKind::Iso || plan.probe.kind == SourceKind::Cdi)
 		{
 			addUniquePath(plan.probe.primaryFile);
 			return result;

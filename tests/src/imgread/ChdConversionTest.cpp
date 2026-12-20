@@ -86,6 +86,60 @@ protected:
 	}
 };
 
+TEST_F(ChdConversionTest, MixedFolderIncludesNestedGamesButNotCompanionTracks)
+{
+	fs::create_directories(root / "games" / "disc");
+	writeFile("one.iso", std::string(2048, 'a'));
+	writeFile("games/two.cdi", "invalid");
+	writeFile("games/disc/track.iso", std::string(2048, 'b'));
+	writeFile("games/disc/three.cue", "FILE \"track.iso\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n");
+	const auto found = chdconvert::collectConvertibleSources(root.string(), true);
+	ASSERT_EQ(3u, found.size());
+	for (const auto& path : found)
+		EXPECT_NE("track.iso", fs::path(path).filename().string());
+	EXPECT_FALSE(convert("games/two.cdi").success);
+	EXPECT_FALSE(fs::exists(root / "two.chd"));
+}
+
+TEST_F(ChdConversionTest, CdiPreservesSessionPregapAndAudioOrder)
+{
+	// DiscJuggler v2 with one audio track and one bootable Mode 2 track.
+	std::string data(150 * 2352, '\0');
+	data += std::string("ab") + std::string(2350, 'c');
+	data += std::string(150 * 2336, 'p') + std::string(2336, 'd');
+	const uint32_t header = data.size();
+	auto append = [&](uint32_t value, unsigned width = 4) {
+		for (unsigned i = 0; i < width; ++i)
+			data.push_back(static_cast<char>(value >> (8 * i)));
+	};
+	append(2, 2);
+	for (unsigned session = 0; session < 2; ++session)
+	{
+		append(1, 2);
+		append(0);
+		for (int i = 0; i < 2; ++i)
+			data.append("\0\0\1\0\0\0\xff\xff\xff\xff", 10);
+		data.append(30, '\0');
+		append(150);
+		append(1);
+		data.append(6, '\0');
+		append(session ? 2 : 0);
+		data.append(12, '\0');
+		append(session ? 11401 : 0);
+		append(151);
+		data.append(16, '\0');
+		append(session ? 1 : 2);
+		data.append(29 + 12, '\0');
+	}
+	append(0x80000004);
+	append(header);
+	writeFile("game.cdi", data);
+	ASSERT_NO_FATAL_FAILURE(readBack("game.cdi"));
+	EXPECT_EQ("ba", bytes.substr(0, 2));
+	checkTrack(CDROM_TRACK_METADATA2_TAG, 1, "PREGAP:150 PGTYPE:VMODE2 ");
+	EXPECT_EQ(std::string(2336, 'd'), bytes.substr((4 + 150) * 2448, 2336));
+}
+
 TEST_F(ChdConversionTest, MissingFinalGdiTrack)
 {
 	writeFile("track.bin", std::string(2048, 'a'));

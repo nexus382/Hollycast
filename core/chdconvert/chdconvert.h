@@ -30,6 +30,7 @@ enum class SourceKind
 	DreamcastGdi,
 	CueBin,
 	Iso,
+	Cdi,
 };
 
 enum class CompressionProfile
