@@ -310,6 +310,9 @@ static std::atomic<PendingRestart> pendingRestart{PendingRestart::Idle};
 GameScanner scanner;
 static BackgroundGameLoader gameLoader;
 static LibrarySavestateCache librarySavestateCache;
+// The selected slot must not wait behind an inventory of the whole library.
+static LibrarySavestateCache pauseSlotCache;
+static std::atomic<bool> refreshPauseSlot{true};
 static std::future<bool> networkStatus;
 static Boxart boxart;
 
@@ -1612,6 +1615,34 @@ static void render_auto_load_dialog()
 	}
 }
 
+static const SavestateInfo *pauseSlotInfo(int slot, bool trace)
+{
+	static int lastSlot = -1;
+	static u64 lastGeneration = 0;
+	const u64 generation = dc_getSavestateGeneration();
+	if (refreshPauseSlot.exchange(false) || lastSlot != slot || lastGeneration != generation)
+	{
+		lastSlot = slot;
+		lastGeneration = generation;
+		// A missing state can require enumerating the ROM directory via Android's
+		// document provider. Share one background lookup (including misses) between
+		// the date and preview. A reset discards any late result for the previous slot.
+		pauseSlotCache.reset([slot, folders = hostfs::getSavestateFolders(), trace](
+				const std::string& path, const std::string& fileName) {
+			const u64 start = getTimeMs();
+			SavestateInfo state;
+			state.path = hostfs::getSavestatePathForGame(path, fileName, slot, folders);
+			if (!state.path.empty())
+				state.creationDate = dc_getStateCreationDateForPath(state.path);
+			if (trace)
+				NOTICE_LOG(INPUT, "[MenuInput] slot_lookup_ms=%u found=%d", (unsigned)(getTimeMs() - start), state.creationDate != 0);
+			return state;
+		});
+	}
+	const auto& state = pauseSlotCache.get(settings.content.path, settings.content.fileName);
+	return pauseSlotCache.busy() ? nullptr : &state;
+}
+
 static void gui_display_commands()
 {
 	fullScreenWindow(false);
@@ -1799,9 +1830,11 @@ static void gui_display_commands()
 			else if (config::RewindEnable && !canStepBack)
 				ImGui::TextWrapped("%s", T("No earlier rewind snapshot available. Play a little longer to record history."));
 
-			DisabledScope _{!dc_savestateAllowed()};
-			ImguiStateTexture savestatePic;
-			time_t savestateDate = dc_getStateCreationDate(config::SavestateSlot);
+			const bool allowed = dc_savestateAllowed();
+			DisabledScope _{!allowed};
+			const int selectedSlot = config::SavestateSlot;
+			const SavestateInfo *state = allowed && gui_state == GuiState::Commands ? pauseSlotInfo(selectedSlot, trace) : nullptr;
+			const time_t savestateDate = state ? state->creationDate : 0;
 
 			// Load State
 			{
@@ -1831,13 +1864,15 @@ static void gui_display_commands()
 			ImGui::SameLine(0, spacingW);
 			if (ImGui::ArrowButton("##next-slot", ImGuiDir_Right))
 				gui_cycleSaveStateSlot(1);
+			if (allowed && (!state || selectedSlot != config::SavestateSlot))
+				ImGui::TextDisabled("%s", T("Loading..."));
+			else if (savestateDate == 0)
+				ImGui::TextDisabled("%s", T("Empty"));
+			else
 			{
-				if (savestateDate == 0)
-					ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "%s", T("Empty"));
-				else
-					ImGui::TextColored(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "%s", timeToShortDateTimeString(savestateDate).c_str());
+				ImGui::TextDisabled("%s", timeToShortDateTimeString(savestateDate).c_str());
+				ImguiStateTexture(selectedSlot, state->path).draw(ScaledVec2(buttonWidth, 0.f));
 			}
-			savestatePic.draw(ScaledVec2(buttonWidth, 0.f));
 		}
 
 		ImGui::Columns(1, nullptr, false);
@@ -5945,6 +5980,7 @@ void gui_term()
 		themes::stopBrowser();
 		scanner.stop();
 		librarySavestateCache.stop();
+		pauseSlotCache.stop();
 		ImguiFileTexture::stopImageLoader();
 		clearThumbnailCache();
 		gui_resetFontReferences();
@@ -6143,6 +6179,8 @@ void gui_setState(GuiState newState)
 		pendingRackLaunch.reset();
 	if (gui_state != newState)
 	{
+		if (newState == GuiState::Commands)
+			refreshPauseSlot = true;
 		if (gui_state == GuiState::VJoyEditCommands)
 			// Menu navigation cancels unsaved edits; Done has already ended the session.
 			vgamepad::stopEditing(true);

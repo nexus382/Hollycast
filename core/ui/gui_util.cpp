@@ -2106,7 +2106,9 @@ bool ImguiStateTexture::exists()
 
 ImTextureID ImguiStateTexture::getId()
 {
-	const std::string path = hostfs::getSavestatePath(slot, false);
+	if (resolvedPath.empty())
+		resolvedPath = hostfs::getSavestatePath(slot, false);
+	const std::string& path = resolvedPath;
 	if (const auto id = imguiDriver->getTexture(path))
 		return id;
 	const u64 revision = dc_getSavestateGeneration();
