@@ -2,6 +2,7 @@
     Created on: Oct 18, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -37,6 +38,26 @@
 
 void initRenderApi(void *window, void *display)
 {
+#if defined(__ANDROID__) && defined(USE_VULKAN) && defined(USE_OPENGL)
+	// Each API gets one attempt with the same native window, even for OIT selections.
+	const RenderType requested = config::RendererType;
+	const RenderType first = isVulkan(requested) || isOpenGL(requested) ? requested : RenderType::OpenGL;
+	const RenderType fallback = isVulkan(first) ? RenderType::OpenGL : RenderType::Vulkan;
+	for (RenderType api : { first, fallback })
+	{
+		config::RendererType = api;
+		try {
+			if (isVulkan(api))
+				VulkanContext::Create(window, display);
+			else
+				GLGraphicsContext::Create(window, display);
+			return;
+		} catch (const std::exception& e) {
+			WARN_LOG(RENDERER, "%s init failed: %s", isVulkan(api) ? "Vulkan" : "OpenGL", e.what());
+		}
+	}
+	config::RendererType = requested;
+#else
 #ifdef USE_METAL
 #if !defined(USE_OPENGL) && !defined(USE_VULKAN)
 	if (!isMetal(config::RendererType))
@@ -144,6 +165,7 @@ void initRenderApi(void *window, void *display)
 		} catch (const std::exception& e) {
 		}
 	}
+#endif
 #endif
 	throw FlycastException(i18n::T("Cannot initialize the graphics API"));
 }

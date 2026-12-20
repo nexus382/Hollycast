@@ -38,6 +38,7 @@ protected:
 	EGLGraphicsContext(void *window, void *display);
 	bool init();
 	void term();
+	void releaseEgl();
 	bool makeCurrent();
 	void changeSwapInterval();
 

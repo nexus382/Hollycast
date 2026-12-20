@@ -329,6 +329,10 @@ void mainui_loop(bool forceStart)
 			int newApi = renderApi(config::RendererType);
 			if (newApi != prevApi || forceReinit)
 			{
+#if defined(__ANDROID__) && defined(USE_VULKAN) && defined(USE_OPENGL)
+				// initRenderApi already tries both APIs while it still has the native window.
+				switchRenderApi();
+#else
 				try {
 					switchRenderApi();
 				} catch (const FlycastException& e) {
@@ -346,6 +350,7 @@ void mainui_loop(bool forceStart)
 						throw;
 					}
 				}
+#endif
 			}
 			mainui_init();
 			if (!gui_is_open() && custom_texture.needsRefresh())
