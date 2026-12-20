@@ -39,6 +39,22 @@ test('only successful same-repository master/dev platform pushes and dispatches 
   assert.equal(eligibleRun(run({ event: 'workflow_dispatch', head_branch: 'ci-candidate/pr-23-example' }), repository), false);
 });
 
+test('raw files retain their extensions and legacy Android ZIPs stay distinct', async () => {
+  const names = ['Hollycast-legacy-updater.apk', 'direct-Hollycast-android.apk', 'Hollycast-apple-darwin.zip',
+    'Hollycast-x86_64-w64-mingw32.zip', 'direct-Hollycast-linux-x64.AppImage', 'Hollycast-x86_64-pc-linux-gnu',
+    'Hollycast-switch-standalone', 'direct-Hollycast-switch.nro', 'flycast-uwp-x64', 'direct-Hollycast-uwp-x64.appx',
+    'direct-unknown.apk'];
+  const uploaded = [];
+  await publishRun(repository, run(), async path => {
+    if (path.includes('/tags/')) return notFound();
+    if (path.includes('/artifacts?')) return { artifacts: names.map((name, id) => ({ ...artifact, name, id: id + 1 })) };
+    return release();
+  }, async (_, item, name) => uploaded.push(name), []);
+  assert.deepEqual(uploaded, ['1-Hollycast-legacy-updater.apk.zip', '2-Hollycast-android.apk', '3-Hollycast-apple-darwin.zip',
+    '4-Hollycast-x86_64-w64-mingw32.zip', '5-Hollycast-linux-x64.AppImage', '6-Hollycast-x86_64-pc-linux-gnu.zip',
+    '8-Hollycast-switch.nro', '10-Hollycast-uwp-x64.appx']);
+});
+
 test('draft publication targets the exact commit and happens only after all uploads', async () => {
   const steps = [];
   const api = async (path, options) => {

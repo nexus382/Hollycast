@@ -44,7 +44,8 @@ function render() {
   for (const build of catalog.builds) {
     if (['master', 'dev'].includes(channel.value) ? build.channel !== 'ci' || build.branch !== channel.value :
       channel.value !== 'all' && build.channel !== channel.value) continue;
-    const files = build.files.filter(file => platform.value === 'all' || file.platform === platform.value);
+    const files = build.files.filter(file => platform.value === 'all' || file.platform === platform.value)
+      .map(file => file.direct || file);
     if (!files.length || (query && !`${build.title} ${build.branch || ''} ${build.commit || ''} ${files.map(file => file.name).join(' ')}`.toLowerCase().includes(query))) continue;
     count++;
     const group = build.channel === 'ci' ? build.branch : 'releases';
@@ -61,7 +62,7 @@ function render() {
     const platforms = [...new Set(files.filter(file => !file.support).map(file => file.platform === 'UWP' ? 'Xbox / UWP' : file.platform))].sort();
     heading.append(time, element('span', platforms.join(' · '), 'platforms'), element('span', 'Downloads & changes', 'row-action'));
     const content = element('div', '', 'build-content');
-    if (build.channel === 'ci') content.append(element('p', 'Public ZIP archives. Extract before use.', 'meta'));
+    if (build.channel === 'ci') content.append(element('p', 'Install APKs directly. Extract ZIP downloads before use.', 'meta'));
     const downloads = element('div', '', 'download-columns');
     for (const [device, label] of [['Android', 'Android'], ['Windows', 'Windows x64'], ['Linux', 'Linux AppImage'],
       ['macOS', 'macOS'], ['Switch', 'Switch'], ['UWP', 'Xbox One'], ['Linux ARM64 Libretro', 'Linux ARM64 Libretro']]) {

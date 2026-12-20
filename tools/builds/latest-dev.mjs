@@ -46,12 +46,17 @@ export async function publishLatestDev(repository, api, upload) {
   // Only uploaded assets from the selected, complete dev commit may enter the draft.
   const sources = new Map(releases.filter(release => !release.draft).flatMap(release =>
     release.assets.map(asset => [asset.browser_download_url, asset])));
-  const downloads = build.files.filter(file => !file.support).map(file => {
+  const downloads = build.files.filter(file => !file.support).map(entry => {
+    const file = entry.direct || entry;
     const asset = sources.get(file.url);
     if (!asset || !/^sha256:[a-f0-9]{64}$/.test(asset.digest) || !Number.isSafeInteger(asset.id)) {
       throw new Error(`Missing source asset or SHA256 digest: ${file.name}`);
     }
-    return { ...asset, name: filenames[file.platform] };
+    // Older complete builds may only have ZIPs. Never rename a ZIP to an APK.
+    const extension = /\.(apk|AppImage|nro|appx|msix)$/i.exec(file.name);
+    const filename = filenames[file.platform];
+    const name = extension ? filename.replace(/(?:\.apk)?\.zip$/, extension[0]) : filename;
+    return { ...asset, name };
   });
   const checksums = downloads.map(asset => `${asset.digest.slice(7)}  ${asset.name}\n`).join('');
   const checksumAsset = { name: 'SHA256SUMS.txt', text: checksums, size: Buffer.byteLength(checksums), digest: digest(checksums) };
@@ -62,8 +67,7 @@ export async function publishLatestDev(repository, api, upload) {
     `Development build from the **dev** branch. All downloads were built from the same commit.\n\n` +
     `[Source commit](${source}/commit/${build.commit}) · Build date: ${build.date}\n\n` +
     'These builds may be unstable. The Linux ARM64 Libretro download is a core for 64-bit RetroArch. ' +
-    'Extract ZIP downloads before use; some contain another ZIP archive. ' +
-    'SHA256SUMS.txt checks the downloaded ZIP files.\n\n' + build.notes;
+    'Extract ZIP downloads before use. SHA256SUMS.txt checks the downloaded files.\n\n' + build.notes;
   const tag = archiveTag(build.commit);
   let draft = releases.find(release => release.tag_name === tag) || await optional(api, `${base}/releases/tags/${tag}`);
   if (draft && !metadata(draft)) throw new Error(`Refusing to change unrelated release ${tag}`);
