@@ -33,6 +33,7 @@
 #include "theme_browser.h"
 #include "gui_util.h"
 #include "save_transfer.h"
+#include "vmu_editor/manager.h"
 #ifdef HOLLYCAST_TEST_HARNESS
 #include "test_harness.h"
 #include "test_harness_ui.h"
@@ -1324,6 +1325,7 @@ static void renderVmuCardManager()
 	static std::vector<hostfs::FileInfo> cachedVmuFiles;
 	static bool refreshVmuList = true;
 	static unsigned transferGeneration = 0;
+	static unsigned managerGeneration = 0;
 
 	const bool perGameEnabled = static_cast<bool>(config::PerGameVmu);
 
@@ -1333,11 +1335,13 @@ static void renderVmuCardManager()
 	if (perGameEnabled)
 		ImGui::TextDisabled("%s", T("Per Game VMU manages A1 automatically; other shared slots remain editable."));
 
-	if (refreshVmuList || transferGeneration != save_transfer::generation())
+	if (refreshVmuList || transferGeneration != save_transfer::generation()
+			|| managerGeneration != vmu_editor::ui::generation())
 	{
 		listVmuCardFiles(cachedVmuFiles);
 		refreshVmuList = false;
 		transferGeneration = save_transfer::generation();
+		managerGeneration = vmu_editor::ui::generation();
 	}
 
 	int selectedIndex = -1;
@@ -1351,6 +1355,8 @@ static void renderVmuCardManager()
 	}
 	const bool hasSelection = selectedIndex >= 0 && selectedIndex < static_cast<int>(cachedVmuFiles.size());
 	const std::string selectedName = hasSelection ? cachedVmuFiles[selectedIndex].name : "";
+	if (!game_started && ImGui::Button(T("Open VMU Save Manager")))
+		vmu_editor::ui::open(hasSelection ? cachedVmuFiles[selectedIndex].path : std::string());
 
 	int selectedBus = -1;
 	int selectedSlot = -1;
