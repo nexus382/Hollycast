@@ -647,6 +647,11 @@ void stop()
 	stagedInput.reset();
 }
 
+bool cardIOPending()
+{
+	return pending.valid() || pickerPending;
+}
+
 unsigned generation()
 {
 	return importGeneration;

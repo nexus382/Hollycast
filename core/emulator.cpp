@@ -954,8 +954,10 @@ void Emulator::unloadGame(bool allowAutoSave)
 		} catch (const FlycastException& e) {
 			ERROR_LOG(COMMON, "%s", e.what());
 		}
-		// Flush the VMU files to disk
-		mcfg_DestroyDevices(true);
+		if (state == Loaded)
+			mcfg_UnloadGame();
+		else
+			mcfg_DestroyDevices();
 		config::Settings::instance().reset();
 		config::Settings::instance().load(false);
 		settings.content.reset();
