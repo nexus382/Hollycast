@@ -21,33 +21,48 @@ constexpr unsigned MaxSaveBytes = UserBlocks * BlockSize;
 constexpr Byte DataFile = 0x33;
 constexpr Byte GameFile = 0xcc;
 
-struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Error : std::runtime_error
+{
+	using std::runtime_error::runtime_error;
+};
 
 // A File keeps the complete 32-byte directory record and all allocated data blocks.
 // A standalone VMS can have an unpadded final block; insert pads only that tail.
-struct File {
+struct File
+{
 	DirectoryEntry record{};
 	Bytes bytes;
 };
-struct Entry {
+
+struct Entry
+{
 	unsigned offset = 0;
 	DirectoryEntry record{};
 	std::vector<unsigned> chain;
 	std::string name, timestamp, issue;
 	unsigned blocks() const;
+
 	bool copyProtected() const { return record[1] != 0; }
 };
-struct Index {
+
+struct Index
+{
 	unsigned fat = 0, freeBlocks = 0;
 	std::vector<unsigned> vacant;
 	std::vector<Entry> entries;
 	std::string issue;
+
 	bool editable() const { return issue.empty(); }
 };
-struct Preview {
+
+struct Preview
+{
 	std::string title, description, app;
-	// 32x32 pixels, low byte red, high byte alpha, first frame only.
+	// One to three consecutive 32x32 frames, low byte red, high byte alpha.
+	static constexpr unsigned FramePixels = 32 * 32;
 	std::vector<std::uint32_t> icon;
+	unsigned animationSpeed = 0;
+	const std::uint32_t* frameAt(double seconds) const;
 };
 
 // inspect retains occupied rows even when their metadata, chain or icon is bad.
@@ -60,7 +75,8 @@ Bytes erase(const Bytes& image, unsigned offset);
 // Unlike insert (used to restore external packages), transfers enforce copy protection.
 Bytes copyTo(const Bytes& src, unsigned offset, const Bytes& dst);
 
-namespace detail {
+namespace detail
+{
 unsigned le16(const Byte* p);
 std::uint32_t le32(const Byte* p);
 void put16(Byte* p, unsigned x);
