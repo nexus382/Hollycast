@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "transaction.h"
+#include <algorithm>
 #include <exception>
 
 namespace vmu_editor
@@ -128,6 +129,36 @@ std::string backupCard(Store& s, const std::string& path, const Bytes& image)
 		return p;
 	}
 	throw Error("Too many adjacent backups. Move old backups elsewhere first.");
+}
+
+bool isBackupName(const std::string& name)
+{
+	std::string lower = name;
+	for (char& c : lower)
+		if (c >= 'A' && c <= 'Z')
+			c += 'a' - 'A';
+	const auto suffix = lower.rfind(".bak");
+	if (suffix == std::string::npos)
+		return false;
+	const auto number = lower.substr(suffix + 4);
+	if (!number.empty() &&
+	    (number.size() < 2 || number.size() > 4 || number[0] != '.' || number[1] == '0' ||
+	     !std::all_of(number.begin() + 1, number.end(), [](char c) { return c >= '0' && c <= '9'; })))
+		return false;
+	auto card = lower.substr(0, suffix);
+	if (card.size() >= 5 && card.compare(card.size() - 5, 5, ".auto") == 0)
+		card.resize(card.size() - 5);
+	return card.size() > 4 &&
+	       (card.compare(card.size() - 4, 4, ".bin") == 0 || card.compare(card.size() - 4, 4, ".vmu") == 0);
+}
+
+void restoreBackup(Store& s, const std::string& backup, const std::string& destination)
+{
+	idle(s);
+	require(!s.same(backup, destination), "Choose a new card filename.");
+	const auto bytes = s.read(backup, CardBytes);
+	require(bytes.size() == CardBytes, "Only complete 128 KiB backups can be restored.");
+	publishNew(s, destination, bytes, &backup);
 }
 
 void createNew(Store& s, const std::string& path, const Bytes& bytes)

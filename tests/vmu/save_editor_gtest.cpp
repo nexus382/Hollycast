@@ -26,6 +26,11 @@ TEST(VmuSaveEditor, ManualBackupSafety)
 	vmu_editor_test::manualBackups();
 }
 
+TEST(VmuSaveEditor, RestoreBackupSafety)
+{
+	vmu_editor_test::restoreBackups();
+}
+
 TEST(VmuSaveEditor, AutomaticBackupRetentionAndFailures)
 {
 	vmu_editor_test::automaticBackups();
@@ -178,6 +183,26 @@ TEST_F(VmuHostStore, BackupsOffLeavesManualAndAutomaticCopiesAlone)
 	EXPECT_EQ(store.read(previous, CardBytes), src);
 	EXPECT_EQ(store.read(manual, CardBytes), blank);
 	EXPECT_EQ(std::distance(fs::directory_iterator(folder), fs::directory_iterator()), 4);
+}
+
+TEST_F(VmuHostStore, RestoresBackupAsNewCardWhenOriginalIsMissing)
+{
+	const auto card = path("game.bin"), restored = path("restored.bin");
+	auto damaged = blank;
+	damaged[255 * BlockSize] = 0;
+	createNew(store, card, damaged);
+	const auto backup = backupCard(store, card, damaged);
+	ASSERT_TRUE(fs::remove(fs::u8path(card)));
+	restoreBackup(store, backup, restored);
+	EXPECT_EQ(store.read(restored, CardBytes), damaged);
+	EXPECT_EQ(store.read(backup, CardBytes), damaged);
+	EXPECT_FALSE(store.exists(card));
+	EXPECT_THROW(restoreBackup(store, backup, restored), Error);
+	EXPECT_EQ(store.read(restored, CardBytes), damaged);
+	MapleDevices[3][1] = std::make_shared<maple_sega_vmu>();
+	EXPECT_THROW(restoreBackup(store, backup, path("blocked.bin")), Error);
+	EXPECT_FALSE(store.exists(path("blocked.bin")));
+	MapleDevices[3][1].reset();
 }
 
 TEST_F(VmuHostStore, RefusesLinkedDestinations)

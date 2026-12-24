@@ -49,6 +49,10 @@ std::vector<std::string> commit(Store&, const Change& first, AutoBackup backup, 
                                 const Snapshot* witness = nullptr);
 // Manual copies have their own names and never replace an earlier backup.
 std::string backupCard(Store&, const std::string& path, const Bytes& image);
+// Recognize only the backup filenames created for VMU images.
+bool isBackupName(const std::string& name);
+// Copy a backup to a new image, including damaged but complete cards.
+void restoreBackup(Store&, const std::string& backup, const std::string& destination);
 void createNew(Store&, const std::string& path, const Bytes& bytes);
 void createPair(Store&, const std::string& descriptor, const Bytes& vmi, const std::string& payload,
                 const Bytes& vms);

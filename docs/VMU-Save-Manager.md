@@ -32,7 +32,7 @@ Use a local folder that supports exclusive creation, atomic replacement and sync
 
 Turn **Back up on edit** off to skip automatic backups. Existing backups stay in place. **Back up card** still creates a separate, verified manual copy of the entire image, even for a full 128 KiB card with a damaged directory. Manual copies use `.bak`, `.bak.1` and so on. The manager leaves older numbered backups alone.
 
-Backup files stay out of the card list. **Last backups** shows the paths from the latest successful backup or edit in this session. To restore, copy the backup to a new `.bin` filename and open that copy with **Browse**.
+Backup files stay out of the card list. **Last backups** shows the paths from the latest successful backup or edit in this session. Choose **Restore backup** to list automatic and manual backups in your VMU folder, select one and create a separate card from it. Use **Choose backup folder** for backups stored elsewhere. The backup and original card are kept, and existing output files cannot be overwritten. Complete but damaged backups can also be restored as separate images.
 
 With either setting, Hollycast writes each new image to a sibling file, syncs it, closes it and checks the bytes. It compares the on-disk originals with the loaded images before replacement. Linked destinations and read-only files are refused. If automatic backups are enabled and the manager cannot verify one, the edit stops before either card is replaced.
 
@@ -45,7 +45,7 @@ A failed VMI/VMS export removes its newly created payload only when the bytes ar
 ## Verify on disposable images
 
 1. Run the standalone CTest `vmu_save_editor` and the integrated GoogleTest filter `VmuSaveEditor.*:VmuHostStore.*`. The latter exercises host storage, backups, rollback, alias detection and the mounted-device guard using temporary files.
-2. Open both entry points. Check hover help, animation in the list and details, an iconless entry, a damaged card and narrow-screen navigation. Back up the same card manually twice and verify both copies byte for byte.
+2. Open both entry points. Check hover help, animation in the list and details, an iconless entry, a damaged card and narrow-screen navigation. Back up the same card manually twice and verify both copies byte for byte. Restore an automatic backup and a numbered manual backup as new cards. Confirm existing filenames and incomplete backups are refused.
 3. Cancel a protected move and check the originals. Confirm the move and verify the flag and payload. Edit a card twice and verify its single `.auto.bak` matches the image immediately before the second edit. Turn backups off and restart Hollycast. Check that the setting persists, edits refresh both panes, and existing backups stay unchanged.
 4. Round-trip DCI and VMI/VMS into fresh images. Try a missing companion, case collisions, insufficient capacity and a protected entry.
 5. Try an unwritable source and a stale card. Change a disposable image before pressing **Confirm**, then close the external editor. Verify that the changed image survives.

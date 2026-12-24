@@ -20,8 +20,8 @@ using detail::require;
 
 namespace
 {
-enum class Action { Idle, New, Copy, Move, Delete, Import, Export };
-enum class Picker { Idle, Card, Import, Folder };
+enum class Action { Idle, New, Restore, Copy, Move, Delete, Import, Export };
+enum class Picker { Idle, Card, Import, Folder, BackupFolder };
 
 bool editsCard(Action op)
 {
@@ -42,7 +42,8 @@ struct Pending
 {
 	Action op = Action::Idle;
 	int side = 0;
-	std::string path, extension, name, folder, err;
+	std::string path, extension, name, folder, backupFolder, err;
+	std::vector<hostfs::FileInfo> backups;
 	std::optional<File> package;
 	Bytes raw;
 	bool game = false, pair = false;
@@ -74,6 +75,8 @@ const char* pickerTitle(Picker p)
 		return T("Choose a VMU image");
 	if (p == Picker::Import)
 		return T("Choose a save package");
+	if (p == Picker::BackupFolder)
+		return T("Choose a backup folder");
 	return T("Choose an output folder");
 }
 
@@ -300,6 +303,20 @@ void start(Action op, int side)
 	requestReview = true;
 }
 
+void scanBackups(Pending& pending, const std::string& folder)
+{
+	auto entries = hostfs::storage().listContent(folder);
+	std::vector<hostfs::FileInfo> found;
+	for (auto& entry : entries)
+		if (!entry.isDirectory && isBackupName(entry.name))
+			found.push_back(std::move(entry));
+	std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+	pending.backupFolder = folder;
+	pending.backups = std::move(found);
+	pending.path = pending.backups.empty() ? std::string() : pending.backups.front().path;
+	pending.err.clear();
+}
+
 void pick(Picker op, int side)
 {
 	pickSide = side;
@@ -319,6 +336,9 @@ bool adopt(Picker kind, bool cancelled, const std::string& path)
 		} else if (kind == Picker::Folder) {
 			require(hostfs::storage().getFileInfo(path).isDirectory, "Not a folder.");
 			action.folder = path;
+		} else if (kind == Picker::BackupFolder) {
+			require(hostfs::storage().getFileInfo(path).isDirectory, "Not a folder.");
+			scanBackups(action, path);
 		} else {
 			const auto info = hostfs::storage().getFileInfo(path);
 			const auto extension = get_file_extension(info.name);
@@ -360,7 +380,7 @@ void renderPicker()
 	const auto kind = picker;
 	select_file_popup(
 	        pickerTitle(kind), [kind](bool cancelled, const std::string& p) { return adopt(kind, cancelled, p); },
-	        kind != Picker::Folder,
+	        kind != Picker::Folder && kind != Picker::BackupFolder,
 	        kind == Picker::Card     ? ";bin;vmu;"
 			: kind == Picker::Import ? ";vmi;vms;dci;"
 			                         : "");
@@ -394,16 +414,22 @@ void perform()
 	const auto backup = config::VmuEditorAutoBackup.get() ? AutoBackup::On : AutoBackup::Off;
 	std::vector<std::string> backups;
 	std::string completed;
-	if (a.op == Action::New) {
+	if (a.op == Action::New || a.op == Action::Restore) {
 		require(safeLeaf(a.name, 48), "Use a 1-48 character basename: letters, digits, dash or underscore.");
 		require(isCardName(a.name + ".bin"), "That name is reserved for a system file. Choose another card name.");
 		const auto file = join(a.folder, a.name + ".bin");
-		Bytes blank(CardBytes);
-		require(buildDefaultVmuImage(blank.data(), blank.size()), "Could not construct the default card.");
-		const auto i = inspect(blank);
-		require(i.editable() && i.entries.empty(), "The blank VMU template failed validation.");
-		createNew(s, file, blank);
-		completed = "Created " + file + ".";
+		if (a.op == Action::Restore) {
+			require(!a.path.empty(), "Choose a backup first.");
+			restoreBackup(s, a.path, file);
+			completed = "Restored backup to " + file + ".";
+		} else {
+			Bytes blank(CardBytes);
+			require(buildDefaultVmuImage(blank.data(), blank.size()), "Could not construct the default card.");
+			const auto i = inspect(blank);
+			require(i.editable() && i.entries.empty(), "The blank VMU template failed validation.");
+			createNew(s, file, blank);
+			completed = "Created " + file + ".";
+		}
 		++revision;
 		scan();
 		try {
@@ -671,18 +697,19 @@ void review()
 	const auto op = action.op;
 	const auto& p = panes[action.side];
 	const auto* e = selected(p);
-	const char* label = op == Action::New      ? T("Create a blank VMU")
-	                    : op == Action::Copy   ? T("Copy selected save")
-	                    : op == Action::Move   ? T("Move selected save")
-	                    : op == Action::Delete ? T("Delete selected save")
-	                    : op == Action::Export ? T("Export selected save")
-	                                           : T("Import save");
+	const char* label = op == Action::New       ? T("Create a blank VMU")
+	                    : op == Action::Restore ? T("Restore a backup as a new card")
+	                    : op == Action::Copy    ? T("Copy selected save")
+	                    : op == Action::Move    ? T("Move selected save")
+	                    : op == Action::Delete  ? T("Delete selected save")
+	                    : op == Action::Export  ? T("Export selected save")
+	                                            : T("Import save");
 	ImGui::TextUnformatted(label);
-	if (op != Action::New) {
+	if (op != Action::New && op != Action::Restore) {
 		ImGui::TextWrapped("%s: %s", T("Card"), p.path.c_str());
 		hint(T("This is the card you selected in the manager."));
 	}
-	if (e && op != Action::New && op != Action::Import) {
+	if (e && op != Action::New && op != Action::Restore && op != Action::Import) {
 		ImGui::TextWrapped("%s: %s", T("Save"), e->name.c_str());
 		entryHint(*e);
 	}
@@ -711,7 +738,28 @@ void review()
 			hint(T("Enable only for a VMU executable. Leave this off for ordinary game saves."));
 		}
 	}
-	if (op == Action::New || op == Action::Export) {
+	if (op == Action::Restore) {
+		ImGui::TextWrapped("%s: %s", T("Backup folder"), action.backupFolder.c_str());
+		hint(T("Backups in this folder are listed below."));
+		if (button(T("Choose backup folder"), T("Find backups in another folder.")))
+			pick(Picker::BackupFolder, action.side);
+		const auto it = std::find_if(action.backups.begin(), action.backups.end(),
+		                             [](const auto& f) { return f.path == action.path; });
+		const char* selectedName = it == action.backups.end() ? T("No backups found") : it->name.c_str();
+		ImGui::TextUnformatted(T("Backup"));
+		hint(T("Select an automatic or manual VMU backup. The backup is kept."));
+		ImGui::SetNextItemWidth(-1);
+		if (ImGui::BeginCombo("##backup", selectedName)) {
+			for (const auto& f : action.backups) {
+				if (ImGui::Selectable(f.name.c_str(), f.path == action.path))
+					action.path = f.path;
+				hint(T("Open this backup as a separate card."), f.path.c_str());
+			}
+			ImGui::EndCombo();
+		}
+		hint(T("Select an automatic or manual VMU backup. The backup is kept."));
+	}
+	if (op == Action::New || op == Action::Restore || op == Action::Export) {
 		if (op == Action::Export) {
 			ImGui::Checkbox(T("Export VMI + VMS instead of DCI"), &action.pair);
 			hint(T("DCI preserves the complete directory record. VMI describes the matching VMS file."));
@@ -726,6 +774,8 @@ void review()
 			pick(Picker::Folder, action.side);
 		if (!nativeWritePath(action.folder))
 			ImGui::TextWrapped("%s", T("Choose a writable local folder. This storage provider is read-only."));
+		else if (op == Action::Restore)
+			ImGui::TextWrapped("%s", T("A separate card will be created. The backup and original stay unchanged."));
 		else
 			ImGui::TextWrapped("%s", T("Existing outputs will never be overwritten."));
 	}
@@ -745,9 +795,11 @@ void review()
 		ImGui::CloseCurrentPopup();
 	} else {
 		ImGui::SameLine();
-		const bool readOnlyFolder = (op == Action::New || op == Action::Export) && !nativeWritePath(action.folder);
-		const char* blocked =
-		        readOnlyFolder ? T("Choose a writable local folder first.") : busyReason(hostStore().busy());
+		const bool readOnlyFolder = (op == Action::New || op == Action::Restore || op == Action::Export) &&
+		                            !nativeWritePath(action.folder);
+		const char* blocked = readOnlyFolder ? T("Choose a writable local folder first.")
+		                      : op == Action::Restore && action.path.empty() ? T("Choose a backup first.")
+		                                                                     : busyReason(hostStore().busy());
 		if (button(T("Confirm"), T("Apply the operation shown above."), blocked)) {
 			try {
 				perform();
@@ -759,7 +811,8 @@ void review()
 			}
 		}
 	}
-	if (openPicker == Picker::Folder || picker == Picker::Folder)
+	if (openPicker == Picker::Folder || picker == Picker::Folder || openPicker == Picker::BackupFolder ||
+	    picker == Picker::BackupFolder)
 		renderPicker();
 	ImGui::EndPopup();
 }
@@ -835,6 +888,18 @@ void draw()
 		             ? T("This setting is locked by a configuration override.")
 					 : T("Keep one automatic backup beside each edited card. Manual backups stay separate."));
 		ImGui::EndDisabled();
+		sameLineIfFits(T("Restore backup"));
+		if (button(T("Restore backup"), T("Create a separate card from an automatic or manual backup."),
+		           busyReason(busy))) {
+			start(Action::Restore, 0);
+			action.name = "RESTORED";
+			try {
+				scanBackups(action, root());
+			} catch (const std::exception& e) {
+				action.backupFolder = root();
+				action.err = e.what();
+			}
+		}
 	}
 	if (!lastBackups.empty()) {
 		sameLineIfFits(T("Last backups"));
@@ -873,8 +938,8 @@ void draw()
 		ImGui::EndTabBar();
 	}
 
-	if ((openPicker != Picker::Idle && openPicker != Picker::Folder) ||
-	    (picker != Picker::Idle && picker != Picker::Folder))
+	if ((openPicker != Picker::Idle && openPicker != Picker::Folder && openPicker != Picker::BackupFolder) ||
+	    (picker != Picker::Idle && picker != Picker::Folder && picker != Picker::BackupFolder))
 		renderPicker();
 	review();
 	ImGui::EndPopup();

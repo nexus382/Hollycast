@@ -382,6 +382,38 @@ inline void manualBackups()
 	check(s.files.at("A") == original && s.files.at("A.bak.1") != original, "verify published backup bytes");
 }
 
+inline void restoreBackups()
+{
+	for (const auto* name : {"card.bin.bak", "CARD.VMU.AUTO.BAK", "game.bin.bak.1", "card.vmu.bak.999"})
+		check(isBackupName(name), "recognized backup name");
+	for (const auto* name : {"card.bin", "card.txt.bak", ".bin.bak", "card.bin.bak.0", "card.bin.bak.01",
+	                         "card.bin.bak.1000", "card.bin.bak.bak", "card.bin.bak.x"})
+		check(!isBackupName(name), "unrelated file excluded from backup list");
+	MemoryStore s;
+	const auto original = insert(blank(), data());
+	auto damaged = original;
+	damaged[255 * BlockSize] = 0;
+	s.files = {{"backup", damaged}, {"card", original}};
+	restoreBackup(s, "backup", "restored");
+	check(s.files.at("restored") == damaged && s.files.at("card") == original && s.files.at("backup") == damaged,
+	      "restore preserves complete damaged images and both originals");
+	rejects([&] { restoreBackup(s, "backup", "card"); });
+	rejects([&] { restoreBackup(s, "backup", "backup"); });
+	check(s.files.at("card") == original && s.files.at("backup") == damaged, "never overwrite an existing file");
+	s.files["short"] = Bytes(32);
+	rejects([&] { restoreBackup(s, "short", "new"); });
+	check(!s.exists("new"), "short backup rejected without output");
+	s.live = true;
+	rejects([&] { restoreBackup(s, "backup", "new"); });
+	s.live = false;
+	s.afterStage = [&](const std::string& path) {
+		if (path == "new")
+			s.files["backup"][0] ^= 1;
+	};
+	rejects([&] { restoreBackup(s, "backup", "new"); });
+	check(!s.exists("new"), "changed backup rejected before publication");
+}
+
 inline void automaticBackups()
 {
 	const auto empty = blank();

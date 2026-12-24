@@ -10,6 +10,7 @@ int main()
 		damaged();
 		packages();
 		manualBackups();
+		restoreBackups();
 		automaticBackups();
 		transactions();
 		pairedPublication();
