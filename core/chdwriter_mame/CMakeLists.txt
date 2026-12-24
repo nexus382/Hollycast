@@ -29,10 +29,19 @@ foreach(path IN LISTS writer_files)
 	endif()
 endforeach()
 configure_file(writer.patch writer.patch @ONLY NEWLINE_STYLE LF)
+set(writer_patches "${CMAKE_CURRENT_BINARY_DIR}/writer.patch")
+set(writer_osdcore upstream/src/osd/osdcore.cpp)
+if(WINDOWS_STORE)
+	# C++/CX rejects throw nullptr and Store apps lack CommandLineToArgvW.
+	# Use the writer's error conditions and the caller's UTF-8 arguments.
+	set(writer_osdcore "${writer_dir}/src/osd/osdcore.cpp")
+	configure_file(upstream/src/osd/osdcore.cpp "${writer_osdcore}" @ONLY NEWLINE_STYLE LF)
+	configure_file(writer-uwp.patch writer-uwp.patch @ONLY NEWLINE_STYLE LF)
+	list(APPEND writer_patches "${CMAKE_CURRENT_BINARY_DIR}/writer-uwp.patch")
+endif()
 # Explicit paths keep Git from discovering an unrelated enclosing worktree.
 execute_process(COMMAND "${GIT_EXECUTABLE}" "--git-dir=${CMAKE_CURRENT_SOURCE_DIR}/upstream/.git" --work-tree=.
-		-c core.autocrlf=false apply --unidiff-zero
-		"${CMAKE_CURRENT_BINARY_DIR}/writer.patch"
+		-c core.autocrlf=false apply --unidiff-zero ${writer_patches}
 	WORKING_DIRECTORY "${writer_dir}" RESULT_VARIABLE patch_result)
 if(NOT patch_result EQUAL 0)
 	message(FATAL_ERROR "Cannot apply the HollyCast CHD writer patch to the pinned sources")
@@ -56,7 +65,7 @@ set(HOLLYCAST_CHDWRITER_SOURCES
 	${writer_dir}/src/lib/util/strformat.cpp
 	${writer_dir}/src/lib/util/unicode.cpp
 	${writer_dir}/src/lib/util/vecstream.cpp
-	upstream/src/osd/osdcore.cpp
+	${writer_osdcore}
 	${writer_dir}/src/osd/modules/file/stdfile.cpp
 	upstream/src/osd/strconv.cpp
 	upstream/3rdparty/utf8proc/utf8proc.c
