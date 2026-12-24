@@ -28,11 +28,15 @@ Exit any game, including a paused game, and finish pending transfers. Mounted em
 
 Use a local folder that supports exclusive creation, atomic replacement and synchronization. Switch, UWP and content-provider destinations such as Android SAF are read-only in this editor. The manager does not access physical VMUs.
 
-Select **Back up card** in either pane to save a verified copy of the entire image beside the original. This also works for a full 128 KiB image with a damaged directory. Backups use the card filename with `.bak`, `.bak.1` and so on appended. Earlier backups stay in place. **Last backups** shows the paths from the latest successful backup or edit. To restore, copy the backup to a new `.bin` filename and open that copy with **Browse**.
+**Back up on edit** is on by default. The manager remembers this setting for all cards. Each edit keeps one verified copy of the previous card beside the original, for example `vmu_save_A1.bin.auto.bak`. The next edit replaces that copy. Copy backs up the destination, move backs up both cards, and import or delete backs up the affected card. Opening a card, exporting a save and saving during gameplay do not create these backups.
 
-Hollycast also backs up each card automatically before changing it. It writes each new image to a sibling file, syncs it, closes it and checks the bytes. It compares the on-disk originals with the loaded images before replacement. Keep the backups until you have checked your saves in-game. Linked destinations and read-only files are refused.
+Turn **Back up on edit** off to skip automatic backups. Existing backups stay in place. **Back up card** still creates a separate, verified manual copy of the entire image, even for a full 128 KiB card with a damaged directory. Manual copies use `.bak`, `.bak.1` and so on. The manager leaves older numbered backups alone.
 
-A move publishes and verifies both backups and the destination before removing the source entry. POSIX hosts sync the parent directory after publication. Desktop Windows uses write-through moves. **The two card replacements are separate operations.** An interruption between them can leave a duplicate. No software can guarantee persistence if a device ignores flush requests.
+Backup files stay out of the card list. **Last backups** shows the paths from the latest successful backup or edit in this session. To restore, copy the backup to a new `.bin` filename and open that copy with **Browse**.
+
+With either setting, Hollycast writes each new image to a sibling file, syncs it, closes it and checks the bytes. It compares the on-disk originals with the loaded images before replacement. Linked destinations and read-only files are refused. If automatic backups are enabled and the manager cannot verify one, the edit stops before either card is replaced.
+
+A move verifies the destination before removing the source entry. POSIX hosts sync the parent directory after publication. Desktop Windows uses write-through moves. **The two card replacements are separate operations.** An interruption between them can leave a duplicate. No software can guarantee persistence if a device ignores flush requests.
 
 If the second write fails, the manager restores the destination only when the source still matches its original bytes and the destination still matches the new image. If verification or synchronization fails, inspect both images and the reported backups before retrying. Keep copies of all files until you know which version to restore.
 
@@ -41,8 +45,8 @@ A failed VMI/VMS export removes its newly created payload only when the bytes ar
 ## Verify on disposable images
 
 1. Run the standalone CTest `vmu_save_editor` and the integrated GoogleTest filter `VmuSaveEditor.*:VmuHostStore.*`. The latter exercises host storage, backups, rollback, alias detection and the mounted-device guard using temporary files.
-2. Open both entry points. Check hover help, animation in the list and details, an iconless entry, a damaged card and narrow-screen navigation. Back up the same card twice and verify both copies byte for byte.
-3. Cancel a protected move and check the originals. Confirm the move and verify the flag and payload. Try copying and deleting. Restart Hollycast and verify the contents, free block counts, matching-name refusal and backups.
+2. Open both entry points. Check hover help, animation in the list and details, an iconless entry, a damaged card and narrow-screen navigation. Back up the same card manually twice and verify both copies byte for byte.
+3. Cancel a protected move and check the originals. Confirm the move and verify the flag and payload. Edit a card twice and verify its single `.auto.bak` matches the image immediately before the second edit. Turn backups off and restart Hollycast. Check that the setting persists, edits refresh both panes, and existing backups stay unchanged.
 4. Round-trip DCI and VMI/VMS into fresh images. Try a missing companion, case collisions, insufficient capacity and a protected entry.
 5. Try an unwritable source and a stale card. Change a disposable image before pressing **Confirm**, then close the external editor. Verify that the changed image survives.
 6. Confirm that a paused game cannot edit a VMU. On Android, check an app-accessible local folder and a SAF folder separately. Boot a title with the disposable image and check that it reads its save.

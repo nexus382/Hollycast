@@ -40,11 +40,14 @@ struct Snapshot
 	Bytes bytes;
 };
 
+enum class AutoBackup { Off, On };
+
 // Order matters: first destination, second (move only) source removal.
-// A copy supplies an unchanged source snapshot. Returns retained backup paths.
-std::vector<std::string> commit(Store&, const Change& first, const Change* second = nullptr,
+// A copy supplies an unchanged source snapshot. With backups off a successful
+// edit returns an empty list. Staging, validation and move rollback still apply.
+std::vector<std::string> commit(Store&, const Change& first, AutoBackup backup, const Change* second = nullptr,
                                 const Snapshot* witness = nullptr);
-// Preserve a full-sized image verbatim, even if its directory cannot be edited.
+// Manual copies have their own names and never replace an earlier backup.
 std::string backupCard(Store&, const std::string& path, const Bytes& image);
 void createNew(Store&, const std::string& path, const Bytes& bytes);
 void createPair(Store&, const std::string& descriptor, const Bytes& vmi, const std::string& payload,

@@ -2,6 +2,7 @@
 #include "manager.h"
 #include "formats.h"
 #include "host_store.h"
+#include "cfg/option.h"
 #include "ui/boxart/vmu_icon.h"
 #include "ui/gui_util.h"
 #include "hw/maple/maple_devs.h"
@@ -21,6 +22,11 @@ namespace
 {
 enum class Action { Idle, New, Copy, Move, Delete, Import, Export };
 enum class Picker { Idle, Card, Import, Folder };
+
+bool editsCard(Action op)
+{
+	return op == Action::Copy || op == Action::Move || op == Action::Delete || op == Action::Import;
+}
 
 struct Pane
 {
@@ -188,10 +194,10 @@ bool button(const char* label, const char* help, const char* blocked = nullptr, 
 	return clicked;
 }
 
-void sameLineIfFits(const char* label)
+void sameLineIfFits(const char* label, float extraWidth = 0)
 {
 	const auto& style = ImGui::GetStyle();
-	const float needed = ImGui::CalcTextSize(label).x + 2 * style.FramePadding.x + style.ItemSpacing.x;
+	const float needed = ImGui::CalcTextSize(label).x + 2 * style.FramePadding.x + style.ItemSpacing.x + extraWidth;
 	if (ImGui::GetItemRectMax().x + needed <= ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x)
 		ImGui::SameLine();
 }
@@ -385,6 +391,7 @@ void perform()
 	auto& s = hostStore();
 	require(!s.busy(), "A game, mounted VMU or save transfer is active; offline operations are disabled.");
 	const Entry* e = selected(p);
+	const auto backup = config::VmuEditorAutoBackup.get() ? AutoBackup::On : AutoBackup::Off;
 	std::vector<std::string> backups;
 	std::string completed;
 	if (a.op == Action::New) {
@@ -407,23 +414,23 @@ void perform()
 		}
 	} else if (a.op == Action::Import) {
 		auto f = importFile(a);
-		backups = commit(s, {p.path, p.bytes, insert(p.bytes, f)});
+		backups = commit(s, {p.path, p.bytes, insert(p.bytes, f)}, backup);
 		completed = "Imported " + detail::displayField(f.record.data() + 4, 12) + ".";
 	} else {
 		require(e && e->issue.empty(), "Select a valid save.");
 		if (a.op == Action::Delete) {
-			backups = commit(s, {p.path, p.bytes, erase(p.bytes, e->offset)});
+			backups = commit(s, {p.path, p.bytes, erase(p.bytes, e->offset)}, backup);
 			completed = "Deleted " + e->name + ".";
 		} else if (a.op == Action::Copy || a.op == Action::Move) {
 			require(!s.same(p.path, other.path), "Choose two different cards.");
 			const Change dest{other.path, other.bytes, copyTo(p.bytes, e->offset, other.bytes)};
 			if (a.op == Action::Copy) {
 				const Snapshot source{p.path, p.bytes};
-				backups = commit(s, dest, nullptr, &source);
+				backups = commit(s, dest, backup, nullptr, &source);
 				completed = "Copied " + e->name + ".";
 			} else {
 				const Change src{p.path, p.bytes, erase(p.bytes, e->offset)};
-				backups = commit(s, dest, &src);
+				backups = commit(s, dest, backup, &src);
 				completed = "Moved " + e->name + ".";
 			}
 		} else if (a.op == Action::Export) {
@@ -442,7 +449,7 @@ void perform()
 			}
 		}
 	}
-	if (!backups.empty()) {
+	if (editsCard(a.op)) {
 		++revision;
 		clearVmuIconLookups();
 		lastBackups = std::move(backups);
@@ -722,8 +729,13 @@ void review()
 		else
 			ImGui::TextWrapped("%s", T("Existing outputs will never be overwritten."));
 	}
-	if (op == Action::Delete || op == Action::Move || op == Action::Copy || op == Action::Import)
-		ImGui::TextWrapped("%s", T("Original cards that change are backed up beside the image before saving."));
+	if (editsCard(op)) {
+		const char* notice = config::VmuEditorAutoBackup.get()
+		                             ? T("Each card you change will be backed up first. This replaces its previous "
+		                                 "automatic backup.")
+		                             : T("Automatic backups are off. This edit will be saved without a backup.");
+		ImGui::TextWrapped("%s", notice);
+	}
 	if (op == Action::Delete || op == Action::Move)
 		ImGui::TextWrapped("%s", T("Confirm removal of this entry from the source card."));
 	if (!action.err.empty())
@@ -811,6 +823,18 @@ void draw()
 		ImGui::CloseCurrentPopup();
 		ImGui::EndPopup();
 		return;
+	}
+	if (WritesSupported) {
+		const char* label = T("Back up on edit");
+		sameLineIfFits(label, ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x);
+		auto& setting = config::VmuEditorAutoBackup;
+		ImGui::BeginDisabled(setting.isReadOnly());
+		if (ImGui::Checkbox(label, &setting.get()))
+			setting.save();
+		hint(setting.isReadOnly()
+		             ? T("This setting is locked by a configuration override.")
+					 : T("Keep one automatic backup beside each edited card. Manual backups stay separate."));
+		ImGui::EndDisabled();
 	}
 	if (!lastBackups.empty()) {
 		sameLineIfFits(T("Last backups"));

@@ -62,6 +62,7 @@ Option<int, false> LibraryCoverMedia("Dreamcast.LibraryCoverMedia", static_cast<
 Option<int, false> LibraryIconScale("Dreamcast.LibraryIconScale", 100);
 Option<std::vector<std::string>, false> LibraryFavourites("LibraryFavourites", {}, "ui");
 Option<int, false> VmuIconMode("Dreamcast.VmuIconMode", 0);
+Option<bool, false> VmuEditorAutoBackup("VmuEditorAutoBackup", true, "ui");
 Option<int, false> UIScaling("UIScaling", 100);
 Option<int, false> UITheme("UITheme", 0);
 Option<std::string, false> UICustomTheme("UICustomTheme", "");

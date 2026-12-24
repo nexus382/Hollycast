@@ -327,7 +327,7 @@ class MemoryStore final : public Store
 public:
 	std::map<std::string, Bytes> files;
 	bool live = false;
-	std::function<void()> afterStage;
+	std::function<void(const std::string&)> afterStage;
 	std::function<void(const std::string&, bool)> beforePublish, afterPublish;
 
 	bool busy() override { return live; }
@@ -348,7 +348,7 @@ public:
 	{
 		auto pending = std::make_unique<Pending>(*this, p, b);
 		if (afterStage)
-			afterStage();
+			afterStage(p);
 		return pending;
 	}
 
@@ -362,10 +362,10 @@ inline void manualBackups()
 	s.files["A"] = original;
 	rejects([&] { backupCard(s, "A", Bytes(32)); });
 	rejects([&] { backupCard(s, "A", blank()); });
-	s.afterStage = [&] { s.live = true; };
+	s.afterStage = [&](const std::string&) { s.live = true; };
 	rejects([&] { backupCard(s, "A", original); });
 	s.live = false;
-	s.afterStage = [&] { s.files["A"][0] ^= 1; };
+	s.afterStage = [&](const std::string&) { s.files["A"][0] ^= 1; };
 	rejects([&] { backupCard(s, "A", original); });
 	check(s.files.size() == 1 && s.files.at("A") != original, "recheck mount and source after staging");
 	s.files["A"] = original;
@@ -382,6 +382,55 @@ inline void manualBackups()
 	check(s.files.at("A") == original && s.files.at("A.bak.1") != original, "verify published backup bytes");
 }
 
+inline void automaticBackups()
+{
+	const auto empty = blank();
+	const auto first = insert(empty, data("FIRST"));
+	const auto second = insert(first, data("SECOND"));
+	const Change add{"A", empty, first}, append{"A", first, second}, undo{"A", second, first};
+	MemoryStore s;
+	s.files["A"] = empty;
+	const auto manual = backupCard(s, "A", empty);
+	const auto paths = commit(s, add, AutoBackup::On);
+	check(paths.size() == 1 && paths[0] == "A.auto.bak" && s.files.at(paths[0]) == empty,
+	      "first automatic backup preserves pre-edit contents");
+	check(commit(s, append, AutoBackup::On) == paths && s.files.at(paths[0]) == first &&
+	              s.files.at(manual) == empty && s.files.size() == 3,
+	      "second edit replaces only the automatic backup");
+	check(commit(s, undo, AutoBackup::Off).empty() && s.files.at("A") == first && s.files.at(paths[0]) == first &&
+	              s.files.size() == 3,
+	      "turning backups off preserves previous copies");
+	commit(s, append, AutoBackup::Off);
+	check(commit(s, undo, AutoBackup::On) == paths && s.files.at(paths[0]) == second,
+	      "re-enabling backs up the current image");
+
+	s.files[paths[0]] = Bytes{42};
+	rejects([&] { commit(s, append, AutoBackup::On); });
+	check(s.files.at("A") == first && s.files.at(paths[0]) == Bytes{42}, "unrecognized file preserved");
+	s.files[paths[0]] = empty;
+	// Change the previous backup only after it was read for replacement.
+	s.afterStage = [&](const std::string& p) {
+		if (p == paths[0])
+			s.files[paths[0]] = second;
+	};
+	rejects([&] { commit(s, append, AutoBackup::On); });
+	check(s.files.at("A") == first && s.files.at(paths[0]) == second, "competing replacement preserved");
+	s.afterStage = {};
+	s.beforePublish = [](const std::string& p, bool replace) {
+		if (p == "A.auto.bak" && replace)
+			throw Error("cannot replace");
+	};
+	rejects([&] { commit(s, append, AutoBackup::On); });
+	check(s.files.at("A") == first && s.files.at(paths[0]) == second, "failed replacement preserves both");
+	s.beforePublish = {};
+	s.afterPublish = [&](const std::string& p, bool) {
+		if (p == "A.auto.bak")
+			s.files[p][0] ^= 1;
+	};
+	rejects([&] { commit(s, append, AutoBackup::On); });
+	check(s.files.at("A") == first, "unverified automatic backup blocks card edit");
+}
+
 inline void transactions()
 {
 	auto protectedSave = data();
@@ -395,38 +444,48 @@ inline void transactions()
 		return s;
 	};
 	auto s = init();
-	auto bk = commit(s, a, &b);
-	check(bk.size() == 2 && s.files.at("B.bak") == Bytes{7} && s.files.at("B.bak.1") == dst &&
-	              s.files.at("A.bak") == src,
-	      "backups never clobber");
+	auto bk = commit(s, a, AutoBackup::On, &b);
+	check(bk.size() == 2 && s.files.at("B.bak") == Bytes{7} && s.files.at("B.auto.bak") == dst &&
+	              s.files.at("A.auto.bak") == src,
+	      "a move backs up both cards and preserves unrelated files");
 	check(s.files.at("A") == b.after && s.files.at("B") == a.after, "move persisted both images");
 	s = init();
 	s.live = true;
-	rejects([&] { commit(s, a, &b); });
+	rejects([&] { commit(s, a, AutoBackup::On, &b); });
 	check(s.files.size() == 3, "active card: zero writes");
 	s = init();
 	s.files["B"][0] ^= 1;
-	rejects([&] { commit(s, a, &b); });
+	rejects([&] { commit(s, a, AutoBackup::On, &b); });
 	check(s.files.size() == 3, "stale destination");
 	s = init();
 	s.files["A"][0] ^= 1;
 	Snapshot witness{"A", src};
-	rejects([&] { commit(s, a, nullptr, &witness); });
+	rejects([&] { commit(s, a, AutoBackup::On, nullptr, &witness); });
 	check(s.files.size() == 3, "stale copy source");
+	for (const auto mode : {AutoBackup::On, AutoBackup::Off}) {
+		s = init();
+		s.beforePublish = [](const std::string& p, bool replace) {
+			if (replace && p == "A")
+				throw Error("source write failure");
+		};
+		rejects([&] { commit(s, a, mode, &b); });
+		check(s.files.at("B") == dst && s.files.at("A") == src, "safe move rollback");
+		if (mode == AutoBackup::Off)
+			check(s.files == init().files, "no backups created during rollback");
+	}
 	s = init();
-	s.beforePublish = [](const std::string& p, bool replace) {
-		if (replace && p == "A")
-			throw Error("source write failure");
-	};
-	rejects([&] { commit(s, a, &b); });
-	check(s.files.at("B") == dst && s.files.at("A") == src, "safe move rollback");
-	for (const std::string target : {"B.bak.1", "A.bak", "B"}) {
+	s.files["B.auto.bak"] = src;
+	s.files["A.auto.bak"] = Bytes{7};
+	rejects([&] { commit(s, a, AutoBackup::On, &b); });
+	check(s.files.at("B.auto.bak") == src && s.files.at("A") == src && s.files.at("B") == dst,
+	      "prepare both backups before replacing either");
+	for (const std::string target : {"B.auto.bak", "A.auto.bak", "B"}) {
 		s = init();
 		s.afterPublish = [&](const std::string& p, bool) {
 			if (p == target)
 				throw Error("directory sync failed");
 		};
-		rejects([&] { commit(s, a, &b); });
+		rejects([&] { commit(s, a, AutoBackup::On, &b); });
 		check(s.files.at("A") == src, "late sync failure must leave the source intact");
 		check(s.files.at("B") == (target == "B" ? a.after : dst), "publish order on directory sync failure");
 	}
@@ -435,22 +494,22 @@ inline void transactions()
 		if (replace && p == "B")
 			s.files["A"][0] ^= 1;
 	};
-	rejects([&] { commit(s, a, &b); });
-	check(s.files.at("B") == a.after && s.files.at("A") != src && s.files.at("A.bak") == src,
+	rejects([&] { commit(s, a, AutoBackup::On, &b); });
+	check(s.files.at("B") == a.after && s.files.at("A") != src && s.files.at("A.auto.bak") == src,
 	      "never delete confirmed destination on ambiguous move");
 	s = init();
 	s.afterPublish = [](const std::string& p, bool rep) {
 		if (p == "A" && rep)
 			throw Error("late failure");
 	};
-	rejects([&] { commit(s, a, &b); });
+	rejects([&] { commit(s, a, AutoBackup::On, &b); });
 	check(s.files.at("A") == b.after && s.files.at("B") == a.after, "late error cannot discard only copy");
 	s = init();
 	s.afterPublish = [&](const std::string& p, bool) {
-		if (p == "A.bak")
+		if (p == "A.auto.bak")
 			s.live = true;
 	};
-	rejects([&] { commit(s, a, &b); });
+	rejects([&] { commit(s, a, AutoBackup::On, &b); });
 	check(s.files.at("B") == dst && s.files.at("A") == src, "idle recheck after backups");
 	s = init();
 	rejects([&] { createNew(s, "A", Bytes{3}); });

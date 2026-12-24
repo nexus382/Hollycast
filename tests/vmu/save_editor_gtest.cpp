@@ -26,6 +26,11 @@ TEST(VmuSaveEditor, ManualBackupSafety)
 	vmu_editor_test::manualBackups();
 }
 
+TEST(VmuSaveEditor, AutomaticBackupRetentionAndFailures)
+{
+	vmu_editor_test::automaticBackups();
+}
+
 TEST(VmuSaveEditor, TransactionSafety)
 {
 	vmu_editor_test::transactions();
@@ -114,7 +119,8 @@ TEST_F(VmuHostStore, RealImagesBackupsAndMountedGuard)
 	MapleDevices[3][1] = std::make_shared<maple_sega_vmu>();
 	EXPECT_TRUE(store.busy());
 	EXPECT_THROW(backupCard(store, a, original), Error);
-	EXPECT_THROW(commit(store, to, &from), Error);
+	EXPECT_THROW(commit(store, to, AutoBackup::On, &from), Error);
+	EXPECT_THROW(commit(store, to, AutoBackup::Off, &from), Error);
 	EXPECT_THROW(createNew(store, path("blocked.bin"), blank), Error);
 	EXPECT_EQ(std::distance(fs::directory_iterator(folder), fs::directory_iterator()), 2);
 	MapleDevices[3][1].reset();
@@ -122,13 +128,19 @@ TEST_F(VmuHostStore, RealImagesBackupsAndMountedGuard)
 
 	const Snapshot source{a, original};
 	const Change copy{b, blank, dest};
-	commit(store, copy);
-	EXPECT_THROW(commit(store, to, &from), Error);
+	const auto first = commit(store, copy, AutoBackup::On);
+	ASSERT_EQ(first.size(), 1u);
+	EXPECT_EQ(first[0], b + ".auto.bak");
+	EXPECT_FALSE(isCardName(fs::u8path(first[0]).filename().u8string()));
+	EXPECT_EQ(store.read(first[0], CardBytes), blank);
+	EXPECT_FALSE(store.exists(a + ".auto.bak"));
+	EXPECT_THROW(commit(store, to, AutoBackup::On, &from), Error);
 	ASSERT_EQ(store.read(a, CardBytes), original);
 	const Change move{b, dest, copyTo(original, offset, dest)};
-	const auto backups = commit(store, move, &from);
+	const auto backups = commit(store, move, AutoBackup::On, &from);
 	ASSERT_EQ(backups.size(), 2u);
-	EXPECT_EQ(store.read(b + ".bak", CardBytes), blank);
+	EXPECT_EQ(backups[0], first[0]);
+	EXPECT_EQ(std::distance(fs::directory_iterator(folder), fs::directory_iterator()), 4);
 	EXPECT_EQ(store.read(backups[0], CardBytes), dest);
 	EXPECT_EQ(store.read(backups[1], CardBytes), original);
 	EXPECT_EQ(store.read(a, CardBytes), from.after);
@@ -143,8 +155,29 @@ TEST_F(VmuHostStore, RealImagesBackupsAndMountedGuard)
 	// The start block alone is assigned by the receiving card.
 	std::copy_n(save.record.begin() + 2, 2, restored.record.begin() + 2);
 	EXPECT_EQ(restored.record, save.record);
-	EXPECT_THROW(commit(store, {b, moved, dest}, nullptr, &source), Error);
+	EXPECT_THROW(commit(store, {b, moved, dest}, AutoBackup::On, nullptr, &source), Error);
 	EXPECT_EQ(store.read(b, CardBytes), moved);
+}
+
+TEST_F(VmuHostStore, BackupsOffLeavesManualAndAutomaticCopiesAlone)
+{
+	const auto a = path("a.bin"), b = path("b.vmu");
+	const auto src = insert(blank, vmu_editor_test::data());
+	const auto offset = inspect(src).entries.at(0).offset;
+	createNew(store, a, src);
+	createNew(store, b, blank);
+	const auto manual = backupCard(store, b, blank);
+	const auto previous = b + ".auto.bak";
+	createNew(store, previous, src);
+	const Change dest{b, blank, copyTo(src, offset, blank)};
+	const Change source{a, src, erase(src, offset)};
+	EXPECT_TRUE(commit(store, dest, AutoBackup::Off, &source).empty());
+	EXPECT_EQ(store.read(a, CardBytes), source.after);
+	EXPECT_EQ(store.read(b, CardBytes), dest.after);
+	EXPECT_FALSE(store.exists(a + ".auto.bak"));
+	EXPECT_EQ(store.read(previous, CardBytes), src);
+	EXPECT_EQ(store.read(manual, CardBytes), blank);
+	EXPECT_EQ(std::distance(fs::directory_iterator(folder), fs::directory_iterator()), 4);
 }
 
 TEST_F(VmuHostStore, RefusesLinkedDestinations)
@@ -157,16 +190,34 @@ TEST_F(VmuHostStore, RefusesLinkedDestinations)
 		GTEST_SKIP() << "Hard links unavailable: " << error.message();
 	const auto after = insert(blank, vmu_editor_test::data());
 	EXPECT_TRUE(store.same(image, alias));
-	EXPECT_THROW(commit(store, {image, blank, after}), Error);
-	EXPECT_FALSE(store.exists(image + ".bak"));
+	EXPECT_THROW(commit(store, {image, blank, after}, AutoBackup::On), Error);
+	EXPECT_FALSE(store.exists(image + ".auto.bak"));
 	EXPECT_EQ(store.read(alias, CardBytes), blank);
 	fs::remove(fs::u8path(alias));
 	fs::create_symlink(fs::u8path(image), fs::u8path(alias), error);
 	if (!error) {
-		EXPECT_THROW(commit(store, {alias, blank, after}), Error);
-		EXPECT_FALSE(store.exists(alias + ".bak"));
+		EXPECT_THROW(commit(store, {alias, blank, after}, AutoBackup::On), Error);
+		EXPECT_FALSE(store.exists(alias + ".auto.bak"));
 		EXPECT_EQ(store.read(image, CardBytes), blank);
 	}
+}
+
+TEST_F(VmuHostStore, AutomaticBackupCannotReplaceCopySource)
+{
+	const auto src = path("source.bin"), dst = path("destination.bin");
+	const auto backup = dst + ".auto.bak";
+	const auto original = insert(blank, vmu_editor_test::data());
+	createNew(store, dst, blank);
+	createNew(store, backup, original);
+	std::error_code error;
+	fs::create_symlink(fs::u8path(backup), fs::u8path(src), error);
+	if (error)
+		GTEST_SKIP() << "Symbolic links unavailable: " << error.message();
+	const Snapshot witness{src, original};
+	const Change change{dst, blank, original};
+	EXPECT_THROW(commit(store, change, AutoBackup::On, nullptr, &witness), Error);
+	EXPECT_EQ(store.read(backup, CardBytes), original);
+	EXPECT_EQ(store.read(dst, CardBytes), blank);
 }
 
 TEST_F(VmuHostStore, ReservedNamesAndPackageCollisions)
@@ -240,12 +291,12 @@ TEST_F(VmuHostStore, RestoresPublishedDestinationAfterSourceReadFailure)
 		const Change& src;
 	} fault(store, dest, source);
 
-	EXPECT_THROW(commit(fault, dest, &source), Error);
+	EXPECT_THROW(commit(fault, dest, AutoBackup::On, &source), Error);
 	EXPECT_TRUE(fault.failed);
 	EXPECT_EQ(store.read(a, CardBytes), src);
 	EXPECT_EQ(store.read(b, CardBytes), blank);
-	EXPECT_EQ(store.read(a + ".bak", CardBytes), src);
-	EXPECT_EQ(store.read(b + ".bak", CardBytes), blank);
+	EXPECT_EQ(store.read(a + ".auto.bak", CardBytes), src);
+	EXPECT_EQ(store.read(b + ".auto.bak", CardBytes), blank);
 	EXPECT_EQ(std::distance(fs::directory_iterator(folder), fs::directory_iterator()), 4);
 }
 } // namespace

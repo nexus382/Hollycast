@@ -67,6 +67,48 @@ void publishNew(Store& s, const std::string& path, const Bytes& bytes, const std
 	stage->publish(false);
 	equals(s, path, bytes);
 }
+
+// Reserve a separate name for the rolling copy. Old numbered backups may
+// include manual snapshots, so they must never be rotated or overwritten.
+struct PendingBackup
+{
+	const Change& card;
+	std::string path;
+	Bytes previous;
+	std::unique_ptr<Stage> stage;
+
+	PendingBackup(Store& s, const Change& change, const Snapshot* witness)
+	    : card(change), path(change.path + ".auto.bak")
+	{
+		idle(s);
+		try {
+			if (s.exists(path)) {
+				require(!witness || !s.same(path, witness->path), "The backup is also the copy source.");
+				previous = s.read(path, CardBytes);
+				require(inspect(previous).editable(), "Move the unrecognized file aside before editing.");
+			}
+			stage = s.stage(path, card.before);
+		} catch (const std::exception& ex) {
+			throw Error("Could not prepare automatic backup " + path + ". " + ex.what());
+		}
+	}
+
+	void publish(Store& s)
+	{
+		try {
+			idle(s);
+			equals(s, card.path, card.before);
+			if (previous.empty())
+				absent(s, path);
+			else
+				equals(s, path, previous);
+			stage->publish(!previous.empty());
+			equals(s, path, card.before);
+		} catch (const std::exception& ex) {
+			throw Error("Could not verify automatic backup " + path + ". " + ex.what());
+		}
+	}
+};
 } // namespace
 
 std::string backupCard(Store& s, const std::string& path, const Bytes& image)
@@ -146,7 +188,8 @@ void createPair(Store& s, const std::string& descriptor, const Bytes& vmi, const
 	}
 }
 
-std::vector<std::string> commit(Store& s, const Change& dst, const Change* src, const Snapshot* witness)
+std::vector<std::string> commit(Store& s, const Change& dst, AutoBackup backup, const Change* src,
+                                const Snapshot* witness)
 {
 	idle(s);
 	validChange(dst);
@@ -174,9 +217,18 @@ std::vector<std::string> commit(Store& s, const Change& dst, const Change* src, 
 	std::vector<std::string> copies;
 	bool publishedDst = false;
 	try {
-		copies.push_back(backupCard(s, dst.path, dst.before));
-		if (src)
-			copies.push_back(backupCard(s, src->path, src->before));
+		if (backup == AutoBackup::On) {
+			// Prepare both backups before replacing either one on a move.
+			std::vector<PendingBackup> pending;
+			pending.emplace_back(s, dst, witness);
+			if (src)
+				pending.emplace_back(s, *src, nullptr);
+			unchanged();
+			for (auto& item : pending) {
+				item.publish(s);
+				copies.push_back(item.path);
+			}
+		}
 		unchanged();
 		dstNext->publish(true);
 		publishedDst = true;
