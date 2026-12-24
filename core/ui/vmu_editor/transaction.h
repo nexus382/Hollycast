@@ -44,6 +44,8 @@ struct Snapshot
 // A copy supplies an unchanged source snapshot. Returns retained backup paths.
 std::vector<std::string> commit(Store&, const Change& first, const Change* second = nullptr,
                                 const Snapshot* witness = nullptr);
+// Preserve a full-sized image verbatim, even if its directory cannot be edited.
+std::string backupCard(Store&, const std::string& path, const Bytes& image);
 void createNew(Store&, const std::string& path, const Bytes& bytes);
 void createPair(Store&, const std::string& descriptor, const Bytes& vmi, const std::string& payload,
                 const Bytes& vms);

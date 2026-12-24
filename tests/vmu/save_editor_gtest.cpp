@@ -21,6 +21,11 @@ TEST(VmuSaveEditor, PackageFormatsAndArtwork)
 	vmu_editor_test::packages();
 }
 
+TEST(VmuSaveEditor, ManualBackupSafety)
+{
+	vmu_editor_test::manualBackups();
+}
+
 TEST(VmuSaveEditor, TransactionSafety)
 {
 	vmu_editor_test::transactions();
@@ -70,11 +75,32 @@ protected:
 	std::string path(const std::string& name) const { return (folder / name).u8string(); }
 };
 
+TEST_F(VmuHostStore, ManualBackupPreservesDamagedImagesAndPreviousCopies)
+{
+	const auto card = path("damaged.bin");
+	auto damaged = blank;
+	damaged[255 * BlockSize] = 0;
+	ASSERT_FALSE(inspect(damaged).editable());
+	createNew(store, card, damaged);
+	EXPECT_THROW(backupCard(store, card, blank), Error);
+	EXPECT_FALSE(store.exists(card + ".bak"));
+	const auto first = backupCard(store, card, damaged);
+	const auto second = backupCard(store, card, damaged);
+	EXPECT_EQ(first, card + ".bak");
+	EXPECT_EQ(second, card + ".bak.1");
+	EXPECT_EQ(store.read(first, CardBytes), damaged);
+	EXPECT_EQ(store.read(second, CardBytes), damaged);
+	EXPECT_EQ(store.read(card, CardBytes), damaged);
+	EXPECT_EQ(std::distance(fs::directory_iterator(folder), fs::directory_iterator()), 3);
+}
+
 TEST_F(VmuHostStore, RealImagesBackupsAndMountedGuard)
 {
 	const auto a = path("vmu_save_A1.bin");
 	const auto b = path("GAME_vmu_save_A1.bin");
-	const auto original = insert(blank, vmu_editor_test::data("NOICON", 2));
+	auto protectedSave = vmu_editor_test::data("NOICON", 2);
+	protectedSave.record[1] = 0xff;
+	const auto original = insert(blank, protectedSave);
 	createNew(store, a, original);
 	createNew(store, b, blank);
 	const auto index = inspect(store.read(a, CardBytes));
@@ -87,6 +113,7 @@ TEST_F(VmuHostStore, RealImagesBackupsAndMountedGuard)
 	const Change from{a, original, erase(original, offset)};
 	MapleDevices[3][1] = std::make_shared<maple_sega_vmu>();
 	EXPECT_TRUE(store.busy());
+	EXPECT_THROW(backupCard(store, a, original), Error);
 	EXPECT_THROW(commit(store, to, &from), Error);
 	EXPECT_THROW(createNew(store, path("blocked.bin"), blank), Error);
 	EXPECT_EQ(std::distance(fs::directory_iterator(folder), fs::directory_iterator()), 2);
@@ -106,8 +133,10 @@ TEST_F(VmuHostStore, RealImagesBackupsAndMountedGuard)
 	EXPECT_EQ(store.read(backups[1], CardBytes), original);
 	EXPECT_EQ(store.read(a, CardBytes), from.after);
 	const auto moved = store.read(b, CardBytes);
-	const auto listed = inspect(moved);
+	const auto listed = listCard(moved);
 	ASSERT_EQ(listed.entries.size(), 2u);
+	EXPECT_TRUE(listed.entries.back().copyProtected());
+	EXPECT_TRUE(listed.entries.back().details.icon.empty());
 	auto restored = extract(moved, listed.entries.back().offset);
 	EXPECT_EQ(restored.bytes, save.bytes);
 	EXPECT_NE(restored.record[2], save.record[2]);

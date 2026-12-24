@@ -8,14 +8,15 @@ Select shared or per-game images from the configured VMU folder. Use **Browse** 
 
 Only standard 128 KiB images with 200 user blocks are editable. **New card** creates a separate image using Hollycast's blank-card template. Existing files and reserved system names such as `dc_nvmem.bin` are refused.
 
-Each occupied directory record gets a row, including saves with missing or damaged artwork. Select a row to see its type, size, protection, timestamp and available descriptions. Animated icons use up to three frames. Legacy text bytes outside printable ASCII appear as hexadecimal escapes. Card transfers preserve the original bytes.
+Each occupied directory record gets a row, including saves with missing or damaged artwork. Icons animate in both the list and the selected save's details. Hover over a row for a quick preview or select it to see its type, size, protection, timestamp and available descriptions. Hover over a control for help, including why an action is unavailable. Legacy text bytes outside printable ASCII appear as hexadecimal escapes. Card transfers preserve the original bytes.
 
 Expanded images, DCM containers and proprietary or encrypted formats are unsupported. The editor shows safely reachable entries on damaged cards and disables changes. It cannot recover an unreachable directory.
 
 ## Manage saves
 
 - **Copy** keeps the source. **Move** removes the source entry after verifying the destination. Both require distinct cards and enough free blocks and directory space. Mini-games need consecutive free blocks starting at zero. A matching name, even with different ASCII capitalization, prevents the transfer.
-- **Delete** requires confirmation. You can view and deliberately delete a protected entry. Copy, move and export are disabled for protected entries.
+- You can copy or move a **copy-protected** save between cards. The destination keeps the protection flag. Individual export stays disabled for protected saves.
+- **Delete** requires confirmation, including for protected saves.
 - **Import** accepts a DCI, a VMI with a unique matching VMS in the same folder, or a raw VMS. DCI and VMI restore protection flags. A raw VMS lacks the directory record. Supply the exact VMU name and type. Hollycast creates a new timestamp for it.
 - **Export** defaults to DCI, which preserves the complete directory record and all allocated bytes. VMI + VMS creates two new files and rejects case variants of either name. This format cannot represent every directory byte. If a declared payload ends before nonzero trailing data, use DCI to preserve the entire save.
 
@@ -25,7 +26,9 @@ Exit any game, including a paused game, and finish pending transfers. Mounted em
 
 Use a local folder that supports exclusive creation, atomic replacement and synchronization. Switch, UWP and content-provider destinations such as Android SAF are read-only in this editor. The manager does not access physical VMUs.
 
-Hollycast writes each new image to a sibling file, syncs it, closes it and checks the bytes. It compares the on-disk originals with the loaded images before replacement. Each changed card gets an adjacent backup named `.bak`, `.bak.1` and so on. Select **Last backups** for the paths from the latest successful edit in this session. Keep the backups until you have checked your saves in-game. Linked destinations and read-only files are refused.
+Select **Back up card** in either pane to save a verified copy of the entire image beside the original. This also works for a full 128 KiB image with a damaged directory. Backups use the card filename with `.bak`, `.bak.1` and so on appended. Earlier backups stay in place. **Last backups** shows the paths from the latest successful backup or edit. To restore, copy the backup to a new `.bin` filename and open that copy with **Browse**.
+
+Hollycast also backs up each card automatically before changing it. It writes each new image to a sibling file, syncs it, closes it and checks the bytes. It compares the on-disk originals with the loaded images before replacement. Keep the backups until you have checked your saves in-game. Linked destinations and read-only files are refused.
 
 A move publishes and verifies both backups and the destination before removing the source entry. POSIX hosts sync the parent directory after publication. Desktop Windows uses write-through moves. **The two card replacements are separate operations.** An interruption between them can leave a duplicate. No software can guarantee persistence if a device ignores flush requests.
 
@@ -36,8 +39,8 @@ A failed VMI/VMS export removes its newly created payload only when the bytes ar
 ## Verify on disposable images
 
 1. Run the standalone CTest `vmu_save_editor` and the integrated GoogleTest filter `VmuSaveEditor.*:VmuHostStore.*`. The latter exercises host storage, backups, rollback, alias detection and the mounted-device guard using temporary files.
-2. Open both entry points. Check an animated icon, an iconless entry, a damaged card and narrow-screen navigation. Cancel each operation and compare the originals byte for byte.
-3. Copy, move and delete. Restart Hollycast and verify the contents, free block counts, matching-name refusal and backups.
+2. Open both entry points. Check hover help, animation in the list and details, an iconless entry, a damaged card and narrow-screen navigation. Back up the same card twice and verify both copies byte for byte.
+3. Cancel a protected move and check the originals. Confirm the move and verify the flag and payload. Try copying and deleting. Restart Hollycast and verify the contents, free block counts, matching-name refusal and backups.
 4. Round-trip DCI and VMI/VMS into fresh images. Try a missing companion, case collisions, insufficient capacity and a protected entry.
 5. Try an unwritable source and a stale card. Change a disposable image before pressing **Confirm**, then close the external editor. Verify that the changed image survives.
 6. Confirm that a paused game cannot edit a VMU. On Android, check an app-accessible local folder and a SAF folder separately. Boot a title with the disposable image and check that it reads its save.

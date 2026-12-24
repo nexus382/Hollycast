@@ -94,12 +94,41 @@ inline void allocation()
 	auto p2 = pg;
 	p2.record[4] = 'X';
 	rejects([&] { insert(bb, p2); });
-	auto prot = data("LOCKED");
+	pg.record[1] = 0xff;
+	const auto game = insert(a, pg);
+	const auto gamePos = inspect(game).entries.front().offset;
+	check(copyTo(game, gamePos, b) == insert(b, pg), "protected mini-game keeps its flag and extent");
+	rejects([&] { copyTo(game, gamePos, insert(a, p2)); });
+
+	auto prot = data("LOCKED", 2);
 	prot.record[1] = 0xff;
+	prot.bytes[BlockSize + 7] = 0x5a;
 	const auto locked = insert(a, prot);
-	rejects([&] { copyTo(locked, inspect(locked).entries[0].offset, a); });
+	const auto pos = inspect(locked).entries.front().offset;
+	const auto copied = copyTo(locked, pos, b);
+	const auto dest = inspect(copied);
+	check(dest.editable() && dest.entries.size() == 2 && dest.freeBlocks == 196, "protected copy allocation");
+	const auto& added = dest.entries.back();
+	auto expected = prot.record;
+	put16(expected.data() + 2, 197); // SAVE already occupies blocks 199 and 198.
+	check(added.copyProtected() && added.record == expected && extract(copied, added.offset).bytes == prot.bytes,
+	      "protected copy retains the flag, directory metadata and all data blocks");
+	check(extract(copied, e.offset).bytes == f.bytes, "protected copy preserves existing destination save");
+	const auto moved = inspect(erase(locked, pos));
+	check(moved.editable() && moved.entries.empty() && moved.freeBlocks == 200, "protected move frees source");
+	rejects([&] { copyTo(locked, pos, copied); });
+	rejects([&] { copyTo(locked, pos, full); });
+	check(locked == insert(a, prot) && b == insert(a, f), "protected transfers keep original snapshots intact");
+	auto malformed = locked;
+	malformed[pos + 1] = 0x01;
+	check(!inspect(malformed).editable(), "unknown protection flag disables edits");
+	rejects([&] { copyTo(malformed, pos, a); });
+	rejects([&] { copyTo(b, e.offset, malformed); });
+	rejects([&] { erase(malformed, pos); });
 	rejects([&] { writeDci(prot); });
 	rejects([&] { writePair(prot, "R"); });
+	prot.record[1] = 0x01;
+	rejects([&] { insert(a, prot); });
 }
 
 inline void damaged()
@@ -120,9 +149,11 @@ inline void damaged()
 	auto alias = insert(good, data("OTHER"));
 	const auto ix = inspect(alias);
 	put16(&alias[ix.entries[1].offset + 2], ix.entries[0].chain.back());
-	const auto overlaps = inspect(alias);
+	const auto overlaps = listCard(alias);
 	check(!overlaps.editable() && !overlaps.entries[0].issue.empty() && !overlaps.entries[1].issue.empty(),
 	      "both overlapping entries marked");
+	check(overlaps.entries[0].details.title.empty() && overlaps.entries[1].details.title.empty(),
+	      "a later cross-link suppresses both previews");
 	auto unknown = good;
 	unknown[row.offset] = 0x99;
 	check(!inspect(unknown).editable() && inspect(unknown).entries[0].record[0] == 0x99, "unknown retained");
@@ -131,8 +162,8 @@ inline void damaged()
 	check(!inspect(overrun).editable(), "unbounded entry");
 	auto badIcon = good;
 	put16(&badIcon[row.chain[0] * 512 + 64], 0xffff);
-	const auto bi = inspect(badIcon);
-	check(bi.editable() && preview(extract(badIcon, bi.entries[0].offset)).icon.empty(),
+	const auto bi = listCard(badIcon);
+	check(bi.editable() && bi.entries.size() == 1 && bi.entries[0].details.icon.empty(),
 	      "bad graphics do not hide a valid directory entry");
 	auto d = writeDci(extract(badIcon, bi.entries[0].offset));
 	check(readDci(d).bytes == extract(badIcon, row.offset).bytes, "lossless bad-icon DCI");
@@ -249,6 +280,13 @@ inline void packages()
 	              frames.frameAt(0.51)[0] == 0xff220000u && frames.frameAt(1.1)[0] == 0xff330000u &&
 	              frames.frameAt(1.51)[0] == frames.frameAt(0)[0],
 	      "animation follows header timing and loops");
+	animated.record[1] = 0xff;
+	const auto rows = listCard(insert(insert(blank(), animated), data("OPTIONS")));
+	check(rows.editable() && rows.entries.size() == 2 && rows.entries[0].copyProtected() &&
+	              rows.entries[0].details.icon == frames.icon && rows.entries[0].details.animationSpeed == 15 &&
+	              rows.entries[1].name == "OPTIONS" && rows.entries[1].details.title == "H" &&
+	              rows.entries[1].details.icon.empty(),
+	      "card list includes protected animations and iconless saves");
 	frames.animationSpeed = 0;
 	check(frames.frameAt(0.46)[0] == 0xff220000u, "zero-speed preview cadence");
 	animated.bytes.resize(128 + 3 * 512 - 1);
@@ -289,6 +327,7 @@ class MemoryStore final : public Store
 public:
 	std::map<std::string, Bytes> files;
 	bool live = false;
+	std::function<void()> afterStage;
 	std::function<void(const std::string&, bool)> beforePublish, afterPublish;
 
 	bool busy() override { return live; }
@@ -307,15 +346,47 @@ public:
 
 	std::unique_ptr<Stage> stage(const std::string& p, const Bytes& b) override
 	{
-		return std::make_unique<Pending>(*this, p, b);
+		auto pending = std::make_unique<Pending>(*this, p, b);
+		if (afterStage)
+			afterStage();
+		return pending;
 	}
 
 	bool remove(const std::string& p) override { return files.erase(p) == 1; }
 };
 
+inline void manualBackups()
+{
+	const auto original = insert(blank(), data());
+	MemoryStore s;
+	s.files["A"] = original;
+	rejects([&] { backupCard(s, "A", Bytes(32)); });
+	rejects([&] { backupCard(s, "A", blank()); });
+	s.afterStage = [&] { s.live = true; };
+	rejects([&] { backupCard(s, "A", original); });
+	s.live = false;
+	s.afterStage = [&] { s.files["A"][0] ^= 1; };
+	rejects([&] { backupCard(s, "A", original); });
+	check(s.files.size() == 1 && s.files.at("A") != original, "recheck mount and source after staging");
+	s.files["A"] = original;
+	s.afterStage = {};
+	s.beforePublish = [&](const std::string& path, bool replace) {
+		check(!replace, "backups must be exclusive");
+		s.files[path] = Bytes{42};
+	};
+	rejects([&] { backupCard(s, "A", original); });
+	check(s.files.at("A.bak") == Bytes{42}, "a competing backup is preserved");
+	s.beforePublish = {};
+	s.afterPublish = [&](const std::string& path, bool) { s.files[path][0] ^= 1; };
+	rejects([&] { backupCard(s, "A", original); });
+	check(s.files.at("A") == original && s.files.at("A.bak.1") != original, "verify published backup bytes");
+}
+
 inline void transactions()
 {
-	const auto src = insert(blank(), data()), dst = blank();
+	auto protectedSave = data();
+	protectedSave.record[1] = 0xff;
+	const auto src = insert(blank(), protectedSave), dst = blank();
 	const auto pos = inspect(src).entries[0].offset;
 	const Change a{"B", dst, copyTo(src, pos, dst)}, b{"A", src, erase(src, pos)};
 	auto init = [&] {

@@ -34,12 +34,23 @@ struct File
 	Bytes bytes;
 };
 
+struct Preview
+{
+	std::string title, description, app;
+	// One to three consecutive 32x32 frames, low byte red, high byte alpha.
+	static constexpr unsigned FramePixels = 32 * 32;
+	std::vector<std::uint32_t> icon;
+	unsigned animationSpeed = 0;
+	const std::uint32_t* frameAt(double seconds) const;
+};
+
 struct Entry
 {
 	unsigned offset = 0;
 	DirectoryEntry record{};
 	std::vector<unsigned> chain;
 	std::string name, timestamp, issue;
+	Preview details;
 	unsigned blocks() const;
 
 	bool copyProtected() const { return record[1] != 0; }
@@ -55,24 +66,16 @@ struct Index
 	bool editable() const { return issue.empty(); }
 };
 
-struct Preview
-{
-	std::string title, description, app;
-	// One to three consecutive 32x32 frames, low byte red, high byte alpha.
-	static constexpr unsigned FramePixels = 32 * 32;
-	std::vector<std::uint32_t> icon;
-	unsigned animationSpeed = 0;
-	const std::uint32_t* frameAt(double seconds) const;
-};
-
 // inspect retains occupied rows even when their metadata, chain or icon is bad.
 // If system metadata is damaged, only safely reachable directory blocks are listed.
 Index inspect(const Bytes& image);
+// Decode each safe entry once for display. Ordinary filesystem checks skip artwork.
+Index listCard(const Bytes& image);
 File extract(const Bytes& image, unsigned offset);
 Preview preview(const File& file);
 Bytes insert(const Bytes& image, const File& file);
 Bytes erase(const Bytes& image, unsigned offset);
-// Unlike insert (used to restore external packages), transfers enforce copy protection.
+// Offline transfers preserve the copy flag and all directory bytes except the first block address.
 Bytes copyTo(const Bytes& src, unsigned offset, const Bytes& dst);
 
 namespace detail

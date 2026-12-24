@@ -28,8 +28,8 @@ struct Pane
 	Bytes bytes;
 	Index index;
 	bool showPath = false;
-	std::optional<unsigned> selected;
-	Preview detail;
+	bool resetScroll = true;
+	std::size_t selected = 0;
 };
 
 struct Pending
@@ -99,20 +99,7 @@ void scan()
 
 const Entry* selected(const Pane& p)
 {
-	if (!p.selected)
-		return nullptr;
-	for (const auto& e : p.index.entries)
-		if (e.offset == *p.selected)
-			return &e;
-	return nullptr;
-}
-
-void select(Pane& p, const Entry& e)
-{
-	p.selected = e.offset;
-	p.detail = {};
-	if (e.issue.empty())
-		p.detail = preview(extract(p.bytes, e.offset));
+	return p.selected < p.index.entries.size() ? &p.index.entries[p.selected] : nullptr;
 }
 
 void load(int n, std::string path)
@@ -129,9 +116,7 @@ void load(int n, std::string path)
 	p.label = info.name;
 	require(isCardName(p.label), "Choose a VMU image with a non-reserved .bin or .vmu filename.");
 	p.bytes = hostStore().read(p.path, CardBytes);
-	p.index = inspect(p.bytes);
-	if (!p.index.entries.empty())
-		select(p, p.index.entries.front());
+	p.index = listCard(p.bytes);
 	panes[n] = std::move(p);
 }
 
@@ -148,13 +133,12 @@ void reload(int n)
 	}
 }
 
-void icon(const Preview& p)
+void drawIcon(const Preview& p, ImVec2 pos, float size)
 {
 	const auto* pixels = p.frameAt(ImGui::GetTime());
 	if (!pixels)
 		return;
-	const float step = std::max(1.f, uiScaled(1.5f));
-	const auto pos = ImGui::GetCursorScreenPos();
+	const float step = size / 32.f;
 	auto* dl = ImGui::GetWindowDrawList();
 	for (unsigned y = 0; y < 32; ++y)
 		for (unsigned x = 0; x < 32;) {
@@ -168,7 +152,125 @@ void icon(const Preview& p)
 				                  IM_COL32(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24));
 			x = end;
 		}
-	ImGui::Dummy({32 * step, 32 * step});
+}
+
+bool beginHint()
+{
+	if (!ImGui::BeginItemTooltip())
+		return false;
+	ImGui::PushTextWrapPos(std::min(ImGui::GetFontSize() * 24, ImGui::GetIO().DisplaySize.x * .82f));
+	return true;
+}
+
+void endHint()
+{
+	ImGui::PopTextWrapPos();
+	ImGui::EndTooltip();
+}
+
+void hint(const char* text, const char* path = nullptr)
+{
+	if (beginHint()) {
+		ImGui::TextUnformatted(text);
+		if (path && *path)
+			ImGui::TextUnformatted(path);
+		endHint();
+	}
+}
+
+// Keep the explanation available on disabled controls, including when navigating by controller.
+bool button(const char* label, const char* help, const char* blocked = nullptr, ImVec2 size = {})
+{
+	ImGui::BeginDisabled(blocked != nullptr);
+	const bool clicked = ImGui::Button(label, size);
+	hint(blocked ? blocked : help);
+	ImGui::EndDisabled();
+	return clicked;
+}
+
+void sameLineIfFits(const char* label)
+{
+	const auto& style = ImGui::GetStyle();
+	const float needed = ImGui::CalcTextSize(label).x + 2 * style.FramePadding.x + style.ItemSpacing.x;
+	if (ImGui::GetItemRectMax().x + needed <= ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x)
+		ImGui::SameLine();
+}
+
+const char* busyReason(bool busy)
+{
+	return busy ? T("Close the game, unmount VMUs and finish save transfers first.") : nullptr;
+}
+
+const char* protection(const Entry& e)
+{
+	if (e.record[1] != 0 && e.record[1] != 0xff)
+		return T("Unknown protection flag");
+	return e.copyProtected() ? T("Copy protected") : T("Not copy protected");
+}
+
+void entryHint(const Entry& e)
+{
+	if (!beginHint())
+		return;
+	ImGui::TextUnformatted(e.name.empty() ? T("(unnamed)") : e.name.c_str());
+	if (!e.details.title.empty())
+		ImGui::TextUnformatted(e.details.title.c_str());
+	if (!e.details.description.empty())
+		ImGui::TextUnformatted(e.details.description.c_str());
+	ImGui::Text("%u %s  |  %s", e.blocks(), e.blocks() == 1 ? T("block") : T("blocks"), protection(e));
+	if (!e.timestamp.empty())
+		ImGui::TextUnformatted(e.timestamp.c_str());
+	if (!e.issue.empty())
+		ImGui::TextUnformatted(e.issue.c_str());
+	endHint();
+}
+
+void renderEntries(Pane& p)
+{
+	const float side = std::max(24.f, uiScaled(28));
+	const float rowHeight = std::max(side, ImGui::GetTextLineHeight()) + uiScaled(6);
+	const float stride = rowHeight + ImGui::GetStyle().ItemSpacing.y;
+	const float height = std::clamp(ImGui::GetIO().DisplaySize.y * .20f, 2 * stride, 4 * stride) +
+	                     2 * ImGui::GetStyle().WindowPadding.y;
+	if (p.resetScroll) {
+		ImGui::SetNextWindowScroll({0, 0});
+		p.resetScroll = false;
+	}
+	if (ImGui::BeginChild("entries", {-1, height}, true)) {
+		scrollWindowFromTouch();
+		if (p.index.entries.empty()) {
+			ImGui::TextDisabled("%s", T("No entries found"));
+			hint(p.index.editable() ? T("Choose Import to add a save, or copy one from the other card.")
+			                        : p.index.issue.c_str());
+		}
+		auto* draw = ImGui::GetWindowDrawList();
+		ImGuiListClipper clipper;
+		clipper.Begin(static_cast<int>(p.index.entries.size()));
+		while (clipper.Step()) {
+			for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+				const auto& e = p.index.entries[i];
+				ImGui::PushID(static_cast<int>(e.offset));
+				const auto pos = ImGui::GetCursorScreenPos();
+				if (ImGui::Selectable("##entry", selected(p) == &e, 0, {0, rowHeight}))
+					p.selected = i;
+				const float right = ImGui::GetItemRectMax().x - ImGui::GetStyle().ItemSpacing.x * .5f;
+				if (i > 0) {
+					const float top = ImGui::GetItemRectMin().y;
+					draw->AddLine({pos.x, top}, {right, top}, ImGui::GetColorU32(IM_COL32(128, 128, 128, 135)));
+				}
+				drawIcon(e.details, {pos.x, pos.y + (rowHeight - side) * .5f}, side);
+				const ImVec2 textPos(pos.x + side + ImGui::GetStyle().ItemSpacing.x,
+				                     pos.y + (rowHeight - ImGui::GetTextLineHeight()) * .5f);
+				const char* name = e.name.empty() ? T("(unnamed)") : e.name.c_str();
+				const auto label = std::string(name) + (e.issue.empty() ? "" : "  !");
+				draw->AddText(textPos, ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
+				entryHint(e);
+				ImGui::PopID();
+			}
+		}
+		scrollWhenDraggingOnVoid();
+	}
+	ImGui::EndChild();
 }
 
 std::string fallbackName(const std::string& s)
@@ -351,17 +453,20 @@ void perform()
 		status = completed;
 }
 
-void renderPane(int n, bool busy)
+void cardControls(int n, bool busy)
 {
 	Pane& p = panes[n];
-	ImGui::PushID(n);
+	const char* offline = busyReason(busy);
+	const char* viewingOnly = WritesSupported ? nullptr : T("This platform supports viewing cards only.");
 	ImGui::AlignTextToFramePadding();
 	ImGui::TextUnformatted(n ? T("Card B") : T("Card A"));
+	hint(T("Choose a different VMU image in each pane to transfer saves."), p.path.c_str());
 	if (p.index.fat) {
 		if (ImGui::GetContentRegionAvail().x >= uiScaled(260))
 			ImGui::SameLine();
 		ImGui::TextDisabled("%u %s  |  %zu %s", p.index.freeBlocks, T("free blocks"), p.index.entries.size(),
 		                    p.index.entries.size() == 1 ? T("entry") : T("entries"));
+		hint(T("A standard VMU has 200 user blocks of 512 bytes each. Each save uses one directory entry."));
 	}
 	ImGui::BeginDisabled(busy);
 	ImGui::SetNextItemWidth(-1);
@@ -377,110 +482,169 @@ void renderPane(int n, bool busy)
 					status = e.what();
 				}
 			}
+			hint(T("Open this VMU image."), f.path.c_str());
 			ImGui::PopID();
 		}
 		ImGui::EndCombo();
-	}
-	if (ImGui::Button(T("Browse")))
+	} else
+		hint(offline ? offline : T("Choose a shared or per-game card from your VMU folder."), p.path.c_str());
+	ImGui::EndDisabled();
+
+	if (button(T("Browse"), T("Open a 128 KiB .bin or .vmu image from another folder."), offline))
 		pick(Picker::Card, n);
-	ImGui::EndDisabled();
-	ImGui::SameLine();
-	ImGui::BeginDisabled(busy || !WritesSupported);
-	if (ImGui::Button(T("New card")))
+	sameLineIfFits(T("New card"));
+	if (button(T("New card"), T("Create a blank VMU in a folder you choose."), offline ? offline : viewingOnly))
 		start(Action::New, n);
-	ImGui::EndDisabled();
-	if (p.path.empty()) {
-		ImGui::PopID();
+	if (p.path.empty())
 		return;
-	}
-	ImGui::SameLine();
+	sameLineIfFits(T("Path"));
 	if (ImGui::Button(T("Path")))
 		p.showPath = !p.showPath;
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("%s", p.path.c_str());
-	if (p.showPath)
-		ImGui::TextWrapped("%s", p.path.c_str());
-	if (!nativeWritePath(p.path))
-		ImGui::TextDisabled("%s", T("Read-only storage"));
-	if (!p.index.issue.empty())
-		ImGui::TextWrapped("%s", p.index.issue.c_str());
-	const float listHeight = std::clamp(ImGui::GetIO().DisplaySize.y * .16f, uiScaled(72), uiScaled(145));
-	ImGui::BeginChild("entries", ImVec2(-1, listHeight), true);
-	scrollWindowFromTouch();
-	for (const auto& e : p.index.entries) {
-		ImGui::PushID(static_cast<int>(e.offset));
-		const auto pos = ImGui::GetCursorScreenPos();
-		if (ImGui::Selectable("##entry", p.selected && *p.selected == e.offset, 0,
-		                      ImVec2(0, ImGui::GetTextLineHeight())))
-			select(p, e);
-		const auto label = (e.name.empty() ? std::string("(unnamed)") : e.name) + (e.issue.empty() ? "" : "  !");
-		ImGui::GetWindowDrawList()->AddText(pos, ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
-		ImGui::PopID();
+	hint(T("Show or hide the full location of this card."), p.path.c_str());
+
+	sameLineIfFits(T("Back up card"));
+	const bool local = nativeWritePath(p.path);
+	const char* blocked = offline;
+	if (!blocked && !local)
+		blocked = T("Backups require a local folder that supports creating files beside the card.");
+	if (!blocked && p.bytes.size() != CardBytes)
+		blocked = T("Only complete 128 KiB cards can be backed up.");
+	if (button(T("Back up card"),
+	           T("Save a verified copy of the entire card beside the original. Existing backups are kept."),
+	           blocked)) {
+		try {
+			lastBackups = {backupCard(hostStore(), p.path, p.bytes)};
+			status = n ? T("Card B backed up. See Last backups for the location.")
+			           : T("Card A backed up. See Last backups for the location.");
+		} catch (const std::exception& e) {
+			status = e.what();
+		}
 	}
-	if (p.index.entries.empty())
-		ImGui::TextDisabled("%s", T("No entries found"));
-	scrollWhenDraggingOnVoid();
-	ImGui::EndChild();
-	const Entry* e = selected(p);
-	const bool sourceOk = e && e->issue.empty() && p.index.editable();
-	const bool selfWritable = nativeWritePath(p.path) && p.index.editable();
+	if (p.showPath) {
+		ImGui::TextWrapped("%s", p.path.c_str());
+		hint(T("This is the file used by this pane."));
+	}
+	if (!local) {
+		ImGui::TextDisabled("%s", T("Read-only storage"));
+		hint(T("Open a local copy to edit this card."));
+	}
+	if (!p.index.issue.empty()) {
+		ImGui::TextWrapped("%s", p.index.issue.c_str());
+		hint(T("Editing is disabled. You can still back up a complete image in a local folder."));
+	}
+}
+
+void saveActions(int n, bool busy)
+{
+	const auto& p = panes[n];
 	const auto& other = panes[1 - n];
-	const bool destOk =
-	        !other.path.empty() && nativeWritePath(other.path) && other.index.editable() && p.path != other.path;
-	const bool transferable = sourceOk && !e->copyProtected();
+	const Entry* e = selected(p);
+	const char* offline = busyReason(busy);
+	const char* unavailable = offline;
+	if (!unavailable && !p.index.editable())
+		unavailable = p.index.issue.c_str();
+	const char* readOnly = unavailable;
+	if (!readOnly && !nativeWritePath(p.path))
+		readOnly = T("Open a writable local copy of this card first.");
+	if (!unavailable) {
+		if (!e)
+			unavailable = T("Select a save on this card first.");
+		else if (!e->issue.empty())
+			unavailable = e->issue.c_str();
+	}
+
+	const char* transfer = unavailable;
+	if (!transfer && other.path.empty())
+		transfer = n ? T("Choose a destination in Card A first.") : T("Choose a destination in Card B first.");
+	if (!transfer && (!nativeWritePath(other.path) || !other.index.editable() || p.path == other.path))
+		transfer = T("Choose a different, writable card in the other pane.");
+	const char* exportBlocked = unavailable;
+	if (!exportBlocked && !WritesSupported)
+		exportBlocked = T("This platform supports viewing cards only.");
+	if (!exportBlocked && e && e->copyProtected())
+		exportBlocked =
+		        T("Use Copy or Move to transfer a protected save between cards. Individual export is disabled.");
+
 	const float width = ImGui::GetContentRegionAvail().x;
 	const float spacing = ImGui::GetStyle().ItemSpacing.x;
 	const ImVec2 half((width - spacing) / 2, 0);
 	const ImVec2 third((width - 2 * spacing) / 3, 0);
-	ImGui::BeginDisabled(busy || !transferable || !destOk);
-	if (ImGui::Button(n ? T("Copy to A") : T("Copy to B"), half))
+	if (button(n ? T("Copy to A") : T("Copy to B"),
+	           T("Copy the selected save to the other card and keep the original."), transfer, half))
 		start(Action::Copy, n);
 	ImGui::SameLine();
-	ImGui::BeginDisabled(!selfWritable);
-	if (ImGui::Button(n ? T("Move to A") : T("Move to B"), half))
+	if (button(n ? T("Move to A") : T("Move to B"),
+	           T("Remove the original only after verifying the copy on the other card."),
+	           transfer ? transfer : readOnly, half))
 		start(Action::Move, n);
-	ImGui::EndDisabled();
-	ImGui::EndDisabled();
-
-	ImGui::BeginDisabled(busy || !selfWritable);
-	if (ImGui::Button(T("Import"), third))
+	if (button(T("Import"), T("Add a DCI, VMI with its VMS, or standalone VMS save to this card."), readOnly,
+	           third))
 		pick(Picker::Import, n);
-	ImGui::EndDisabled();
 	ImGui::SameLine();
-	ImGui::BeginDisabled(busy || !WritesSupported || !transferable);
-	if (ImGui::Button(T("Export"), third))
+	if (button(T("Export"), T("Save this entry as a DCI file or a VMI and VMS pair."), exportBlocked, third))
 		start(Action::Export, n);
-	ImGui::EndDisabled();
 	ImGui::SameLine();
-	ImGui::BeginDisabled(busy || !selfWritable || !sourceOk);
-	if (ImGui::Button(T("Delete"), third))
+	if (button(T("Delete"), T("Review and confirm removal of this save from this card."),
+	           readOnly ? readOnly : unavailable, third))
 		start(Action::Delete, n);
-	ImGui::EndDisabled();
+}
 
-	if (e) {
-		ImGui::Separator();
-		if (!p.detail.icon.empty()) {
-			icon(p.detail);
-			ImGui::SameLine();
-		}
-		ImGui::BeginGroup();
-		ImGui::TextWrapped("%s", e->name.c_str());
-		if (!p.detail.title.empty())
-			ImGui::TextWrapped("%s", p.detail.title.c_str());
-		ImGui::EndGroup();
-		const char* type = e->record[0] == DataFile   ? T("Data")
-		                   : e->record[0] == GameFile ? T("Mini-game")
-		                                              : T("Unknown type");
-		ImGui::TextWrapped("%s  |  %u %s  |  %u %s", type, e->blocks(), e->blocks() == 1 ? T("block") : T("blocks"),
-		                   e->blocks() * BlockSize, T("bytes"));
-		ImGui::TextUnformatted(e->copyProtected() ? T("Copy protected") : T("Not copy protected"));
-		if (!e->timestamp.empty())
-			ImGui::TextUnformatted(e->timestamp.c_str());
-		if (!e->issue.empty())
-			ImGui::TextWrapped("%s", e->issue.c_str());
-		for (const auto* field : {&p.detail.description, &p.detail.app})
-			if (!field->empty())
-				ImGui::TextWrapped("%s", field->c_str());
+void saveDetails(const Entry& e)
+{
+	ImGui::Separator();
+	if (!e.details.icon.empty()) {
+		const float side = std::max(32.f, uiScaled(48));
+		const auto pos = ImGui::GetCursorScreenPos();
+		ImGui::Dummy({side, side});
+		if (ImGui::IsItemVisible())
+			drawIcon(e.details, pos, side);
+		entryHint(e);
+		ImGui::SameLine();
+	}
+	ImGui::BeginGroup();
+	ImGui::TextWrapped("%s", e.name.empty() ? T("(unnamed)") : e.name.c_str());
+	hint(T("The exact directory name that the game uses to find this save."));
+	if (!e.details.title.empty()) {
+		ImGui::TextWrapped("%s", e.details.title.c_str());
+		hint(T("The short title stored in the VMU header."));
+	}
+	ImGui::EndGroup();
+	const char* type = e.record[0] == DataFile   ? T("Data")
+	                   : e.record[0] == GameFile ? T("Mini-game")
+	                                             : T("Unknown type");
+	ImGui::TextWrapped("%s  |  %u %s  |  %u %s", type, e.blocks(), e.blocks() == 1 ? T("block") : T("blocks"),
+	                   e.blocks() * BlockSize, T("bytes"));
+	hint(T("Allocated space includes the header, artwork and padding. A mini-game must start at block zero."));
+	ImGui::TextUnformatted(protection(e));
+	hint(T("The manager preserves the original protection flag when copying or moving a save between cards."));
+	if (!e.timestamp.empty()) {
+		ImGui::TextUnformatted(e.timestamp.c_str());
+		hint(T("The date and time recorded in the VMU directory."));
+	}
+	if (!e.issue.empty()) {
+		ImGui::TextWrapped("%s", e.issue.c_str());
+		hint(T("This directory entry cannot be safely transferred."));
+	}
+	if (!e.details.description.empty()) {
+		ImGui::TextWrapped("%s", e.details.description.c_str());
+		hint(T("The description supplied by the game."));
+	}
+	if (!e.details.app.empty()) {
+		ImGui::TextWrapped("%s", e.details.app.c_str());
+		hint(T("The application identifier stored in the save header."));
+	}
+}
+
+void renderPane(int n, bool busy)
+{
+	Pane& p = panes[n];
+	ImGui::PushID(n);
+	cardControls(n, busy);
+	if (!p.path.empty()) {
+		renderEntries(p);
+		saveActions(n, busy);
+		if (const auto* e = selected(p))
+			saveDetails(*e);
 	}
 	ImGui::PopID();
 }
@@ -507,14 +671,23 @@ void review()
 	                    : op == Action::Export ? T("Export selected save")
 	                                           : T("Import save");
 	ImGui::TextUnformatted(label);
-	if (op != Action::New)
+	if (op != Action::New) {
 		ImGui::TextWrapped("%s: %s", T("Card"), p.path.c_str());
-	if (e && op != Action::New && op != Action::Import)
+		hint(T("This is the card you selected in the manager."));
+	}
+	if (e && op != Action::New && op != Action::Import) {
 		ImGui::TextWrapped("%s: %s", T("Save"), e->name.c_str());
-	if (op == Action::Move || op == Action::Copy)
+		entryHint(*e);
+	}
+	if (op == Action::Move || op == Action::Copy) {
 		ImGui::TextWrapped("%s: %s", T("Destination"), panes[1 - action.side].path.c_str());
+		hint(T("An existing entry with the same VMU name will stop the transfer."));
+		if (e && e->copyProtected())
+			ImGui::TextWrapped("%s", T("The destination keeps the original copy protection flag."));
+	}
 	if (op == Action::Import) {
 		ImGui::TextWrapped("%s: %s", T("Package"), action.path.c_str());
+		hint(T("The original package stays in place after import."));
 		if (action.package) {
 			const auto& f = *action.package;
 			ImGui::TextWrapped("%s: %s (%u %s)", T("VMU name"),
@@ -526,15 +699,23 @@ void review()
 		}
 		if (action.extension == "vms") {
 			ImGui::InputText(T("Exact VMU directory name"), &action.name);
+			hint(T("Enter the 1 to 12 character name expected by the game. A raw VMS file lacks this name."));
 			ImGui::Checkbox(T("VMU mini-game (header in block 1)"), &action.game);
+			hint(T("Enable only for a VMU executable. Leave this off for ordinary game saves."));
 		}
 	}
 	if (op == Action::New || op == Action::Export) {
-		if (op == Action::Export)
+		if (op == Action::Export) {
 			ImGui::Checkbox(T("Export VMI + VMS instead of DCI"), &action.pair);
+			hint(T("DCI preserves the complete directory record. VMI describes the matching VMS file."));
+		}
 		ImGui::InputText(T("Output basename"), &action.name);
+		hint(action.pair
+		             ? T("Use 1 to 8 letters, digits, dashes or underscores. The extensions are added for you.")
+					 : T("Use 1 to 48 letters, digits, dashes or underscores. The extension is added for you."));
 		ImGui::TextWrapped("%s: %s", T("Output folder"), action.folder.c_str());
-		if (ImGui::Button(T("Choose folder")))
+		hint(T("New files will be created in this folder."));
+		if (button(T("Choose folder"), T("Choose where to write the new files.")))
 			pick(Picker::Folder, action.side);
 		if (!nativeWritePath(action.folder))
 			ImGui::TextWrapped("%s", T("Choose a writable local folder. This storage provider is read-only."));
@@ -547,14 +728,15 @@ void review()
 		ImGui::TextWrapped("%s", T("Confirm removal of this entry from the source card."));
 	if (!action.err.empty())
 		ImGui::TextWrapped("%s", action.err.c_str());
-	if (ImGui::Button(T("Cancel"))) {
+	if (button(T("Cancel"), T("Return to the manager without changing any files."))) {
 		action = {};
 		ImGui::CloseCurrentPopup();
 	} else {
 		ImGui::SameLine();
 		const bool readOnlyFolder = (op == Action::New || op == Action::Export) && !nativeWritePath(action.folder);
-		ImGui::BeginDisabled(hostStore().busy() || readOnlyFolder);
-		if (ImGui::Button(T("Confirm"))) {
+		const char* blocked =
+		        readOnlyFolder ? T("Choose a writable local folder first.") : busyReason(hostStore().busy());
+		if (button(T("Confirm"), T("Apply the operation shown above."), blocked)) {
 			try {
 				perform();
 				action = {};
@@ -564,7 +746,6 @@ void review()
 				status = action.err;
 			}
 		}
-		ImGui::EndDisabled();
 	}
 	if (openPicker == Picker::Folder || picker == Picker::Folder)
 		renderPicker();
@@ -615,16 +796,15 @@ void draw()
 	ImGui::TextWrapped("%s", T("Close games and other programs using these cards before editing."));
 	if (!WritesSupported)
 		ImGui::TextWrapped("%s", T("This platform supports viewing cards only."));
-	ImGui::BeginDisabled(busy);
-	if (ImGui::Button(T("Refresh cards"))) {
+	if (button(T("Refresh cards"), T("Rescan your VMU folder and reload both cards from disk."),
+	           busyReason(busy))) {
 		status.clear();
 		scan();
 		reload(0);
 		reload(1);
 	}
-	ImGui::EndDisabled();
 	ImGui::SameLine();
-	if (ImGui::Button(T("Close"))) {
+	if (button(T("Close"), T("Close the manager. Completed changes are already saved."))) {
 		panes = {};
 		lastBackups.clear();
 		status.clear();
@@ -633,13 +813,15 @@ void draw()
 		return;
 	}
 	if (!lastBackups.empty()) {
-		ImGui::SameLine();
-		if (ImGui::Button(T("Last backups")))
+		sameLineIfFits(T("Last backups"));
+		if (button(T("Last backups"), T("Show the files created by the most recent backup or card edit.")))
 			ImGui::OpenPopup("##backups");
 		if (ImGui::BeginPopup("##backups")) {
 			ImGui::PushTextWrapPos(std::min(uiScaled(480), size.x * .8f));
-			for (const auto& backup : lastBackups)
+			for (const auto& backup : lastBackups) {
 				ImGui::TextUnformatted(backup.c_str());
+				hint(T("To restore, copy this file to a new .bin name and open that copy with Browse."));
+			}
 			ImGui::PopTextWrapPos();
 			ImGui::EndPopup();
 		}
@@ -656,13 +838,13 @@ void draw()
 			ImGui::EndTable();
 		}
 	} else if (ImGui::BeginTabBar("cards")) {
-		if (ImGui::BeginTabItem(T("Card A"))) {
-			renderPane(0, busy);
-			ImGui::EndTabItem();
-		}
-		if (ImGui::BeginTabItem(T("Card B"))) {
-			renderPane(1, busy);
-			ImGui::EndTabItem();
+		for (int n = 0; n < 2; ++n) {
+			const bool active = ImGui::BeginTabItem(n ? T("Card B") : T("Card A"));
+			hint(T("Switch cards without losing your selection."), panes[n].path.c_str());
+			if (active) {
+				renderPane(n, busy);
+				ImGui::EndTabItem();
+			}
 		}
 		ImGui::EndTabBar();
 	}

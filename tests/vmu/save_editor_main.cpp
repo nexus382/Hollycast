@@ -9,6 +9,7 @@ int main()
 		allocation();
 		damaged();
 		packages();
+		manualBackups();
 		transactions();
 		pairedPublication();
 	} catch (const std::exception& e) {

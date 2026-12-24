@@ -254,10 +254,11 @@ Index inspect(const Bytes& b)
 	return out;
 }
 
-File extract(const Bytes& image, unsigned offset)
+namespace
 {
-	const auto i = inspect(image);
-	const auto& entry = entryAt(i, offset);
+// Only called with a complete, validated chain from the same image.
+File readEntry(const Bytes& image, const Entry& entry)
+{
 	File out{entry.record, {}};
 	out.bytes.reserve(entry.chain.size() * BlockSize);
 	for (unsigned block : entry.chain) {
@@ -265,6 +266,23 @@ File extract(const Bytes& image, unsigned offset)
 		out.bytes.insert(out.bytes.end(), p, p + BlockSize);
 	}
 	return out;
+}
+} // namespace
+
+Index listCard(const Bytes& image)
+{
+	auto index = inspect(image);
+	// Inspect the entire directory first. A later entry may share an earlier one's blocks.
+	for (auto& e : index.entries)
+		if (e.issue.empty())
+			e.details = preview(readEntry(image, e));
+	return index;
+}
+
+File extract(const Bytes& image, unsigned offset)
+{
+	const auto index = inspect(image);
+	return readEntry(image, entryAt(index, offset));
 }
 
 Bytes insert(const Bytes& image, const File& file)
@@ -318,9 +336,8 @@ Bytes erase(const Bytes& image, unsigned offset)
 
 Bytes copyTo(const Bytes& src, unsigned offset, const Bytes& dst)
 {
-	ensureEditable(inspect(src));
-	auto f = extract(src, offset);
-	require(f.record[1] == 0, "Copy-protected files cannot be copied or moved.");
-	return insert(dst, f);
+	const auto index = inspect(src);
+	ensureEditable(index);
+	return insert(dst, readEntry(src, entryAt(index, offset)));
 }
 } // namespace vmu_editor

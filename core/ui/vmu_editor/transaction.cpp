@@ -54,29 +54,43 @@ void validChange(const Change& c)
 	}
 }
 
-std::string backup(Store& s, const Change& c)
-{
-	for (unsigned n = 0; n < 1000; ++n) {
-		const std::string p = c.path + ".bak" + (n ? "." + std::to_string(n) : std::string());
-		if (s.exists(p))
-			continue;
-		createNew(s, p, c.before);
-		return p;
-	}
-	throw Error("Too many adjacent backups. Move old backups elsewhere first.");
-}
-} // namespace
-
-void createNew(Store& s, const std::string& path, const Bytes& bytes)
+void publishNew(Store& s, const std::string& path, const Bytes& bytes, const std::string* source)
 {
 	idle(s);
 	require(!path.empty() && !bytes.empty(), "Missing output path or data.");
 	absent(s, path);
 	auto stage = s.stage(path, bytes);
 	idle(s);
+	if (source)
+		equals(s, *source, bytes);
 	absent(s, path);
 	stage->publish(false);
 	equals(s, path, bytes);
+}
+} // namespace
+
+std::string backupCard(Store& s, const std::string& path, const Bytes& image)
+{
+	idle(s);
+	require(!path.empty() && image.size() == CardBytes, "Only a complete 128 KiB VMU image can be backed up.");
+	equals(s, path, image);
+	for (unsigned n = 0; n < 1000; ++n) {
+		const std::string p = path + ".bak" + (n ? "." + std::to_string(n) : std::string());
+		if (s.exists(p))
+			continue;
+		try {
+			publishNew(s, p, image, &path);
+		} catch (const std::exception& ex) {
+			throw Error("Could not verify backup " + p + ". " + ex.what());
+		}
+		return p;
+	}
+	throw Error("Too many adjacent backups. Move old backups elsewhere first.");
+}
+
+void createNew(Store& s, const std::string& path, const Bytes& bytes)
+{
+	publishNew(s, path, bytes, nullptr);
 }
 
 void createPair(Store& s, const std::string& descriptor, const Bytes& vmi, const std::string& payload,
@@ -160,9 +174,9 @@ std::vector<std::string> commit(Store& s, const Change& dst, const Change* src, 
 	std::vector<std::string> copies;
 	bool publishedDst = false;
 	try {
-		copies.push_back(backup(s, dst));
+		copies.push_back(backupCard(s, dst.path, dst.before));
 		if (src)
-			copies.push_back(backup(s, *src));
+			copies.push_back(backupCard(s, src->path, src->before));
 		unchanged();
 		dstNext->publish(true);
 		publishedDst = true;
