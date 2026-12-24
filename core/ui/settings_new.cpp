@@ -4801,7 +4801,7 @@ void renderAdvancedTab()
 			T("Rewind\n"
 				"This setting takes effect the next time a game starts and can only be changed while no game is running.\n\n"
 				"When available, Rewind uses the shared emulation/rendering thread and may reduce performance. It is unavailable for Hikaru, System SP, "
-				"Hardcore mode, online or multiboard play, NetDIMM cartridges, arcade card readers or medal hoppers, "
+				"Hardcore mode, an enabled GDB server, online or multiboard play, NetDIMM cartridges, arcade card readers or medal hoppers, "
 				"host serial output, passthrough hardware, and phone sharing."),
 			game_started);
 

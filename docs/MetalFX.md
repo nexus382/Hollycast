@@ -1,7 +1,7 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # MetalFX upscaling
 
-MetalFX is available in the December 6 Master build and in Dev on compatible Macs. It runs through the experimental native Metal renderer.
+MetalFX runs through the experimental native Metal renderer on compatible Macs.
 
 1. Open **Settings → Video → Graphics API** and choose **Metal (Experimental)**.
 2. In Video settings, enable **MetalFX Upscaling**. Spatial upscaling sharpens the image when it is rendered smaller than its display area. To see its effect, try a larger window with the same internal resolution.

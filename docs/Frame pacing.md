@@ -1,13 +1,13 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # VRR and smooth frame pacing
 
-These options are available in current Dev standalone builds under **Settings → Video**. They are unavailable in the Hikaru video settings.
+These options are available in standalone builds under **Settings → Video**. They are unavailable in the Hikaru video settings.
 
 ## Smooth Frame Pacing
 
-Leave **Smooth Frame Pacing** enabled for normal offline play. It is on by default and spaces presentations using the game's own video timing. It improves the spacing of frames while keeping the game's original frame rate.
+Leave **Smooth Frame Pacing (BETA)** enabled for normal offline play. It is on by default and spaces presentations using the game's own video timing. It improves the spacing of frames while keeping the game's original frame rate.
 
-On Android, **Frame Pacing (Experimental)** is a separate option. With VSync enabled it can pace frames in modes where the shared pacer is inactive, including online play.
+On Android, **Frame Pacing (LEGACY)** is a separate option. With VSync enabled it can pace frames in modes where the shared pacer is inactive, including online play.
 
 ## Variable Refresh Rate
 

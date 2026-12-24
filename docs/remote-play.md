@@ -5,6 +5,8 @@ The host runs Hollycast and shares the game with up to four browser guests,
 one per controller port. The browser acts as a controller. For GGPO rollback
 netplay, each player runs the same compatible game in Hollycast.
 
+For phone controls, see [Phone accessories](Phone%20Accessories.md). If both players have the game, see [Playing together](Playing%20together.md).
+
 ## Quick start
 
 1. Use OpenGL or Vulkan in Hollycast's Video settings.
