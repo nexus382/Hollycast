@@ -153,11 +153,11 @@ inline void validateUiAction(const Json& args)
 		throw std::runtime_error("Unknown native UI action");
 }
 
-// These masks are the public Dreamcast digital button bits, active high here.
-// The device adapter performs the ordinary active-low Maple conversion.
-inline constexpr std::array<const char *, 18> ButtonNames = {
+// Bits 0-17 are active-high Dreamcast buttons converted to active-low Maple
+// input by the device. The remaining bits trigger emulator hotkeys only.
+inline constexpr std::array<const char *, 20> ButtonNames = {
 	"C", "B", "A", "START", "UP", "DOWN", "LEFT", "RIGHT", "Z", "Y", "X", "D",
-	"UP2", "DOWN2", "LEFT2", "RIGHT2", "RELOAD", "INSERT_CARD"
+	"UP2", "DOWN2", "LEFT2", "RIGHT2", "RELOAD", "INSERT_CARD", "PAUSE", "FRAME_STEP"
 };
 
 struct ControllerState {

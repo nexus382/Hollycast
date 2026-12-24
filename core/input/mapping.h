@@ -295,6 +295,7 @@ public:
 		set_button(0, EMU_BTN_MENU, EMU_BTN_MENU);
 		set_button(0, EMU_BTN_ESCAPE, EMU_BTN_ESCAPE);
 		set_button(0, EMU_BTN_PAUSE, EMU_BTN_PAUSE);
+		set_button(0, EMU_BTN_FRAME_STEP, EMU_BTN_FRAME_STEP);
 		set_button(0, EMU_BTN_FFORWARD, EMU_BTN_FFORWARD);
 		set_button(0, EMU_BTN_FFORWARD_HOLD, EMU_BTN_FFORWARD_HOLD);
 		set_button(0, EMU_BTN_REWIND, EMU_BTN_REWIND);

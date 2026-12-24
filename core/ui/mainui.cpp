@@ -155,6 +155,22 @@ bool mainui_rend_frame()
 	vmu_window::update(!gui_is_open());
 #endif
 
+	try {
+		if (gui_poll_frame_step())
+		{
+			// The renderer already drew the paused overlay for this step.
+			MainFrameCount++;
+			return true;
+		}
+	} catch (const RendererException& e) {
+		// A failed inline render can leave the guest partway through a frame.
+		forceReinit = true;
+		gui_stop_game(e.what(), false);
+		return false;
+	} catch (const FlycastException& e) {
+		gui_stop_game(e.what(), false);
+		return false;
+	}
 	if (gui_is_open())
 	{
 		if (gui_has_held_netplay_session())

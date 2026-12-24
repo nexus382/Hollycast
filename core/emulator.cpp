@@ -1144,6 +1144,43 @@ void Emulator::stepRange(u32 from, u32 to)
 	stop();
 }
 
+#ifndef LIBRETRO
+void Emulator::stepFrame()
+{
+	finishPendingPause();
+	if (state != Loaded || partialRestoreFailed)
+		return;
+
+	// The normal pause has joined the producer. Run inline without reopening
+	// audio, starting a worker or changing the user's threading preference.
+	struct StepScope
+	{
+		Emulator& emulator;
+		const bool previousMute = std::exchange(settings.aica.muteAudio, true);
+		~StepScope()
+		{
+			settings.aica.muteAudio = previousMute;
+			setDefaultRoundingMode();
+			performance_overlay::clearSh4ThreadSample();
+			if (emulator.state == FrameStep)
+				emulator.state = Loaded;
+		}
+	} scope{*this};
+	state = FrameStep;
+#ifdef USE_HIKARU
+	if (settings.platform.isHikaru())
+	{
+		hikaru::frontend::render();
+		return;
+	}
+#endif
+	rend_drain_queue();
+	run();
+	if (sharedRewind)
+		rewind_state::afterFrame();
+}
+#endif
+
 void Emulator::loadstate(Deserializer& deser)
 {
 	struct LoadFailureGuard
@@ -1263,7 +1300,7 @@ void EventManager::broadcastEvent(Event event)
 
 void Emulator::run()
 {
-	verify(state == Running);
+	verify(state == Running || steppingFrame());
 	try {
 		if (ggpo::reconnectFramePending())
 		{
@@ -1505,6 +1542,12 @@ void Emulator::vblank()
 	EventManager::event(Event::VBlank);
 	runner.execTasks(sh4_sched_now64());
 #ifndef LIBRETRO
+	// A title can present zero or multiple images per video interval.
+	if (steppingFrame())
+	{
+		getSh4Executor()->Stop();
+		return;
+	}
 	if (settings.input.fastForwardMode && config::FastForwardSpeedLimit < 300)
 	{
 		const double speedFactor = 1.0 + (double)config::FastForwardSpeedLimit / 100.0;
@@ -1536,7 +1579,7 @@ void Emulator::vblank()
 bool Emulator::restartCpu()
 {
 	const std::lock_guard<std::mutex> _(mutex);
-	if (state != Running)
+	if (state != Running && !steppingFrame())
 		return false;
 	getSh4Executor()->Start();
 	return true;
