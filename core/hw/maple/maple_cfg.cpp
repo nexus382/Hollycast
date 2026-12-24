@@ -652,6 +652,14 @@ void mcfg_DestroyDevices(bool full)
 		}
 }
 
+void mcfg_UnloadGame()
+{
+	auto a1 = std::dynamic_pointer_cast<maple_sega_vmu>(MapleDevices[0][0]);
+	mcfg_DestroyDevices();
+	if (a1 && a1.use_count() == 1)
+		a1->discardUnusedGameCard();
+}
+
 void mcfg_SerializeDevices(Serializer& ser)
 {
 	ser << maple_ddt_pending_reset;

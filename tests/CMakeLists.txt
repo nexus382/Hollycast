@@ -145,6 +145,7 @@ if(NOT LIBRETRO)
         src/ui/CustomThemeTest.cpp
         src/ui/LibrarySavestateTest.cpp
         src/ui/SaveTransferTest.cpp
+        vmu/save_editor_gtest.cpp
         src/ui/LibraryImageTest.cpp
         src/ui/PvrParserTest.cpp
         src/ui/GameScannerTest.cpp

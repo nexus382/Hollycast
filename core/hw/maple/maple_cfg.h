@@ -128,6 +128,8 @@ void mcfg_GetDeviceTypes(u8* deviceTypes);
 //! Recompute the GGPO VMU digest after device contents changed in memory
 void mcfg_UpdateVmuDigest();
 void mcfg_DestroyDevices(bool full = true);
+// Normal game exit only. Disconnects, resets and state loads must keep their cards.
+void mcfg_UnloadGame();
 void mcfg_SerializeDevices(Serializer& ser);
 void mcfg_DeserializeDevices(Deserializer& deser);
 

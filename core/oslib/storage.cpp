@@ -849,6 +849,11 @@ public:
 		if (!recoverUwpTransaction(destination, true, true))
 			WARN_LOG(COMMON, "Save replacement recovery pending for '%s' (error 0x%x)", destination.c_str(), error);
 		return false;
+#elif defined(_WIN32)
+		// Match the write-through guarantee of publishNewFile for replacements.
+		nowide::wstackstring temporaryName, destinationName;
+		return temporaryName.convert(temporaryPath.c_str()) && destinationName.convert(destination.c_str())
+			&& MoveFileExW(temporaryName.get(), destinationName.get(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
 		return flycast::rename(temporaryPath.c_str(), destination.c_str()) == 0;
 #endif

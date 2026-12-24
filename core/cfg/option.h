@@ -445,6 +445,7 @@ extern Option<int, false> LibraryCoverMedia;
 extern Option<int, false> LibraryIconScale;
 extern Option<std::vector<std::string>, false> LibraryFavourites;
 extern Option<int, false> VmuIconMode;
+extern Option<bool, false> VmuEditorAutoBackup;
 extern Option<int, false> UIScaling;
 extern Option<int, false> UITheme;
 extern Option<std::string, false> UICustomTheme;
