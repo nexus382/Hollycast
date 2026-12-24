@@ -5,6 +5,7 @@
 #include "emulator.h"
 #include "hw/mem/addrspace.h"
 #include "hw/maple/maple_devs.h"
+#include "hw/maple/maple_if.h"
 #include "oslib/vmu_path.h"
 #include "stdclass.h"
 
@@ -163,7 +164,177 @@ protected:
 		vmu.RawDma(input.data(), sizeof(input), output.data());
 		return output[0] & 0xff;
 	}
+
+	void unload(std::shared_ptr<maple_sega_vmu> vmu)
+	{
+		// Exercise normal game shutdown on a private bus without touching other devices.
+		decltype(MapleDevices) saved{};
+		std::swap(saved, MapleDevices);
+		MapleDevices[0][0] = std::move(vmu);
+		mcfg_UnloadGame();
+		std::swap(saved, MapleDevices);
+	}
 };
+
+TEST_F(VmuMigrationTest, UnusedPerGameCardExistsDuringPlayAndIsRemovedOnlyOnExit)
+{
+	const auto path = preferredPath();
+	auto vmu = setupVmu();
+	ASSERT_NE(nullptr, vmu->file);
+	std::vector<u8> blank(128_KB);
+	ASSERT_TRUE(buildDefaultVmuImage(blank.data(), blank.size()));
+	ASSERT_EQ(blank, readImage(path));
+	std::array<u32, 3> request{MDCF_BlockRead, MFID_1_Storage, SWAP32(255u)};
+	std::array<u32, 131> reply{};
+	vmu->RawDma(request.data(), sizeof(request), reply.data());
+	EXPECT_EQ(MDRS_DataTransfer, reply[0] & 0xff);
+	EXPECT_EQ(blank, readImage(path));
+	unload(std::move(vmu));
+	EXPECT_FALSE(fs::exists(path));
+}
+
+TEST_F(VmuMigrationTest, RomFilenameFallbackAlsoCleansUpOnlyItsOwnImage)
+{
+	settings.content.gameId.clear();
+	const auto path = legacyPerGamePath();
+	auto vmu = setupVmu();
+	ASSERT_TRUE(fs::exists(path));
+	// A disc swap or settings change must never redirect cleanup.
+	settings.content.gameId = "OTHER";
+	const auto other = preferredPath();
+	const auto blank = readImage(path);
+	writeImage(other, blank);
+	unload(std::move(vmu));
+	EXPECT_FALSE(fs::exists(path));
+	EXPECT_EQ(blank, readImage(other));
+}
+
+TEST_F(VmuMigrationTest, ExistingBlankAndReconnectedCardsAreKept)
+{
+	const auto path = preferredPath();
+	auto vmu = setupVmu();
+	const auto blank = readImage(path);
+	ASSERT_EQ(128_KB, blank.size());
+	vmu.reset(); // Controller disconnect or device rebuild, not game exit.
+	EXPECT_EQ(blank, readImage(path));
+	unload(setupVmu());
+	EXPECT_EQ(blank, readImage(path));
+}
+
+TEST_F(VmuMigrationTest, SharedAndBiosCardsAreKept)
+{
+	config::PerGameVmu = false;
+	config::MapleVmuSlotFileNames[0][0] = "CUSTOM_vmu_save_A1.bin";
+	const auto shared = preferredPath();
+	unload(setupVmu());
+	EXPECT_EQ(128_KB, readImage(shared).size());
+	config::PerGameVmu = true;
+	settings.content.reset();
+	config::MapleVmuSlotFileNames[0][0] = "bios.bin";
+	const auto bios = preferredPath();
+	unload(setupVmu());
+	EXPECT_EQ(128_KB, readImage(bios).size());
+}
+
+TEST_F(VmuMigrationTest, FirstWritePersistsEvenWithoutADirectoryEntry)
+{
+	const auto path = preferredPath();
+	auto vmu = setupVmu();
+	auto expected = readImage(path);
+	ASSERT_EQ(128_KB, expected.size());
+	ASSERT_EQ(MDRS_DeviceReply, writeBlock(*vmu, 1, 0x72));
+	std::fill_n(expected.begin() + 512, 512, 0x72);
+	unload(std::move(vmu));
+	EXPECT_EQ(expected, readImage(path));
+}
+
+TEST_F(VmuMigrationTest, StorageWriteStillCountsWhenTheBytesMatchTheTemplate)
+{
+	const auto path = preferredPath();
+	auto vmu = setupVmu();
+	const auto blank = readImage(path);
+	ASSERT_EQ(128_KB, blank.size());
+	ASSERT_EQ(MDRS_DeviceReply, writeBlock(*vmu, 1, 0));
+	unload(std::move(vmu));
+	EXPECT_EQ(blank, readImage(path));
+}
+
+TEST_F(VmuMigrationTest, ExternalChangesAndTruncationPreventCleanup)
+{
+	const auto path = preferredPath();
+	auto vmu = setupVmu();
+	auto modified = readImage(path);
+	ASSERT_EQ(128_KB, modified.size());
+	modified.back() ^= 1;
+	writeImage(path, modified);
+	unload(std::move(vmu));
+	EXPECT_EQ(modified, readImage(path));
+
+	settings.content.gameId = "SHORT";
+	const auto other = preferredPath();
+	vmu = setupVmu();
+	modified.resize(12);
+	writeImage(other, modified);
+	unload(std::move(vmu));
+	EXPECT_EQ(modified, readImage(other));
+}
+
+TEST_F(VmuMigrationTest, SecondMountedCardPreventsRemoval)
+{
+	const auto path = preferredPath();
+	auto vmu = setupVmu();
+	auto second = setupVmu();
+	ASSERT_NE(nullptr, second->file);
+	unload(std::move(vmu));
+	EXPECT_EQ(128_KB, readImage(path).size());
+	ASSERT_EQ(MDRS_DeviceReply, writeBlock(*second, 1, 0x34));
+	unload(std::move(second));
+	const auto saved = readImage(path);
+	ASSERT_EQ(128_KB, saved.size());
+	EXPECT_EQ(0x34, saved[512]);
+}
+
+TEST_F(VmuMigrationTest, HardLinkedImageIsKept)
+{
+	const auto path = preferredPath();
+	auto vmu = setupVmu();
+	const auto other = root / "other.bin";
+	std::error_code error;
+	fs::create_hard_link(path, other, error);
+	if (error)
+		GTEST_SKIP() << "Hard links unavailable: " << error.message();
+	unload(std::move(vmu));
+	ASSERT_TRUE(fs::exists(path));
+	EXPECT_TRUE(fs::equivalent(path, other));
+}
+
+#ifndef _WIN32
+TEST_F(VmuMigrationTest, IdenticalReplacementAtTheSamePathIsNeverRemoved)
+{
+	const auto path = preferredPath();
+	auto vmu = setupVmu();
+	const auto blank = readImage(path);
+	ASSERT_EQ(128_KB, blank.size());
+	const auto moved = root / "moved.bin";
+	fs::rename(path, moved);
+	writeImage(path, blank);
+	unload(std::move(vmu));
+	EXPECT_EQ(blank, readImage(path));
+	EXPECT_EQ(blank, readImage(moved));
+}
+
+TEST_F(VmuMigrationTest, SymlinkToTheOriginalIsNotRemoved)
+{
+	const auto path = preferredPath();
+	auto vmu = setupVmu();
+	const auto target = root / "target.bin";
+	fs::rename(path, target);
+	fs::create_symlink(target, path);
+	unload(std::move(vmu));
+	EXPECT_TRUE(fs::is_symlink(path));
+	EXPECT_EQ(128_KB, readImage(target).size());
+}
+#endif
 
 TEST_F(VmuMigrationTest, ShortSourceSurvivesMigration)
 {

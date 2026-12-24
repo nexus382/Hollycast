@@ -6,6 +6,8 @@ Open **Tools → VMU Save Manager** from the library, or **Settings → Controls
 
 Select shared or per-game images from the configured VMU folder. Use **Browse** for another local `.bin` or `.vmu` file. Select **Path** to see the full location. Narrow screens show Card A and Card B as tabs. The same image cannot be selected in both panes.
 
+With per-game VMUs enabled, Hollycast creates the A1 card when a game starts. On normal game exit, it removes only a new, untouched card that still matches the blank template in memory and on disk. Any storage write, including an autosave or settings change, keeps the card. Existing cards, shared cards and manually created images are left in place. If the device was reconnected, a state was restored or the file cannot be verified, Hollycast keeps the image.
+
 Only standard 128 KiB images with 200 user blocks are editable. **New card** creates a separate image using Hollycast's blank-card template. Existing files and reserved system names such as `dc_nvmem.bin` are refused.
 
 Each occupied directory record gets a row, including saves with missing or damaged artwork. Icons animate in both the list and the selected save's details. Hover over a row for a quick preview or select it to see its type, size, protection, timestamp and available descriptions. Hover over a control for help, including why an action is unavailable. Legacy text bytes outside printable ASCII appear as hexadecimal escapes. Card transfers preserve the original bytes.
