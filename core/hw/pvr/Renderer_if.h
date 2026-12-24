@@ -22,6 +22,7 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg);
 void rend_cancel_emu_wait();
 bool rend_single_frame(const bool& enabled);
 #ifndef LIBRETRO
+void rend_drain_queue();
 struct PvrFrameTiming
 {
 	u64 cycles = 0;

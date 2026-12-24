@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 
 #include "input/gamepad_device.h"
@@ -161,6 +162,33 @@ TEST_F(GamepadeInputHandlingTest, rewind_mappingPreservesHoldAndRelease)
     gamepadDevice.gamepad_btn_input(100, false);
     EXPECT_FALSE(rewind_state::requested(&gamepadDevice));
     rewind_state::setButtonInputAllowed(false);
+}
+
+TEST_F(GamepadeInputHandlingTest, frameStepCountsTapsAndRepeatsOnlyWhileHeld)
+{
+    using namespace std::chrono_literals;
+    const auto start = std::chrono::steady_clock::time_point{};
+    gamepadDevice.get_input_mapping()->set_button(EMU_BTN_FRAME_STEP, 100);
+    GamepadDevice::ClearFrameStep();
+
+    for (int tap = 0; tap < 2; ++tap)
+    {
+        gamepadDevice.gamepad_btn_input(100, true);
+        gamepadDevice.gamepad_btn_input(100, false);
+    }
+    EXPECT_TRUE(GamepadDevice::ConsumeFrameStep(start));
+    EXPECT_TRUE(GamepadDevice::ConsumeFrameStep(start));
+    EXPECT_FALSE(GamepadDevice::ConsumeFrameStep(start + 1s));
+
+    gamepadDevice.gamepad_btn_input(100, true);
+    EXPECT_TRUE(GamepadDevice::ConsumeFrameStep(start + 1s));
+    gamepadDevice.gamepad_btn_input(100, true);
+    EXPECT_FALSE(GamepadDevice::ConsumeFrameStep(start + 1333ms));
+    EXPECT_TRUE(GamepadDevice::ConsumeFrameStep(start + 1334ms));
+    EXPECT_TRUE(GamepadDevice::ConsumeFrameStep(start + 3s));
+    EXPECT_FALSE(GamepadDevice::ConsumeFrameStep(start + 3s));
+    gamepadDevice.gamepad_btn_input(100, false);
+    EXPECT_FALSE(GamepadDevice::ConsumeFrameStep(start + 4s));
 }
 
 TEST(VirtualStickCircleTest, inside_circle_unchanged)

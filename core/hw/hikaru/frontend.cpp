@@ -785,7 +785,9 @@ static bool renderFrame() {
         return value && value[0] && (value[0] != '0' || value[1] != '\0');
     }();
     const auto renderStart = traceTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool threaded = config::ThreadedRendering.get();
+    // A paused step must produce and display the same frame, with no next frame in flight.
+    const bool stepping = emu.steppingFrame();
+    const bool threaded = config::ThreadedRendering.get() && !stepping;
     const auto workerWaitStart = traceTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int completedSlot = -1;
     if (pendingFrameSlot >= 0) {
@@ -1041,7 +1043,8 @@ static bool renderFrame() {
     }
     // The preceding CPU frame has completed under stateMutex. Host device
     // calls stay on the render/input thread, outside the emulation worker.
-    if (loadedGame() == &SegaNascarGame)
+    // A paused wheel must stay idle until continuous play resumes.
+    if (!stepping && loadedGame() == &SegaNascarGame)
         GamepadDevice::ApplyForceFeedback(0, mie->nascarSteeringForce());
     std::array<ControllerInputs, 2> controllers{};
     if (!shaderPreview)

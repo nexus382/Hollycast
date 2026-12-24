@@ -83,7 +83,7 @@ public:
 		if (type == Present || (type == Render && config::DelayFrameSwapping && fb_w_cur == FB_R_SOF1))
 			msg.timing = { sh4_sched_now64(), spg_getFrameCycles() };
 #endif
-		if (config::ThreadedRendering)
+		if (config::ThreadedRendering && !emu.steppingFrame())
 		{
 			// FIXME need some synchronization to avoid blinking in densha de go
 			// or use !threaded rendering for emufb?
@@ -138,12 +138,17 @@ public:
 		else
 		{
 			setDefaultRoundingMode();
-			// drain the queue after switching to !threaded rendering
-			while (!queue.empty())
-				waitAndExecute();
+			drain();
 			execute(msg);
 			Sh4cntx.restoreHostRoundingMode();
 		}
+	}
+
+	// Only the render thread may drain, after the threaded producer has stopped.
+	void drain()
+	{
+		while (!queue.empty())
+			waitAndExecute();
 	}
 
 	bool waitAndExecute(int timeoutMs = -1)
@@ -351,7 +356,7 @@ private:
 #ifndef LIBRETRO
 			presentedTiming = msg.timing;
 #endif
-			if (!config::ThreadedRendering && !config::VblankPacing && !ggpo::active())
+			if (!config::ThreadedRendering && !config::VblankPacing && !ggpo::active() && !emu.steppingFrame())
 				emu.getSh4Executor()->Stop();
 #ifdef LIBRETRO
 			retro_rend_present();
@@ -366,6 +371,15 @@ private:
 };
 
 static PvrMessageQueue pvrQueue;
+
+#ifndef LIBRETRO
+void rend_drain_queue()
+{
+	// A pause can leave a Render ahead of Stop. Finish it before the next
+	// SetRender tries to acquire that same TA slot on this thread.
+	pvrQueue.drain();
+}
+#endif
 
 bool rend_single_frame(const bool& enabled)
 {
@@ -754,7 +768,7 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 		asic_RaiseInterrupt(holly_RENDER_DONE_isp);
 		asic_RaiseInterrupt(holly_RENDER_DONE_vd);
 	}
-	if (pend_rend && config::ThreadedRendering)
+	if (pend_rend && config::ThreadedRendering && !emu.steppingFrame())
 		renderEnd.Wait();
 
 	return 0;

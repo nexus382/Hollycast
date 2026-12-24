@@ -239,6 +239,12 @@ node tools/testing/hollytest.mjs menu --run D:/tmp/hollytest-session-001
 Buttons and axes follow the selected game's existing input mapping; do not assume
 cabinet bindings across games. The live native controller arrays expose the input
 state consumed by the emulator.
+
+To check frame stepping, press `PAUSE` during offline play and record the
+paused `live` telemetry sequence. Each `FRAME_STEP` press should increase it
+by one. Hold `FRAME_STEP` for repeated steps about 333 ms apart, then check
+that the sequence stays fixed after release. Press `PAUSE` to resume.
+
 For simultaneous controls:
 
 ```javascript

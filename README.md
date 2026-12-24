@@ -45,6 +45,7 @@ Releases tagged `-dev` are built from the `dev` branch and contain the newest, l
 - **Continue Playing and favourites.** Continue Playing lists every game with a save state, newest first, and Resume loads that title's newest manual state or autosave. Start Fresh boots without loading a state. Use the star on a game to keep it in Favourites. These choices do not change your automatic save-state settings.
 - **Save-state backups (Dev).** Overwriting a numbered manual slot keeps its previous state in the load menu. See [how to load a backup](docs/Save-state%20backups.md).
 - **Rewind (Dev).** Hold a button to roll gameplay back through recent in-memory snapshots and release to keep playing from there. See [the rewind guide](docs/Rewind.md).
+- **Frame Step (Dev).** Map **Frame Step** and **Pause** under **Settings > Controls**. Tap Frame Step to advance one emulated frame and stay paused, or hold it for about three frames per second. Press Pause to resume. Frame Step is unavailable during online play, linked cabinet sessions and RetroAchievements Hardcore mode.
 - **Playing together (Dev).** Experimental GGPO supports two-player sessions across Android and desktop. See the [GGPO setup guide](docs/Playing%20together.md).
 - **Discord presence (Dev).** Share the current game and, when signed in to RetroAchievements, supported live activity. See the [Discord presence guide](docs/Discord%20presence.md).
 - **Display shaders.** Stack supported effects and adjust them alongside a running game. See the [shader guide](docs/Shaders.md).

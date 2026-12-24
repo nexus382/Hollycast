@@ -220,6 +220,7 @@ void input_x11_handle()
 				x11Keyboard->releaseKeys();
 				rewind_state::releaseRequests();
 				GamepadDevice::ClearFastForwardHold();
+				GamepadDevice::ClearFrameStep();
 				break;
 
 			case ButtonPress:
