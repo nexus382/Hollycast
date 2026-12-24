@@ -950,6 +950,8 @@ static void controller_mapping_popup(const std::shared_ptr<GamepadDevice>& gamep
 	char key_id[32];
 	ImGui::BeginChild(ImGui::GetID("buttons"), ImVec2(0, 0),
 		ImGuiChildFlags_FrameStyle, ImGuiWindowFlags_DragScrolling);
+	const ImRect bindingArea = ImGui::GetCurrentWindow()->ClipRect;
+	const ImU32 dividerColor = ImGui::GetColorU32(ImGuiCol_Text, 0.10f);
 	for (; systemMapping->name != nullptr; systemMapping++)
 	{
 		if (systemMapping->key == EMU_BTN_NONE)
@@ -1023,6 +1025,16 @@ static void controller_mapping_popup(const std::shared_ptr<GamepadDevice>& gamep
 		if (ImGui::Button(T("Unmap")))
 			unmapControl(input_mapping, g_gamepad_port_for_mapping, systemMapping->key);
 		ImGui::NextColumn();
+
+		// After the last column, the cursor accounts for multi-line bindings. Use the existing gap.
+		const float y = std::floor(ImGui::GetCursorScreenPos().y - style.ItemSpacing.y * 0.5f);
+		if (systemMapping[1].key != EMU_BTN_NONE && y >= bindingArea.Min.y && y < bindingArea.Max.y)
+		{
+			ImGui::PushColumnsBackground();
+			ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(bindingArea.Min.x, y),
+					ImVec2(bindingArea.Max.x, y + 1.0f), dividerColor);
+			ImGui::PopColumnsBackground();
+		}
 	}
 	ImGui::Columns(1, nullptr, false);
 	scrollWhenDraggingOnVoid();
