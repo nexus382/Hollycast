@@ -7,6 +7,8 @@ target_sources(${PROJECT_NAME} PRIVATE
         dns.cpp
         ggpo.cpp
         ggpo.h
+        ggpo_lan.cpp
+        ggpo_lan.h
         miniupnp.cpp
         miniupnp.h
         naomi_network.cpp

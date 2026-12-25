@@ -1,0 +1,22 @@
+# Portions Copyright 2026 The Hollycast Authors
+cmake_minimum_required(VERSION 3.22)
+include("${CMAKE_CURRENT_LIST_DIR}/../../shell/cmake/HollycastVersion.cmake")
+
+function(expect_version ref type input tags channel version)
+    hollycast_build_version("${ref}" "${type}" "${input}" "${tags}")
+    if(NOT HOLLYCAST_UPDATE_CHANNEL STREQUAL channel OR NOT HOLLYCAST_RELEASE_VERSION STREQUAL version)
+        message(FATAL_ERROR "${ref}: expected ${channel} ${version}, got ${HOLLYCAST_UPDATE_CHANNEL} ${HOLLYCAST_RELEASE_VERSION}")
+    endif()
+endfunction()
+
+set(tags "ci-master-123\nv1.4.6\nci-master-456")
+expect_version(master branch "1.4.6" "" master "1.4.6")
+expect_version(ci-candidate/pr-146-d695710d4 branch "1.4.6" "" master "1.4.6")
+expect_version(v1.4.6 tag "" "" master "1.4.6")
+expect_version(master branch "" "${tags}" master "1.4.6")
+expect_version("" "" "" "${tags}" master "1.4.6")
+expect_version(dev branch "" "${tags}" dev "")
+expect_version(master branch "" "ci-master-123\nv1.4.6-rc1" master "")
+expect_version(master branch "" "" master "")
+expect_version(ci-dev-123 tag "" "" dev "")
+expect_version("" "" "" "" dev "")

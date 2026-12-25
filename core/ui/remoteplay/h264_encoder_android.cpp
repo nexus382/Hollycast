@@ -57,8 +57,7 @@ public:
 	{
 		if (surface != EGL_NO_SURFACE)
 			eglDestroySurface(display, surface);
-		if (window)
-			ANativeWindow_release(window);
+		window.reset();
 		if (codec)
 		{
 			if (started)
@@ -92,8 +91,10 @@ public:
 		{
 			if (__builtin_available(android 26, *))
 			{
-				if (AMediaCodec_createInputSurface(codec, &window) != AMEDIA_OK)
+				ANativeWindow *nativeWindow = nullptr;
+				if (AMediaCodec_createInputSurface(codec, &nativeWindow) != AMEDIA_OK)
 					return false;
+				window.reset(nativeWindow, ANativeWindow_release);
 			}
 			else
 				return false;
@@ -148,6 +149,8 @@ public:
 		// MediaCodec NDK cannot request a sync frame on demand.
 	}
 
+	const std::shared_ptr<ANativeWindow>& inputWindow() const override { return window; }
+
 	bool submitSurfaceFrame(const std::function<void()>& drawFrame) override
 	{
 		const EGLDisplay currentDisplay = eglGetCurrentDisplay();
@@ -168,7 +171,7 @@ public:
 			if (!eglChooseConfig(currentDisplay, attributes, &config, 1, &count) || count != 1)
 				return false;
 			display = currentDisplay;
-			surface = eglCreateWindowSurface(display, config, window, nullptr);
+			surface = eglCreateWindowSurface(display, config, window.get(), nullptr);
 		}
 		const EGLSurface draw = eglGetCurrentSurface(EGL_DRAW);
 		const EGLSurface read = eglGetCurrentSurface(EGL_READ);
@@ -227,7 +230,7 @@ public:
 private:
 	EGLDisplay display = EGL_NO_DISPLAY;
 	EGLSurface surface = EGL_NO_SURFACE;
-	ANativeWindow *window = nullptr;
+	std::shared_ptr<ANativeWindow> window;
 	const int width, height, fps;
 	SampleCallback callback;
 	AMediaCodec *codec = nullptr;

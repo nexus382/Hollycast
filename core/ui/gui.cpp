@@ -36,6 +36,10 @@
 #include "imgui_stdlib.h"
 #include "network/net_handshake.h"
 #include "network/ggpo.h"
+#include "ggpo_lobby.h"
+#ifdef HOLLYCAST_HAVE_WEBRTC
+#include "network/ggpo_room.h"
+#endif
 #include "network/ice.h"
 #include "input/gamepad_device.h"
 #include "test_harness.h"
@@ -48,6 +52,7 @@
 #include "library_savestates.h"
 #include "library_media.h"
 #include "gui_util.h"
+#include "save_transfer.h"
 #include "gui_font.h"
 #include "imgread/common.h"
 #include "imgread/disc_image.h"
@@ -372,6 +377,9 @@ static void updateLibraryMediaProgress()
 static Chat chat;
 static std::recursive_mutex guiMutex;
 static std::string heldNetplayPath;
+#ifdef USE_GGPO
+static GgpoLobby netplayLobby;
+#endif
 static bool openingHeldNetplayLibrary;
 using LockGuard = std::lock_guard<std::recursive_mutex>;
 
@@ -457,6 +465,10 @@ static std::optional<bool> saveStatePopup;
 static void renderSaveStatePopup();
 #endif
 
+#ifdef __ANDROID__
+void androidInstallImGuiClipboard();
+#endif
+
 void gui_init()
 {
 	DEBUG_LOG(COMMON, "gui_init() called");
@@ -467,6 +479,9 @@ void gui_init()
 
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
+#ifdef __ANDROID__
+	androidInstallImGuiClipboard();
+#endif
 #if FC_PROFILER
 	ImPlot::CreateContext();
 #endif
@@ -983,7 +998,7 @@ void gui_open_texture_filter_settings()
 	}
 }
 
-void gui_start_game(const std::string& path)
+static void startGame(const std::string& path, ggpo::QuickSession session)
 {
 	const LockGuard lock(guiMutex);
 	if (gui_state != GuiState::Main && gui_state != GuiState::Closed && gui_state != GuiState::Commands
@@ -1010,6 +1025,11 @@ void gui_start_game(const std::string& path)
 	showAutoLoadDialog = false;
 	cancelUiSound(); // The game's audio is about to take over the backend.
 	emu.unloadGame();
+#ifdef USE_GGPO
+	if (!session.active())
+		netplayLobby = {};
+#endif
+	ggpo::quickSession = std::move(session);
 	reset_vmus();
     chat.reset();
 
@@ -1019,6 +1039,11 @@ void gui_start_game(const std::string& path)
 	scanner.stop();
 	gui_setState(GuiState::Loading);
 	gameLoader.load(path);
+}
+
+void gui_start_game(const std::string& path)
+{
+	startGame(path, {});
 }
 
 static void gui_start_library_game(const std::string& path, bool resume, const std::string& statePath)
@@ -1109,19 +1134,25 @@ static void finish_exit_save_action(ExitSaveDialogAction action, bool saveFirst)
 	gui_stop_game("", false);
 }
 
+bool gui_hold_netplay()
+{
+	const LockGuard lock(guiMutex);
+	if (!emu.running() || settings.content.path.empty() || !ggpo::holdSessionForLibrary())
+		return false;
+	heldNetplayPath = settings.content.path;
+	openingHeldNetplayLibrary = true;
+	// Keep pumping gameplay frames until GGPO acknowledges the hold at a frame boundary.
+	gui_setState(GuiState::Closed);
+	return true;
+}
+
 static void request_exit_save_action(ExitSaveDialogAction action)
 {
 	const LockGuard lock(guiMutex);
 	if (!heldNetplayPath.empty())
 		return;
-	if (action == ExitSaveDialogAction::ReturnToLibrary && emu.running() && !settings.content.path.empty() && ggpo::holdSessionForLibrary())
-	{
-		heldNetplayPath = settings.content.path;
-		openingHeldNetplayLibrary = true;
-		// Keep pumping gameplay frames until GGPO acknowledges the hold at a frame boundary.
-		gui_setState(GuiState::Closed);
+	if (action == ExitSaveDialogAction::ReturnToLibrary && gui_hold_netplay())
 		return;
-	}
 	const bool maySave = dc_savestateAllowed();
 	if (maySave && !config::AutoSaveState && config::SaveProtection)
 	{
@@ -1156,7 +1187,7 @@ void gui_request_exit_emulator()
 
 void gui_request_restart_game()
 {
-	if (game_started && !showExitSaveDialog && pendingRestart.load() == PendingRestart::Idle)
+	if (game_started && !ggpo::active() && !showExitSaveDialog && pendingRestart.load() == PendingRestart::Idle)
 		request_exit_save_action(ExitSaveDialogAction::RestartGame);
 }
 
@@ -1165,6 +1196,8 @@ void gui_set_restart_suspended(bool suspended)
 	const LockGuard lock(guiMutex);
 	pendingRestart.store(suspended ? PendingRestart::Suspended : PendingRestart::Idle);
 }
+
+static void request_auto_load(library::LaunchMode launchMode, const std::string& resumePath, bool networkStartup);
 
 void gui_apply_pending_restart()
 {
@@ -1184,10 +1217,19 @@ void gui_apply_pending_restart()
 		}
 		if (!emu.resetGame())
 			return;
-		gui_setState(GuiState::Closed);
 		if (assembly_debugger::active())
+		{
+			gui_setState(GuiState::Closed);
 			assembly_debugger::resume();
+			return;
+		}
+		// A reset uses the default boot policy without repeating a library action
+		// or loading a local auto-save into a network session.
+		if (NetworkHandshake::instance != nullptr || config::GGPOEnable)
+			gui_setState(GuiState::Closed);
 		else
+			request_auto_load(library::LaunchMode::Default, {}, false);
+		if (gui_state == GuiState::Closed)
 			emu.start();
 	} catch (const FlycastException& e) {
 		gui_stop_game(e.what(), false);
@@ -1199,8 +1241,12 @@ void gui_request_initial_auto_load()
 	// A library action applies to this boot only, never the saved auto-load preference.
 	const auto launchMode = std::exchange(libraryLaunchMode, library::LaunchMode::Default);
 	const std::string resumePath = std::exchange(libraryResumeStatePath, std::string{});
+	request_auto_load(launchMode, resumePath, !game_started && NetworkHandshake::instance != nullptr);
+}
+
+static void request_auto_load(library::LaunchMode launchMode, const std::string& resumePath, bool networkStartup)
+{
 	const bool stateAllowed = dc_savestateAllowed() && !settings.raHardcoreMode;
-	const bool networkStartup = !game_started && NetworkHandshake::instance != nullptr;
 	const int autoSaveSlot = dc_getAutoSaveSlot();
 	const bool stateAvailable = launchMode == library::LaunchMode::Resume ? !resumePath.empty()
 			: !networkStartup && stateAllowed && dc_getStateCreationDate(autoSaveSlot) != 0;
@@ -1741,7 +1787,12 @@ static void render_reconnect_dialog()
 		else
 		{
 			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + uiScaled(320.f));
-			ImGui::TextWrapped("%s", T("Connection lost. Waiting for the other player to reconnect."));
+#ifdef HOLLYCAST_HAVE_WEBRTC
+			if (ggpo::quickSession.room && ggpo::quickSession.room->recovering())
+				ImGui::TextWrapped("%s", T("Network interrupted. Finding a new private connection..."));
+			else
+#endif
+				ImGui::TextWrapped("%s", T("Waiting for the other player to return or reconnect."));
 			ImGui::PopTextWrapPos();
 			ImGui::Text(T("Time remaining: %d s"), waiting);
 		}
@@ -2530,6 +2581,41 @@ static void draw_library_game_info_hover(const GameMedia& game, const GameBoxart
 #endif
 }
 
+#ifdef USE_GGPO
+static bool canPlayOnline(const GameMedia& game)
+{
+	return heldNetplayPath.empty() && !pendingRackLaunch && !game.device && !game.arcade
+			&& game.system == "Dreamcast" && !game.path.empty()
+			&& discimage::supportsExtension(get_file_extension(game.fileName));
+}
+
+static void drawPlayOnlineAction(const GameMedia& game, bool themed = false)
+{
+	if (gui_state != GuiState::Main)
+		return;
+	if (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false) && canPlayOnline(game))
+		netplayLobby.open(game);
+	if (themed || (!ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !ImGui::IsPopupOpen("##online"))
+			|| !canPlayOnline(game) || !ImGui::BeginPopupContextItem("##online"))
+		return;
+	if (ImGui::MenuItem(T("Play Online")))
+		netplayLobby.open(game);
+	ImGui::EndPopup();
+}
+#endif
+
+static bool openLibraryNetplay(const GameMedia& game)
+{
+#ifdef USE_GGPO
+	if (gui_state == GuiState::Main && config::GGPOEnable && canPlayOnline(game))
+	{
+		netplayLobby.open(game);
+		return true;
+	}
+#endif
+	return false;
+}
+
 static void gui_display_game_info()
 {
 	GameMedia game = selectedGameForInfo;
@@ -2553,6 +2639,17 @@ static void gui_display_game_info()
 
 		if (ImGui::Button(T("Close")))
 			gui_setState(GuiState::Main);
+#ifdef USE_GGPO
+		if (canPlayOnline(game))
+		{
+			ImGui::SameLine(0, uiScaled(10.f));
+			if (ImGui::Button(T("Play Online")))
+			{
+				netplayLobby.open(game);
+				gui_setState(GuiState::Main);
+			}
+		}
+#endif
 		if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight))
 			gui_setState(GuiState::Main);
 
@@ -2878,6 +2975,10 @@ static bool drawLibraryCoverButton(ImguiTexture& texture, const std::string& too
 			&& mouse.y >= starMin.y && mouse.y <= starMin.y + buttonSize.y;
 	splitter.Merge(drawList);
 	updateLibraryLongPress(game, game.path, ImGui::IsItemActive() && !mouseOverStar);
+#ifdef USE_GGPO
+	if (!mouseOverStar)
+		drawPlayOnlineAction(game);
+#endif
 	if (!mouseOverStar)
 		draw_library_game_info_hover(game, art);
 	return pressed;
@@ -2885,6 +2986,8 @@ static bool drawLibraryCoverButton(ImguiTexture& texture, const std::string& too
 
 static void startLibraryGame(const GameMedia& game, const GameBoxart& art, bool resume)
 {
+	if (openLibraryNetplay(game))
+		return;
 	librarySavestateCacheInvalidated = true;
 	// Recheck on activation: another save may have been written since the card was rendered.
 	const SavestateInfo state = resume ? dc_getLatestStateForGame(game.path) : SavestateInfo{};
@@ -2946,24 +3049,13 @@ public:
 		}
 
 		Entry entry { path, modified, {} };
-		std::vector<u8> pngData;
-		dc_getStateScreenshotForPath(path, pngData);
-		int width = 0, height = 0, channels = 0;
-		if (!pngData.empty() && pngData.size() <= 64 * 1024 * 1024
-				&& stbi_info_from_memory(pngData.data(), static_cast<int>(pngData.size()), &width, &height, &channels)
-				&& width > 0 && height > 0 && width <= 2048 && height <= 2048
-				&& static_cast<u64>(width) * height <= 4'000'000)
+		StateScreenshot image(path);
+		if (image.pixels)
 		{
-			stbi_set_flip_vertically_on_load_thread(0);
-			u8 *pixels = stbi_load_from_memory(pngData.data(), static_cast<int>(pngData.size()), &width, &height, &channels, STBI_rgb_alpha);
-			if (pixels != nullptr)
-			{
-				try {
-					entry.id = imguiDriver->updateTextureAndAspectRatio(textureName, pixels, width, height, false);
-				} catch (...) {
-					// Keep artwork visible if the renderer cannot upload the preview.
-				}
-				stbi_image_free(pixels);
+			try {
+				entry.id = imguiDriver->updateTextureAndAspectRatio(textureName, image.pixels.get(), image.width, image.height, false);
+			} catch (...) {
+				// Keep artwork visible if the renderer cannot upload the preview.
 			}
 		}
 		cache.push_back(entry);
@@ -3215,7 +3307,7 @@ static void drawThemedLibrary(const themes::Theme& theme, const themes::Layout& 
 			{
 				const time_t latestStateDate = view == library::View::ContinuePlaying && !game.device
 						? librarySavestateCache.peek(game.path).creationDate : 0;
-				libraryEntries.push_back({game.path, game.name, latestStateDate, game.device});
+				libraryEntries.push_back({game.path, game.name, latestStateDate, game.device, library::systemView(game.system)});
 			}
 		}
 
@@ -3367,11 +3459,18 @@ static void drawThemedLibrary(const themes::Theme& theme, const themes::Layout& 
 		const bool itemFocused = ImGui::GetIO().NavVisible && ImGui::IsItemFocused();
 
 		// Keep per-game actions available when a theme replaces the stock table/cards.
+#ifdef USE_GGPO
+		drawPlayOnlineAction(game, true);
+#endif
 		const bool contextOpen = ImGui::BeginPopupContextItem();
 		if (contextOpen)
 		{
 			ImGui::TextUnformatted(items[index].title.c_str());
 			ImGui::Separator();
+#ifdef USE_GGPO
+			if (canPlayOnline(game) && ImGui::MenuItem(T("Play Online")))
+				netplayLobby.open(game);
+#endif
 			if (view == library::View::ContinuePlaying && !game.device && !game.path.empty())
 			{
 				const SavestateInfo& state = librarySavestateCache.get(game.path, game.fileName);
@@ -3441,6 +3540,8 @@ static void drawThemedLibrary(const themes::Theme& theme, const themes::Layout& 
 
 	auto startThemedGame = [&](size_t index, bool resume, bool fromContextMenu) {
 		const GameMedia& game = visibleGames[index];
+		if (openLibraryNetplay(game))
+			return;
 		const GameBoxart& art = artwork[index];
 		std::string statePath;
 		if (resume)
@@ -3538,7 +3639,7 @@ static void gui_display_content()
 	bool openSearch = false, openMenu = false;
 	themes::LibraryActions themeActions;
 	themeActions.selectedView = themedDcnet ? "dcnet" : libraryView == library::View::All ? "allGames"
-			: libraryView == library::View::ContinuePlaying ? "continuePlaying" : "favourites";
+			: libraryView == library::View::ContinuePlaying ? "continuePlaying" : libraryView == library::View::Favourites ? "favourites" : "";
 	themeActions.dispatch = [&](const std::string& action) {
 		if (action == "settings") gui_setState(GuiState::Settings);
 		else if (action == "dcnet") themedDcnet = true;
@@ -3604,7 +3705,18 @@ static void gui_display_content()
 
 	if (gui_state == GuiState::Main && !heldNetplayPath.empty())
 	{
-		ImGui::TextWrapped("%s", T("Netplay is paused. Select the same game to reconnect."));
+		ImGui::TextWrapped("%s", T("Netplay is paused."));
+		const int remaining = ggpo::reconnectSecondsRemaining();
+		if (remaining >= 0)
+			ImGui::Text(T("Time remaining: %d s"), remaining);
+		if (ImGui::Button(T("Resume Game")))
+		{
+			const std::string path = heldNetplayPath;
+			gui_start_game(path);
+			ImGui::End();
+			return;
+		}
+		ImGui::SameLine();
 		if (ImGui::Button(T("End Session")))
 		{
 			gui_stop_game("", false);
@@ -3614,6 +3726,10 @@ static void gui_display_content()
 		ImGui::Separator();
 	}
 
+#ifdef USE_GGPO
+	if (gui_state == GuiState::Main && !game_started && heldNetplayPath.empty())
+		netplayLobby.drawRematch();
+#endif
 	bool showDcnet = false;
 	if (!customChrome && gui_state == GuiState::Main && ImGui::BeginTabBar("mainTabs"))
 	{
@@ -3651,6 +3767,17 @@ static void gui_display_content()
 		return;
 	}
 
+	const struct { const char* label; library::View view; } filters[] = {
+		{T("All Games"), library::View::All},
+		{T("Continue Playing"), library::View::ContinuePlaying},
+		{T("Favourites"), library::View::Favourites},
+		{"Dreamcast", library::View::Dreamcast},
+		{"Naomi 1", library::View::Naomi},
+		{"Naomi 2", library::View::Naomi2},
+		{"Atomiswave", library::View::Atomiswave},
+		{"System SP", library::View::SystemSP},
+		{"Hikaru", library::View::Hikaru},
+	};
 	if (customLayout != nullptr && customLayout->themedChrome())
 	{
 		// Compact chrome is a shared layout option, independent of package identity.
@@ -3688,20 +3815,19 @@ static void gui_display_content()
 				ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), controlsY));
 			}
 		};
-		const char* labels[] = {T("All Games"), T("Continue Playing"), T("Favourites")};
-		const library::View views[] = {library::View::All, library::View::ContinuePlaying, library::View::Favourites};
 		const float spacing = ImGui::GetStyle().ItemSpacing.x;
 		float controlsWidth = ImGui::CalcTextSize(ICON_FA_MAGNIFYING_GLASS).x + ImGui::CalcTextSize(ICON_FA_GEAR).x
-				+ ImGui::GetStyle().FramePadding.x * 10 + spacing * 6;
-		for (const char* label : labels) controlsWidth += ImGui::CalcTextSize(label).x;
+				+ ImGui::GetStyle().FramePadding.x * 4 + spacing * 3;
+		for (const auto& item : filters)
+			controlsWidth += ImGui::CalcTextSize(item.label).x + ImGui::GetStyle().FramePadding.x * 2 + spacing;
 		const float startX = ImGui::GetWindowContentRegionMax().x - controlsWidth;
 		const bool alignRight = ImGui::GetItemRectMax().x + spacing < ImGui::GetWindowPos().x + startX;
-		for (int i = 0; i < 3; ++i)
+		for (size_t i = 0; i < std::size(filters); ++i)
 		{
 			if (i == 0 && alignRight) ImGui::SameLine(startX);
-			else placeInline(labels[i]);
+			else placeInline(filters[i].label);
 			if (i == 0 && alignRight) ImGui::SetCursorPosY(controlsY);
-			const bool selected = libraryView == views[i];
+			const bool selected = libraryView == filters[i].view;
 			if (selected)
 			{
 				// The selected fill holds on hover: its text color was chosen to suit this fill alone.
@@ -3715,9 +3841,9 @@ static void gui_display_content()
 							((rgba >> 8) & 255) / 255.f, (rgba & 255) / 255.f));
 				}
 			}
-			const bool pressed = ImGui::Button(labels[i]);
+			const bool pressed = ImGui::Button(filters[i].label);
 			if (selected) ImGui::PopStyleColor(toolbarLayout.toolbarSelectedTextColor ? 3 : 2);
-			if (pressed) { libraryView = views[i]; librarySavestateCacheInvalidated = true; }
+			if (pressed) { libraryView = filters[i].view; librarySavestateCacheInvalidated = true; }
 		}
 		static bool showFilter = false;
 		placeInline(ICON_FA_MAGNIFYING_GLASS);
@@ -3804,23 +3930,21 @@ static void gui_display_content()
 
 	if (gui_state != GuiState::SelectDisk)
 	{
-		const char *viewLabels[] = { T("All Games"), T("Continue Playing"), T("Favourites") };
-		const library::View viewValues[] = { library::View::All, library::View::ContinuePlaying, library::View::Favourites };
-		for (int i = 0; i < 3; i++)
+		for (const auto& item : filters)
 		{
 			ImGui::SameLine(0.0f, uiScaled(8.0f));
-			const float width = ImGui::CalcTextSize(viewLabels[i]).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+			const float width = ImGui::CalcTextSize(item.label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
 			if (ImGui::GetCursorPosX() + width > ImGui::GetWindowContentRegionMax().x)
 			{
 				ImGui::NewLine();
 				ImGui::SetCursorPosX(ImGui::GetStyle().WindowPadding.x + uiScaled(10.0f));
 			}
-			const bool selected = libraryView == viewValues[i];
+			const bool selected = libraryView == item.view;
 			if (selected)
 				ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
-			if (ImGui::Button(viewLabels[i]))
+			if (ImGui::Button(item.label))
 			{
-				libraryView = viewValues[i];
+				libraryView = item.view;
 				librarySavestateCacheInvalidated = true;
 			}
 			if (selected)
@@ -4054,7 +4178,7 @@ static void gui_display_content()
 				for (const GameMedia& game : gameList)
 					libraryEntries.push_back({ game.path, game.name,
 							visibleView == library::View::ContinuePlaying && !game.device
-									? librarySavestateCache.peek(game.path).creationDate : 0, game.device });
+									? librarySavestateCache.peek(game.path).creationDate : 0, game.device, library::systemView(game.system) });
 				visibleGames = library::selectGames(libraryEntries, visibleView, favourites);
 				previousSelectionKey = selectionKey;
 				selectionCacheValid = true;
@@ -4199,6 +4323,10 @@ static void gui_display_content()
 						const ImVec2 iconCellPos = ImGui::GetCursorScreenPos();
 						const bool rowPressed = ImGui::Selectable(("##row_" + std::to_string(rowIndex)).c_str(),
 								false, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap, ImVec2(0.0f, tableRowContentHeight));
+						updateLibraryLongPress(game, game.path, ImGui::IsItemActive());
+#ifdef USE_GGPO
+						drawPlayOnlineAction(game);
+#endif
 						ImGui::SetCursorScreenPos(iconCellPos);
 						if (!game.device && !art.boxartPath.empty())
 						{
@@ -4254,6 +4382,8 @@ static void gui_display_content()
 
 						if (rowPressed && !favouritePressed)
 						{
+							if (openLibraryNetplay(game))
+								return true;
 							if (gui_state == GuiState::SelectDisk)
 							{
 								try {
@@ -4493,6 +4623,9 @@ static void gui_display_content()
 								pressed = ImGui::Selectable(gameName.c_str());
 								ImGui::PopFont();
 								updateLibraryLongPress(game, game.path.empty() ? "bios" : game.path, ImGui::IsItemActive());
+#ifdef USE_GGPO
+								drawPlayOnlineAction(game);
+#endif
 								draw_library_game_info_hover(game);
 							}
 							if (!config::BoxartDisplayMode)
@@ -4506,6 +4639,8 @@ static void gui_display_content()
 						}
 						if (pressed && !favouritePressed)
 						{
+							if (openLibraryNetplay(game))
+								return true;
 							if (!config::BoxartDisplayMode)
 								art = boxart.getBoxart(game);
 							settings.content.title = art.name;
@@ -4847,7 +4982,9 @@ static void gui_network_start()
 {
 	drawBoxartBackground();
 	centerNextWindow();
-	ImGui::SetNextWindowSize(ScaledVec2(360, 0));
+	const ImVec2 viewport = ImGui::GetMainViewport()->WorkSize;
+	const float width = std::min(viewport.x * 0.94f, uiScaled(360.f));
+	ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, viewport.y * 0.93f));
 	ImGui::SetNextWindowBgAlpha(0.8f);
 	ImguiStyleVar _1(ImGuiStyleVar_WindowPadding, ScaledVec2(20, 20));
 
@@ -4861,7 +4998,12 @@ static void gui_network_start()
 		{
 			ImGui::Text("%s", T("Starting..."));
 			try {
-				if (networkStatus.get())
+				const bool connected = networkStatus.get();
+#ifdef USE_GGPO
+				if (ggpo::quickSession.active())
+					netplayLobby.finishStartup(connected);
+#endif
+				if (connected)
 					gui_resume_game();
 				else
 					gui_stop_game();
@@ -4876,6 +5018,11 @@ static void gui_network_start()
 			if (config::GGPOEnable)
 			{
 				const auto share = ggpo::startupAddress();
+				if (share.gameplayPort > 0)
+				{
+					netplayLobby.advertise(share.gameplayPort);
+					SettingsNew::renderGgpoLocalAddresses(share.gameplayPort);
+				}
 				if (!share.status.empty())
 					ImGui::TextWrapped("%s", share.status.c_str());
 				if (!share.internetEndpoint.empty())
@@ -5411,6 +5558,15 @@ void gui_display_ui()
 	case GuiState::Main:
 		//gui_display_demo();
 		gui_display_content();
+#ifdef USE_GGPO
+		// Start only after the library has released the game scanner lock.
+		if (gui_state == GuiState::Main && netplayLobby.draw())
+		{
+			settings.content.title = netplayLobby.title;
+			startGame(netplayLobby.path, netplayLobby.session);
+			netplayLobby.session.room.reset();
+		}
+#endif
 		break;
 	case GuiState::GameInfo:
 		gui_display_game_info();
@@ -5453,6 +5609,13 @@ void gui_display_ui()
 		setupChecklist.libraryReady(config::loadBool("hollycast", "SetupChecklistPending", false));
 	if (gui_state == GuiState::Main || gui_state == GuiState::Settings)
 		gui_display_setup_checklist();
+	if (!game_started && (gui_state == GuiState::Main || gui_state == GuiState::Settings))
+	{
+		const auto transferGeneration = save_transfer::generation();
+		save_transfer::draw();
+		if (transferGeneration != save_transfer::generation())
+			librarySavestateCacheInvalidated = true;
+	}
 
 	finishFrame();
 
@@ -5620,6 +5783,10 @@ void gui_cancel_load() {
 
 void gui_term()
 {
+	save_transfer::stop();
+#ifdef USE_GGPO
+	netplayLobby = {};
+#endif
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 	remoteplay::phoneServerStop();
 	remoteplay::serverStop();
@@ -5694,6 +5861,16 @@ void gui_error(const std::string& what) {
 	error_msg = what;
 }
 
+static void pauseForQuickState()
+{
+	emu.stop(/*preserveFastForwardHold=*/true);
+#ifdef __ANDROID__
+	// Complete render-thread pauses before serializing guest state.
+	if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRendering()))
+		emu.finishPendingPause();
+#endif
+}
+
 void gui_loadState(int slot, const std::string& statePath)
 {
 	const LockGuard lock(guiMutex);
@@ -5707,11 +5884,7 @@ void gui_loadState(int slot, const std::string& statePath)
 				gui_setState(GuiState::Closed);
 			}
 
-			emu.stop(/*preserveFastForwardHold=*/true);
-#ifdef __ANDROID__
-			if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
-				emu.finishPendingPause();
-#endif
+			pauseForQuickState();
 			const StateLoadResult result = statePath.empty()
 					? dc_loadstateResult(slot) : dc_loadstateForPathResult(statePath);
 			if (result == StateLoadResult::PartialApplyFailure)
@@ -5743,13 +5916,7 @@ void gui_saveState(int slot, bool stopRestart)
 	{
 		try {
 			if (stopRestart)
-			{
-				emu.stop(/*preserveFastForwardHold=*/true);
-#ifdef __ANDROID__
-				if (os_IsRenderThread() && (settings.platform.isHikaru() || emu.usesSharedRewind()))
-					emu.finishPendingPause();
-#endif
-			}
+				pauseForQuickState();
 
 			savestate(slot);
 
@@ -5773,7 +5940,7 @@ void gui_saveState(bool stopRestart, bool inRam)
 		{
 			try {
 				if (stopRestart)
-					emu.stop(/*preserveFastForwardHold=*/true);
+					pauseForQuickState();
 				dc_savestate(-2);
 				if (stopRestart)
 					emu.start();
@@ -6004,108 +6171,62 @@ void gui_takeScreenshot()
 	});
 }
 
-// Cache for save state thumbnails
-struct ThumbnailEntry {
-    ImTextureID id;
-};
-static std::map<int, ThumbnailEntry> thumbnailCache;
-
-struct SaveStateMenuSlot {
-	time_t timestamp = 0;
-	std::string backupPath;
-	time_t backupTimestamp = 0;
-};
-static std::array<SaveStateMenuSlot, NUM_SAVE_SLOTS> stateMenuSlots;
-static int stateMenuFrame = -2;
-static u64 stateMenuGeneration = 0;
-
-static ImTextureID loadSaveStateThumbnail(int slot, const std::string& backupPath)
+struct SaveMenuSlot
 {
-	const int key = backupPath.empty() ? slot : slot + NUM_SAVE_SLOTS;
-	// Check cache first
-	auto cached = thumbnailCache.find(key);
-	if (cached != thumbnailCache.end())
-		return cached->second.id;
+	std::string path;
+	std::string label;
+	std::string texture;
+	bool missing = false;
 
-	// Load screenshot from save state
-	std::vector<u8> pngData;
-	if (backupPath.empty())
-		dc_getStateScreenshot(slot, pngData);
-	else
-		dc_getStateScreenshotForPath(backupPath, pngData);
-	int width, height, channels;
-	if (pngData.empty() || !stbi_info_from_memory(pngData.data(), pngData.size(), &width, &height, &channels)
-			|| width <= 0 || height <= 0 || width > 2048 || height > 2048)
+	ImTextureID thumbnail(int width, int height)
 	{
-		thumbnailCache[key] = {ImTextureID_Invalid};
-		return ImTextureID_Invalid;
+		if (texture.empty() || missing || !imguiDriver)
+			return {};
+		if (const auto id = imguiDriver->getTexture(texture))
+			return id;
+
+		StateScreenshot image(path);
+		if (!image.pixels)
+		{
+			missing = true;
+			return {};
+		}
+		const float aspect = static_cast<float>(image.width) / image.height;
+		image.downsample(width, height);
+		try {
+			const auto id = imguiDriver->updateTexture(texture, image.pixels.get(), image.width, image.height, false);
+			imguiDriver->updateAspectRatio(id, aspect);
+			return id;
+		} catch (...) {
+			// Retry on the next frame if the renderer is resizing.
+			return {};
+		}
 	}
+};
 
-	// Decode PNG using stb_image
-	stbi_set_flip_vertically_on_load_thread(0);
-	u8* imgData = stbi_load_from_memory(
-		pngData.data(), pngData.size(),
-		&width, &height, &channels, 4);
-
-	if (!imgData)
-	{
-		thumbnailCache[key] = {ImTextureID_Invalid};
-		return ImTextureID_Invalid;
-	}
-
-	// Create texture using imguiDriver abstraction (works with all renderers)
-	std::string texName = "savestate_" + std::to_string(key);
-	ImTextureID textureId{};
-	try {
-		textureId = imguiDriver->updateTextureAndAspectRatio(texName, imgData, width, height, false);
-	} catch (...) {
-		// Renderer might throw during resize
-		stbi_image_free(imgData);
-		return ImTextureID_Invalid;
-	}
-
-	stbi_image_free(imgData);
-
-	// Cache texture
-	thumbnailCache[key] = {textureId};
-
-	return textureId;
-}
-
-static void draw_save_state_menu_thumbnail(ImTextureID thumbnail, bool outline)
+static struct
 {
-	const ImVec2 box(uiScaled(36.0f), uiScaled(24.0f));
-	ImGui::Dummy(box);
-	const ImVec2 origin = ImGui::GetItemRectMin();
-	if (thumbnail != ImTextureID_Invalid)
-	{
-		const float aspect = std::max(0.01f, imguiDriver->getAspectRatio(thumbnail));
-		const float width = std::min(box.x, box.y * aspect);
-		const float height = width / aspect;
-		const ImVec2 start(origin.x + (box.x - width) / 2, origin.y + (box.y - height) / 2);
-		ImGui::GetWindowDrawList()->AddImage(thumbnail, start, ImVec2(start.x + width, start.y + height));
-	}
-	else if (outline)
-		ImGui::GetWindowDrawList()->AddRect(origin, ImGui::GetItemRectMax(), ImGui::GetColorU32(ImGuiCol_Border));
-}
+	std::array<SaveMenuSlot, 2 * NUM_SAVE_SLOTS> slots;
+	std::string game;
+	u64 revision = 0;
+	int lastFrame = -1;
+	int width = 0, height = 0;
+	bool saving = false;
+} saveMenu;
 
 static void clearThumbnailCache()
 {
-	// Delete textures before clearing cache
-	for (auto& entry : thumbnailCache)
-	{
-		if (entry.second.id == ImTextureID_Invalid)
-			continue;
-		std::string texName = "savestate_" + std::to_string(entry.first);
-		try {
-			imguiDriver->deleteTextureAndAspectRatio(texName);
-		} catch (...) {
-			// Ignore errors during shutdown/cleanup
-		}
-	}
-
-	thumbnailCache.clear();
-	stateMenuFrame = -2;
+	if (imguiDriver)
+		for (const auto& slot : saveMenu.slots)
+			if (!slot.texture.empty())
+			{
+				try {
+					imguiDriver->deleteTextureAndAspectRatio(slot.texture);
+				} catch (...) {
+					// The renderer may already be shutting down.
+				}
+			}
+	saveMenu = {};
 }
 
 static std::string format_save_state_menu_time(time_t timestamp)
@@ -6129,61 +6250,99 @@ static std::string format_save_state_menu_time(time_t timestamp)
 	return timeStr;
 }
 
+static void draw_save_state_menu_thumbnail(ImTextureID thumbnail, bool outline)
+{
+	const ImVec2 box(uiScaled(36.0f), uiScaled(24.0f));
+	ImGui::Dummy(box);
+	const ImVec2 origin = ImGui::GetItemRectMin();
+	if (thumbnail != ImTextureID_Invalid)
+	{
+		const float aspect = std::max(0.01f, imguiDriver->getAspectRatio(thumbnail));
+		const float width = std::min(box.x, box.y * aspect);
+		const float height = width / aspect;
+		const ImVec2 start(origin.x + (box.x - width) / 2, origin.y + (box.y - height) / 2);
+		ImGui::GetWindowDrawList()->AddImage(thumbnail, start, ImVec2(start.x + width, start.y + height));
+	}
+	else if (outline)
+		ImGui::GetWindowDrawList()->AddRect(origin, ImGui::GetItemRectMax(), ImGui::GetColorU32(ImGuiCol_Border));
+}
+
 void render_save_state_slots(bool isSaving)
 {
-    const int frame = ImGui::GetFrameCount();
-    const u64 generation = dc_getSavestateGeneration();
-    // Reopening refreshes files changed outside the emulator. A publish refreshes an open menu.
-    if (stateMenuFrame != frame && (stateMenuFrame != frame - 1 || stateMenuGeneration != generation)) {
-        clearThumbnailCache();
-        for (int slot = 0; slot < NUM_SAVE_SLOTS; ++slot) {
-            auto& entry = stateMenuSlots[slot];
-            entry.timestamp = dc_getStateCreationDate(slot);
-            entry.backupPath = hostfs::getSavestatePath(slot, false, true);
-            entry.backupTimestamp = dc_getStateCreationDateForPath(entry.backupPath);
-        }
-        stateMenuGeneration = generation;
-    }
-    stateMenuFrame = frame;
+	const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
+	const int width = std::max(1, static_cast<int>(std::ceil(uiScaled(36.f) * scale.x)));
+	const int height = std::max(1, static_cast<int>(std::ceil(uiScaled(24.f) * scale.y)));
+	const int frame = ImGui::GetFrameCount();
+	const u64 revision = dc_getSavestateGeneration();
+	// Resolve files and format labels once per open menu. Reopening also
+	// picks up external saves and deletes without polling the filesystem.
+	if ((saveMenu.lastFrame != frame && (ImGui::IsWindowAppearing() || saveMenu.lastFrame != frame - 1))
+			|| saveMenu.game != settings.content.fileName || saveMenu.revision != revision
+			|| saveMenu.saving != isSaving || saveMenu.width != width || saveMenu.height != height)
+	{
+		clearThumbnailCache();
+		saveMenu.game = settings.content.fileName;
+		saveMenu.revision = revision;
+		saveMenu.saving = isSaving;
+		saveMenu.width = width;
+		saveMenu.height = height;
+		for (int i = 0; i < NUM_SAVE_SLOTS; ++i)
+		{
+			auto& slot = saveMenu.slots[i];
+			slot.path = hostfs::getSavestatePath(i, false);
+			const time_t timestamp = dc_getStateCreationDateForPath(slot.path);
+			if (timestamp > 0)
+				slot.texture = "savestate_" + std::to_string(i);
+			const std::string date = timestamp > 0 ? format_save_state_menu_time(timestamp) : T("Empty");
+			slot.label = isSaving ? strprintf(T("Save Slot %d (%s)"), i + 1, date.c_str())
+					: strprintf(T("Load Slot %d (%s)"), i + 1, date.c_str());
+			if (!isSaving)
+			{
+				auto& backup = saveMenu.slots[NUM_SAVE_SLOTS + i];
+				backup.path = hostfs::getSavestatePath(i, false, true);
+				const time_t backupDate = dc_getStateCreationDateForPath(backup.path);
+				if (backupDate > 0)
+				{
+					backup.texture = "savestate_" + std::to_string(NUM_SAVE_SLOTS + i);
+					backup.label = strprintf(T("Load Slot %d (BKP, %s)"), i + 1,
+							format_save_state_menu_time(backupDate).c_str());
+				}
+			}
+		}
+	}
+	saveMenu.lastFrame = frame;
 
-    const bool allowed = dc_savestateAllowed()
-            && (isSaving ? !emu.isGgpoGuestGame() : !settings.raHardcoreMode);
-
-    for (int slot = 0; slot < NUM_SAVE_SLOTS; slot++)
-    {
-        const auto& entry = stateMenuSlots[slot];
-        const time_t timestamp = entry.timestamp;
-        const bool isEmpty = (timestamp <= 0);
-
-        const std::string dateStr = isEmpty ? T("Empty") : format_save_state_menu_time(timestamp);
-        const std::string label = isSaving
-                                ? strprintf(T("Save Slot %d (%s)"), slot + 1, dateStr.c_str())
-                                : strprintf(T("Load Slot %d (%s)"), slot + 1, dateStr.c_str());
-
-        draw_save_state_menu_thumbnail(isEmpty ? ImTextureID_Invalid : loadSaveStateThumbnail(slot, {}), !isSaving);
-        ImGui::SameLine(0, uiScaled(6.0f));
-
-        if (ImGui::MenuItem(label.c_str(), nullptr, false, allowed && (isSaving || !isEmpty))) {
-            config::SavestateSlot = slot;
-            if (isSaving)
-                gui_saveState(slot, emu.running());
-            else
-                gui_loadState();
-            return;
-        }
-
-        if (!isSaving && entry.backupTimestamp > 0) {
-            const std::string backupDate = format_save_state_menu_time(entry.backupTimestamp);
-            const std::string backupLabel = strprintf(T("Load Slot %d (BKP, %s)"), slot + 1, backupDate.c_str());
-            draw_save_state_menu_thumbnail(loadSaveStateThumbnail(slot, entry.backupPath), true);
-            ImGui::SameLine(0, uiScaled(6.0f));
-            if (ImGui::MenuItem(backupLabel.c_str(), nullptr, false, allowed)) {
-                config::SavestateSlot = slot;
-                gui_loadState(slot, entry.backupPath);
-                return;
-            }
-        }
-    }
+	const bool allowed = dc_savestateAllowed()
+			&& (isSaving ? !emu.isGgpoGuestGame() : !settings.raHardcoreMode);
+	for (int i = 0; i < NUM_SAVE_SLOTS; ++i)
+	{
+		auto& slot = saveMenu.slots[i];
+		draw_save_state_menu_thumbnail(slot.thumbnail(width, height), !isSaving);
+		ImGui::SameLine(0, uiScaled(6.f));
+		if (ImGui::MenuItem(slot.label.c_str(), nullptr, false, allowed && (isSaving || !slot.texture.empty())))
+		{
+			config::SavestateSlot = i;
+			if (isSaving)
+				gui_saveState(i, emu.running());
+			else
+				gui_loadState();
+			return;
+		}
+		auto& backup = saveMenu.slots[NUM_SAVE_SLOTS + i];
+		if (!backup.label.empty())
+		{
+			draw_save_state_menu_thumbnail(backup.thumbnail(width, height), true);
+			ImGui::SameLine(0, uiScaled(6.f));
+			if (ImGui::MenuItem(backup.label.c_str(), nullptr, false, allowed))
+			{
+				config::SavestateSlot = i;
+				// Closing the menu in gui_loadState clears the slot cache.
+				const std::string path = backup.path;
+				gui_loadState(i, path);
+				return;
+			}
+		}
+	}
 }
 
 #ifdef TARGET_MAC

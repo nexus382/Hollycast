@@ -31,7 +31,7 @@ Now with integrated mode, Hollycast, as the parent process, acts as the server i
 
 We essentially want the "VMU file used by Hollycast", to be automatically provided to DreamPotato.
 
-This is accomplished when first launching DreamPotato, by simply passing it the path of the VMU file as it already supports today.
+Hollycast passes the connection and slot settings at launch. Once DreamPotato connects, Hollycast sends the VMU path for each configured slot in an `Open File` message.
 
 However, the VMU path can change depending on the game (Per-game VMU A1). We don't want to re-launch the DreamPotato process when changing games as this is disruptive and slow.
 

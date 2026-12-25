@@ -37,6 +37,7 @@ public:
 		Login,
 		GameLoaded,
 		Unlocked,
+		LeaderboardToast,
 		Progress,
 		Mastery,
 		Challenge,   // internal use
@@ -52,6 +53,15 @@ public:
 	bool draw(bool menu = false);
 
 private:
+	bool notificationEnabled(Type type) const;
+
+	// The UI thread publishes these under mutex for worker-thread callbacks.
+	struct {
+		bool achievements = true;
+		bool leaderboardToasts = true;
+		bool progress = true;
+		bool challenges = true;
+	} visibility;
 	u64 startTime = 0;
 	u64 endTime = 0;
 	Type type = Type::None;

@@ -2,6 +2,8 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Use your phone as a VMU
 
+You can also pair from **Settings → Phone Accessories**. To move a complete memory card or save state between installations, use [Transfer Saves](Transfer%20Saves.md).
+
 Standalone Hollycast on Windows, macOS, Linux and Android can share the Dreamcast
 VMU LCD and standalone VMU mini-games with another device's browser. No client
 app or internet connection is required.
@@ -10,11 +12,12 @@ app or internet connection is required.
    the same local network. Ethernet and Wi-Fi work together.
 2. Open **Settings > On-screen display > Phone VMU** in Hollycast and enable
    **Connect Phone**.
-3. On the other device, scan the QR code or open a slot address from Hollycast.
-   **COPY A1 URL** and **COPY A2 URL** copy addresses that open the selected card
-   directly.
-4. If you scanned the QR code, choose a slot in the browser: A1/A2 belong to
-   controller A, B1/B2 to B, and so on.
+3. Pick a slot from **A1** through **D2** to show its QR code, or select
+   **General pairing link** to choose on the phone. A1 and A2 belong to
+   controller A, B1 and B2 to B, and so on. Each slot shows whether a card is
+   available, read-only, on a phone, awaiting a save or having trouble saving.
+4. Scan the QR code or copy the selected URL into your phone browser. The
+   **COPY A1 URL** and **COPY A2 URL** shortcuts work regardless of selection.
 5. Close settings and play. The phone mirrors the selected LCD independently of
    **Show VMU In-Game** and **Move VMU**. Use your usual controller for the
    Dreamcast game.
@@ -23,9 +26,18 @@ When hosting on Android, keep Hollycast in the foreground and open the pairing
 page on another device, such as a PC on the same Wi-Fi network.
 
 The page itself is the VMU: LCD, D-pad, A/B, Mode and Sleep. Tap the LCD to reveal
-settings. **LCD only** fills the whole page with just the LCD; **Show buttons**
-restores the full VMU. Rotation and browser fullscreen are also available.
-The settings overlay hides automatically or with **Hide controls**.
+settings. Choose **Hide controls** or tap outside the panel to resume play.
+
+- **Display** offers Classic and Modern styles, four shell colors, automatic
+  orientation or a fixed layout. Adjust LCD brightness, contrast and pixel
+  grid. Enable button vibration on supported phones. **LCD only** hides the
+  casing. Tap the screen and choose **Display > Show buttons** to restore it.
+  The browser remembers these preferences, including LCD rotation, for this site.
+- **Fullscreen** expands the VMU display when the browser supports it.
+- **Mini-games** contains local game loading, sound, speed and BIOS controls.
+- **Memory card** contains file management and card downloads.
+- **VMU Link** contains invitations, connection status and disconnect controls.
+
 Double-tapping does not zoom the page; pinch-to-zoom remains available.
 
 **Keep awake** is on by default. Tap the VMU once after opening it to prevent
@@ -78,16 +90,23 @@ import or delete an individual file; changes sync like game progress.
 
 The sync status confirms when progress has reached Hollycast's memory-card file.
 If the Dreamcast is paused, resume it so queued updates can finish. Connection
-failures retry automatically. The current phone copy and unfinished sync are kept
-in browser session storage when available, allowing the same tab to recover after
-a reload. Keep the tab open until **Return to Dreamcast** confirms the save.
+failures retry automatically, with longer waits during an outage. **Return to
+Dreamcast** retries immediately. Keep the page open until Hollycast confirms the save.
+
+If you close the tab, reopen the same pairing address in the same browser, select
+the same slot and choose **Play mini-game on this card**. When browser storage
+allows it, Hollycast recovers the last local checkpoint and checks card ownership
+before syncing. A reload in the same tab can also recover from session storage.
+Clearing site data or using private browsing can remove recovery data. Download
+a VMU copy before leaving if the page warns that recovery is unavailable.
 
 Only one phone can use a card at a time, and the Dreamcast cannot access that card
 while it is on the phone. Before the first update of each phone session, Hollycast
 saves the original card beside its VMU file as a timestamped
-`.phone-backup-YYYYMMDD-HHMMSS` snapshot, keeping the newest five per card. Stop
-emulation and use **Restore VMU … phone backup** in the Phone VMU settings to
-roll a card back to its newest snapshot. Loading
+`.phone-backup-YYYYMMDD-HHMMSS` snapshot, keeping up to five per card. Stop
+emulation and open **Phone VMU > Choose a backup to restore**. Check the slot,
+filename and local timestamp, then confirm **Restore**. Hollycast backs up the
+current card first. You can restore backups with sharing turned off. Loading
 a save state, replacing the card, entering netplay or stopping sharing invalidates
 the phone's ownership. Sync then stops instead of overwriting desktop changes.
 Read-only cards and netplay do not support automatic sync.
@@ -100,17 +119,27 @@ Read-only cards and netplay do not support automatic sync.
    Hollycast host.
 2. Start each mini-game. If the game asks you to connect VMUs, reach that prompt
    on both screens first.
-3. In A1, tap the LCD to open **Controls**, then choose **Create VMU link**. In
+3. In A1, tap the LCD to open **VMU Link**, then choose **Create VMU link**. In
    A2, choose **Join A1**. To retry a link, disconnect and repeat these two
    actions in the same pages. The card addresses stay the same.
 
-To link other slots, open the general pairing page and choose the two cards.
+To link other slots, use the matching slot links or select two different cards.
 Use **Create VMU link** on one side and open its invite QR or URL in the other
 browser, then choose **Join VMU link**. The invite expires after two minutes.
 Tap the LCD to show the link status, recall a hidden invite, or disconnect.
+A slow clock message means the two games are taking longer to advance.
+If the connection pauses, keep both windows visible. The link can resume
+on the same connection within eight seconds. A closed channel needs a new invite.
+
+If a link ends unexpectedly, automatic saves pause for review. This can also
+happen when the other player disconnects first. Check both games before
+choosing **Keep changes and resume**. If the transfer was incomplete, download
+a copy under **Memory card** first. **Use Hollycast copy** discards all unsynced
+changes on this phone, including earlier progress, after confirmation. Each player must check their own
+save status before closing the page.
 
 The linked VMUs advance together at normal speed. Each VMU stays in its own
-browser and continues to sync to its own slot. In Chao Adventure, wait until both
+browser. Changes stay on each phone until you finish the link. In Chao Adventure, wait until both
 screens say **Please Disconnect**, then choose **Disconnect VMU link** to unplug
 the cable and continue in the mini-game. For a Hollycast card, choose
 **Return to Dreamcast** in its browser to save and reinsert it. For a game you
@@ -146,7 +175,7 @@ settings. The host and browsers should be on the same local network.
 4. Wait until **both** screens say **Please Disconnect**, then choose
    **Disconnect VMU link** on either device. Let both animations finish.
    Press **A** on each VMU to return to the menu, then press **Mode** and choose
-   **Return to Dreamcast** in each browser. Wait for both saves to finish syncing.
+   **Keep changes and resume** if prompted, then **Return to Dreamcast** in each browser. Wait for both saves to finish syncing.
 5. In the garden, jump onto the Transporter's red button with empty hands.
    Bring in the egg from the first VMU, then repeat for the second.
    Select just the egg to leave its parent on the VMU.
@@ -164,7 +193,7 @@ valid if you need it again. Use **New pairing address** in Phone VMU settings to
 all paired phones and issue a fresh code. A mini-game already loaded on the
 phone can continue locally after sharing stops. Return the card before stopping
 sharing to keep the latest progress in Hollycast. Unsynced phone progress is
-retained locally when browser session storage is available.
+recoverable only when the browser has kept a local checkpoint.
 
 Reload recovery applies to the same pairing page. A new pairing address starts a
 separate session; return the VMU before regenerating it, or download its copy

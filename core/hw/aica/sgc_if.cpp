@@ -422,6 +422,17 @@ enum PCMSType
 #define ACTIVE_CHANNELS Chans
 #endif
 
+// Channel membership changes on key-on, release completion and stream end,
+// much less often than the 44.1 kHz mixer runs. Keep the original mix order.
+struct ActiveVoices
+{
+	u8 index[64];
+	unsigned count = 0;
+	bool dirty = true;
+};
+static ActiveVoices defaultVoices;
+static ActiveVoices *voices = &defaultVoices;
+
 struct ChannelEx
 {
 	static ChannelEx Chans[64];
@@ -607,6 +618,7 @@ struct ChannelEx
 
 	void disable()
 	{
+		voices->dirty = true;
 		enabled = false;
 		SetAegState(EG_Release);
 		AEG.SetValue(0x3FF);
@@ -615,6 +627,7 @@ struct ChannelEx
 
 	void enable()
 	{
+		voices->dirty = true;
 		enabled = true;
 	}
 
@@ -715,7 +728,8 @@ struct ChannelEx
 		(this->*StepAEG)();
 		if (enabled)
 		{
-			(this->*StepFEG)();
+			if (FEG.active)
+				(this->*StepFEG)();
 			(this->*StepStream)();
 			lfo.Step();
 		}
@@ -747,8 +761,20 @@ struct ChannelEx
 
 	static void StepAll(SampleType& mixl, SampleType& mixr)
 	{
-		for (ChannelEx& channel : ACTIVE_CHANNELS)
-			channel.Step(mixl, mixr);
+		auto& channels = ACTIVE_CHANNELS;
+		auto& active = *voices;
+		if (active.dirty)
+		{
+			active.count = 0;
+			for (unsigned i = 0; i < std::size(channels); ++i)
+				if (channels[i].enabled)
+					active.index[active.count++] = i;
+			active.dirty = false;
+		}
+		// A voice can stop during its step. Its last sample still contributes
+		// and the next sample will rebuild the list.
+		for (unsigned i = 0; i < active.count; ++i)
+			channels[active.index[i]].Step(mixl, mixr);
 	}
 
 	void SetAegState(EGState newstate)
@@ -1341,8 +1367,6 @@ void ChannelEx::AegStep()
 template<EGState state>
 void ChannelEx::FegStep()
 {
-	if (!FEG.active)
-		return;
 	u32 delta;
 	u32 target;
 	switch(state)
@@ -1501,6 +1525,7 @@ struct ChannelState
 {
 	ChannelEx channels[64];
 #ifdef USE_HIKARU
+	ActiveVoices voices;
 	s16 externalInput[2]{};
 	u32 channelPeaks[64]{};
 #endif
@@ -1513,6 +1538,7 @@ void selectChannelState(ChannelState* state)
 {
 	selectedChannels = state;
 	ChannelEx::selected = state ? &state->channels : &ChannelEx::Chans;
+	voices = state ? &state->voices : &defaultVoices;
 	auto& channels = ChannelEx::activeChannels();
 	if (channels[0].ccd != (ChannelCommonData*)&aica_reg[0])
 		for (int i = 0; i < 64; ++i)
@@ -1540,7 +1566,10 @@ void saveChannelState(ChannelState& state)
 {
 #ifdef USE_HIKARU
 	if (&state != selectedChannels)
+	{
 		std::copy(std::begin(Chans), std::end(Chans), std::begin(state.channels));
+		state.voices.dirty = true;
+	}
 	std::copy(std::begin(boardExternalInput), std::end(boardExternalInput), std::begin(state.externalInput));
 	std::copy(std::begin(ChannelEx::channelPeaks), std::end(ChannelEx::channelPeaks), std::begin(state.channelPeaks));
 #else
@@ -1553,7 +1582,10 @@ void loadChannelState(const ChannelState& state)
 #ifdef USE_HIKARU
 	if (&state != selectedChannels)
 #endif
+	{
 		std::copy(std::begin(state.channels), std::end(state.channels), std::begin(Chans));
+		voices->dirty = true;
+	}
 #ifdef USE_HIKARU
 	/* Selecting a board already binds its complete channel bank. An
 	 * independent snapshot copy must still rebind every copied pointer. */
@@ -1598,6 +1630,7 @@ void serializeHikaruState(const ChannelState& state, hikaru::StateWriter& writer
 
 void deserializeHikaruState(ChannelState& state, hikaru::StateReader& reader)
 {
+	state.voices.dirty = true;
 	struct SavedChannel
 	{
 		u32 SA, CA, step;
@@ -1971,6 +2004,7 @@ void serialize(Serializer& ser)
 
 void deserialize(Deserializer& deser)
 {
+	voices->dirty = true;
 	for (ChannelEx& channel : Chans)
 	{
 		channel.quiet = true;

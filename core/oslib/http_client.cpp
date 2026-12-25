@@ -25,6 +25,27 @@
 namespace http
 {
 
+#ifdef HOLLYCAST_HAVE_WEBRTC
+int postNoReplyPlatform(const std::string& url, const std::string& payload, int timeoutMs);
+int getRoomSignalPlatform(const std::string& url, std::vector<u8>& content, const std::atomic<bool>& cancelled,
+		int timeoutMs, size_t maxBodyBytes);
+
+int getRoomSignal(const std::string& url, std::vector<u8>& content, const std::atomic<bool>& cancelled)
+{
+	return getRoomSignalPlatform(url, content, cancelled, 3000, 16384);
+}
+
+int postNoReply(const std::string& url, const std::string& payload, int timeoutMs)
+{
+	if (timeoutMs <= 0 || payload.empty() || payload.size() > 16384)
+		return 0;
+	for (unsigned char byte : payload)
+		if (byte > 127)
+			return 0;
+	return postNoReplyPlatform(url, payload, timeoutMs);
+}
+#endif
+
 int get(const std::string& url, std::vector<u8>& content, std::string& contentType, size_t maxBodyBytes)
 {
 	Headers headers;
@@ -110,7 +131,7 @@ static void CALLBACK getCallback(HINTERNET, DWORD_PTR context, DWORD status, voi
 }
 
 static int cancellableGet(const std::string& url, std::vector<u8>& content, const Headers* reqHeaders,
-		Headers* respHeaders, int timeoutMs, size_t maxBytes, const std::atomic_bool& cancelled) {
+		Headers* respHeaders, int timeoutMs, size_t maxBytes, const std::atomic_bool& cancelled, bool followRedirects) {
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 30000);
 	const auto interrupted = [&] {
 		if (cancelled.load()) return 499;
@@ -133,8 +154,11 @@ static int cancellableGet(const std::string& url, std::vector<u8>& content, cons
 		std::unique_lock<std::mutex> lock(state.mutex);
 		state.changed.wait(lock, [&] { return state.closed; });
 	};
+	DWORD flags = !strcmp(parts.lpszScheme, "https") ? INTERNET_FLAG_SECURE : 0;
+	if (!followRedirects)
+		flags |= INTERNET_FLAG_NO_AUTO_REDIRECT;
 	std::unique_ptr<void, decltype(close)> request(HttpOpenRequestA(connection.get(), "GET", parts.lpszUrlPath,
-		nullptr, nullptr, nullptr, !strcmp(parts.lpszScheme, "https") ? INTERNET_FLAG_SECURE : 0,
+		nullptr, nullptr, nullptr, flags,
 		reinterpret_cast<DWORD_PTR>(&state)), close);
 	if (!request) return 500;
 	const auto prepare = [&] {
@@ -202,11 +226,66 @@ static int cancellableGet(const std::string& url, std::vector<u8>& content, cons
 	return static_cast<int>(status);
 }
 
+#ifdef HOLLYCAST_HAVE_WEBRTC
+int getRoomSignalPlatform(const std::string& url, std::vector<u8>& content, const std::atomic<bool>& cancelled,
+		int timeoutMs, size_t maxBodyBytes)
+{
+	content.clear();
+	return cancellableGet(url, content, nullptr, nullptr, timeoutMs, maxBodyBytes, cancelled, false);
+}
+
+int postNoReplyPlatform(const std::string& url, const std::string& payload, int timeoutMs)
+{
+	CrackedUrl cracked;
+	if (!crackUrl(url, cracked))
+		return 0;
+	using Internet = std::unique_ptr<void, decltype(&InternetCloseHandle)>;
+	Internet session(InternetOpenA(getUserAgent().c_str(), INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, INTERNET_FLAG_ASYNC), InternetCloseHandle);
+	if (!session || InternetSetStatusCallbackA(session.get(), getCallback) == INTERNET_INVALID_STATUS_CALLBACK)
+		return 0;
+	const auto& parts = cracked.components;
+	Internet connection(InternetConnectA(session.get(), parts.lpszHostName, parts.nPort, nullptr, nullptr, INTERNET_SERVICE_HTTP, 0, 0), InternetCloseHandle);
+	if (!connection)
+		return 0;
+	std::string body = payload;
+	AsyncGetState state;
+	const auto close = [&](void* handle) {
+		InternetCloseHandle(handle);
+		// The last callback releases WinINet's access to the context and body.
+		std::unique_lock<std::mutex> lock(state.mutex);
+		state.changed.wait(lock, [&] { return state.closed; });
+	};
+	DWORD flags = INTERNET_FLAG_NO_AUTO_REDIRECT | INTERNET_FLAG_NO_CACHE_WRITE
+		| INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_AUTH | INTERNET_FLAG_NO_UI;
+	if (parts.nScheme == INTERNET_SCHEME_HTTPS)
+		flags |= INTERNET_FLAG_SECURE;
+	std::unique_ptr<void, decltype(close)> request(HttpOpenRequestA(connection.get(), "POST", parts.lpszUrlPath,
+		nullptr, nullptr, nullptr, flags, reinterpret_cast<DWORD_PTR>(&state)), close);
+	if (!request)
+		return 0;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+	constexpr char header[] = "Content-Type: text/plain\r\n";
+	if (!HttpSendRequestA(request.get(), header, sizeof(header) - 1, body.data(), static_cast<DWORD>(body.size())))
+	{
+		if (GetLastError() != ERROR_IO_PENDING)
+			return 0;
+		std::unique_lock<std::mutex> lock(state.mutex);
+		if (!state.changed.wait_until(lock, deadline, [&] { return state.complete; }) || state.error != 0)
+			return 0;
+	}
+	DWORD status = 0;
+	DWORD size = sizeof(status);
+	if (!HttpQueryInfoA(request.get(), HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, nullptr))
+		return 0;
+	return static_cast<int>(status);
+}
+#endif
+
 int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs,
 		const std::atomic_bool* cancelled, size_t maxBytes)
 {
 	content.clear();
-	if (cancelled != nullptr) return cancellableGet(url, content, reqHeaders, respHeaders, timeoutMs, maxBytes, *cancelled);
+	if (cancelled != nullptr) return cancellableGet(url, content, reqHeaders, respHeaders, timeoutMs, maxBytes, *cancelled, true);
 	const auto started = std::chrono::steady_clock::now();
 	auto interrupted = [&] {
 		return timeoutMs > 0 && std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(timeoutMs) ? 408 : 0;
@@ -541,12 +620,47 @@ static CURL *makeCurlEasy(const std::string& url)
 	return curl;
 }
 
-int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders, int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
+#ifdef HOLLYCAST_HAVE_WEBRTC
+int postNoReplyPlatform(const std::string& url, const std::string& payload, int timeoutMs)
+{
+	CURL *curl = curl_easy_init();
+	if (curl == nullptr)
+		return 0;
+	curl_slist *headers = curl_slist_append(nullptr, "Content-Type: text/plain");
+	if (headers == nullptr) {
+		curl_easy_cleanup(curl);
+		return 0;
+	}
+	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, getUserAgent().c_str());
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
+	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.data());
+	curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(payload.size()));
+	// Stop receiving at the first response body chunk, with no buffering.
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,
+		+[](char*, size_t, size_t, void*) -> size_t { return 0; });
+	const CURLcode result = curl_easy_perform(curl);
+	long status = 0;
+	if (result == CURLE_OK || result == CURLE_WRITE_ERROR)
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+	curl_easy_cleanup(curl);
+	curl_slist_free_all(headers);
+	return static_cast<int>(status);
+}
+#endif
+
+static int getImpl(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders,
+		int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes, bool followRedirects)
 {
 	content.clear();
 	if (cancelled && cancelled->load()) return 499;
 	CURL *curl = makeCurlEasy(url);
 	if (curl == nullptr) return 500;
+	if (!followRedirects)
+		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
 	if (cancelled != nullptr) {
 		curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 		curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancelled);
@@ -599,6 +713,20 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 
 	return (int)httpCode;
 }
+
+int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders,
+		int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
+{
+	return getImpl(url, content, reqHeaders, respHeaders, timeoutMs, cancelled, maxBodyBytes, true);
+}
+
+#ifdef HOLLYCAST_HAVE_WEBRTC
+int getRoomSignalPlatform(const std::string& url, std::vector<u8>& content, const std::atomic<bool>& cancelled,
+		int timeoutMs, size_t maxBodyBytes)
+{
+	return getImpl(url, content, nullptr, nullptr, timeoutMs, &cancelled, maxBodyBytes, false);
+}
+#endif
 
 int post(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply)
 {

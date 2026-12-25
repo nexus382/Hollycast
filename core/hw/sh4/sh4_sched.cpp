@@ -46,33 +46,6 @@ static u32 sh4_sched_remaining(const sched_list& sched, u32 reference)
 		return -1;
 }
 
-void sh4_sched_ffts()
-{
-	u32 diff = -1;
-	int slot = -1;
-
-	u32 now = sh4_sched_now();
-	for (const sched_list& sched : sch_list)
-	{
-		u32 remaining = sh4_sched_remaining(sched, now);
-		if (remaining < diff)
-		{
-			slot = &sched - &sch_list[0];
-			diff = remaining;
-		}
-	}
-
-	sh4_sched_ffb -= Sh4cntx.sh4_sched_next;
-
-	sh4_sched_next_id = slot;
-	if (slot != -1)
-		Sh4cntx.sh4_sched_next = diff;
-	else
-		Sh4cntx.sh4_sched_next = SH4_MAIN_CLOCK;
-
-	sh4_sched_ffb += Sh4cntx.sh4_sched_next;
-}
-
 int sh4_sched_register(int tag, sh4_sched_callback* ssc, void *arg)
 {
 	sched_list t{ ssc, arg, tag, -1, -1};
@@ -119,24 +92,20 @@ u64 sh4_sched_now64()
 	return sh4_sched_ffb - Sh4cntx.sh4_sched_next;
 }
 
-void sh4_sched_request(int id, int cycles)
+static void setDeadline(sched_list& sched, int cycles)
 {
 	verify(cycles == -1 || (cycles >= 0 && cycles <= SH4_MAIN_CLOCK));
+	const u32 now = sh4_sched_now();
+	sched.start = now;
+	// Deadlines wrap at 32 bits. Reserve all ones for a disabled event.
+	sched.end = cycles == -1 ? -1 : static_cast<int>(now + cycles);
+	if (cycles != -1 && sched.end == -1)
+		sched.end = 0;
+}
 
-	sched_list& sched = sch_list[id];
-	sched.start = sh4_sched_now();
-
-	if (cycles == -1)
-	{
-		sched.end = -1;
-	}
-	else
-	{
-		sched.end = sched.start + cycles;
-		if (sched.end == -1)
-			sched.end++;
-	}
-
+void sh4_sched_request(int id, int cycles)
+{
+	setDeadline(sch_list[id], cycles);
 	sh4_sched_ffts();
 }
 
@@ -145,48 +114,77 @@ bool sh4_sched_is_scheduled(int id)
 	return sch_list[id].end != -1;
 }
 
-/* Returns how much time has passed for this callback */
-static int sh4_sched_elapsed(sched_list& sched)
+static void handle_cb(size_t slot)
 {
-	if (sched.end != -1)
-	{
-		int rv = sh4_sched_now() - sched.start;
-		sched.start = sh4_sched_now();
-		return rv;
-	}
-	else
-		return -1;
+	sched_list& sched = sch_list[slot];
+	const u32 now = sh4_sched_now();
+	const int remain = static_cast<u32>(sched.end) - sched.start;
+	const int jitter = now - sched.end;
+	sched.start = now;
+	sched.end = -1;
+	const int interval = sched.cb(sched.tag, remain, jitter, sched.arg);
+
+	// The callback may have registered another device and moved the table.
+	// Repeating events need no separate scan to select the next deadline.
+	if (interval > 0 && slot < sch_list.size() && sch_list[slot].cb)
+		setDeadline(sch_list[slot], std::max(0, interval - jitter));
 }
 
-static void handle_cb(sched_list& sched)
+static u32 scheduleRevision;
+
+template<bool dispatch>
+static void selectNext(u32 cycles)
 {
-	int remain = sched.end - sched.start;
-	int elapsd = sh4_sched_elapsed(sched);
-	int jitter = elapsd - remain;
+	const u32 revision = scheduleRevision;
+	const u32 now = sh4_sched_now();
+	u32 diff = -1;
+	int slot = -1;
+	for (size_t i = 0; i < sch_list.size(); ++i)
+	{
+		if constexpr (dispatch)
+		{
+			if (sh4_sched_remaining(sch_list[i], now - cycles) <= cycles)
+			{
+				handle_cb(i);
+				if (i >= sch_list.size())
+					break;
+			}
+		}
+		const u32 remaining = sh4_sched_remaining(sch_list[i], now);
+		if (remaining < diff)
+		{
+			slot = static_cast<int>(i);
+			diff = remaining;
+		}
+	}
 
-	sched.end = -1;
-	int re_sch = sched.cb(sched.tag, remain, jitter, sched.arg);
+	// A callback can explicitly change a deadline we have already visited.
+	// Only that case needs a second pass over the table.
+	if (dispatch && revision != scheduleRevision)
+	{
+		sh4_sched_ffts();
+		return;
+	}
+	sh4_sched_ffb -= Sh4cntx.sh4_sched_next;
+	sh4_sched_next_id = slot;
+	Sh4cntx.sh4_sched_next = slot == -1 ? SH4_MAIN_CLOCK : diff;
+	sh4_sched_ffb += Sh4cntx.sh4_sched_next;
+}
 
-	if (re_sch > 0)
-		sh4_sched_request(&sched - &sch_list[0], std::max(0, re_sch - jitter));
+void sh4_sched_ffts()
+{
+	++scheduleRevision;
+	selectNext<false>(0);
 }
 
 void sh4_sched_tick(int cycles)
 {
 	if (Sh4cntx.sh4_sched_next >= 0)
 		return;
-
-	u32 fztime = sh4_sched_now() - cycles;
-	if (sh4_sched_next_id != -1)
-	{
-		for (sched_list& sched : sch_list)
-		{
-			int remaining = sh4_sched_remaining(sched, fztime);
-			if (remaining >= 0 && remaining <= cycles)
-				handle_cb(sched);
-		}
-	}
-	sh4_sched_ffts();
+	if (sh4_sched_next_id == -1)
+		sh4_sched_ffts();
+	else
+		selectNext<true>(cycles);
 }
 
 void sh4_sched_reset(bool hard)

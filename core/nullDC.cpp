@@ -14,13 +14,13 @@
 #include "oslib/storage.h"
 #include "debug/gdb_server.h"
 #include "archive/rzip.h"
+#include "util/state_compression.h"
 #include "ui/mainui.h"
 #include "ui/test_harness.h"
 #include "input/gamepad_device.h"
 #include "lua/lua.h"
 #include "stdclass.h"
 #include "serialize.h"
-#include <memory>
 #include "oslib/i18n.h"
 #include "input/dreamlink/maplelinkregistry.h"
 #include "input/dreamlink/maplelink.h"
@@ -33,35 +33,36 @@
 #include <winrt/Windows.Foundation.h>
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 static std::atomic<u64> savestateGeneration{0};
 static std::mutex savestateWriteMutex;
 
-#if defined(__ANDROID__)
-    #include <android/api-level.h>
-    // fmemopen was added in Marshmallow (API 23)
-    #if __ANDROID_API__ >= 23
-        #define HAS_FMEMOPEN
-    #endif
-#elif defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__GLIBC__)
-    // Standard POSIX platforms usually have fmemopen
-    #define HAS_FMEMOPEN
-#endif
+struct RamSave
+{
+	std::string path;
+	int platform = 0;
+	u32 size = 0;
+	state_compression::Chunks chunks;
+};
 
-#ifdef HAS_FMEMOPEN
-const u32 QUICKSAVE_DEFAULT_SIZE = 32 * 1024 * 1024; // 32 MB
-static u8 quicksave_buf[QUICKSAVE_DEFAULT_SIZE] = {0};
+static RamSave& ramSlot()
+{
 #ifdef USE_HIKARU
-#include <zlib.h>
-// Hikaru RAM alone exceeds the fixed 32 MiB quicksave buffer above.
-static std::vector<u8> hikaru_quicksave_buf;
+	static RamSave hikaruSlot;
+	if (settings.platform.isHikaru())
+		return hikaruSlot;
 #endif
-#endif
+	static RamSave slot;
+	return slot;
+}
 
 struct SavestateHeader
 {
@@ -239,10 +240,143 @@ static StateCopyResult stageStateCopy(const std::string& source, hostfs::AtomicF
 		? StateCopyResult::Copied : StateCopyResult::Failed;
 }
 
+// Normal saves and imports must rotate the same single backup and roll back
+// a failed publication in the same order. The caller holds savestateWriteMutex.
+static bool publishSavestate(hostfs::AtomicFile& staged, const std::string& filename,
+		const std::string& previous, const std::string& backupPath)
+{
+	auto& storage = hostfs::storage();
+	std::unique_ptr<hostfs::AtomicFile> backup;
+	try {
+		if (!previous.empty() && storage.exists(previous))
+		{
+			backup = std::make_unique<hostfs::AtomicFile>(storage, backupPath);
+			const auto copyResult = stageStateCopy(previous, *backup);
+			if (copyResult == StateCopyResult::Failed)
+				return false;
+			if (copyResult == StateCopyResult::Empty)
+				backup.reset();
+		}
+		// Stage both files first. A failed main replacement must leave the old backup alone.
+		if (!staged.publish())
+			return false;
+	} catch (const std::exception& error) {
+		WARN_LOG(SAVESTATE, "Failed to publish state %s: %s", filename.c_str(), error.what());
+		return false;
+	}
+	if (backup != nullptr)
+	{
+		try {
+			if (backup->publish())
+				backup.reset();
+		} catch (const std::exception& error) {
+			WARN_LOG(SAVESTATE, "Failed to publish backup for %s: %s", filename.c_str(), error.what());
+		}
+	}
+	if (backup != nullptr)
+	{
+		try {
+			hostfs::AtomicFile rollback(storage, filename);
+			if (stageStateCopy(backup->temporaryPath(), rollback) == StateCopyResult::Copied && rollback.publish())
+				return false;
+		} catch (const std::exception& error) {
+			WARN_LOG(SAVESTATE, "Failed to restore state %s: %s", filename.c_str(), error.what());
+		}
+		// Keep the previous state available for recovery if the provider also refused rollback.
+		WARN_LOG(SAVESTATE, "Previous state retained at %s", backup->releaseTemporaryPath().c_str());
+		++savestateGeneration;
+		return false;
+	}
+	++savestateGeneration;
+	return true;
+}
+
+bool dc_replaceImportedState(hostfs::AtomicFile& staged, const std::string& destination, const std::string& name,
+		const std::string& freeSlotPath)
+{
+	std::lock_guard<std::mutex> lock(savestateWriteMutex);
+	// Publish the old state without clobbering a slot created after preview.
+	// The active file stays in place until its replacement is ready.
+	if (!freeSlotPath.empty())
+	{
+		hostfs::AtomicFile backup(hostfs::storage(), freeSlotPath);
+		if (stageStateCopy(destination, backup) != StateCopyResult::Copied || !backup.publishNew())
+			return false;
+		const bool published = staged.publish();
+		++savestateGeneration; // The backup slot changed even if publication failed.
+		return published;
+	}
+	// Imports run in the library, where there is no active game or slot.
+	return publishSavestate(staged, destination, destination, hostfs::getSavestatePathForName(name + ".bkp", true));
+}
+
 u64 dc_getSavestateGeneration()
 {
 	return savestateGeneration.load();
 }
+
+// Preserve RZIP chunk boundaries regardless of how the devices split their
+// writes. Large RAM regions can go straight to the compressor.
+class StateWriter final : public Serializer::Sink
+{
+public:
+	explicit StateWriter(RZipFile& file) : file(&file) {}
+	explicit StateWriter(RamSave& ram) : ram(&ram) {}
+
+	u32 save()
+	{
+		const auto limit = settings.platform.isHikaru() ? 256 * 1024 * 1024 + 64 : RZipFile::MaxStateSize;
+		Serializer serializer(*this, limit);
+		dc_serialize(serializer);
+		if (used != 0)
+			emit(buffer.get(), used);
+		return static_cast<u32>(serializer.size());
+	}
+
+private:
+	void write(const u8 *bytes, size_t size) override
+	{
+		while (size != 0)
+		{
+			if (used == 0 && size >= ChunkSize && bytes != nullptr)
+			{
+				emit(bytes, ChunkSize);
+				bytes += ChunkSize;
+				size -= ChunkSize;
+				continue;
+			}
+			const size_t n = std::min(ChunkSize - used, size);
+			if (bytes != nullptr)
+			{
+				std::memcpy(buffer.get() + used, bytes, n);
+				bytes += n;
+			}
+			else
+				std::memset(buffer.get() + used, 0, n);
+			used += n;
+			size -= n;
+			if (used == ChunkSize)
+			{
+				emit(buffer.get(), used);
+				used = 0;
+			}
+		}
+	}
+
+	void emit(const u8 *bytes, size_t size)
+	{
+		if (ram != nullptr)
+			ram->chunks.push_back(state_compression::compress(bytes, size, 3));
+		else if (file->Write(bytes, size) != size)
+			throw Serializer::Exception("Failed to write save state");
+	}
+
+	static constexpr size_t ChunkSize = RZipFile::WriterChunkSize;
+	std::unique_ptr<u8[]> buffer{new u8[ChunkSize]};
+	size_t used = 0;
+	RZipFile *file = nullptr;
+	RamSave *ram = nullptr;
+};
 
 bool dc_savestate(int index, const u8 *pngData, u32 pngSize)
 {
@@ -250,169 +384,94 @@ bool dc_savestate(int index, const u8 *pngData, u32 pngSize)
 		return false;
 
 	std::lock_guard<std::mutex> lock(savestateWriteMutex);
-
 #ifdef USE_HIKARU
 	if (settings.platform.isHikaru() && !hikaru::frontend::stateReady()) {
 		os_notify("Hikaru save state is not ready", 5000);
 		return false;
 	}
 #endif
-	Serializer ser;
-	std::vector<u8> data;
-#if defined(HAS_FMEMOPEN) && defined(USE_HIKARU)
-	std::vector<u8> ramState;
-#endif
 	try {
-		dc_serialize(ser);
-		data.resize(ser.size());
-		ser = Serializer(data.data(), data.size());
-		dc_serialize(ser);
-#if defined(HAS_FMEMOPEN) && defined(USE_HIKARU)
-		if (index == -2 && settings.platform.isHikaru()) {
-			// RZIP uses 1 MiB zlib chunks. Include each worst-case compressed
-			// chunk and its length, plus the RZIP and savestate headers.
-			constexpr size_t chunkSize = 1024 * 1024;
-			const u64 chunks = (ser.size() + chunkSize - 1) / chunkSize;
-			const u64 capacity = sizeof(SavestateHeader) + u64(pngSize) + 20
-				+ chunks * (compressBound(chunkSize) + sizeof(u32));
-			if (capacity > std::numeric_limits<size_t>::max())
-				throw Serializer::Exception("RAM save state is too large");
-			ramState.resize(size_t(capacity));
+		if (index == -2)
+		{
+			// Publish only after all chunks have been compressed successfully.
+			RamSave next;
+			next.path = settings.content.path;
+			next.platform = settings.platform.system;
+			next.size = StateWriter(next).save();
+			ramSlot() = std::move(next);
+			NOTICE_LOG(SAVESTATE, "Saved state to RAM size %u", ramSlot().size);
 		}
-#endif
+		else
+		{
+			const std::string filename = hostfs::getSavestatePath(index, true);
+			hostfs::AtomicFile atomicFile(hostfs::storage(), filename);
+			hostfs::File *f = atomicFile.file();
+			if (f == nullptr)
+			{
+				WARN_LOG(SAVESTATE, "Failed to save state - could not open %s for writing", filename.c_str());
+				os_notify(i18n::T("Cannot open save file"), 5000);
+				return false;
+			}
+
+			RZipFile zipFile;
+			SavestateHeader header;
+			header.init();
+			header.pngSize = pngSize;
+			if (f->write(&header, sizeof(header), 1) != 1
+					|| (pngSize > 0 && f->write(pngData, 1, pngSize) != pngSize)
+					|| !zipFile.Open(f, true))
+				throw Serializer::Exception("Failed to write save state header");
+			atomicFile.takeFile();
+			const u32 size = StateWriter(zipFile).save();
+			const bool manual = index >= 0 && index < NUM_SAVE_SLOTS;
+			if (!zipFile.Finish() || !publishSavestate(atomicFile, filename,
+					manual ? hostfs::getSavestatePath(index, false) : "",
+					manual ? hostfs::getSavestatePath(index, true, true) : ""))
+				throw Serializer::Exception("Failed to commit save state");
+			NOTICE_LOG(SAVESTATE, "Saved state to %s size %u", filename.c_str(), size);
+		}
+		os_notify(i18n::T("State saved"), 2000);
+		return true;
 	} catch (const std::exception& error) {
-		WARN_LOG(SAVESTATE, "Failed to serialize state: %s", error.what());
+		WARN_LOG(SAVESTATE, "Failed to save state: %s", error.what());
 		os_notify(i18n::T("Failed to save state"), 5000, error.what());
 		return false;
 	}
+}
 
-	hostfs::File *f = nullptr;
-	std::unique_ptr<hostfs::AtomicFile> atomicFile;
-	std::string filename = "";
-#ifdef HAS_FMEMOPEN
-	if (index == -2)
-	{
-		// in-ram savestate
-		filename = "RAM";
-#ifdef USE_HIKARU
-		if (settings.platform.isHikaru())
+static StateLoadResult applyState(const void *data, u32 total_size, const std::string& filename)
+{
+	bool applying = false;
+	try {
+		Deserializer deser(data, total_size);
+		applying = true;
+		emu.loadstate(deser);
+		NOTICE_LOG(SAVESTATE, "Loaded state ver %d from %s size %d", deser.version(), filename.c_str(), total_size);
+		if (deser.size() != total_size)
+			// Note: this isn't true for RA savestates
+			WARN_LOG(SAVESTATE, "Savestate size %d but only %d bytes used", total_size, (int)deser.size());
+		return StateLoadResult::Loaded;
+	} catch (const std::exception& e) {
+		ERROR_LOG(SAVESTATE, "%s", e.what());
+		os_notify(i18n::T("Failed to load state"), 5000, e.what());
+		if (applying)
 		{
-			if (FILE* stream = fmemopen(ramState.data(), ramState.size(), "wb"))
-				f = new hostfs::StdFile(stream);
+			// A late failure can leave devices partially restored. Prevent the
+			// next unload from saving that state over the last known-good one.
+			dc_skipAutoSaveOnNextUnload();
+			return StateLoadResult::PartialApplyFailure;
 		}
-		else
-#endif
+	} catch (...) {
+		ERROR_LOG(SAVESTATE, "Unknown error while loading state");
+		os_notify(i18n::T("Failed to load state"), 5000);
+		if (applying)
 		{
-			if (FILE *stream = fmemopen(quicksave_buf, QUICKSAVE_DEFAULT_SIZE, "wb"))
-				f = new hostfs::StdFile(stream);
+			dc_skipAutoSaveOnNextUnload();
+			return StateLoadResult::PartialApplyFailure;
 		}
 	}
-	else
-#endif
-	{
-		filename = hostfs::getSavestatePath(index, true);
-		atomicFile = std::make_unique<hostfs::AtomicFile>(hostfs::storage(), filename);
-		f = atomicFile->file();
-	}
 
-	if (f == nullptr)
-	{
-		WARN_LOG(SAVESTATE, "Failed to save state - could not open %s for writing", filename.c_str());
-		os_notify(i18n::T("Cannot open save file"), 5000);
-		return false;
-	}
-
-	RZipFile zipFile;
-	SavestateHeader header;
-	header.init();
-	header.pngSize = pngSize;
-	if (f->write(&header, sizeof(header), 1) != 1)
-		goto fail;
-	if (pngSize > 0 && f->write(pngData, 1, pngSize) != pngSize)
-		goto fail;
-
-	if (!zipFile.Open(f, true))
-	{
-#ifdef HAS_FMEMOPEN
-		if (index == -2)
-			delete f;
-#endif
-		f = nullptr;
-		goto fail;
-	}
-	if (atomicFile != nullptr)
-		atomicFile->takeFile();
-	f = nullptr;
-	if (zipFile.Write(data.data(), ser.size()) != ser.size())
-		goto fail;
-	if (!zipFile.Finish())
-		goto fail;
-	if (atomicFile != nullptr)
-	{
-		auto& storage = hostfs::storage();
-		std::unique_ptr<hostfs::AtomicFile> backup;
-		try {
-			if (index >= 0 && index < NUM_SAVE_SLOTS)
-			{
-				const std::string previous = hostfs::getSavestatePath(index, false);
-				if (storage.exists(previous))
-				{
-					backup = std::make_unique<hostfs::AtomicFile>(storage, hostfs::getSavestatePath(index, true, true));
-					const auto copyResult = stageStateCopy(previous, *backup);
-					if (copyResult == StateCopyResult::Failed)
-						goto fail;
-					if (copyResult == StateCopyResult::Empty)
-						backup.reset();
-				}
-			}
-			// Stage both files first. A failed main replacement must leave the old backup alone.
-			if (!atomicFile->publish())
-				goto fail;
-		} catch (const std::exception& error) {
-			WARN_LOG(SAVESTATE, "Failed to publish state %s: %s", filename.c_str(), error.what());
-			goto fail;
-		}
-		if (backup != nullptr)
-		{
-			try {
-				if (backup->publish())
-					backup.reset();
-			} catch (const std::exception& error) {
-				WARN_LOG(SAVESTATE, "Failed to publish backup for %s: %s", filename.c_str(), error.what());
-			}
-		}
-		if (backup != nullptr)
-		{
-			try {
-				hostfs::AtomicFile rollback(storage, filename);
-				if (stageStateCopy(backup->temporaryPath(), rollback) == StateCopyResult::Copied && rollback.publish())
-					goto fail;
-			} catch (const std::exception& error) {
-				WARN_LOG(SAVESTATE, "Failed to restore state %s: %s", filename.c_str(), error.what());
-			}
-			// Keep the previous state available for recovery if the provider also refused rollback.
-			WARN_LOG(SAVESTATE, "Previous state retained at %s", backup->releaseTemporaryPath().c_str());
-			++savestateGeneration;
-			goto fail;
-		}
-		++savestateGeneration;
-	}
-
-#if defined(HAS_FMEMOPEN) && defined(USE_HIKARU)
-	if (index == -2 && settings.platform.isHikaru()) hikaru_quicksave_buf.swap(ramState);
-#endif
-	NOTICE_LOG(SAVESTATE, "Saved state to %s size %d", filename.c_str(), (int)ser.size());
-	os_notify(i18n::T("State saved"), 2000);
-	return true;
-
-fail:
-	WARN_LOG(SAVESTATE, "Failed to save state - error writing %s", filename.c_str());
-	os_notify(i18n::T("Error saving state"), 5000);
-	if (zipFile.rawFile() != nullptr)
-		zipFile.Finish();
-	else if (atomicFile == nullptr)
-		delete f;
-	return false;
+	return StateLoadResult::Rejected;
 }
 
 static StateLoadResult loadState(int index, const std::string& statePath)
@@ -421,36 +480,41 @@ static StateLoadResult loadState(int index, const std::string& statePath)
 		return StateLoadResult::Rejected;
 	u32 total_size = 0;
 
-	hostfs::File *f = nullptr;
-	std::string filename = "";
-#ifdef HAS_FMEMOPEN
+	std::unique_lock<std::mutex> lock(savestateWriteMutex, std::defer_lock);
 	if (index == -2)
+		lock.lock();
+	if (index == -2 && !ramSlot().chunks.empty())
 	{
-		// in-ram savestate
-		filename = "RAM";
-#ifdef USE_HIKARU
-		if (settings.platform.isHikaru())
+		const RamSave& slot = ramSlot();
+		if (slot.path != settings.content.path || slot.platform != settings.platform.system)
 		{
-			if (!hikaru_quicksave_buf.empty())
-				if (FILE* stream = fmemopen(hikaru_quicksave_buf.data(), hikaru_quicksave_buf.size(), "rb"))
-					f = new hostfs::StdFile(stream);
+			os_notify(i18n::T("Save state not found"), 2000);
+			return StateLoadResult::Rejected;
 		}
-		else
-#endif
-			f = new hostfs::StdFile(fmemopen(quicksave_buf, QUICKSAVE_DEFAULT_SIZE, "rb"));
-	}
-	else
-#endif
-	{
-		// regular file savestate
-		filename = statePath.empty() ? hostfs::getSavestatePath(index, false) : statePath;
 		try {
-			f = hostfs::storage().openFile(filename, "rb");
+			const u32 size = slot.size;
+			std::unique_ptr<u8[]> data(new u8[size]);
+			state_compression::decompress(slot.chunks, data.get(), size, RZipFile::WriterChunkSize);
+			lock.unlock();
+			return applyState(data.get(), size, "RAM");
 		} catch (const std::exception& e) {
-			WARN_LOG(SAVESTATE, "Failed to open state %s: %s", filename.c_str(), e.what());
 			os_notify(i18n::T("Failed to load state"), 5000, e.what());
 			return StateLoadResult::Rejected;
 		}
+	}
+
+	if (lock.owns_lock())
+		lock.unlock();
+
+	// A prior build without fmemopen may have left a .state.tmp quicksave.
+	const std::string filename = statePath.empty() ? hostfs::getSavestatePath(index, false) : statePath;
+	hostfs::File *f = nullptr;
+	try {
+		f = hostfs::storage().openFile(filename, "rb");
+	} catch (const std::exception& e) {
+		WARN_LOG(SAVESTATE, "Failed to open state %s: %s", filename.c_str(), e.what());
+		os_notify(i18n::T("Failed to load state"), 5000, e.what());
+		return StateLoadResult::Rejected;
 	}
 
 	if (f == nullptr)
@@ -569,37 +633,7 @@ static StateLoadResult loadState(int index, const std::string& statePath)
 		return StateLoadResult::Rejected;
 	}
 
-	bool applying = false;
-	try {
-		Deserializer deser(data.get(), total_size);
-		applying = true;
-		emu.loadstate(deser);
-	    NOTICE_LOG(SAVESTATE, "Loaded state ver %d from %s size %d", deser.version(), filename.c_str(), total_size);
-		if (deser.size() != total_size)
-			// Note: this isn't true for RA savestates
-			WARN_LOG(SAVESTATE, "Savestate size %d but only %d bytes used", total_size, (int)deser.size());
-		return StateLoadResult::Loaded;
-	} catch (const std::exception& e) {
-		ERROR_LOG(SAVESTATE, "%s", e.what());
-		os_notify(i18n::T("Failed to load state"), 5000, e.what());
-		if (applying)
-		{
-			// A late failure can leave devices partially restored. Prevent the
-			// next unload from saving that state over the last known-good one.
-			dc_skipAutoSaveOnNextUnload();
-			return StateLoadResult::PartialApplyFailure;
-		}
-	} catch (...) {
-		ERROR_LOG(SAVESTATE, "Unknown error while loading state");
-		os_notify(i18n::T("Failed to load state"), 5000);
-		if (applying)
-		{
-			dc_skipAutoSaveOnNextUnload();
-			return StateLoadResult::PartialApplyFailure;
-		}
-	}
-
-	return StateLoadResult::Rejected;
+	return applyState(data.get(), total_size, filename);
 }
 
 void dc_loadstate(int index)

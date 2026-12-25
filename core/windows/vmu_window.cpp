@@ -417,21 +417,24 @@ private:
 						: current.bounds.top + current.topInset + padding + (index & 1) * (padding + size.cy)};
 	}
 
-	POINT reachablePosition(POINT position, SIZE size, POINT fallback)
+	POINT placeWindow(int index, const View& view, POINT preferred, float scale, SIZE& size)
 	{
-		// Bounds-check before addition: configuration files may contain arbitrary ints.
-		if (position.x == Unplaced || position.y == Unplaced
-				|| position.x > LONG_MAX - size.cx || position.y > LONG_MAX - size.cy)
-			position = fallback;
-		RECT rect {position.x, position.y, position.x + size.cx, position.y + size.cy};
-		HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
-		if (monitor == nullptr)
-		{
-			position = fallback;
-			monitor = MonitorFromPoint(position, MONITOR_DEFAULTTONEAREST);
-		}
+		// Pick the monitor from the saved origin. A large LCD spanning displays
+		// must not switch monitors just because more of its area would overlap one.
+		HMONITOR monitor = preferred.x == Unplaced || preferred.y == Unplaced
+				? nullptr : MonitorFromPoint(preferred, MONITOR_DEFAULTTONULL);
+		const bool useDefault = monitor == nullptr;
+		if (useDefault)
+			monitor = MonitorFromWindow(view.owner, MONITOR_DEFAULTTONEAREST);
+
 		MONITORINFO info {sizeof(MONITORINFO)};
-		if (GetMonitorInfoW(monitor, &info))
+		const bool hasWorkArea = GetMonitorInfoW(monitor, &info) != 0;
+		if (hasWorkArea)
+			scale = std::min({scale, (info.rcWork.right - info.rcWork.left) / 96.f,
+					(info.rcWork.bottom - info.rcWork.top) / 64.f});
+		size = {LONG(96 * scale), LONG(64 * scale)};
+		POINT position = useDefault ? defaultPosition(index, view, size) : preferred;
+		if (hasWorkArea)
 		{
 			position.x = std::clamp(position.x, info.rcWork.left, std::max(info.rcWork.left, info.rcWork.right - size.cx));
 			position.y = std::clamp(position.y, info.rcWork.top, std::max(info.rcWork.top, info.rcWork.bottom - size.cy));
@@ -500,29 +503,24 @@ private:
 			const float monitorScale = window.handle == nullptr ? current.scale
 					: std::clamp(current.scale * windowDpi(window.handle) / current.dpi, 0.5f, 8.f);
 			const float scale = monitorScale * current.sizePercent / 100.f;
-			SIZE size {LONG(96 * scale), LONG(64 * scale)};
-			POINT fallback = defaultPosition(i, current, size);
+			POINT preferred = reset != lastReset ? POINT{Unplaced, Unplaced} : locations[i];
+			RECT rect{};
+			const bool hasRect = window.handle != nullptr && GetWindowRect(window.handle, &rect);
+			if (window.moving && hasRect)
+				preferred = {rect.left, rect.top};
+			SIZE size{};
+			const POINT location = placeWindow(i, current, preferred, scale, size);
 			if (window.handle == nullptr)
 			{
-				POINT location = reachablePosition(locations[i], size, fallback);
 				const std::wstring title = L"Hollycast VMU " + std::to_wstring(i / 2 + 1) + L" / " + std::to_wstring(i % 2 + 1);
 				window.handle = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
 						WindowClass, title.c_str(), WS_POPUP, location.x, location.y, size.cx, size.cy,
 						current.owner, nullptr, GetModuleHandleW(nullptr), &window);
 			}
-			else if (!window.moving)
-			{
-				RECT rect;
-				if (GetWindowRect(window.handle, &rect))
-				{
-					// Clamp only the visible placement. Retain the user's preferred
-					// coordinates so size/work-area changes and returning monitors recover it.
-					const POINT preferred = reset != lastReset ? POINT{Unplaced, Unplaced} : locations[i];
-					const POINT location = reachablePosition(preferred, size, fallback);
-					if (location.x != rect.left || location.y != rect.top)
-						SetWindowPos(window.handle, nullptr, location.x, location.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
-				}
-			}
+			// Keep the preferred coordinates so the original placement can recover
+			// after a resize or a monitor temporarily disconnects.
+			else if (!window.moving && hasRect && (location.x != rect.left || location.y != rect.top))
+				SetWindowPos(window.handle, nullptr, location.x, location.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
 			const BYTE opacity = current.alpha;
 			const BYTE white = current.dimWhite ? DimmedWhite : 255;
 			if (window.handle != nullptr)

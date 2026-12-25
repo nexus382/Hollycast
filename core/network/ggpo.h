@@ -19,6 +19,7 @@
 */
 #pragma once
 #include <future>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,21 @@ namespace ggpo
 {
 
 inline constexpr int SERVER_PORT = 19713;
+class PrivateRoom;
+
+// Set before the background loader starts and cleared after the game stops.
+struct QuickSession
+{
+	std::string peer;
+	bool host = false;
+	bool lan = false;
+	std::shared_ptr<PrivateRoom> room{};
+
+	bool active() const { return !peer.empty(); }
+	void apply() const;
+};
+
+extern QuickSession quickSession;
 
 std::vector<std::string> localIPv4Addresses();
 std::string internetIPv4Address();
@@ -36,6 +52,7 @@ struct StartupAddress
 {
 	std::string status;
 	std::string internetEndpoint;
+	int gameplayPort = 0;
 };
 
 StartupAddress startupAddress();

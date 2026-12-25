@@ -139,6 +139,15 @@ public:
 
 	Serializer(void *data, size_t limit, bool rollback = false);
 
+	// A synchronous destination for full snapshots. A null span is padding.
+	struct Sink
+	{
+		virtual void write(const u8 *bytes, size_t size) = 0;
+	protected:
+		~Sink() = default;
+	};
+	Serializer(Sink& sink, size_t limit);
+
 	template<typename T>
 	void serialize(const T& obj)
 	{
@@ -160,12 +169,15 @@ public:
 		if (_size > limit || size > limit - _size) throw Exception("Serializer buffer overflow");
 		if (data != nullptr)
 			data += size;
+		else if (sink != nullptr)
+			sink->write(nullptr, size);
 		this->_size += size;
 	}
-	bool dryrun() const { return data == nullptr; }
+	bool dryrun() const { return data == nullptr && sink == nullptr; }
 	Version version() const { return _version; }
 
 private:
+	void writeHeader();
 	void doSerialize(const void *src, size_t size)
 	{
 		if (this->_size > limit || size > limit - this->_size)
@@ -178,10 +190,13 @@ private:
 			memcpy(data, src, size);
 			data += size;
 		}
+		else if (sink != nullptr)
+			sink->write(static_cast<const u8 *>(src), size);
 		this->_size += size;
 	}
 
 	u8 *data;
+	Sink *sink = nullptr;
 	Version _version;
 };
 

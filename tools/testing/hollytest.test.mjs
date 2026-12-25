@@ -22,7 +22,8 @@ async function fixture(t, extra = {}) {
     // Delete only the directory created by this fixture, never a caller's run.
     assert.equal(path.dirname(directory), parent);
     assert.ok(path.basename(directory).startsWith('hollytest-'));
-    await fs.rm(directory, { recursive: true, force: true });
+    // A detached Windows fixture can retain its working directory briefly after quit.
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
   });
   const executable = path.join(directory, 'Hollycast.exe');
   await fs.writeFile(executable, 'test fixture, not an executable');

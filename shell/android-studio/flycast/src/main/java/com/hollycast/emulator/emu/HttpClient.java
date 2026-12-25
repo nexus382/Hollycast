@@ -35,6 +35,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URL;
@@ -60,7 +61,7 @@ public class HttpClient {
 
     public int openUrl(String url_string, byte[][] content, String[] reqHeaderNames, String[] reqHeaderValues,
                        String[][] respHeaderNames, String[][] respHeaderValues, int timeoutMs,
-                       long cancellationToken, long maxBytes)
+                       long cancellationToken, long maxBytes, boolean followRedirects)
     {
         final long startedAtNanos = System.nanoTime();
         HttpURLConnection conn = null;
@@ -70,6 +71,8 @@ public class HttpClient {
                 return 499;
             URL url = new URL(url_string);
             conn = (HttpURLConnection)url.openConnection();
+            if (!followRedirects)
+                conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(timeoutMs > 0 ? timeoutMs : 30 * 1000);
             if (timeoutMs > 0)
                 conn.setReadTimeout(timeoutMs);
@@ -89,7 +92,8 @@ public class HttpClient {
                         // A disconnect before connect can be a no-op. Keep polling
                         // until the request completes so cancellation remains latched.
                         while (!Thread.currentThread().isInterrupted()) {
-                            if (isCancelled(cancellationToken))
+                            if (isCancelled(cancellationToken)
+                                    || (!followRedirects && System.nanoTime() - startedAtNanos >= TimeUnit.MILLISECONDS.toNanos(timeoutMs)))
                                 request.disconnect();
                             Thread.sleep(25);
                         }
@@ -159,17 +163,17 @@ public class HttpClient {
 
             return responseCode;
         } catch (MalformedURLException e) {
-            Log.e("hollycast", "Malformed URL", e);
+            if (followRedirects) Log.e("hollycast", "Malformed URL", e);
         } catch (IOException e) {
-            Log.e("hollycast", "I/O error", e);
+            if (followRedirects) Log.e("hollycast", "I/O error", e);
             if (cancellationToken != 0 && isCancelled(cancellationToken))
                 return 499;
             if (timeoutMs > 0 && TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos) >= timeoutMs)
                 return 408;
         } catch (SecurityException e) {
-            Log.e("hollycast", "Security error", e);
+            if (followRedirects) Log.e("hollycast", "Security error", e);
         } catch (Throwable t) {
-            Log.e("hollycast", "Unknown error", t);
+            if (followRedirects) Log.e("hollycast", "Unknown error", t);
         } finally {
             if (canceller != null) {
                 canceller.interrupt();
@@ -194,6 +198,31 @@ public class HttpClient {
     }
 
     private static native boolean isCancelled(long cancellationToken);
+
+    public int postNoReply(String urlString, byte[] payload, int timeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlString).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("User-Agent", userAgent);
+            conn.setRequestProperty("Content-Type", "text/plain");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream stream = conn.getOutputStream()) {
+                stream.write(payload);
+            }
+            return conn.getResponseCode();
+        } catch (IOException | SecurityException e) {
+            return 0;
+        } finally {
+            if (conn != null)
+                conn.disconnect();
+        }
+    }
 
     private CloseableHttpClient getHttpClient()
     {

@@ -132,6 +132,15 @@ public:
 	void SetStereoAllocationFailed(bool failed) { stereoAllocationFailed = failed; }
 #endif
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	bool GetLastFrameForRemotePlay(std::vector<u8>& data, int& width, int& height);
+	vk::Extent2D RemotePlayExtent(int width) const;
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+	bool DrawRemotePlaySurface(const std::shared_ptr<ANativeWindow>& window, vk::Extent2D extent);
+#endif
+	// Called after queued rendering and capture work has finished.
+	void ResetRemotePlayCapture();
+#endif
 
 	vk::PhysicalDevice GetPhysicalDevice() const { return physicalDevice; }
 	vk::Device GetDevice() const { return *device; }
@@ -327,6 +336,17 @@ private:
 	std::unique_ptr<ShaderManager> shaderManager;
 	std::unique_ptr<VulkanShaderChain> shaderChain;
 
+	struct FrameReadback;
+#ifdef HOLLYCAST_HAVE_REMOTE_PLAY
+	std::unique_ptr<FrameReadback> remotePlayReadback;
+	bool rotateRemotePlayFrame() const;
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+	std::unique_ptr<class VulkanEncoderSurface> encoderSurface;
+	bool surfaceMaintenanceKHR = false;
+	bool surfaceMaintenanceEXT = false;
+	bool encoderPresentFenceSupported = false;
+#endif
+#endif
 	vk::ImageView lastFrameView;
 	vk::Extent2D lastFrameExtent;
 	vk::Extent2D lastFrameSourceExtent;

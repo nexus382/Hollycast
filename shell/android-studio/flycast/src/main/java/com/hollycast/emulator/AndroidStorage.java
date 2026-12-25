@@ -127,13 +127,12 @@ public class AndroidStorage {
 
     public synchronized String createTemporaryFile(String destination) {
         try {
-            journal().recover(destination);
             String parent = parentUriFor(destination);
             if (parent.isEmpty())
                 return "";
-            String name = documentName(destination);
-            Uri temporary = createChild(parent, SaveSlotJournal.temporaryName(name));
-            return temporary == null ? "" : temporary.toString();
+            // Staging is shared by replacements and new transfers. Recover
+            // replacements when they publish, before changing the live slot.
+            return journal().createNamedChild(parent, SaveSlotJournal.temporaryName(documentName(destination)));
         } catch (Exception e) {
             Log.w("Flycast", "Could not create save-state staging document", e);
             return "";
@@ -145,6 +144,19 @@ public class AndroidStorage {
             return journal().replace(temporary, destination);
         } catch (Exception e) {
             Log.w("Flycast", "Save-state replacement failed", e);
+            return false;
+        }
+    }
+
+    public synchronized boolean publishNewFile(String temporary, String destination) {
+        try {
+            Uri uri = Uri.parse(destination);
+            // Only an unresolved child address can be a new destination.
+            if (pendingParent(uri) == null || pendingName(uri) == null)
+                return false;
+            return journal().publishNew(temporary, destination);
+        } catch (IOException | RuntimeException e) {
+            Log.w("Flycast", "Could not publish a new document", e);
             return false;
         }
     }
@@ -281,6 +293,9 @@ public class AndroidStorage {
                             DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null);
             if (cursor == null)
                 throw new IOException("Provider returned no child query result for " + parent);
+            if (cursor.getExtras().getBoolean(DocumentsContract.EXTRA_LOADING)
+                    || cursor.getExtras().containsKey(DocumentsContract.EXTRA_ERROR))
+                throw new IOException("Provider returned incomplete children for " + parent);
             String match = null;
             while (cursor.moveToNext()) {
                 if (!name.equals(cursor.getString(1)))
@@ -313,6 +328,9 @@ public class AndroidStorage {
                             DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null);
             if (cursor == null)
                 throw new IOException("Provider returned no child query result for " + parent);
+            if (cursor.getExtras().getBoolean(DocumentsContract.EXTRA_LOADING)
+                    || cursor.getExtras().containsKey(DocumentsContract.EXTRA_ERROR))
+                throw new IOException("Provider returned incomplete children for " + parent);
             List<SaveSlotJournal.Child> results = new ArrayList<>();
             while (cursor.moveToNext())
                 results.add(new SaveSlotJournal.Child(

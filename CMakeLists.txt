@@ -112,10 +112,10 @@ if(NOT LIBRETRO AND NOT ANDROID AND NOT IOS AND NOT WEBOS AND NOT NINTENDO_SWITC
    AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
 	add_compile_definitions(HOLLYCAST_HAVE_STEREO_SBS)
 endif()
-if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND USE_OPENGL
-   AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
-	set(HOLLYCAST_HAVE_REMOTE_PLAY ON)
-	add_compile_definitions(HOLLYCAST_HAVE_REMOTE_PLAY)
+# The save relay uses TLS independently of the video backend and Remote Play.
+if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND NOT WEBOS
+   AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux|FreeBSD|OpenBSD|NetBSD)$"))
+	set(HOLLYCAST_HAVE_SAVE_INTERNET ON)
 endif()
 set(USE_HIKARU_DEFAULT OFF)
 if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT WEBOS AND NOT IOS AND NOT NINTENDO_SWITCH
@@ -235,18 +235,18 @@ if(WINDOWS_STORE)
 	endif()
 endif()
 
-# Official branch builds retain their update track even when checkout is detached.
-set(HOLLYCAST_UPDATE_CHANNEL "dev")
-if("$ENV{GITHUB_REF_NAME}" STREQUAL "master"
-        OR ("$ENV{GITHUB_REF_TYPE}" STREQUAL "tag" AND NOT "$ENV{GITHUB_REF_NAME}" MATCHES "[Dd][Ee][Vv]"))
-    set(HOLLYCAST_UPDATE_CHANNEL "master")
-elseif(GIT_FOUND)
-    execute_process(COMMAND ${GIT_EXECUTABLE} branch --show-current
-        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} OUTPUT_VARIABLE UPDATE_BRANCH OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(UPDATE_BRANCH STREQUAL "master")
-        set(HOLLYCAST_UPDATE_CHANNEL "master")
+include(HollycastVersion)
+set(UPDATE_REF "$ENV{GITHUB_REF_NAME}")
+set(HEAD_TAGS "")
+if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    if(UPDATE_REF STREQUAL "")
+        execute_process(COMMAND ${GIT_EXECUTABLE} branch --show-current
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE UPDATE_REF OUTPUT_STRIP_TRAILING_WHITESPACE)
     endif()
+    execute_process(COMMAND ${GIT_EXECUTABLE} tag --points-at HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE HEAD_TAGS OUTPUT_STRIP_TRAILING_WHITESPACE)
 endif()
+hollycast_build_version("${UPDATE_REF}" "$ENV{GITHUB_REF_TYPE}" "$ENV{HOLLYCAST_RELEASE_VERSION}" "${HEAD_TAGS}")
 string(TIMESTAMP BUILD_TIMESTAMP UTC)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/core/version.h.in" "${CMAKE_CURRENT_SOURCE_DIR}/core/version.h" @ONLY)
 
@@ -392,6 +392,12 @@ if(WINDOWS_STORE)
 	set(USE_VULKAN OFF)
 endif()
 
+if(NOT LIBRETRO AND NOT WINDOWS_STORE AND NOT IOS AND (USE_OPENGL OR USE_VULKAN)
+   AND (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+	set(HOLLYCAST_HAVE_REMOTE_PLAY ON)
+	add_compile_definitions(HOLLYCAST_HAVE_REMOTE_PLAY)
+endif()
+
 set_target_properties(${PROJECT_NAME} PROPERTIES LINK_FLAGS_RELEASE -s)
 if(MSVC)
 	target_compile_options(${PROJECT_NAME} PRIVATE /GR /GS- /utf-8 /MP)
@@ -432,6 +438,11 @@ if(UNIX AND NOT ANDROID AND NOT APPLE)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE PAGE_SIZE=${PAGE_SIZE})
 endif()
 
+if(MINGW)
+	# MinGW exposes _POSIX_THREADS depending on include order. Mixing Asio
+	# thread layouts can leave the timer thread running after server shutdown.
+	target_compile_definitions(${PROJECT_NAME} PRIVATE ASIO_HAS_PTHREADS=1)
+endif()
 target_include_directories(${PROJECT_NAME} PRIVATE core core/deps core/deps/stb core/deps/json core/deps/asio/asio/include)
 if(LIBRETRO)
 	target_include_directories(${PROJECT_NAME} PRIVATE shell/libretro)
@@ -1247,7 +1258,11 @@ target_sources(${PROJECT_NAME} PRIVATE
 		core/debug/gdb_server.h)
 
 if(NOT LIBRETRO)
-	target_sources(${PROJECT_NAME} PRIVATE core/rewind.cpp core/util/rewind_buffer.cpp)
+	target_sources(${PROJECT_NAME} PRIVATE core/rewind.cpp core/util/rewind_buffer.cpp core/util/state_compression.cpp)
+	# Only the bundled libchdr build guarantees an already linked Zstandard.
+	if(TARGET libzstd_static)
+		set_property(SOURCE core/util/state_compression.cpp APPEND PROPERTY COMPILE_DEFINITIONS HOLLYCAST_STATE_ZSTD)
+	endif()
 endif()
 
 set(IMGUI_BACKENDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/core/deps/imgui/backends")
