@@ -140,7 +140,7 @@ static void renderGgpoAddress(const std::string& endpoint)
 	ImGui::PopID();
 }
 
-static void renderGgpoLocalAddresses()
+void renderGgpoLocalAddresses(int port)
 {
 	static std::vector<std::string> addresses;
 	static double refreshAt = 0;
@@ -152,24 +152,28 @@ static void renderGgpoLocalAddresses()
 	}
 
 	ImGui::TextUnformatted(T("Your local address"));
-	ImGui::TextWrapped("%s", T("Use this address when both players are on the same network."));
-	ImGui::TextWrapped("%s", T("If Player 1 uses an alternate port, share the local address and port shown on their waiting screen."));
+	if (port == 0)
+	{
+		ImGui::TextWrapped("%s", T("Use this address when both players are on the same network."));
+		ImGui::TextWrapped("%s", T("If Player 1 uses an alternate port, share the local address and port shown on their waiting screen."));
+	}
 	if (addresses.empty())
 		ImGui::TextDisabled("%s", T("No local IPv4 address found."));
 	else
 	{
-		renderGgpoAddress(addresses.front());
+		const std::string suffix = port > 0 ? ":" + std::to_string(port) : "";
+		renderGgpoAddress(addresses.front() + suffix);
 		if (addresses.size() > 1 && ImGui::TreeNode(T("Other local addresses")))
 		{
 			ImGui::TextWrapped("%s", T("These addresses belong to other network adapters. Use the address on the network shared with the other player."));
 			for (size_t i = 1; i < addresses.size(); ++i)
-				renderGgpoAddress(addresses[i]);
+				renderGgpoAddress(addresses[i] + suffix);
 			ImGui::TreePop();
 		}
 	}
 }
 
-static void renderGgpoInternetAddress()
+void renderGgpoInternetAddress(bool host)
 {
 	if (!ImGui::CollapsingHeader(T("Playing over the internet?"), ImGuiTreeNodeFlags_DefaultOpen))
 		return;
@@ -177,7 +181,7 @@ static void renderGgpoInternetAddress()
 	static std::future<std::string> lookup;
 	static std::string address;
 	static bool checked = false;
-	ImGui::TextWrapped("%s", config::ActAsServer
+	ImGui::TextWrapped("%s", host
 			? T("Player 1: check your public IPv4, enter Player 2's public IPv4 above, and start the game. Share the address shown on the waiting screen.")
 			: T("Player 2: check and share your public IPv4 with Player 1. Enter the address from Player 1's waiting screen above, then start the same game."));
 	ImGui::TextWrapped("%s", T("This check may use ipify to find your public IPv4."));
@@ -202,7 +206,7 @@ static void renderGgpoInternetAddress()
 	{
 		ImGui::TextUnformatted(T("Your public IPv4"));
 		renderGgpoAddress(address);
-		ImGui::TextWrapped("%s", config::ActAsServer
+		ImGui::TextWrapped("%s", host
 				? T("For Player 1, the waiting screen adds the port Player 2 needs.")
 				: T("Share this address with Player 1."));
 		ImGui::TextWrapped("%s", T("Check again when you switch networks. A public IPv4 alone does not guarantee you can host."));
@@ -252,9 +256,19 @@ static void renderRemotePlaySettings()
 
 	if (!session.running)
 	{
-		const bool openGL = isOpenGL(config::RendererType);
-		if (!openGL)
+#if defined(USE_OPENGL) && defined(USE_VULKAN)
+		const bool supportedRenderer = isOpenGL(config::RendererType) || isVulkan(config::RendererType);
+		if (!supportedRenderer)
+			ImGui::TextWrapped("%s", T("Select OpenGL or Vulkan in Video settings to stream gameplay."));
+#elif defined(USE_VULKAN)
+		const bool supportedRenderer = isVulkan(config::RendererType);
+		if (!supportedRenderer)
+			ImGui::TextWrapped("%s", T("Select Vulkan in Video settings to stream gameplay."));
+#else
+		const bool supportedRenderer = isOpenGL(config::RendererType);
+		if (!supportedRenderer)
 			ImGui::TextWrapped("%s", T("Select OpenGL in Video settings to stream gameplay."));
+#endif
 		const bool needsCloudflared = internet && !remoteplay::cloudflaredAvailable();
 		if (needsCloudflared)
 #ifdef __ANDROID__
@@ -270,7 +284,7 @@ static void renderRemotePlaySettings()
 			ImGui::TextWrapped(T("After starting, join on this PC at http://127.0.0.1:%d. Home-network addresses will also appear here."),
 					std::clamp(port, 1, 65535));
 		{
-			DisabledScope disabled(!openGL || needsCloudflared);
+			DisabledScope disabled(!supportedRenderer || needsCloudflared);
 			if (ImGui::Button(internet ? T("Start Internet Remote Play") : T("Start Local Remote Play")))
 			{
 				tunnelError.clear();
@@ -303,6 +317,25 @@ static void renderRemotePlaySettings()
 				ImGui::TextWrapped("%s", tunnel.error.c_str());
 			else if (tunnel.state == remoteplay::TunnelState::Running && !tunnel.publicUrl.empty())
 			{
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+				if (!tunnel.shortUrl.empty())
+				{
+					const auto code = tunnel.shortUrl.substr(tunnel.shortUrl.rfind('/') + 1);
+					ImGui::Text(T("Join code  %.4s %.4s"), code.c_str(), code.c_str() + 4);
+					ImGui::TextWrapped("%s", tunnel.shortUrl.c_str());
+					ImGui::TextWrapped("%s", T("The short link lasts about three minutes. Guests still need the PIN."));
+					if (ImGui::Button(T("Copy short link")))
+						ImGui::SetClipboardText(tunnel.shortUrl.c_str());
+					if (ImGui::TreeNode(T("Short link QR code")))
+					{
+						RenderPairingQrCode(tunnel.shortUrl);
+						ImGui::TreePop();
+					}
+					ImGui::TextUnformatted(T("Direct join link"));
+				}
+				else if (tunnel.canCreateShortLink && ImGui::Button(T("Create short link")))
+					remoteplay::createShortLink();
+#endif
 				ImGui::TextWrapped("%s", tunnel.publicUrl.c_str());
 				if (ImGui::Button(T("Copy address")))
 					ImGui::SetClipboardText(tunnel.publicUrl.c_str());
@@ -442,40 +475,52 @@ void renderNetworkTab()
 				// GGPO Settings
 				if (config::GGPOEnable)
 				{
-					RenderGeneralToggleSettingRow(
-						"PlayAsPlayer1",
-						ICON_FA_USER,
-						T("Play as Player 1"),
-						T("Host the game session"),
-						static_cast<bool>(config::ActAsServer),
-						[](bool enabled) { config::ActAsServer = enabled; },
-						T(
-							"Play as Player 1\n"
-							"When enabled, you host the session (Player 1).\n"
-							"Deselect to connect as Player 2."
-						));
+#if defined(USE_GGPO) && defined(HOLLYCAST_HAVE_WEBRTC)
+					const bool canConfigure = !game_started && !gui_has_held_netplay_session();
+					if (canConfigure)
+						ImGui::TextWrapped("%s", T("Select a Dreamcast game in your library to host or join a private room with an eight-digit code."));
+					if (canConfigure && ImGui::TreeNode("GGPODirect", "%s", T("Manual connection for arcade games")))
+#endif
+					{
+						RenderGeneralToggleSettingRow(
+							"PlayAsPlayer1",
+							ICON_FA_USER,
+							T("Play as Player 1"),
+							T("Host the game session"),
+							static_cast<bool>(config::ActAsServer),
+							[](bool enabled) { config::ActAsServer = enabled; },
+							T(
+								"Play as Player 1\n"
+								"When enabled, you host the session (Player 1).\n"
+								"Deselect to connect as Player 2."
+							));
 
 #ifdef USE_GGPO
-					renderGgpoLocalAddresses();
+						renderGgpoLocalAddresses();
 #endif
 
-					RenderGeneralTextInputSettingRow(
-						"GGPONetPeerRow",
-						ICON_FA_NETWORK_WIRED,
-						T("Other player's address"),
-						config::ActAsServer ? T("Enter Player 2's address.") : T("Enter Player 1's address. If their waiting screen shows a port, include it with the address."),
-						[]() {
-							InputText("##PeerInput", &config::NetworkServer.get(),
-								ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
-								dnsCharFilter);
-						},
-						T("Enter the other player's IP address and optional port."));
+						RenderGeneralTextInputSettingRow(
+							"GGPONetPeerRow",
+							ICON_FA_NETWORK_WIRED,
+							T("Other player's address"),
+							config::ActAsServer ? T("Enter Player 2's address.") : T("Enter Player 1's address. If their waiting screen shows a port, include it with the address."),
+							[]() {
+								InputText("##PeerInput", &config::NetworkServer.get(),
+									ImGuiInputTextFlags_CharsNoBlank | ImGuiInputTextFlags_CallbackCharFilter,
+									dnsCharFilter);
+							},
+							T("Enter the other player's IP address and optional port."));
 
 #ifdef USE_GGPO
-					renderGgpoInternetAddress();
+						renderGgpoInternetAddress(config::ActAsServer);
 #endif
-
+#if defined(USE_GGPO) && defined(HOLLYCAST_HAVE_WEBRTC)
+						ImGui::TreePop();
+#endif
+					}
+#if !defined(USE_GGPO) || !defined(HOLLYCAST_HAVE_WEBRTC)
 					if (config::ActAsServer)
+#endif
 						RenderGeneralToggleSettingRow(
 							"GGPOAutoDelay",
 							ICON_FA_CLOCK,
@@ -588,13 +633,14 @@ void renderNetworkTab()
 								ImGui::PushID("GGPOChatTimeoutRow");
 								const bool rowActivated = BeginTwoLineSettingRow(
 									"##row",
+									T("Sets duration that chat window stays open after new message is received"),
 									T(
 										"Chat Window Timeout\n"
 										"Controls how long the chat window stays open after receiving a new message.\n\n"
 										"Increase this if you want more time to read messages.\n"
 										"Decrease it if you only want brief notifications without the overlay staying on screen."
 									));
-								const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+								BeginTwoLineSettingRowContent();
 
 								SettingIcon(ICON_FA_HOURGLASS, SettingsLayoutSize(20.0f, 20.0f));
 								ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -612,7 +658,6 @@ void renderNetworkTab()
 								if (InputText("##ChatTimeoutInput", chatTimeout, sizeof(chatTimeout), ImGuiInputTextFlags_CharsDecimal))
 									config::GGPOChatTimeout.set(atoi(chatTimeout));
 
-								RenderTwoLineSettingDescription(line1Start, T("Sets duration that chat window stays open after new message is received"));
 								EndTwoLineSettingRow();
 								ImGui::PopID();
 							}
@@ -714,13 +759,14 @@ void renderNetworkTab()
 						ImGui::PushID("NaomiLocalPortRow");
 						const bool rowActivated = BeginTwoLineSettingRow(
 							"##row",
+							T("The local UDP port to use"),
 							T(
 								"Local Port\n"
 								"Sets the local UDP port used for Naomi netplay / Battle Cable connections.\n\n"
 								"If you cannot connect, make sure both players are using compatible settings and that your firewall/router is not blocking this port.\n"
 								"Only change this if you have a port conflict or you need to match a specific setup."
 							));
-						const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+						BeginTwoLineSettingRowContent();
 
 						SettingIcon(ICON_FA_KEY, SettingsLayoutSize(20.0f, 20.0f));
 						ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -738,7 +784,6 @@ void renderNetworkTab()
 						if (InputText("##LocalPortInput", localPort, sizeof(localPort), ImGuiInputTextFlags_CharsDecimal))
 							config::LocalPort.set(atoi(localPort));
 
-						RenderTwoLineSettingDescription(line1Start, T("The local UDP port to use"));
 						EndTwoLineSettingRow();
 						ImGui::PopID();
 					}
@@ -840,13 +885,14 @@ void renderNetworkTab()
 						ImGui::PushID("BattleLocalPortRow");
 						const bool rowActivated = BeginTwoLineSettingRow(
 							"##row",
+							T("The local UDP port to use"),
 							T(
 								"Local Port\n"
 								"Sets the local UDP port used for Battle Cable sessions.\n\n"
 								"If you cannot connect, verify firewall/router rules and ensure both peers are using the same port.\n"
 								"Leave this at the default unless you have a reason to change it."
 							));
-						const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+						BeginTwoLineSettingRowContent();
 
 						SettingIcon(ICON_FA_KEY, SettingsLayoutSize(20.0f, 20.0f));
 						ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -864,7 +910,6 @@ void renderNetworkTab()
 						if (InputText("##BattleLocalPortInput", localPort, sizeof(localPort), ImGuiInputTextFlags_CharsDecimal))
 							config::LocalPort.set(atoi(localPort));
 
-						RenderTwoLineSettingDescription(line1Start, T("The local UDP port to use"));
 						EndTwoLineSettingRow();
 						ImGui::PopID();
 					}

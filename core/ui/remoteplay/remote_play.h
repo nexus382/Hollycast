@@ -18,6 +18,7 @@
 */
 #pragma once
 #include <array>
+#include <functional>
 #include <string>
 
 namespace remoteplay {
@@ -55,8 +56,8 @@ ServerStatus phoneServerStatus();
 // Publish the saved settings from the host UI to the streaming workers.
 void updateStreamSettings();
 
-// Called on the render thread after presentation, outside renderer/OSD
-// callbacks. Services at most one pending video capture.
-void capturePresentedFrame();
+// Returns true if a request was serviced. Vulkan submits its source frame
+// before capture and fences it afterwards to protect the sampled image.
+bool capturePresentedFrame(const std::function<void()>& beforeCapture = {});
 
 } // namespace remoteplay

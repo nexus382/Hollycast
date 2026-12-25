@@ -48,7 +48,7 @@ std::vector<DiscVertex> discRing(float centerX, float centerY, float radius, flo
 // Draws within the current ImGui content area. Returns activated item index or -1.
 // afterItem runs immediately after each item's widget for existing context menus.
 // stateLayoutId preserves selection across responsive layouts.
-// iconScale also scales the cover/metadata column, which scrolls when needed.
+// iconScale applies to game browser entries; the theme canvas fits the available window.
 // drawEmptyBrowser replaces the empty-list label inside the themed game viewport.
 int renderLibrary(const Layout& layout, const std::string& themeDirectory,
 		const std::vector<LibraryItem>& items, const std::function<void(size_t)>& afterItem,

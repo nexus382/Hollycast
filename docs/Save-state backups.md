@@ -1,7 +1,9 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Save-state backups
 
-Current builds keep one previous save state per numbered manual slot. The backup is created when you save over an occupied slot. The first save into an empty slot has no previous state to keep.
+Hollycast keeps one previous save state per numbered manual slot. The backup is created when you save over an occupied slot. The first save into an empty slot has no previous state to keep.
+
+When you [import a save state](Transfer%20Saves.md), **Keep both** moves the outgoing state to a free manual slot. **Replace** rotates the outgoing state into the backup for its slot. Both put the incoming state in the original slot.
 
 ## Load the previous save from a slot
 

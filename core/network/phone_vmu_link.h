@@ -4,6 +4,10 @@
 namespace phone_vmu {
 inline constexpr char vmuLink[] = R"VMULINK(
 'use strict';
+const vmuLinkGrace = 8000;
+const vmuLinkStall = 1500;
+const vmuLinkDisconnected = 'VMU link disconnected. Create a fresh invite to reconnect.';
+
 class PhoneVmuLink {
   constructor(core, report, applyInput) {
     this.core = core;
@@ -19,34 +23,37 @@ class PhoneVmuLink {
   async start(room, offerer, slot) {
     if (this.session) this.close();
     if (!/^[0-9a-f]{32}$/.test(room)) {
-      this.report('Invalid VMU link code.');
+      this.report('Invalid VMU link code.', {kind: 'failed', wasLinked: false});
       return;
     }
     if (typeof RTCPeerConnection !== 'function') {
-      this.report('This browser does not support VMU links.');
+      this.report('This browser does not support VMU links.', {kind: 'failed', wasLinked: false});
       return;
     }
     const session = {
       abort: new AbortController(),
       headers: {'X-VMU-Link': room, 'X-VMU-Client': this.client,
         ...(offerer && slot === '0' ? {'X-VMU-Slot': '0'} : {})},
-      postedSignal: null, channel: null, clock: null
+      postedSignal: null, channel: null, clock: null, disconnectedAt: null,
+      incoming: [], roundStarted: null, delay: null, health: 'normal'
     };
     this.session = session;
     this.state = 'waiting';
     session.timeout = setTimeout(() => this.fail(session, 'VMU link timed out. Create a fresh invite and try again.'), 120000);
-    this.report('Waiting for the other VMU…');
+    this.report('Waiting for the other VMU…', {kind: 'waiting', wasLinked: false});
     try {
       // Let an earlier session release its signaling claim before retrying.
       await this.signalRelease;
       if (this.session !== session) return;
       const peer = session.peer = new RTCPeerConnection({iceServers: []});
-      peer.onconnectionstatechange = () => {
-        if (['failed', 'disconnected', 'closed'].includes(peer.connectionState))
-          this.fail(session, 'VMU link disconnected.');
+      peer.onconnectionstatechange = () => this.advance(session);
+      const watch = () => {
+        this.advance(session);
+        if (this.session === session) session.watchdog = setTimeout(watch, 500);
       };
+      session.watchdog = setTimeout(watch, 500);
       peer.ondatachannel = ({channel}) => {
-        if (offerer || session.channel || channel.label !== 'vmu' || !channel.ordered ||
+        if (this.session !== session || offerer || session.channel || channel.label !== 'vmu' || !channel.ordered ||
             channel.maxRetransmits !== null || channel.maxPacketLifeTime !== null) {
           channel.close();
           this.fail(session, 'Invalid VMU link channel.');
@@ -143,35 +150,115 @@ class PhoneVmuLink {
     }
     session.channel = channel;
     channel.onopen = () => {
-      if (this.session !== session) return;
+      if (this.session !== session || session.clock) return;
       clearTimeout(session.timeout);
       session.clock = new PhoneVmuLinkClock(this.core, this.applyInput,
-        message => channel.send(JSON.stringify(message)));
+        message => {
+          if (channel.readyState !== 'open') throw new Error(vmuLinkDisconnected);
+          if (message[0] === 0) session.roundStarted = performance.now();
+          channel.send(JSON.stringify(message));
+        }, () => this.recordProgress(session));
       this.state = 'linked';
       if (session.postedSignal === 'offer') this.releaseSignal(session);
-      this.report('VMUs linked.');
+      this.report('VMUs linked.', {kind: 'linked', wasLinked: true});
+      this.advance(session);
     };
-    channel.onclose = () => this.fail(session, 'VMU link disconnected.');
-    channel.onerror = () => this.fail(session, 'VMU link disconnected.');
+    channel.onclose = () => this.fail(session, vmuLinkDisconnected);
+    channel.onerror = () => this.fail(session, vmuLinkDisconnected);
     channel.onmessage = ({data}) => {
-      if (this.session !== session) return;
-      try {
+      this.advance(session, ready => {
         if (!session.clock || typeof data !== 'string' || data.length > 100)
           throw new Error('Invalid VMU link message.');
-        session.clock.receive(JSON.parse(data));
-      } catch (error) {
-        this.fail(session, error.message || 'VMU link disconnected.');
-      }
+        const message = JSON.parse(data);
+        if (ready) session.clock.receive(message);
+        else {
+          // Lockstep limits a paused peer to a few in-flight messages.
+          if (session.incoming.length >= 8) throw new Error('Invalid VMU link message backlog.');
+          session.incoming.push(message);
+        }
+      });
     };
+  }
+
+  canFinish() {
+    const s = this.session;
+    return this.state === 'linked' && s.channel.readyState === 'open' &&
+      s.peer.connectionState === 'connected' && s.health !== 'disconnected' &&
+      s.health !== 'stalled' && (s.roundStarted === null || performance.now() - s.roundStarted < vmuLinkStall);
   }
 
   tick(time) {
     const session = this.session;
-    if (!session?.clock) return;
+    if (session?.clock) this.advance(session, ready => { if (ready) session.clock.tick(time); });
+  }
+
+  advance(session, action) {
+    if (this.session !== session) return;
     try {
-      session.clock.tick(time);
+      const ready = this.checkLink(session, performance.now());
+      if (this.session === session) action?.(ready);
     } catch (error) {
-      this.fail(session, error.message || 'VMU link disconnected.');
+      this.fail(session, error.message || vmuLinkDisconnected);
+    }
+  }
+
+  checkLink(session, time) {
+    const {clock, peer} = session;
+    const state = peer.connectionState;
+    if (state === 'failed' || state === 'closed' ||
+        (session.disconnectedAt !== null && time - session.disconnectedAt >= vmuLinkGrace))
+      throw new Error(vmuLinkDisconnected);
+
+    const waiting = session.roundStarted === null ? 0 : time - session.roundStarted;
+    if (waiting >= vmuLinkGrace)
+      throw new Error('VMU clock stopped advancing. Bring both pages to the foreground and create a fresh invite.');
+
+    if (state === 'disconnected') {
+      session.disconnectedAt ??= time;
+      if (clock && session.health !== 'disconnected') {
+        clock.pause();
+        session.health = 'disconnected';
+        this.report('VMU link interrupted. Keep both pages open while it reconnects.', {kind: 'paused', wasLinked: true});
+      }
+      return false;
+    }
+
+    if (waiting >= vmuLinkStall) {
+      clock.pause();
+      if (session.health !== 'stalled' && session.disconnectedAt === null) {
+        session.health = 'stalled';
+        this.report('VMU clock stalled. Bring both VMU pages to the foreground to resume.', {kind: 'paused', wasLinked: true});
+      }
+    }
+
+    if (session.disconnectedAt !== null) {
+      if (state !== 'connected') return false;
+      if (clock && session.channel.readyState !== 'open') throw new Error(vmuLinkDisconnected);
+      session.disconnectedAt = null;
+      // Resume only on the original ordered channel, including packets already in flight.
+      for (const message of session.incoming.splice(0)) clock.receive(message);
+    }
+    return !!clock;
+  }
+
+  recordProgress(session) {
+    const sample = performance.now() - session.roundStarted;
+    session.roundStarted = null;
+    if (session.health === 'stalled' || session.health === 'disconnected') {
+      session.delay = null;
+      session.health = 'normal';
+      this.report('VMU link resumed.', {kind: 'resumed', wasLinked: true});
+      return;
+    }
+    // A complete clock round includes peer scheduling and any serial reply.
+    // Smooth its duration and use hysteresis so isolated spikes do not flicker.
+    session.delay = session.delay === null ? sample : (session.delay * 7 + sample) / 8;
+    if (session.health === 'normal' && session.delay >= 200) {
+      session.health = 'slow';
+      this.report('VMUs linked. Clock progress is slow.', {kind: 'quality', wasLinked: true});
+    } else if (session.health === 'slow' && session.delay <= 120) {
+      session.health = 'normal';
+      this.report('VMUs linked. Clock progress has recovered.', {kind: 'quality', wasLinked: true});
     }
   }
 
@@ -189,31 +276,40 @@ class PhoneVmuLink {
   }
 
   fail(session, message) {
-    if (this.session === session) this.close(message);
+    if (this.session === session) this.close(message, 'failed');
   }
 
-  close(message = 'VMU link closed.') {
+  close(message = 'VMU link closed.', kind = 'closed') {
     const session = this.session;
     if (!session) return;
     this.session = null;
     this.state = 'closed';
     clearTimeout(session.timeout);
     clearTimeout(session.poll);
+    clearTimeout(session.watchdog);
     session.abort.abort();
     session.resumePolling?.();
     if (session.clock) this.core.connectSerial(null);
-    session.channel?.close();
-    session.peer?.close();
+    if (session.channel) {
+      const channel = session.channel;
+      channel.onopen = channel.onclose = channel.onerror = channel.onmessage = null;
+      channel.close();
+    }
+    if (session.peer) {
+      session.peer.onconnectionstatechange = session.peer.ondatachannel = null;
+      session.peer.close();
+    }
     this.releaseSignal(session);
-    this.report(message);
+    this.report(message, {kind, wasLinked: !!session.clock});
   }
 }
 
 class PhoneVmuLinkClock {
-  constructor(core, applyInput, send) {
+  constructor(core, applyInput, send, onProgress) {
     this.core = core;
     this.applyInput = applyInput;
     this.send = send;
+    this.onProgress = onProgress;
     this.round = 0;
     this.time = 0;
     this.window = 2 * core.linkTicksPerSlice;
@@ -228,19 +324,23 @@ class PhoneVmuLinkClock {
   }
 
   tick(time) {
+    if (this.lastFrame !== null && time - this.lastFrame >= vmuLinkStall) this.pause();
     if (this.lastFrame === null) this.lastFrame = time;
     this.budget = Math.min(100, this.budget + Math.max(0, time - this.lastFrame));
     this.lastFrame = time;
-    if (this.local && time - this.proposedAt > 5000)
-      throw new Error('The other VMU stopped advancing its clock.');
     this.propose();
+  }
+
+  pause() {
+    this.lastFrame = null;
+    // Keep the slice already in flight so both VMUs can finish it on resume.
+    this.budget = this.local || this.time !== this.end - this.window ? 20 : 0;
   }
 
   propose() {
     if (this.local || this.budget < 20) return;
     if (this.time === this.end - this.window) this.applyInput();
     this.local = this.core.probeSerial(this.end);
-    this.proposedAt = this.lastFrame;
     this.send([0, this.round, this.local.time, this.local.byte]);
     this.commit();
   }
@@ -286,6 +386,7 @@ class PhoneVmuLinkClock {
       this.end += this.window;
       this.budget -= 20;
     }
+    this.onProgress?.();
     this.propose();
   }
 }

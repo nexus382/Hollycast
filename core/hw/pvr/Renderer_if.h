@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+namespace remoteplay { class H264Encoder; }
 struct GpuPreloadedTexture;
 
 extern u32 FrameCount;
@@ -96,7 +97,8 @@ struct Renderer
 	virtual bool GetLastFrame(std::vector<u8>& data, int& width, int& height) { return false; }
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 #ifdef __ANDROID__
-	using RemotePlaySurfaceSubmit = std::function<bool(int, int, const std::function<void()>&)>;
+	using RemotePlaySurfaceDraw = std::function<bool(remoteplay::H264Encoder&)>;
+	using RemotePlaySurfaceSubmit = std::function<bool(int, int, const RemotePlaySurfaceDraw&)>;
 	virtual bool SubmitRemotePlaySurface(int, const RemotePlaySurfaceSubmit&) { return false; }
 #endif
 	// Repeated streaming capture may return false while GPU work is pending.

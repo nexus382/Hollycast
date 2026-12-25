@@ -35,6 +35,7 @@
 #include <future>
 #include <functional>
 #include <string>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -317,6 +318,16 @@ private:
 	static int textureLoadCount;
 };
 
+struct StateScreenshot
+{
+	explicit StateScreenshot(const std::string& path);
+	void downsample(int maxWidth, int maxHeight);
+
+	std::unique_ptr<u8, void (*)(void *)> pixels;
+	int width = 0;
+	int height = 0;
+};
+
 class ImguiStateTexture : public ImguiTexture
 {
 public:
@@ -327,14 +338,7 @@ public:
 	void invalidate();
 
 private:
-	struct LoadedPic
-	{
-		u8 *data;
-		int width;
-		int height;
-	};
 	int slot;
-	static std::future<LoadedPic> asyncLoad;
 };
 
 class ImguiVmuTexture : public ImguiTexture

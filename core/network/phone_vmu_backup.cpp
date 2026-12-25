@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "phone_vmu_backup.h"
 
@@ -8,8 +9,13 @@
 #include <cerrno>
 #include <cstdio>
 #include <fstream>
-#include <map>
 #include <string_view>
+#include <utility>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#endif
 
 namespace phone_vmu
 {
@@ -55,12 +61,25 @@ template<typename Write>
 std::error_code writeExclusive(const fs::path& path, Write write)
 {
 #ifdef _WIN32
-	FILE *file = _wfopen(path.c_str(), L"wbx");
+	// The MSVCRT used by MinGW rejects fopen's C11 "x" flag. Keep
+	// exclusive creation atomic even when two backups share a timestamp.
+	const int fd = _wopen(path.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+	if (fd < 0)
+		return { errno, std::generic_category() };
+	FILE *file = _fdopen(fd, "wb");
+	if (file == nullptr)
+	{
+		const int error = errno;
+		_close(fd);
+		std::error_code ignored;
+		fs::remove(path, ignored);
+		return { error, std::generic_category() };
+	}
 #else
 	FILE *file = std::fopen(path.c_str(), "wbx");
-#endif
 	if (file == nullptr)
 		return { errno, std::generic_category() };
+#endif
 	const bool written = write(file);
 	if (std::fclose(file) == 0 && written)
 		return {};
@@ -93,7 +112,7 @@ std::error_code copyCard(const fs::path& source, const fs::path& destination)
 }
 
 template<typename Write>
-bool createBackup(const fs::path& card, std::time_t now, Write write)
+fs::path createBackup(const fs::path& card, std::time_t now, Write write)
 {
 	std::tm local {};
 #ifdef _WIN32
@@ -101,10 +120,10 @@ bool createBackup(const fs::path& card, std::time_t now, Write write)
 #else
 	if (localtime_r(&now, &local) == nullptr)
 #endif
-		return false;
+		return {};
 	char stamp[16];
 	if (std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local) == 0)
-		return false;
+		return {};
 
 	const std::string filename = card.filename().u8string();
 	const std::string base = filename + std::string(Marker) + stamp;
@@ -121,7 +140,7 @@ bool createBackup(const fs::path& card, std::time_t now, Write write)
 		}
 	}, ec);
 	if (ec)
-		return false;
+		return {};
 	for (; suffix <= 999999; ++suffix)
 	{
 		std::string name = base;
@@ -134,27 +153,70 @@ bool createBackup(const fs::path& card, std::time_t now, Write write)
 		ec = write(path);
 		if (ec == std::errc::file_exists)
 			continue;
-		return !ec;
+		return ec ? fs::path() : path;
 	}
-	return false;
+	return {};
+}
+
+void pruneBackups(const fs::path& card, const fs::path& keep, const fs::path& selected = {})
+{
+	const std::string filename = card.filename().u8string();
+	const fs::path keptPath = keep.lexically_normal();
+	const fs::path selectedPath = selected.lexically_normal();
+	std::vector<fs::path> snapshots;
+	std::error_code ec;
+	visitBackups(card.parent_path(), [&](const std::string& name, const fs::path& path) {
+		if (name == filename)
+			snapshots.push_back(path);
+	}, ec);
+	if (ec || snapshots.size() <= 5)
+		return;
+
+	std::sort(snapshots.begin(), snapshots.end());
+	std::size_t excess = snapshots.size() - 5;
+	for (const fs::path& path : snapshots)
+	{
+		const fs::path normalized = path.lexically_normal();
+		if (normalized == keptPath || normalized == selectedPath)
+			continue;
+		if (!fs::remove(path, ec) && ec)
+			break;
+		if (--excess == 0)
+			break;
+	}
 }
 }
 
-std::vector<CardBackup> newestBackups(const std::vector<fs::path>& directories)
+std::vector<CardBackup> listBackups(const std::vector<fs::path>& directories)
 {
-	std::map<fs::path, fs::path> latest;
+	std::vector<CardBackup> result;
 	for (const fs::path& directory : directories)
 	{
 		std::error_code ec;
 		visitBackups(directory, [&](const std::string& name, const fs::path& path) {
-			auto& newest = latest[path.parent_path() / fs::u8path(name)];
-			if (path > newest)
-				newest = path;
+			const std::string stamp = path.filename().u8string().substr(name.size() + Marker.size());
+			std::string timestamp = stamp.substr(0, 4) + "-" + stamp.substr(4, 2) + "-" + stamp.substr(6, 2)
+					+ " " + stamp.substr(9, 2) + ":" + stamp.substr(11, 2) + ":" + stamp.substr(13, 2);
+			if (stamp.size() > 15)
+				timestamp += " (#" + std::to_string(std::stoul(stamp.substr(16))) + ")";
+			result.push_back({path.parent_path() / fs::u8path(name), path, std::move(timestamp)});
 		}, ec);
 	}
-	std::vector<CardBackup> result;
-	for (const auto& [card, snapshot] : latest)
-		result.push_back({card, snapshot});
+	std::sort(result.begin(), result.end(), [](const CardBackup& a, const CardBackup& b) {
+		return a.card == b.card ? a.snapshot > b.snapshot : a.card < b.card;
+	});
+	result.erase(std::unique(result.begin(), result.end(), [](const CardBackup& a, const CardBackup& b) {
+		return a.snapshot == b.snapshot;
+	}), result.end());
+	return result;
+}
+
+std::vector<CardBackup> newestBackups(const std::vector<fs::path>& directories)
+{
+	auto result = listBackups(directories);
+	result.erase(std::unique(result.begin(), result.end(), [](const CardBackup& a, const CardBackup& b) {
+		return a.card == b.card;
+	}), result.end());
 	return result;
 }
 
@@ -162,28 +224,18 @@ bool backupCard(const fs::path& card, const std::uint8_t *data, std::size_t size
 {
 	if (data == nullptr || size != CardSize)
 		return false;
-	if (!createBackup(card, now, [&](const fs::path& path) { return writeImage(path, data, size); }))
+	const fs::path snapshot = createBackup(card, now, [&](const fs::path& path) { return writeImage(path, data, size); });
+	if (snapshot.empty())
 		return false;
-
-	const std::string filename = card.filename().u8string();
-	std::vector<fs::path> snapshots;
-	std::error_code ec;
-	visitBackups(card.parent_path(), [&](const std::string& name, const fs::path& path) {
-		if (name == filename)
-			snapshots.push_back(path);
-	}, ec);
-	if (!ec && snapshots.size() > 5)
-	{
-		std::sort(snapshots.begin(), snapshots.end());
-		for (std::size_t i = 0; i < snapshots.size() - 5; ++i)
-			if (!fs::remove(snapshots[i], ec) && ec)
-				break;
-	}
+	pruneBackups(card, snapshot);
 	return true;
 }
 
 bool restoreCard(const CardBackup& backup, std::time_t now)
 {
+	const std::string name = cardName(backup.snapshot);
+	if (name.empty() || (backup.snapshot.parent_path() / fs::u8path(name)).lexically_normal() != backup.card.lexically_normal())
+		return false;
 	std::vector<std::uint8_t> data(CardSize);
 	std::ifstream in(backup.snapshot, std::ios::binary);
 	if (!in.read(reinterpret_cast<char *>(data.data()), data.size()) || in.peek() != std::ifstream::traits_type::eof() || in.bad())
@@ -199,15 +251,22 @@ bool restoreCard(const CardBackup& backup, std::time_t now)
 	}
 	if (ec)
 		return false;
+	fs::path previous;
 	if (fs::exists(backup.card, ec))
 	{
-		if (!createBackup(backup.card, now, [&](const fs::path& path) { return copyCard(backup.card, path); }))
+		previous = createBackup(backup.card, now, [&](const fs::path& path) { return copyCard(backup.card, path); });
+		if (previous.empty())
 			ec = std::make_error_code(std::errc::io_error);
 	}
 	if (!ec)
 		fs::rename(temp, backup.card, ec);
 	if (!ec)
+	{
+		// Keep the undo snapshot even when the local clock predates the retained backups.
+		if (!previous.empty())
+			pruneBackups(backup.card, previous, backup.snapshot);
 		return true;
+	}
 	fs::remove(temp, ec);
 	return false;
 }

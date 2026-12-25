@@ -59,7 +59,10 @@ bool decode(const u8* data, size_t len, std::vector<Item>& items);
 
 bool waitForReadable(sock_t sock, int timeoutMs);
 using GameDigest = std::array<u8, 16>;
-enum class TransferResult { Retry = 0, Complete = 1, IncompatibleVersion = 2, IncompatibleGame = 3 };
+enum class TransferResult {
+	Retry = 0, Complete = 1, IncompatibleVersion = 2, IncompatibleGame = 3,
+	AdoptionUnconfirmed // Local host result only. The wire format is unchanged.
+};
 
 TransferResult serveGuest(sock_t tcp, sock_t udp, sockaddr_in& guest, u32 protocol,
 		const GameDigest& game, const std::vector<Item>& items, const std::atomic<bool>& stop);

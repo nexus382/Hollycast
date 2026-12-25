@@ -1,0 +1,31 @@
+# Portions Copyright 2026 The Hollycast Authors
+
+# Release archives can be built on a PR candidate before the final tag exists.
+# This display version is independent of package versions and update comparisons.
+function(hollycast_build_version ref ref_type release tags)
+    set(channel dev)
+    set(number "[0-9]+[.][0-9]+[.][0-9]+")
+    if(NOT release STREQUAL "")
+        if(NOT ref MATCHES "^(master|ci-candidate/pr-[0-9]+-[0-9a-f]+)$" OR NOT release MATCHES "^${number}$")
+            message(FATAL_ERROR "Expected an X.Y.Z release number on master or a master build candidate")
+        endif()
+        set(channel master)
+    elseif(ref_type STREQUAL "tag")
+        if(NOT ref MATCHES "[Dd][Ee][Vv]")
+            set(channel master)
+            if(ref MATCHES "^[vV]?(${number})$")
+                set(release "${CMAKE_MATCH_1}")
+            endif()
+        endif()
+    elseif(ref STREQUAL "master" OR ref STREQUAL "")
+        # A detached exact-tag checkout can have several CI tags alongside vX.Y.Z.
+        if(tags MATCHES "(^|\n)[vV]?(${number})($|\n)")
+            set(release "${CMAKE_MATCH_2}")
+            set(channel master)
+        elseif(ref STREQUAL "master")
+            set(channel master)
+        endif()
+    endif()
+    set(HOLLYCAST_UPDATE_CHANNEL "${channel}" PARENT_SCOPE)
+    set(HOLLYCAST_RELEASE_VERSION "${release}" PARENT_SCOPE)
+endfunction()

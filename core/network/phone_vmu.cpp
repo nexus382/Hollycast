@@ -5,6 +5,7 @@
 
 #ifdef HAVE_PHONE_VMU
 #include "lan_addresses.h"
+#include "phone_vmu_display.h"
 #include "phone_vmu_link.h"
 #include "phone_vmu_page.h"
 #include "phone_vmu_player.h"
@@ -15,11 +16,14 @@
 #include "deps/nosleep/media.h"
 #include "deps/qrcodegen/qrcodegen.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <ctime>
 #include <cctype>
+#include <cstring>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <thread>
 
@@ -54,6 +58,32 @@ std::string sessionToken()
 }
 
 
+// The versioned wire format mirrors PhoneVmuSync.changes. A patch can only
+// replace sorted, disjoint ranges in an already acknowledged 128 KiB image.
+constexpr std::size_t MaxPatchSize = 16 * 1024;
+
+bool applyChanges(const std::string& patch, std::vector<std::uint8_t>& image)
+{
+	if (image.size() != CardSize || patch.empty() || patch[0] != 1 || patch.size() > MaxPatchSize)
+		return false;
+	const auto bytes = reinterpret_cast<const std::uint8_t *>(patch.data());
+	std::size_t end = 0;
+	for (std::size_t i = 1; i < patch.size();)
+	{
+		if (patch.size() - i < 4)
+			return false;
+		const std::size_t offset = bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16);
+		const std::size_t length = bytes[i + 3] + 1;
+		i += 4;
+		if (offset < end || offset + length > image.size() || length > patch.size() - i)
+			return false;
+		std::memcpy(image.data() + offset, bytes + i, length);
+		i += length;
+		end = offset + length;
+	}
+	return true;
+}
+
 class CardStore
 {
 public:
@@ -83,11 +113,42 @@ public:
 		return { cards[index].data, cards[index].revision };
 	}
 
-	// Slot and local time of the last save-back that reached disk.
-	std::pair<int, std::string> lastSync()
+	bool hasCheckedOutCard()
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		return { lastSyncSlot, lastSyncTime };
+		return std::any_of(cards.begin(), cards.end(), [](const auto& card) { return card.detached; });
+	}
+
+	void readStatus(Status& status)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		status.lastSyncSlot = lastSyncSlot;
+		status.lastSyncTime = lastSyncTime;
+		static_assert(SlotLabels.size() == vmu_window::ScreenCount);
+		for (std::size_t index = 0; index < cards.size(); ++index)
+		{
+			const Card& card = cards[index];
+			SlotState& state = status.slots[index];
+			if (card.detached)
+			{
+				switch (card.state)
+				{
+				case Reply::accepted:
+					state = SlotState::SyncPending;
+					break;
+				case Reply::internal_server_error:
+					state = SlotState::SyncFailed;
+					break;
+				default:
+					state = SlotState::OnPhone;
+					break;
+				}
+			}
+			else if (card.data.empty())
+				state = SlotState::Empty;
+			else
+				state = card.writable ? SlotState::Available : SlotState::ReadOnly;
+		}
 	}
 
 	Reply::status_type checkout(int index, const std::string& revision, const std::string& lease,
@@ -114,6 +175,8 @@ public:
 			return Reply::conflict;
 		card.lease = lease;
 		card.operation.clear();
+		card.patch.clear();
+		card.base.clear();
 		card.returning = false;
 		card.detached = true;
 		card.disconnectObserved = false;
@@ -132,6 +195,8 @@ public:
 			return Reply::conflict;
 		card.pending.clear();
 		card.operation.clear();
+		card.patch.clear();
+		card.base.clear();
 		card.lease.clear();
 		card.detached = false;
 		card.disconnectObserved = false;
@@ -141,7 +206,8 @@ public:
 		return Reply::ok;
 	}
 
-	Reply::status_type queue(int index, const std::string& lease, const std::string& operation, const std::string& data, bool returning)
+	Reply::status_type queue(int index, const std::string& lease, const std::string& operation,
+			const std::string& data, bool returning, const std::string& base)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		auto& card = cards[index];
@@ -149,8 +215,12 @@ public:
 			return Reply::conflict;
 		if (card.operation == operation)
 		{
+			if (card.returning != returning)
+				return Reply::conflict;
+			if (!base.empty())
+				return base == card.base && data == card.patch ? card.state : Reply::conflict;
 			const auto& expected = card.state == Reply::ok ? card.data : card.pending;
-			return std::string(expected.begin(), expected.end()) == data && card.returning == returning
+			return expected.size() == data.size() && std::memcmp(expected.data(), data.data(), data.size()) == 0
 					? card.state : Reply::conflict;
 		}
 		// Fixed-width hexadecimal sequence numbers reject delayed requests from
@@ -161,7 +231,23 @@ public:
 			return Reply::conflict;
 		if (card.state == Reply::accepted)
 			return Reply::conflict;
-		card.pending.assign(data.begin(), data.end());
+		if (!base.empty())
+		{
+			if (card.state != Reply::ok || base != card.operation)
+				return Reply::conflict;
+			// The live card is checked again by process() before persisting
+			// anything. A malformed body must never become a queued write.
+			card.pending = card.data;
+			if (!applyChanges(data, card.pending))
+				return Reply::bad_request;
+			card.patch = data;
+		}
+		else
+		{
+			card.pending.assign(data.begin(), data.end());
+			card.patch.clear();
+		}
+		card.base = base;
 		card.operation = operation;
 		card.returning = returning;
 		card.state = Reply::accepted;
@@ -262,6 +348,7 @@ private:
 		std::string revision;
 		std::string lease;
 		std::string operation;
+		std::string base, patch; // Exact duplicate check even after a lost acknowledgement.
 		Reply::status_type state = Reply::ok;
 		bool writable = false;
 		bool detached = false;
@@ -276,6 +363,8 @@ private:
 		card.lease.clear();
 		card.operation.clear();
 		card.pending.clear();
+		card.patch.clear();
+		card.base.clear();
 		card.detached = false;
 		card.state = Reply::conflict;
 	}
@@ -446,6 +535,8 @@ public:
 				// third-party webpage from submitting writes through a paired browser.
 				const std::string lease = header("x-vmu-lease");
 				const std::string operation = header("x-vmu-operation");
+				bool hasBase = false;
+				const std::string base = sync ? header("x-vmu-base", &hasBase) : std::string();
 				bool hasPreviousLease = false;
 				const std::string previousLease = checkout ? header("x-vmu-previous-lease", &hasPreviousLease) : std::string();
 				const std::string origin = header("origin");
@@ -454,12 +545,14 @@ public:
 				if (!validToken(lease) || !sameOrigin || (sync && !validToken(operation))
 						|| (hasPreviousLease && !validToken(previousLease)))
 					result = Reply::forbidden;
+				else if (hasBase && (!validToken(base) || req.method != "POST" || req.content.size() > MaxPatchSize))
+					result = Reply::bad_request;
 				else if (sync && req.method == "GET")
 					result = cards.syncStatus(req.uri.back() - '0', lease, operation);
 				else if (req.method != "POST")
 					result = Reply::method_not_allowed;
 				else if (header("content-type") != "application/octet-stream"
-						|| req.content.size() != (sync ? CardSize : 1))
+						|| (!hasBase && req.content.size() != (sync ? CardSize : 1)))
 					result = Reply::bad_request;
 				else if (checkout)
 					result = cards.checkout(req.uri.back() - '0', header("if-match"), lease,
@@ -467,7 +560,9 @@ public:
 				else if (release)
 					result = cards.release(req.uri.back() - '0', lease);
 				else
-					result = cards.queue(req.uri.back() - '0', lease, operation, req.content, header("x-vmu-return") == "1");
+					result = cards.queue(req.uri.back() - '0', lease, operation, req.content, header("x-vmu-return") == "1", base);
+				if (sync && result == Reply::ok)
+					rep.addHeader("X-VMU-Delta", "1");
 				rep.setContent(result == Reply::ok ? "saved" : result == Reply::accepted ? "pending" : "VMU sync unavailable");
 				rep.status = result;
 			}
@@ -487,6 +582,8 @@ public:
 				rep.setContent(standalonePlayer, "text/javascript; charset=utf-8");
 			else if (req.uri == path + "vmu-sync.js")
 				rep.setContent(cardSync, "text/javascript; charset=utf-8");
+			else if (req.uri == path + "vmu-display.js")
+				rep.setContent(displaySettings, "text/javascript; charset=utf-8");
 			else if (req.uri == path + "vmu-link.js")
 				rep.setContent(vmuLink, "text/javascript; charset=utf-8");
 			else if (req.uri.size() == qrPrefix.size() + 32 && req.uri.compare(0, qrPrefix.size(), qrPrefix) == 0
@@ -529,42 +626,19 @@ public:
 			else if (req.uri.size() == path.size() + 7 && req.uri.compare(0, path.size() + 6, path + "frame/") == 0
 					&& req.uri.back() >= '0' && req.uri.back() <= '7')
 			{
-				const auto frame = frames.snapshot()[req.uri.back() - '0'];
-				// Phones poll this endpoint continuously. A stable content hash
-				// lets an unchanged LCD answer 304 instead of resending the frame.
-				std::uint32_t hash = 2166136261u;
-				auto mix = [&hash](std::uint8_t byte) { hash = (hash ^ byte) * 16777619u; };
-				mix(frame.active ? 1 : 0);
-				for (const std::uint32_t pixel : frame.pixels)
-				{
-					mix(static_cast<std::uint8_t>(pixel));
-					mix(static_cast<std::uint8_t>(pixel >> 8));
-					mix(static_cast<std::uint8_t>(pixel >> 16));
-					mix(static_cast<std::uint8_t>(pixel >> 24));
-				}
-				const std::string etag = "\"f" + std::to_string(hash) + "\"";
-				rep.addHeader("ETag", etag);
-				if (header("if-none-match") == etag)
+				const int index = req.uri.back() - '0';
+				auto& cached = lcdCache[index];
+				if (const auto frame = frames.snapshotIfChanged(index, cached.revision))
+					cached.update(*frame);
+				rep.addHeader("ETag", cached.etag);
+				if (header("if-none-match") == cached.etag)
 				{
 					rep.setContent("");
 					rep.status = Reply::not_modified;
 					lastFrameRequest = nowMs();
 					return;
 				}
-				// Send top-down rows for the browser; LCD producers use bottom-up rows.
-				// A status byte followed by the 48x32 monochrome LCD, LSB first.
-				std::string data(1 + vmu_window::LcdWidth * vmu_window::LcdHeight / 8, '\0');
-				data[0] = frame.active ? 1 : 0;
-				if (frame.active)
-					for (int y = 0; y < vmu_window::LcdHeight; ++y)
-						for (int x = 0; x < vmu_window::LcdWidth; ++x)
-						{
-							const auto pixel = frame.pixels[(vmu_window::LcdHeight - 1 - y) * vmu_window::LcdWidth + x];
-							const int i = y * vmu_window::LcdWidth + x;
-							if ((pixel & 0x00ffffff) == 0 && (pixel & 0xff000000) != 0)
-								data[1 + i / 8] |= 1 << (i % 8);
-						}
-				rep.setContent(data, "application/octet-stream");
+				rep.setContent(cached.data, "application/octet-stream");
 				lastFrameRequest = nowMs();
 			}
 			else
@@ -595,14 +669,50 @@ public:
 	Status status()
 	{
 		std::lock_guard<std::mutex> lock(errorMutex);
-		const auto [slot, time] = cards.lastSync();
-		return { running.load(), lastFrameRequest != 0 && nowMs() - lastFrameRequest < 3000, urls, error, slot, time };
+		const auto lastRequest = lastFrameRequest.load();
+		return { running.load(), lastRequest != 0 && nowMs() - lastRequest < 3000, urls, error };
 	}
 
 private:
+	struct CachedLcd
+	{
+		void update(const vmu_window::Frame& frame)
+		{
+			constexpr int width = vmu_window::LcdWidth;
+			constexpr int height = vmu_window::LcdHeight;
+			// A status byte followed by top-down 48x32 monochrome rows, LSB first.
+			std::string packed(1 + width * height / 8, '\0');
+			packed[0] = frame.active ? 1 : 0;
+			if (frame.active)
+				for (int y = 0; y < height; ++y)
+					for (int x = 0; x < width; ++x)
+					{
+						const auto pixel = frame.pixels[(height - 1 - y) * width + x];
+						const int i = y * width + x;
+						if ((pixel & 0x00ffffff) == 0 && (pixel & 0xff000000) != 0)
+							packed[1 + i / 8] |= 1 << (i % 8);
+					}
+			// Use the bytes sent over HTTP so equivalent publishes retain their validator.
+			if (packed != data)
+			{
+				std::uint64_t hash = 14695981039346656037ull;
+				for (const unsigned char byte : packed)
+					hash = (hash ^ byte) * 1099511628211ull;
+				etag = "\"f" + std::to_string(hash) + "\"";
+				data = std::move(packed);
+			}
+			revision = frame.revision;
+		}
+
+		std::optional<std::uint64_t> revision;
+		std::string data;
+		std::string etag;
+	};
+
 	CardStore& cards;
-	// Signaling state is only accessed by the server's io thread.
+	// Signaling and LCD response state are only accessed by the server's io thread.
 	LinkRoom linkRoom;
+	std::array<CachedLcd, vmu_window::ScreenCount> lcdCache;
 	// Destroy the server and all outstanding operations before the context.
 	asio::io_context io;
 	std::unique_ptr<HttpServer> server;
@@ -654,6 +764,11 @@ void start()
 	catch (const std::exception& e) { service().error = e.what(); }
 }
 
+bool hasCheckedOutCard()
+{
+	return service().cards.hasCheckedOutCard();
+}
+
 void stop()
 {
 	service().session.reset();
@@ -673,9 +788,11 @@ std::string regeneratePairing()
 
 Status status()
 {
-	if (service().session)
-		return service().session->status();
-	return { false, false, {}, service().error };
+	if (!service().session)
+		return { false, false, {}, service().error };
+	auto result = service().session->status();
+	service().cards.readStatus(result);
+	return result;
 }
 
 void publishScreen(int index, const std::uint32_t *pixels, bool active)

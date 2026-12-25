@@ -32,7 +32,18 @@ class LibrarySavestateCache;
 
 namespace library {
 
-enum class View { All, ContinuePlaying, Favourites, Discs };
+enum class View { All, ContinuePlaying, Favourites, Discs, Dreamcast, Naomi, Naomi2, Atomiswave, SystemSP, Hikaru };
+
+inline View systemView(const std::string& system)
+{
+	if (system == "Dreamcast") return View::Dreamcast;
+	if (system == "Naomi") return View::Naomi;
+	if (system == "Naomi 2") return View::Naomi2;
+	if (system == "Atomiswave") return View::Atomiswave;
+	if (system == "System SP") return View::SystemSP;
+	if (system == "Hikaru") return View::Hikaru;
+	return View::All;
+}
 enum class LaunchMode { Default, Resume, Fresh };
 enum class AutoLoadAction { StartFresh, Load, Ask, StartNetwork, RejectResume };
 
@@ -56,6 +67,7 @@ struct Entry {
 	std::string name;
 	time_t latestStateDate = 0;
 	bool device = false;
+	View system = View::All;
 };
 
 inline bool isFavourite(const std::string& path, const std::vector<std::string>& favourites)

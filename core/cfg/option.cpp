@@ -397,6 +397,17 @@ Option<std::string, false> LuaFileName("LuaFileName", "flycast.lua");
 
 Option<bool> EnableAchievements("Enabled", false, "achievements");
 Option<bool> ShowAchievementPopups("Show", true, "achievements");
+Option<bool> ShowAchievementNotifications("ShowNotifications", true, "achievements");
+Option<bool> ShowLeaderboardNotifications("ShowLeaderboardNotifications", true, "achievements");
+Option<int> AchievementNotificationDuration("NotificationDuration", 5, "achievements");
+Option<int> LeaderboardNotificationDuration("LeaderboardNotificationDuration", 5, "achievements");
+Option<int> AchievementNotificationCorner("NotificationCorner", 0, "achievements");
+Option<int> AchievementNotificationOpacity("NotificationOpacity", 100, "achievements");
+Option<int> AchievementNotificationSize("NotificationSize", 100, "achievements");
+Option<bool> ShowAchievementChallengeIndicators("ShowChallengeIndicators", true, "achievements");
+Option<bool> ShowAchievementProgressIndicators("ShowProgressIndicators", true, "achievements");
+Option<int> AchievementIndicatorCorner("IndicatorCorner", 0, "achievements");
+Option<int> AchievementIndicatorSize("IndicatorSize", 100, "achievements");
 Option<bool> AchievementsSoundEffects("SoundEffects", false, "achievements");
 Option<bool> AchievementsLoginSound("LoginSound", false, "achievements");
 Option<bool> AchievementsUnlockSound("UnlockSound", false, "achievements");

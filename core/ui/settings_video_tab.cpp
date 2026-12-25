@@ -700,13 +700,25 @@ void renderVideoTab()
 				"If you enable Integer Scaling, many users prefer disabling Linear Interpolation for a pixel-perfect look."
 			));
 
+#ifdef __ANDROID__
+		RenderGeneralToggleSettingRow(
+			"FramePacing",
+			ICON_FA_TIMELINE,
+			T("Frame Pacing (LEGACY)"),
+			T("Use Android frame pacing when the shared game pacer is inactive."),
+			static_cast<bool>(config::FramePacing),
+			[](bool enabled) { config::FramePacing.set(enabled); },
+			T("With VSync enabled, Android can pace frames during online play and other modes where Smooth Frame Pacing is inactive.")
+		);
+#endif
+
 #ifndef LIBRETRO
 		if (!hikaruPlatform)
 		{
 			RenderGeneralToggleSettingRow(
 				"SmoothFramePacing",
 				ICON_FA_TIMELINE,
-				T("Smooth Frame Pacing"),
+				T("Smooth Frame Pacing (BETA)"),
 				T("Space out game frames using the game's own timing."),
 				static_cast<bool>(config::SmoothFramePacing),
 				[](bool enabled) { config::SmoothFramePacing.set(enabled); },
@@ -748,17 +760,7 @@ void renderVideoTab()
 		}
 #endif
 
-#ifdef __ANDROID__
-		RenderGeneralToggleSettingRow(
-			"FramePacing",
-			ICON_FA_TIMELINE,
-			T("Frame Pacing (Experimental)"),
-			T("Use Android frame pacing when the shared game pacer is inactive."),
-			static_cast<bool>(config::FramePacing),
-			[](bool enabled) { config::FramePacing.set(enabled); },
-			T("With VSync enabled, Android can pace frames during online play and other modes where Smooth Frame Pacing is inactive.")
-		);
-#else
+#ifndef __ANDROID__
 		if (isVulkan(config::RendererType))
 		{
 			RenderGeneralToggleSettingRow(
@@ -1705,12 +1707,13 @@ void renderVideoTab()
 			ImGui::PushID("VideoRoutingOutputTextureSize");
 				BeginTwoLineSettingRow(
 					"##row",
+					T("Calculated size of the shared output texture."),
 					T(
 						"Output Texture Size\n"
 						"Shows the calculated size of the shared output texture based on your routing settings."
 					),
 					true);
-			const ImVec2 line1Start = BeginTwoLineSettingRowContent();
+			BeginTwoLineSettingRowContent();
 
 			SettingIcon(ICON_FA_EXPAND, SettingsLayoutSize(20.0f, 20.0f));
 			ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
@@ -1727,7 +1730,6 @@ void renderVideoTab()
 			ImGui::TextUnformatted(outputSizeText.c_str());
 			ImGui::PopFont();
 
-			RenderTwoLineSettingDescription(line1Start, T("Calculated size of the shared output texture."));
 			EndTwoLineSettingRow();
 			ImGui::PopID();
 		}
