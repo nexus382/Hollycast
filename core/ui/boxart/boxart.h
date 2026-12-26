@@ -77,6 +77,7 @@ public:
 	// The baseline is covers, hover miximages, title logos and metadata. Theme requirements add image bits.
 	void queueBoxart(const GameMedia& media, u32 requestedMedia = artwork::basicMedia);
 	void startFetch();
+	void cancelArtworkDownloads();
 	int activeMediaProvider() const { return activeProvider.load(); }
 	bool theGamesDbAuthorizationRejected() const;
 	bool customMediaReady();
