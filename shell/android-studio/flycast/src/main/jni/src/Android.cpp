@@ -295,9 +295,6 @@ static bool stopEmu(bool* wasRunning = nullptr, std::vector<u8>* thumbnail = nul
 			return false;
 		}
 	}
-	// in single-threaded mode, stopping is delayed
-	while (game_started)
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	return true;
 }
 

@@ -1338,8 +1338,9 @@ void retro_run()
 	try {
 		if (config::ThreadedRendering)
 		{
-			// Render
-			for (int i = 0; i < 5 && is_dupe; i++)
+			// A blank vblank is a complete frontend frame when pacing is enabled.
+			const int attempts = config::VblankPacing ? 1 : 5;
+			for (int i = 0; i < attempts && is_dupe; i++)
 				is_dupe = !emu.render();
 		}
 		else

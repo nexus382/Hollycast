@@ -1,3 +1,4 @@
+# Portions Copyright 2026 The Hollycast Authors
 # DESCRIPTION: GitLab CI/CD for libRetro (NOT FOR GitLab-proper)
 
 ##############################################################################
@@ -36,6 +37,12 @@
     CORE_ARGS: -DLIBRETRO=ON -DUSE_OPENMP=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
     IOS_MINVER: 13.0
     MINVER: 13.0
+
+.core-defs-libounce:
+  extends: .core-defs
+  variables:
+    CORENAME: Hollycast
+    CORE_ARGS: -DLIBRETRO=ON -DUSE_VULKAN=ON -DUSE_GLES=ON
 
 .core-defs-android:
   extends: .core-defs
@@ -82,6 +89,10 @@ include:
   # Nintendo Switch
 #  - project: 'libretro-infrastructure/ci-templates'
 #    file: '/libnx-static.yml'
+
+  # Nintendo Switch 2
+  - project: 'libretro-infrastructure/ci-templates'
+    file: '/libounce-cmake.yml'
 
   # tvOS arm64
   - project: 'libretro-infrastructure/ci-templates'
@@ -186,6 +197,12 @@ libretro-build-ios-arm64:
 #  extends:
 #    - .libretro-libnx-static-retroarch-master
 #    - .core-defs
+
+# Nintendo Switch 2
+libretro-build-libounce-aarch64:
+  extends:
+    - .libretro-libounce-cmake-aarch64
+    - .core-defs-libounce
 
 # tvOS arm64
 libretro-build-tvos-arm64:

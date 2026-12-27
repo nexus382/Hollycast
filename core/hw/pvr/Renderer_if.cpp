@@ -61,7 +61,7 @@ class PvrMessageQueue
 	using lock_guard = std::lock_guard<std::mutex>;
 
 public:
-	enum MessageType { NoMessage = -1, Render, RenderFramebuffer, Present, Stop };
+	enum MessageType { NoMessage = -1, Render, RenderFramebuffer, Present, Stop, VBlank };
 	struct Message
 	{
 		Message() = default;
@@ -93,25 +93,22 @@ public:
 				dupe = false;
 				{
 					const lock_guard lock(mutex);
+					// Allow four work items plus one vblank marker. The marker
+					// must not displace the frame it terminates.
+					size_t maxQueueDepth = 4;
 					for (const auto& m : queue)
-						if (m.type == type) {
+					{
+						if (m.type == VBlank)
+							++maxQueueDepth;
+						if (m.type == type && type != Present) {
 							dupe = true;
 							break;
 						}
-					if (!dupe || type == Present) {
-						// Bound the queue to keep the emu-thread producer and
-						// the renderer-thread consumer from drifting apart.
-						// Render/RenderFramebuffer/Stop are already deduplicated
-						// above, but Present is intentionally allowed to repeat
-						// and can stack up indefinitely if the consumer stalls
-						// (notably under libretro frontends, which drive the
-						// swap from their own video callback). Unbounded growth
-						// here is the producer side of progressive audio/video
-						// drift in long sessions: the SH4 keeps running ahead
-						// while pending Presents pile up. Drop the oldest
-						// pending Present to keep latency bounded.
-						constexpr size_t MAX_QUEUE_DEPTH = 4;
-						if (queue.size() >= MAX_QUEUE_DEPTH)
+					}
+					if (!dupe) {
+						// Present can repeat. Drop the oldest pending presentation
+						// to bound latency when the frontend stalls.
+						if (type != VBlank && queue.size() >= maxQueueDepth)
 						{
 							for (auto it = queue.begin(); it != queue.end(); ++it)
 							{
@@ -123,7 +120,6 @@ public:
 							}
 						}
 						queue.push_back(msg);
-						dupe = false;
 					}
 				}
 				if (dupe)
@@ -218,6 +214,10 @@ private:
 			break;
 		case Present:
 			present(msg);
+			break;
+		case VBlank:
+			// Ignore an outstanding marker if pacing has just been disabled.
+			executed = !config::VblankPacing;
 			break;
 		case Stop:
 		case NoMessage:
@@ -373,10 +373,11 @@ bool rend_single_frame(const bool& enabled)
 
 	const int timeout = SPG_CONTROL.isPAL() ? 23 : 20;
 	presented = false;
-	while (enabled && !presented)
+	// A paced frontend consumes a whole vblank, even if the game drew nothing.
+	while (enabled && (config::VblankPacing || !presented))
 		if (!pvrQueue.waitAndExecute(timeout))
-			return false;
-	return true;
+			break;
+	return presented;
 }
 
 class SwapIntervalDetector
@@ -779,6 +780,8 @@ void rend_vblank()
 	render_called = false;
 	emu.vblank();
 	swapIntervalDetector.vblank();
+	if (config::VblankPacing && config::ThreadedRendering)
+		pvrQueue.enqueue(PvrMessageQueue::VBlank);
 }
 
 void rend_cancel_emu_wait()

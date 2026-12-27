@@ -12,7 +12,7 @@
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/8s8Ecc2BxR)
 [![Website](https://img.shields.io/badge/web-hollycast.org-orange)](https://hollycast.org)
 
-**Hollycast is a multi-platform Sega Dreamcast, Naomi, Naomi 2, and Atomiswave emulator.** It is built on [Flycast](https://github.com/flyinghead/flycast): it follows the upstream emulation core and adds a modern interface, more front-end features, and controls for power users.
+**Hollycast is a multi-platform Sega Dreamcast, Naomi, Naomi 2, and Atomiswave emulator.** It follows the upstream [Flycast](https://www.flyca.st) emulation core and adds a modern interface, more front-end features, and controls for power users.
 
 - [Download](#download)
 - [What Hollycast adds](#what-hollycast-adds)

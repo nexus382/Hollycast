@@ -488,6 +488,11 @@ void RuntimeBlockInfo::Discard()
 
 void RuntimeBlockInfo::SetProtectedFlags()
 {
+#ifdef __SWITCH2__
+	// libounce has no page faults, so every block must check its own code.
+	this->read_only = false;
+	unprotected_blocks++;
+#else
 	// Don't write protect rom and BIOS/IP.BIN (Grandia II)
 	if (!IsOnRam(addr) || (addr & 0x1FFF0000) == 0x0c000000)
 	{
@@ -513,6 +518,7 @@ void RuntimeBlockInfo::SetProtectedFlags()
 			bm_LockPage(addr);
 		block_list.insert(this);
 	}
+#endif
 }
 
 void bm_RamWriteAccess(u32 addr)

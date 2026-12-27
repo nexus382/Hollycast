@@ -28,10 +28,10 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          - { name: i686-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x86, cmakeArgs: -G Ninja -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
+          - { name: i686-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x86, cmakeArgs: -G Ninja -DUSE_HOST_SDL=OFF -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
           - { name: apple-darwin, os: macos-latest, shell: sh, cmakeArgs: -G Xcode -DUSE_DISCORD=ON -DMOLTENVK_DYLIB=$MOLTENVK_DYLIB -DOPENSSL_ROOT_DIR="$HOLLYCAST_UNIVERSAL_OPENSSL" -DOPENSSL_USE_STATIC_LIBS=ON, destDir: osx, buildType: RelWithDebInfo, packagePath: artifact/Hollycast-apple-darwin.zip }
           - { name: x86_64-pc-linux-gnu, os: ubuntu-22.04, shell: sh, cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DUSE_LIBCDIO=ON, destDir: linux, buildType: RelWithDebInfo }
-          - { name: x86_64-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x64, cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
+          - { name: x86_64-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x64, cmakeArgs: -G Ninja -DUSE_HOST_SDL=OFF -DUSE_DISCORD=ON -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
           # MSYS2 now resolves SDL2 to sdl2-compat, which defaults to DPI-unaware on Windows. Use the pinned SDL2 submodule.
           - { name: x86_64-w64-mingw32, os: windows-2022, shell: 'msys2 {0}', cmakeArgs: -G Ninja -DUSE_HOST_SDL=OFF -DUSE_DISCORD=ON -DUSE_LIBCDIO=ON -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, destDir: win, buildType: RelWithDebInfo, packagePath: artifact/Hollycast-x86_64-w64-mingw32.zip }
           - { name: libretro-x86_64-pc-linux-gnu, os: ubuntu-22.04, shell: sh, cmakeArgs: -DLIBRETRO=ON -DUSE_LIBCDIO=ON -DCMAKE_POSITION_INDEPENDENT_CODE=TRUE -G Ninja, buildType: Release }

@@ -101,50 +101,46 @@ struct DX11OITRenderer : public DX11Renderer
 
 	void resizeInternal(u32 width, u32 height)
 	{
-		if (width > maxWidth || height > maxHeight || opaqueTex == nullptr)
-		{
-			maxWidth = std::max(maxWidth, width);
-			maxHeight = std::max(maxHeight, height);
-			buffers.resize(maxWidth, maxHeight);
+		if (width == this->internalWidth && height == this->internalHeight && opaqueTex != nullptr)
+			return;
+		this->internalWidth = width;
+		this->internalHeight = height;
+		// Only the A-buffer can keep its peak size. All attachments in a pass must match.
+		buffers.resize(width, height);
+		createTexAndRenderTarget(opaqueTex, opaqueRenderTarget, width, height);
+		multipassTex.reset();
+		multipassRenderTarget.reset();
+		multipassTextureView.reset();
+		opaqueTextureView.reset();
+		D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+		viewDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+		viewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		viewDesc.Texture2D.MipLevels = 1;
+		device->CreateShaderResourceView(opaqueTex, &viewDesc, &opaqueTextureView.get());
 
-			createTexAndRenderTarget(opaqueTex, opaqueRenderTarget, maxWidth, maxHeight);
-			multipassTex.reset();
-			multipassRenderTarget.reset();
-			multipassTextureView.reset();
-			opaqueTextureView.reset();
-			D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
-			viewDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-			viewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-			viewDesc.Texture2D.MipLevels = 1;
-			device->CreateShaderResourceView(opaqueTex, &viewDesc, &opaqueTextureView.get());
+		// For depth pass. Use a 32-bit format for depth to avoid loss of precision
+		createDepthTexAndView(depthStencilTex2, depthStencilView2, width, height, DXGI_FORMAT_R32G8X24_TYPELESS, D3D11_BIND_SHADER_RESOURCE);
+		stencilView.reset();
+		viewDesc.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+		device->CreateShaderResourceView(depthStencilTex2, &viewDesc, &stencilView.get());
 
-			// For depth pass. Use a 32-bit format for depth to avoid loss of precision
-			createDepthTexAndView(depthStencilTex2, depthStencilView2, maxWidth, maxHeight, DXGI_FORMAT_R32G8X24_TYPELESS, D3D11_BIND_SHADER_RESOURCE);
-			stencilView.reset();
-			viewDesc.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
-			device->CreateShaderResourceView(depthStencilTex2, &viewDesc, &stencilView.get());
-
-			depthView.reset();
-			viewDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-			device->CreateShaderResourceView(depthStencilTex2, &viewDesc, &depthView.get());
-
-			createDepthTexAndView(depthTex, depthTexView, maxWidth, maxHeight, DXGI_FORMAT_R32G8X24_TYPELESS);
-		}
-		else if (!depthTex)
-			createDepthTexAndView(depthTex, depthTexView, maxWidth, maxHeight, DXGI_FORMAT_R32G8X24_TYPELESS);
+		depthView.reset();
+		viewDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+		device->CreateShaderResourceView(depthStencilTex2, &viewDesc, &depthView.get());
 	}
 
 	void resize(int width, int height) override
 	{
-		DX11Renderer::resize(width, height);
-		depthTexView.reset();
-		depthTex.reset();
 		resizeInternal(width, height);
+		DX11Renderer::resize(width, height);
 	}
 
 	void setRTTSize(int width, int height) override
 	{
 		resizeInternal(width, height);
+		// Keep the last scene and its depth intact while rendering offscreen.
+		std::swap(rttDepthTex, depthTex);
+		std::swap(rttDepthTexView, depthTexView);
 	}
 
 	void Term() override
@@ -160,7 +156,7 @@ struct DX11OITRenderer : public DX11Renderer
 		opaqueTex.reset();
 		shaders.term();
 		buffers.term();
-		maxWidth = maxHeight = 0;
+		internalWidth = internalHeight = 0;
 		DX11Renderer::Term();
 	}
 
@@ -579,17 +575,12 @@ struct DX11OITRenderer : public DX11Renderer
 				colors[3] = 1.f;
 				deviceContext->ClearRenderTargetView(opaqueRenderTarget, colors);
 			}
-			else if (width == maxWidth && height == maxHeight)
+			else
 			{
 				// Draw on the last rendered frame
 				std::swap(opaqueTex, fbTex);
 				std::swap(opaqueRenderTarget, fbRenderTarget);
 				std::swap(opaqueTextureView, fbTextureView);
-			}
-			else
-			{
-				// OIT buffers can outgrow the framebuffer when a larger RTT is drawn.
-				deviceContext->CopySubresourceRegion(opaqueTex, 0, 0, 0, 0, fbTex, 0, nullptr);
 			}
 		}
 
@@ -674,7 +665,7 @@ struct DX11OITRenderer : public DX11Renderer
 				if (!multipassTex)
 				{
 					// These resources swap with the opaque targets after each pass.
-					createTexAndRenderTarget(multipassTex, multipassRenderTarget, maxWidth, maxHeight);
+					createTexAndRenderTarget(multipassTex, multipassRenderTarget, internalWidth, internalHeight);
 					multipassTextureView.reset();
 					D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
 					viewDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -745,6 +736,8 @@ struct DX11OITRenderer : public DX11Renderer
 		if (is_rtt)
 		{
 			readRttRenderTarget(rendContext->fb_W_SOF1 & VRAM_MASK);
+			std::swap(rttDepthTex, depthTex);
+			std::swap(rttDepthTexView, depthTexView);
 		}
 		else if (config::EmulateFramebuffer)
 		{
@@ -792,8 +785,8 @@ private:
 	ComPtr<ID3D11InputLayout> finalInputLayout;
 	ComPtr<ID3D11Buffer> vtxPolyConstants;
 	int64_t pixelBufferSize = 0;
-	u32 maxWidth = 0;
-	u32 maxHeight = 0;
+	u32 internalWidth = 0;
+	u32 internalHeight = 0;
 };
 
 Renderer *rend_OITDirectX11()

@@ -1,5 +1,6 @@
 /*
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of reicast.
 
@@ -449,13 +450,16 @@ void recInit()
 	verify(rc);
 #if defined(TARGET_IPHONE) || defined(TARGET_ARM_MAC)
 	DynCode = pCodeBuffer;
+#elif defined(__SWITCH2__)
+	// libounce allocates the executable view separately from the writable one.
+	DynCode = pCodeBuffer + rx_offset;
 #endif
 }
 
 
 void recTerm()
 {
-#if defined(TARGET_IPHONE) || defined(TARGET_ARM_MAC)
+#if defined(TARGET_IPHONE) || defined(TARGET_ARM_MAC) || defined(__SWITCH2__)
 	DynCode = nullptr;
 #endif
 #ifdef FEAT_NO_RWX_PAGES

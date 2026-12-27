@@ -655,7 +655,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       CORE_OPTION_NAME "_vblank_pacing",
       "Vblank Pacing",
       NULL,
-      "Each frame the frontend runs emulates exactly one vblank, whether or not the game drew. For frontends that pace the core by its frame rate rather than by blocking on audio; without it, loading screens that draw nothing run several vblanks per frame and their sound arrives in bursts. Needs Threaded Rendering disabled.",
+      "Emulate one vertical blank per frontend frame, even when the game draws nothing. This prevents audio bursts on loading screens and keeps 30 FPS games from running at double speed with Threaded Rendering. Use this when the frontend sets the frame rate instead of relying on audio to pace emulation.",
       NULL,
       "performance",
       {

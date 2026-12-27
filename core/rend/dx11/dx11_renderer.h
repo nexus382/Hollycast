@@ -124,6 +124,8 @@ protected:
 	ComPtr<ID3D11DeviceContext> deviceContext;
 	ComPtr<ID3D11Texture2D> depthTex;
 	ComPtr<ID3D11DepthStencilView> depthTexView;
+	ComPtr<ID3D11Texture2D> rttDepthTex;
+	ComPtr<ID3D11DepthStencilView> rttDepthTexView;
 #ifndef LIBRETRO
 	ComPtr<ID3D11Texture2D> shaderDepthTexture;
 	ComPtr<ID3D11ShaderResourceView> shaderDepthView;
@@ -205,8 +207,6 @@ private:
 	ComPtr<ID3D11Texture2D> fogTexture;
 	ComPtr<ID3D11ShaderResourceView> fogTextureView;
 	ComPtr<ID3D11Texture2D> rttTexture;
-	ComPtr<ID3D11Texture2D> rttDepthTex;
-	ComPtr<ID3D11DepthStencilView> rttDepthTexView;
 	ComPtr<ID3D11Texture2D> whiteTexture;
 	ComPtr<ID3D11ShaderResourceView> whiteTextureView;
 	ComPtr<ID3D11Texture2D> fbScaledTexture;

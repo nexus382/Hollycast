@@ -1,4 +1,5 @@
 /*
+	Portions Copyright 2026 The Hollycast Authors
 	This file is part of Flycast.
 
     Flycast is free software: you can redistribute it and/or modify
@@ -2130,7 +2131,7 @@ void Arm32Assembler::compileOp(RuntimeBlockInfo* block, shil_opcode* op, bool op
 				Mvn(r0, 127);
 				Sub(r0, r0, 0x80000000);
 				Cmp(to, r0);
-				Mvn(gt, to, 0xf8000000);
+				Mvn(gt, to, 0x80000000);
 				Vcmp(from, from);
 				Vmrs(RegisterOrAPSR_nzcv(APSR_nzcv), FPSCR);
 				Mov(ne, to, 0x80000000);

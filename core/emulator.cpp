@@ -46,6 +46,7 @@
 #include "rewind.h"
 #include "hw/pvr/pvr.h"
 #include "profiler/fc_profiler.h"
+#include "oslib/oslib.h"
 #include "oslib/storage.h"
 #ifdef USE_HIKARU
 #include "hw/hikaru/frontend.h"
@@ -1051,15 +1052,18 @@ void Emulator::stop([[maybe_unused]] bool preserveFastForwardHold)
 	}
 	else
 	{
-#ifdef __ANDROID__
-		// defer stopping audio until after the current frame is finished
-		// normally only useful on android due to multithreading
-		stopRequested = true;
-#else
-		TermAudio();
-		nvmem::saveFiles();
-		EventManager::event(Event::Pause);
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+		// A lifecycle pause already dispatched to the render thread can finish
+		// now. Only a cross-thread stop can race the current audio producer.
+		if (!os_IsRenderThread())
+			stopRequested = true;
+		else
 #endif
+		{
+			TermAudio();
+			nvmem::saveFiles();
+			EventManager::event(Event::Pause);
+		}
 #ifndef LIBRETRO
 		performance_overlay::clearSh4ThreadSample();
 #endif

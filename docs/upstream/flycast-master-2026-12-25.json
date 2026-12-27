@@ -1,0 +1,104 @@
+{
+  "snapshot_date": "2026-12-25",
+  "flycast_repository": "https://github.com/flyinghead/flycast",
+  "branch": "master",
+  "range": {
+    "base": "12a7f18b81c0c7dc2e52c29b6615c7fe0d496ee5",
+    "head": "b515623c6a88a10b76417891119cbe5c02faee23",
+    "commits": 15
+  },
+  "hollycast_base": "32f7e98d6890fb7f18753dce0c7107a9f00a02ea",
+  "previous_ledger": "docs/upstream/flycast-master-2026-11-27.json",
+  "commits": [
+    {
+      "sha": "ecd369ff8dc5f41c450b88ef11bc0aed091bb064",
+      "subject": "dx11 oit: resize all color and depth texs on resize",
+      "disposition": "adapted",
+      "reason": "Resize DX11 OIT color, multipass and depth attachments to the active target. Only the A-buffer keeps its peak dimensions."
+    },
+    {
+      "sha": "c9b4fb38b0b2c3dc21e917bcc15f4f4eb4de99f3",
+      "subject": "ci: add version number to built artifacts. Create latest-<branch> files",
+      "disposition": "not_applicable",
+      "reason": "Flycast writes versioned files and latest pointers to its own S3 bucket. Hollycast publishes its own packages through the build promotion and updater workflows."
+    },
+    {
+      "sha": "14c8bd6071d35e0c21dfab77a7991cbe52cc3e83",
+      "subject": "ci: fix yaml errors",
+      "disposition": "not_applicable",
+      "reason": "Repairs the Flycast S3 upload steps introduced in c9b4fb38b."
+    },
+    {
+      "sha": "f62ddf798ad374bfbb57e1864b6ffb810be27c62",
+      "subject": "ci: fix macOS",
+      "disposition": "not_applicable",
+      "reason": "Corrects the working directory in the Flycast macOS S3 packaging step. Hollycast retains its own macOS packaging."
+    },
+    {
+      "sha": "cb3b60f906fe9a09499a58bd5ea3b52a36bce514",
+      "subject": "Add www.flyca.st link in README.md",
+      "disposition": "adapted",
+      "reason": "Link to the Flycast website in the introduction and retain the source repository link in the credits."
+    },
+    {
+      "sha": "fa00daa9a954e9c78ed0213d77c8296b8ce76c76",
+      "subject": "Another website link",
+      "disposition": "adapted",
+      "reason": "Consolidate the two upstream website references into one link and keep Hollycast documentation links."
+    },
+    {
+      "sha": "9f4baa92a4fb9c9390e0e04f786a4a46284847aa",
+      "subject": "Fetch translations & Recreate libretro_core_options_intl.h",
+      "disposition": "applied",
+      "reason": "Update Vietnamese Libretro option translations."
+    },
+    {
+      "sha": "a6d31a465173d3b787ad806bd44ffa8a05aa0847",
+      "subject": "libretro: Nintendo Switch 2 (libounce) build",
+      "disposition": "adapted",
+      "reason": "Add the Switch 2 Libretro build and libounce JIT mappings. Match the Hollycast core filename and handle writable and executable cache views for SH4, ARM7 and DSP."
+    },
+    {
+      "sha": "d023ffa83302756f4dcf0c2a7a56caf1c73ce025",
+      "subject": "dx11 oit: don't call super::resize() when rendering to texture",
+      "disposition": "adapted",
+      "reason": "Use the RTT depth pair during DX11 OIT offscreen rendering without resetting the last scene."
+    },
+    {
+      "sha": "b23179cf18fd7f7bf393af1b057029aaa1a317da",
+      "subject": "libretro: pace threaded rendering by vblank with Vblank Pacing",
+      "disposition": "adapted",
+      "reason": "Consume one vblank per paced Libretro call in threaded mode and preserve the queue bound and unpaced retries."
+    },
+    {
+      "sha": "3ca60892cc2d852cec41a49f9398ec0cf22ed15b",
+      "subject": "Fetch translations & Recreate libretro_core_options_intl.h",
+      "disposition": "adapted",
+      "reason": "Map translated percentage labels to the matching Hollycast Libretro option values and add localized Vblank Pacing entries."
+    },
+    {
+      "sha": "fbe185a064750d94dea8d6a81657a1a89b49d1a9",
+      "subject": "android: get rid of delayed stopping in !threaded mode",
+      "disposition": "adapted",
+      "reason": "Finish Android shared-thread stops immediately and remove JNI polling. Preserve queued lifecycle acknowledgments and deferred audio shutdown for Hikaru and off-thread calls."
+    },
+    {
+      "sha": "ec8e7148994762bc5f6778add4f460558a19c96a",
+      "subject": "Fetch translations & Recreate libretro_core_options_intl.h",
+      "disposition": "adapted",
+      "reason": "Refresh Libretro translations including the threaded Vblank Pacing help."
+    },
+    {
+      "sha": "6c97987589022eb883dcdc02c02ed69f1c44d247",
+      "subject": "Windows: Use bundled SDL2 to preserve controller mappings",
+      "disposition": "adapted",
+      "reason": "Use bundled SDL2 by default on Windows and explicitly in both MSVC jobs. The MinGW job already selects the pinned SDL2."
+    },
+    {
+      "sha": "b515623c6a88a10b76417891119cbe5c02faee23",
+      "subject": "arm32: fix the saturated value of ftrc",
+      "disposition": "applied",
+      "reason": "Correct the ARM32 SH4 FTRC positive saturation value to 0x7fffffff."
+    }
+  ]
+}

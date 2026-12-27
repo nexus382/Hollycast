@@ -3,5 +3,8 @@
 themes/art-book-next/UPSTREAM.md whitespace=-blank-at-eol
 themes/iconic/README.md whitespace=-blank-at-eol
 
+# GitLab CI is stored with CRLF in the repository.
+.gitlab-ci.yml whitespace=cr-at-eol
+
 # This resource is executed by /bin/sh after extraction, including from Windows checkouts.
 resources/update/install-desktop.sh text eol=lf

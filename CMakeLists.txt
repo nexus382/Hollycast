@@ -79,7 +79,8 @@ if(CMAKE_CXX_COMPILER MATCHES "webos" OR
 endif()
 
 set(USE_HOST_SDL_DEFAULT OFF)
-if(NOT APPLE AND (NOT UNIX OR CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|OpenBSD|NetBSD|Haiku"))
+# Use pinned SDL2 on Windows to preserve controller mappings and DPI behavior.
+if(NOT APPLE AND NOT WIN32 AND (NOT UNIX OR CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|OpenBSD|NetBSD|Haiku"))
 	set(USE_HOST_SDL_DEFAULT ON)
 endif()
 
@@ -251,10 +252,22 @@ string(TIMESTAMP BUILD_TIMESTAMP UTC)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/core/version.h.in" "${CMAKE_CURRENT_SOURCE_DIR}/core/version.h" @ONLY)
 
 if(NINTENDO_SWITCH)
-	set(USE_VULKAN OFF)
+	if(NOT (NINTENDO_SWITCH2 AND LIBRETRO))
+		set(USE_VULKAN OFF)
+	endif()
 	enable_language(ASM)
 
-	if(LIBRETRO)
+	if(LIBRETRO AND NINTENDO_SWITCH2)
+		# RetroArch supplies the GLES context and Vulkan entry points on libounce.
+		add_library(${PROJECT_NAME} SHARED core/emulator.cpp)
+		target_compile_definitions(${PROJECT_NAME} PRIVATE LIBRETRO HAVE_LIBNX HAVE_OIT GLES GLES3
+			HAVE_OPENGLES HAVE_OPENGLES3 VULKAN_HPP_ENABLE_DYNAMIC_LOADER_TOOL=0)
+		# elf2nro converts the shared ELF. Its SONAME must match the final NRO.
+		set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME "${PROJECT_NAME}${LIBRETRO_SUFFIX}"
+			PREFIX "" SUFFIX ".elf" NO_SONAME TRUE)
+		target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--version-script,${CMAKE_CURRENT_SOURCE_DIR}/shell/libretro/link.T"
+			"-Wl,-Bsymbolic" "-Wl,-soname,${PROJECT_NAME}${LIBRETRO_SUFFIX}.nro")
+	elseif(LIBRETRO)
 		add_library(${PROJECT_NAME} STATIC core/emulator.cpp)
 		target_compile_definitions(${PROJECT_NAME} PRIVATE LIBRETRO HAVE_LIBNX HAVE_OPENGL HAVE_OIT)
 		find_path(GLEXT_H_INCLUDE_DIR NAMES GL/glext.h REQUIRED)
@@ -1705,7 +1718,7 @@ if(HOLLYCAST_PCH)
 		"$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/core/types.h>")
 endif()
 
-if(NINTENDO_SWITCH)
+if(NINTENDO_SWITCH AND NOT (NINTENDO_SWITCH2 AND LIBRETRO))
 	if(LIBRETRO)
 		add_custom_target(combined ALL
 			COMMAND ${CMAKE_AR} -x $<TARGET_FILE:xxHash::xxhash>
