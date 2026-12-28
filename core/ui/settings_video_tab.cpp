@@ -879,7 +879,7 @@ void renderVideoTab()
 #endif
 
 #ifndef __ANDROID__
-		if (isVulkan(config::RendererType))
+		if (isVulkan(config::RendererType) || isMetal(config::RendererType))
 		{
 			RenderGeneralToggleSettingRow(
 				"DuplicateFrames",
@@ -891,7 +891,7 @@ void renderVideoTab()
 				T(
 					"Duplicate Frames\n"
 					"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-					"Available with Vulkan when VSync is enabled and VRR and Smooth Frame Pacing are off."
+					"Available with Vulkan or Metal when VSync is enabled and VRR and Smooth Frame Pacing are off."
 				),
 				!config::VSync || config::VariableRefreshRate || (!hikaruPlatform && config::SmoothFramePacing)
 			);
@@ -1434,19 +1434,15 @@ void renderVideoTab()
 				"Disable if pixels warp in 2D games (MVC2, CVS, KOF, etc.)."
 			));
 
-		// Native Depth Interpolation
+		// Scale Vertex Position
 		RenderGeneralToggleSettingRow(
-			"NativeDepthInterpolation",
+			"ScaleVertexPosition",
 			ICON_FA_MICROCHIP,
-			T("Native Depth Interpolation"),
+			T("Scale Vertex Position"),
 			T("Fix depth/texture issues on some GPUs."),
-			static_cast<bool>(config::NativeDepthInterpolation),
-			[](bool enabled) { config::NativeDepthInterpolation = enabled; },
-			T(
-				"Native Depth Interpolation\n"
-				"Helps with texture corruption and depth issues on some GPUs (often AMD, sometimes Intel).\n"
-				"If you see depth-related flicker or corruption, try enabling this."
-			));
+			static_cast<bool>(config::ScaleVertexPos),
+			[](bool enabled) { config::ScaleVertexPos = enabled; },
+			T("Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases."));
 
 		// Copy Rendered Textures to VRAM
 		RenderGeneralToggleSettingRow(

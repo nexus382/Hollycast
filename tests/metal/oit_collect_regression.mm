@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Exercise the real PVR collection shader, depth mirror, two-volume area, and resolve.
 #include "hw/pvr/Renderer_if.h"
@@ -28,6 +29,13 @@ int main(){@autoreleasepool {
  v.attributes[5].format=MTLVertexFormatUChar4Normalized;v.attributes[5].offset=offsetof(Vertex,spc1);
  v.attributes[6].format=MTLVertexFormatFloat2;v.attributes[6].offset=offsetof(Vertex,u1);v.layouts[0].stride=sizeof(Vertex);p.vertexDescriptor=v;
  id<MTLRenderPipelineState> pipeline=[d newRenderPipelineStateWithDescriptor:p error:&error];if(!pipeline){std::fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);return 2;}
+ MTLVertexDescriptor *n2Descriptor = [v copy];
+ n2Descriptor.attributes[7].format = MTLVertexFormatFloat3;
+ n2Descriptor.attributes[7].offset = offsetof(Vertex, nx);
+ p.vertexDescriptor = n2Descriptor;
+ p.vertexFunction = [lib newFunctionWithName:@"pvr_naomi2_oit_vertex"];
+ id<MTLRenderPipelineState> n2Pipeline = [d newRenderPipelineStateWithDescriptor:p error:&error];
+ require(n2Pipeline != nil, "Naomi 2 collection pipeline");
  auto tex=[&](MTLPixelFormat format, MTLTextureUsage usage,int width=1,int height=1) { MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:height mipmapped:NO];desc.usage=usage;return [d newTextureWithDescriptor:desc]; };
  id<MTLTexture> target=tex(MTLPixelFormatRGBA8Unorm,MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead), output=tex(MTLPixelFormatRGBA8Unorm,MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite);
  id<MTLTexture> area0=tex(MTLPixelFormatRGBA8Unorm,MTLTextureUsageShaderRead),area1=tex(MTLPixelFormatRGBA8Unorm,MTLTextureUsageShaderRead),palette=tex(MTLPixelFormatRGBA8Unorm,MTLTextureUsageShaderRead),fog=tex(MTLPixelFormatR8Unorm,MTLTextureUsageShaderRead,128,2),mirror=tex(MTLPixelFormatR32Float,MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget);
@@ -36,14 +44,26 @@ int main(){@autoreleasepool {
  uint32_t transparent=0;[secondaryInput replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&transparent bytesPerRow:4];
  const uint32_t red=0xff0000ff,blue=0xffff0000,white=0xffffffff; [area0 replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&red bytesPerRow:4];[area1 replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&blue bytesPerRow:4];[palette replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&white bytesPerRow:4];
  uint8_t fogBytes[256]{};[fog replaceRegion:MTLRegionMake2D(0,0,128,2) mipmapLevel:0 withBytes:fogBytes bytesPerRow:128];
- Vertex vertices[3]{};float xy[3][2]={{-1,-1},{3,-1},{-1,3}};for(int i=0;i<3;i++){vertices[i].x=xy[i][0];vertices[i].y=xy[i][1];vertices[i].z=1;vertices[i].col[3]=vertices[i].col1[3]=255;}
+ Vertex vertices[3]{};float xy[3][2]={{-1,-1},{3,-1},{-1,3}};for(int i=0;i<3;i++){vertices[i].x=xy[i][0];vertices[i].y=xy[i][1];vertices[i].z=1;vertices[i].nz=1;vertices[i].col[3]=vertices[i].col1[3]=255;}
  id<MTLBuffer> vb=[d newBufferWithBytes:vertices length:sizeof(vertices) options:MTLResourceStorageModeShared];
  Uniforms u{};u.matrix=matrix_identity_float4x4;u.values={0,1,1,0};u.flags={1,1,0,0};u.flags2={0,0,0,2};u.flags4={1,12,1,0};
  Draw draw{1,1u<<29,1u<<29,8u|2u}; MetalOITBuffers oit;oit.init(d,1,1,1024*sizeof(MetalOITNode),8,.5f);
- auto run=[&](float front, bool uploadMirror=true){
+ auto run=[&](float front, bool uploadMirror=true, bool naomi2=false){
   if (uploadMirror) [mirror replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&front bytesPerRow:4];id<MTLCommandBuffer> cb=[q commandBuffer];oit.clear(cb);
   MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];rp.colorAttachments[0].texture=target;rp.colorAttachments[0].loadAction=MTLLoadActionClear;rp.colorAttachments[0].storeAction=MTLStoreActionStore;rp.colorAttachments[0].clearColor=MTLClearColorMake(1,1,1,1);
-  id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];[e setRenderPipelineState:pipeline];[e setVertexBuffer:vb offset:0 atIndex:0];[e setVertexBytes:&u length:sizeof(u) atIndex:1];[e setFragmentBytes:&u length:sizeof(u) atIndex:1];[e setFragmentBytes:&draw length:sizeof(draw) atIndex:2];
+  id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];[e setRenderPipelineState:naomi2 ? n2Pipeline : pipeline];[e setVertexBuffer:vb offset:0 atIndex:0];[e setVertexBytes:&u length:sizeof(u) atIndex:1];[e setFragmentBytes:&u length:sizeof(u) atIndex:1];[e setFragmentBytes:&draw length:sizeof(draw) atIndex:2];
+  if (naomi2) {
+   MetalNaomi2Uniforms n2 {};
+   for (int i = 0; i < 16; i += 5)
+       n2.normal[i] = n2.modelView[i] = n2.projection[i] = 1.f;
+   n2.modelView[0] = n2.modelView[5] = n2.projection[15] = 2.f;
+   N2LightModel model {};
+   model.ambientBase[0][0] = 1.f;
+   model.ambientBase[1][2] = 1.f;
+   id<MTLBuffer> lights = [d newBufferWithBytes:&model length:sizeof(model) options:MTLResourceStorageModeShared];
+   [e setVertexBytes:&n2 length:sizeof(n2) atIndex:2];
+   [e setVertexBuffer:lights offset:0 atIndex:3];
+  }
   [e setFragmentBuffer:oit.nodes() offset:0 atIndex:3];[e setFragmentBuffer:oit.heads() offset:0 atIndex:4];[e setFragmentBuffer:oit.control() offset:0 atIndex:5];[e setFragmentBytes:&u length:sizeof(u) atIndex:6];
   [e setFragmentTexture:area0 atIndex:0];[e setFragmentTexture:palette atIndex:1];[e setFragmentTexture:fog atIndex:2];[e setFragmentTexture:mirror atIndex:3];[e setFragmentTexture:area1 atIndex:4];id<MTLSamplerState> samp=[d newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];[e setFragmentSamplerState:samp atIndex:0];[e setFragmentSamplerState:samp atIndex:1];
   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];[cb commit];[cb waitUntilCompleted];require(cb.status==MTLCommandBufferStatusCompleted,"collection command");
@@ -89,5 +109,14 @@ int main(){@autoreleasepool {
  colorPass(false,true);[target getBytes:&pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];require(pixel==red,"ordered secondary-source draw samples the secondary target");
  colorDesc.fragmentFunction=[lib newFunctionWithName:@"pvr_oit_color_mirror"];colorDesc.colorAttachments[1].pixelFormat=MTLPixelFormatR32Float;
  require([d newRenderPipelineStateWithDescriptor:colorDesc error:&error] != nil,"secondary-source color plus depth-mirror pipeline");
- std::puts("Metal OIT depth mirror, hidden collector, opaque/translucent two-volume, native depth and reconstruction passed");return 0;
+ opaque.vertexDescriptor = n2Descriptor;
+ opaque.vertexFunction = [lib newFunctionWithName:@"pvr_naomi2_vertex"];
+ require([d newRenderPipelineStateWithDescriptor:opaque error:&error] != nil, "Naomi 2 opaque mirror pipeline");
+ // Distinct ambient colors must reach the two materials without texture sampling.
+ u.flags.x = 0;
+ u.flags4 = {1, 0, 0, 0};
+ run(.1f, true, true);
+ const auto *node = static_cast<const MetalOITNode *>(oit.nodes().contents);
+ require(ctl->count == 1 && node->color0 == red && node->color1 == blue, "Naomi 2 material lighting");
+ std::puts("Metal OIT depth mirror, two-volume shading, vertex scaling, reconstruction and Naomi 2 lighting passed");return 0;
 }}

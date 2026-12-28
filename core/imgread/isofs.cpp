@@ -1,5 +1,6 @@
 /*
 	Copyright 2022 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -18,6 +19,7 @@
  */
 #include "isofs.h"
 #include "iso9660.h"
+#include "stdclass.h"
 
 #include <cstddef>
 #include <cstring>
@@ -35,24 +37,31 @@ IsoFs::IsoFs(Disc *disc) : disc(disc)
 	baseFad = disc->GetBaseFAD();
 }
 
+bool IsoFs::readPvd(iso9660_pvd_t& pvd, bool *readError)
+{
+	static_assert(sizeof(pvd) == 2048);
+	const u32 count = disc->ReadSectors(baseFad + 16, 1, reinterpret_cast<u8 *>(&pvd), sizeof(pvd),
+			readError != nullptr, nullptr, readError);
+	if (readError != nullptr && count != 1)
+		*readError = true;
+	return pvd.type == 1 && !memcmp(pvd.id, ISO_STANDARD_ID, sizeof(pvd.id)) && pvd.version == 1;
+}
+
 IsoFs::Directory *IsoFs::getRoot(bool *valid)
 {
 	if (valid != nullptr)
 		*valid = false;
-	u8 temp[2048]{};
+	iso9660_pvd_t pvd{};
 	bool readError = false;
-	const u32 descriptorCount = disc->ReadSectors(baseFad + 16, 1, temp, 2048,
-			valid != nullptr, nullptr, valid != nullptr ? &readError : nullptr);
-	// Primary Volume Descriptor
-	const iso9660_pvd_t *pvd = (const iso9660_pvd_t *)temp;
+	const bool validPvd = readPvd(pvd, valid != nullptr ? &readError : nullptr);
 
 	Directory *root = new Directory(this);
-	if (valid != nullptr && (descriptorCount != 1 || readError))
+	if (readError)
 		return root;
-	if (pvd->type == 1 && !memcmp(pvd->id, ISO_STANDARD_ID, strlen(ISO_STANDARD_ID)) && pvd->version == 1)
+	if (validPvd)
 	{
-		u32 lba = decode_iso733(pvd->root_directory_record.extent);
-		u32 len = decode_iso733(pvd->root_directory_record.size);
+		u32 lba = decode_iso733(pvd.root_directory_record.extent);
+		u32 len = decode_iso733(pvd.root_directory_record.size);
 		const u64 rootStart = 150ULL + lba;
 		const u64 sectorCount = (static_cast<u64>(len) + 2047) / 2048;
 		const u64 roundedLength = sectorCount * 2048;
@@ -75,6 +84,17 @@ IsoFs::Directory *IsoFs::getRoot(bool *valid)
 		root->data[0] = 0;
 	}
 	return root;
+}
+
+std::string IsoFs::getVolumeId()
+{
+	iso9660_pvd_t pvd{};
+	bool readError = false;
+	if (!readPvd(pvd, &readError) || readError)
+		return {};
+	// ISO9660 pads the field with spaces. Some images also contain a null terminator.
+	const std::string volumeId(pvd.volume_id, sizeof(pvd.volume_id));
+	return trim_trailing_ws(volumeId.c_str());
 }
 
 void IsoFs::Directory::reset()

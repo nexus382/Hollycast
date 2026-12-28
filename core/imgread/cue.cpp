@@ -391,6 +391,8 @@ Disc* cue_parse(const char* file, std::vector<u8> *digest)
 				layout.index01 = indexFAD;
 				layout.pregap = pregap;
 				pregap = 0;
+				// The layout owns this track's ISRC. Don't inherit it on the next track in the same file.
+				track_isrc.clear();
 			}
 			else {
 				WARN_LOG(GDROM, "INDEX %02d not supported", index_num);

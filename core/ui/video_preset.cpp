@@ -45,7 +45,7 @@ static const PresetSetting potatoSettings[] = {
 	{"MaxFilteredTextureSize", 256},              // Small filtered textures only
 	{"PerPixelLayers", 32},                       // Default layer budget
 	{"PixelBufferSize", 536870912LL},             // 512 MB
-	{"NativeDepthInterpolation", true},           // Keep native depth behavior
+	{"ScaleVertexPosition", true},              // Keep vertex scaling enabled
 	{"EmulateFramebuffer", false},                // Disable FB emulation
 	{"UseMipmaps", true},                         // Keep mipmaps on
 	{"FixUpscaleBleedingEdge", true},             // Reduce upscale seams
@@ -254,8 +254,8 @@ static void applySetting(const PresetSetting& setting) {
 	else if (name == "PixelBufferSize") {
 		config::PixelBufferSize.set(std::get<int64_t>(setting.value));
 	}
-	else if (name == "NativeDepthInterpolation") {
-		config::NativeDepthInterpolation.set(std::get<bool>(setting.value));
+	else if (name == "ScaleVertexPosition") {
+		config::ScaleVertexPos.set(std::get<bool>(setting.value));
 	}
 	else if (name == "EmulateFramebuffer") {
 		config::EmulateFramebuffer.set(std::get<bool>(setting.value));
@@ -402,8 +402,8 @@ VideoPresetLevel detectCurrentPreset() {
 				if (config::PixelBufferSize.get() != std::get<int64_t>(setting.value))
 					match = false;
 			}
-			else if (name == "NativeDepthInterpolation") {
-				if (config::NativeDepthInterpolation.get() != std::get<bool>(setting.value))
+			else if (name == "ScaleVertexPosition") {
+				if (config::ScaleVertexPos.get() != std::get<bool>(setting.value))
 					match = false;
 			}
 			else if (name == "EmulateFramebuffer") {

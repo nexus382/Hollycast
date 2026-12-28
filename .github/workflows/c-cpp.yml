@@ -31,6 +31,7 @@ jobs:
           - { name: i686-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x86, cmakeArgs: -G Ninja -DUSE_HOST_SDL=OFF -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
           - { name: apple-darwin, os: macos-latest, shell: sh, cmakeArgs: -G Xcode -DUSE_DISCORD=ON -DMOLTENVK_DYLIB=$MOLTENVK_DYLIB -DOPENSSL_ROOT_DIR="$HOLLYCAST_UNIVERSAL_OPENSSL" -DOPENSSL_USE_STATIC_LIBS=ON, destDir: osx, buildType: RelWithDebInfo, packagePath: artifact/Hollycast-apple-darwin.zip }
           - { name: x86_64-pc-linux-gnu, os: ubuntu-22.04, shell: sh, cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DUSE_LIBCDIO=ON, destDir: linux, buildType: RelWithDebInfo }
+          - { name: arm64-pc-linux-gnu, os: ubuntu-22.04-arm, shell: sh, cmakeArgs: -G Ninja -DUSE_DISCORD=ON -DUSE_LIBCDIO=ON, destDir: linux, buildType: RelWithDebInfo }
           - { name: x86_64-pc-windows-msvc, os: windows-2022, shell: cmd, arch: x64, cmakeArgs: -G Ninja -DUSE_HOST_SDL=OFF -DUSE_DISCORD=ON -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, buildType: Release }
           # MSYS2 now resolves SDL2 to sdl2-compat, which defaults to DPI-unaware on Windows. Use the pinned SDL2 submodule.
           - { name: x86_64-w64-mingw32, os: windows-2022, shell: 'msys2 {0}', cmakeArgs: -G Ninja -DUSE_HOST_SDL=OFF -DUSE_DISCORD=ON -DUSE_LIBCDIO=ON -DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON -DOPENSSL_USE_STATIC_LIBS=ON, destDir: win, buildType: RelWithDebInfo, packagePath: artifact/Hollycast-x86_64-w64-mingw32.zip }
@@ -244,7 +245,7 @@ jobs:
           ./build/Hollycast
           # Dependencies register tests excluded from our build; run every project-owned suite.
           LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build --output-on-failure -R '^(hikaru_|updater_)' -E '^updater_linux_install$'
-        if: matrix.config.name == 'x86_64-pc-linux-gnu'
+        if: matrix.config.destDir == 'linux'
 
       - name: Set up native harness client runtime
         uses: actions/setup-node@v7
@@ -296,7 +297,7 @@ jobs:
           ./configure
           make
           sudo make install
-        if: matrix.config.name == 'x86_64-pc-linux-gnu'
+        if: matrix.config.destDir == 'linux'
 
       - name: Dump symbols and make AppImage (linux)
         run: |
@@ -304,11 +305,13 @@ jobs:
           dump_syms artifact/bin/Hollycast > symbols/Hollycast.sym 2>/dev/null
           strip artifact/bin/Hollycast
           shell/linux/make-appimage.sh . artifact/bin appimage
-          mv Hollycast-x86_64.AppImage artifact/bin
+          mv "Hollycast-$(uname -m).AppImage" artifact/bin
           rm artifact/bin/Hollycast
-          # The transaction fixture packages a real AppImage with the same tool.
-          ctest --test-dir build --output-on-failure -R '^updater_linux_install$'
-        if: matrix.config.name == 'x86_64-pc-linux-gnu'
+          # The updater transaction fixture currently packages only the x86-64 AppImage.
+          if [ "$(uname -m)" = x86_64 ]; then
+            ctest --test-dir build --output-on-failure -R '^updater_linux_install$'
+          fi
+        if: matrix.config.destDir == 'linux'
 
       # The desktop updater still consumes the ZIP uploaded by the matrix below.
       - name: Stage direct AppImage

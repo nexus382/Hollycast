@@ -27,6 +27,7 @@ public final class JNIdc
 	public static native boolean guiIsOpen();
 	public static native boolean guiShouldCaptureMenuTouch(float x, float y);
 	public static native boolean vmuTouch(int action, float x, float y);
+	public static native long getVmuScreen(int vmuId, long lastRevision, int[] pixels);
 	public static native boolean guiIsContentBrowser();
 	public static native void guiSetInsets(int left, int right, int top, int bottom);
 	public static native void postRestore(String filesDir);

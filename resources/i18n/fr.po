@@ -525,7 +525,7 @@ msgstr "GDROM Naomi : impossible d'ouvrir %s.chd"
 
 #: core/hw/naomi/gdcartridge.cpp:611
 msgid "Naomi GDROM: Could not find the file to decrypt."
-msgstr "GDROM Naomi : impossible de trouver le fichier à décrypter"
+msgstr "GDROM Naomi : impossible de trouver le fichier à décrypter."
 
 #: core/hw/naomi/multiboard.cpp:475
 msgid "Center"
@@ -958,19 +958,6 @@ msgstr ""
 "Améliore les problèmes de bord débordant des textures avec une résolution "
 "interne non native. Peut créer des problèmes avec certains jeux 2D (MvsC2, "
 "CVS, KOF, etc.)"
-
-#: core/ui/settings_video.cpp:333
-msgid "Native Depth Interpolation"
-msgstr "Interpolation Profondeur Native"
-
-#: core/ui/settings_video.cpp:334
-msgid ""
-"Helps with texture corruption and depth issues on AMD GPUs. Can also help "
-"Intel GPUs in some cases."
-msgstr ""
-"Améliore les problèmes de corruption de texture et problèmes de profondeur "
-"avec les processeurs graphiques AMD. Peut aussi aider avec les processeurs "
-"Intel dans certains cas."
 
 #: core/ui/settings_video.cpp:335
 msgid "Copy Rendered Textures to VRAM"
@@ -6124,16 +6111,6 @@ msgid "Improve pacing on high refresh-rate displays."
 msgstr ""
 "Améliore la régularité sur les écrans à taux de rafraîchissement élevé."
 
-#: core/ui/settings_new.cpp:4856
-msgid ""
-"Duplicate Frames\n"
-"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-"Only available for Vulkan, and only when VSync is disabled."
-msgstr ""
-"Duplication des images\n"
-"Duplique les images sur les écrans à taux de rafraîchissement élevé (120 Hz ou plus) pour améliorer la régularité perçue.\n"
-"Disponible uniquement avec Vulkan et lorsque VSync est désactivé."
-
 #: core/ui/settings_new.cpp:4872
 msgid "Accurate effects, but extremely expensive."
 msgstr "Effets fidèles, mais extrêmement coûteux."
@@ -6533,16 +6510,6 @@ msgstr ""
 #: core/ui/settings_new.cpp:5287
 msgid "Fix depth/texture issues on some GPUs."
 msgstr "Corrige les problèmes de profondeur et de texture sur certains GPU."
-
-#: core/ui/settings_new.cpp:5291
-msgid ""
-"Native Depth Interpolation\n"
-"Helps with texture corruption and depth issues on some GPUs (often AMD, sometimes Intel).\n"
-"If you see depth-related flicker or corruption, try enabling this."
-msgstr ""
-"Interpolation de profondeur native\n"
-"Corrige les problèmes de corruption des textures et de profondeur sur certains GPU (souvent AMD, parfois Intel).\n"
-"Si vous constatez un scintillement ou une corruption liée à la profondeur, essayez d’activer cette option."
 
 #: core/ui/settings_new.cpp:5300
 msgid "Copy Rendered Textures"
@@ -9414,3 +9381,58 @@ msgstr "हिन्दी"
 msgctxt "Arcade region"
 msgid "Export"
 msgstr "Export"
+
+#: core/ui/settings_osd_tab.cpp:543
+msgid "Show VMU on Secondary Display"
+msgstr "Afficher le VMU sur Écran Secondaire"
+
+#: core/ui/settings_osd_tab.cpp:544
+msgid "Show the VMU LCD screen of controller A on the secondary display, if any"
+msgstr "Affiche l'écran LCD du VMU sur l'écran secondaire si disponible"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Fit"
+msgstr "Ajuster"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Integer"
+msgstr "Entier"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Stretch"
+msgstr "Étirer"
+
+#: core/ui/settings_osd_tab.cpp:551
+msgid "Secondary Display Scaling"
+msgstr "Mise à l'Échelle Écran Secondaire"
+
+#: core/ui/settings_osd_tab.cpp:560
+msgid "Scale the VMU screen to fill as much of the display as possible while keeping its aspect ratio"
+msgstr "Maintient les proportions de l'écran du VMU tout en utilisant le maximum d'espace d'écran possible"
+
+#: core/ui/settings_osd_tab.cpp:561
+msgid "Scale the VMU screen by the largest whole number that fits, for evenly sized pixels"
+msgstr "Met à l'échelle l'écran du VMU par un facteur entier pour des pixels de taille identique"
+
+#: core/ui/settings_osd_tab.cpp:562
+msgid "Stretch the VMU screen to fill the whole display, ignoring its aspect ratio"
+msgstr "Étire l'écran du VMU pour utiliser tout l'espace disponible"
+
+#: core/ui/settings_video_tab.cpp:1441
+msgid "Scale Vertex Position"
+msgstr "Normaliser les Positions des Sommets"
+
+#: core/ui/settings_video_tab.cpp:1445
+msgid "Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases."
+msgstr "Améliore les problèmes de corruption de texture et problèmes de profondeur avec les processeurs graphiques AMD et Mali. Peut aussi aider avec d'autres processeurs dans certains cas."
+
+#: core/ui/settings_osd_tab.cpp:567
+msgid "Choose how the VMU fills the secondary display."
+msgstr "Choisissez comment ajuster l’image du VMU à l’écran secondaire."
+
+#: core/ui/settings_video_tab.cpp:892
+msgid ""
+"Duplicate Frames\n"
+"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
+"Available with Vulkan or Metal when VSync is enabled and VRR and Smooth Frame Pacing are off."
+msgstr "Dupliquer les images\nRépète les images pour améliorer la fluidité sur les écrans de 120 Hz et plus.\nDisponible avec Vulkan ou Metal si la synchronisation verticale est activée et que le VRR et le lissage de la cadence sont désactivés."

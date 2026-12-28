@@ -926,16 +926,6 @@ msgid ""
 msgstr ""
 "업스케일링 시 텍스처 번짐을 줄입니다. 2D 게임(MVC2, CVS, KOF 등)에서 픽셀이 흔들리면 끄면 도움이 될 수 있습니다."
 
-#: core/ui/settings_video.cpp:333
-msgid "Native Depth Interpolation"
-msgstr "네이티브 깊이 보간"
-
-#: core/ui/settings_video.cpp:334
-msgid ""
-"Helps with texture corruption and depth issues on AMD GPUs. Can also help "
-"Intel GPUs in some cases."
-msgstr "AMD GPU의 텍스처 손상 및 깊이 문제를 줄여줍니다. 일부 Intel GPU에서도 도움이 될 수 있습니다."
-
 #: core/ui/settings_video.cpp:335
 msgid "Copy Rendered Textures to VRAM"
 msgstr "렌더링된 텍스처를 VRAM에 복사"
@@ -5923,16 +5913,6 @@ msgstr "프레임 복제"
 msgid "Improve pacing on high refresh-rate displays."
 msgstr "고주사율 디스플레이에서 프레임 페이싱을 개선합니다."
 
-#: core/ui/settings_new.cpp:4856
-msgid ""
-"Duplicate Frames\n"
-"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-"Only available for Vulkan, and only when VSync is disabled."
-msgstr ""
-"프레임 복제\n"
-"고주사율 모니터(120Hz 이상)에서 프레임을 복제해 체감되는 프레임 페이싱을 개선합니다.\n"
-"Vulkan에서만 사용할 수 있으며, 수직 동기화가 꺼져 있어야 합니다."
-
 #: core/ui/settings_new.cpp:4872
 msgid "Accurate effects, but extremely expensive."
 msgstr "정확한 효과를 제공하지만 성능 비용이 매우 큽니다."
@@ -6323,16 +6303,6 @@ msgstr ""
 #: core/ui/settings_new.cpp:5287
 msgid "Fix depth/texture issues on some GPUs."
 msgstr "일부 GPU의 깊이/텍스처 문제를 줄입니다."
-
-#: core/ui/settings_new.cpp:5291
-msgid ""
-"Native Depth Interpolation\n"
-"Helps with texture corruption and depth issues on some GPUs (often AMD, sometimes Intel).\n"
-"If you see depth-related flicker or corruption, try enabling this."
-msgstr ""
-"네이티브 깊이 보간\n"
-"일부 GPU(대개 AMD, 때로는 Intel)에서 텍스처 손상과 깊이 문제를 줄이는 데 도움이 됩니다.\n"
-"깊이로 인해 화면이 깜박이거나 손상되면 켜 보세요."
 
 #: core/ui/settings_new.cpp:5300
 msgid "Copy Rendered Textures"
@@ -9102,3 +9072,58 @@ msgstr "हिन्दी"
 msgctxt "Arcade region"
 msgid "Export"
 msgstr "해외"
+
+#: core/ui/settings_osd_tab.cpp:543
+msgid "Show VMU on Secondary Display"
+msgstr "보조 화면에 VMU 표시"
+
+#: core/ui/settings_osd_tab.cpp:544
+msgid "Show the VMU LCD screen of controller A on the secondary display, if any"
+msgstr "보조 화면이 있으면 컨트롤러 A의 VMU LCD를 표시합니다."
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Fit"
+msgstr "화면에 맞춤"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Integer"
+msgstr "정수 배율"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Stretch"
+msgstr "늘리기"
+
+#: core/ui/settings_osd_tab.cpp:551
+msgid "Secondary Display Scaling"
+msgstr "보조 화면 배율"
+
+#: core/ui/settings_osd_tab.cpp:560
+msgid "Scale the VMU screen to fill as much of the display as possible while keeping its aspect ratio"
+msgstr "화면 비율을 유지하면서 VMU 화면을 최대한 확대합니다."
+
+#: core/ui/settings_osd_tab.cpp:561
+msgid "Scale the VMU screen by the largest whole number that fits, for evenly sized pixels"
+msgstr "픽셀 크기가 균일하도록 화면에 맞는 가장 큰 정수 배율로 확대합니다."
+
+#: core/ui/settings_osd_tab.cpp:562
+msgid "Stretch the VMU screen to fill the whole display, ignoring its aspect ratio"
+msgstr "화면 비율과 관계없이 VMU 화면을 늘려 전체 화면을 채웁니다."
+
+#: core/ui/settings_osd_tab.cpp:567
+msgid "Choose how the VMU fills the secondary display."
+msgstr "VMU 화면을 보조 화면에 맞추는 방식을 선택합니다."
+
+#: core/ui/settings_video_tab.cpp:1441
+msgid "Scale Vertex Position"
+msgstr "정점 위치 조정"
+
+#: core/ui/settings_video_tab.cpp:1445
+msgid "Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases."
+msgstr "AMD 및 Mali GPU에서 텍스처 깨짐과 깊이 문제를 줄입니다. 다른 GPU에서도 도움이 될 수 있습니다."
+
+#: core/ui/settings_video_tab.cpp:892
+msgid ""
+"Duplicate Frames\n"
+"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
+"Available with Vulkan or Metal when VSync is enabled and VRR and Smooth Frame Pacing are off."
+msgstr "프레임 복제\n120Hz 이상 모니터에서 프레임을 반복해 움직임을 더 부드럽게 표시합니다.\nVulkan 또는 Metal에서 수직 동기화를 켜고 VRR과 부드러운 프레임 페이싱을 끄면 사용할 수 있습니다."

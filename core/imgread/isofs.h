@@ -1,5 +1,6 @@
 /*
 	Copyright 2022 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -18,6 +19,8 @@
  */
 #pragma once
 #include "common.h"
+
+struct iso9660_pvd_s;
 
 class IsoFs
 {
@@ -75,8 +78,11 @@ public:
 
 	IsoFs(Disc *disc);
 	Directory *getRoot(bool *valid = nullptr);
+	std::string getVolumeId();
 
 private:
+	bool readPvd(iso9660_pvd_s& pvd, bool *readError);
+
 	Disc *disc;
 	u32 baseFad;
 };

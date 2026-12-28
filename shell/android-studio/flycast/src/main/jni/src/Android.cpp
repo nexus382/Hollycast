@@ -67,6 +67,7 @@ static ANativeWindow *g_window = nullptr;
 jobject g_activity;
 extern jmethodID showScreenKeyboardMid;
 static jmethodID onGameStateChangeMid;
+static jmethodID setVmuDisplayModeMid;
 extern jmethodID setVGamepadEditModeMid;
 static jmethodID showAlertDialogMid;
 static jmethodID copySensitiveTextToClipboardMid;
@@ -87,17 +88,35 @@ static void emuEventCallback(Event event, void *)
 		hikaruGuestLoaded = false;
 		break;
 	case Event::Pause:
-		game_started = false;
-		if (g_activity != nullptr)
-			jni::env()->CallVoidMethod(g_activity, onGameStateChangeMid, false);
-		break;
 	case Event::Resume:
-		game_started = true;
-		if (g_activity != nullptr)
-			jni::env()->CallVoidMethod(g_activity, onGameStateChangeMid, true);
+		game_started = event == Event::Resume;
 		break;
 	default:
-		break;
+		return;
+	}
+
+	// The activity can be unregistered while a guest event is in flight.
+	JNIEnv *env = jni::env();
+	jobject activity;
+	jmethodID stateChanged, setVmuMode;
+	{
+		std::lock_guard lock(activityRegistrationMutex);
+		if (g_activity == nullptr)
+			return;
+		activity = env->NewLocalRef(g_activity);
+		stateChanged = onGameStateChangeMid;
+		setVmuMode = setVmuDisplayModeMid;
+	}
+	const jni::Object activityRef(activity);
+	if (activity == nullptr)
+		return;
+	if (event == Event::Pause || event == Event::Resume)
+		env->CallVoidMethod(activity, stateChanged, event == Event::Resume);
+	if (event != Event::Pause && !env->ExceptionCheck())
+	{
+		// Keep the LCD visible in the pause menu and pick up changed settings on resume.
+		const bool show = event != Event::Terminate && settings.platform.isConsole() && config::VmuSecondaryScreen;
+		env->CallVoidMethod(activity, setVmuMode, show ? config::VmuSecondaryScreenScaling.get() : -1);
 	}
 }
 
@@ -497,6 +516,19 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_guiSetIn
 	gui_set_insets(left, right, top, bottom);
 }
 
+extern "C" JNIEXPORT jlong JNICALL Java_com_hollycast_emulator_emu_JNIdc_getVmuScreen(JNIEnv *env, jclass,
+		jint vmuId, jlong lastRevision, jintArray dst)
+{
+	constexpr int PixelCount = std::size(vmu_lcd_data[0]);
+	if (dst == nullptr || env->GetArrayLength(dst) < PixelCount)
+		return lastRevision;
+	jint pixels[PixelCount];
+	const u64 revision = vmu_window::copyScreenIfChanged(vmuId, lastRevision, pixels);
+	if (revision != static_cast<u64>(lastRevision))
+		env->SetIntArrayRegion(dst, 0, PixelCount, pixels);
+	return static_cast<jlong>(revision);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_postRestore(JNIEnv *env, jobject obj, jobject jfilesPath)
 {
     if (g_jvm == NULL)
@@ -846,6 +878,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_BaseGLActivity_reg
         jclass actClass = env->GetObjectClass(activity);
         showScreenKeyboardMid = env->GetMethodID(actClass, "showScreenKeyboard", "(Z)V");
         onGameStateChangeMid = env->GetMethodID(actClass, "onGameStateChange", "(Z)V");
+        setVmuDisplayModeMid = env->GetMethodID(actClass, "setVmuDisplayMode", "(I)V");
         setVGamepadEditModeMid = env->GetMethodID(actClass, "setVGamepadEditMode", "(Z)V");
         showAlertDialogMid = env->GetMethodID(actClass, "showAlertDialog", "(Ljava/lang/String;)V");
         copySensitiveTextToClipboardMid = env->GetMethodID(actClass, "copySensitiveTextToClipboard", "(Ljava/lang/String;)V");

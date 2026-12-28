@@ -63,6 +63,8 @@ bool focusGameWindow();
 #elif defined(__ANDROID__)
 void update(bool visible);
 void drawInApp();
+// Copy a changed LCD to a top-down Android ARGB buffer. An inactive LCD clears it.
+u64 copyScreenIfChanged(int index, u64 revision, s32 *argb);
 // Coordinates are relative to the Android view, independent of its pixel density.
 bool touchDown(float x, float y);
 void touchMove(float x, float y);

@@ -128,7 +128,7 @@ struct PipelineShader
 	int sampleTextureFilter;
 	int maxFilteredTextureSize;
 	bool naomi2;
-	bool divPosZ;
+	bool scalePos;
 	bool dithering;
 	bool secAccum;
 };
@@ -253,6 +253,7 @@ struct gl_ctx
 	struct
 	{
 		GLuint program;
+		bool scalePos;
 
 		GLint depth_scale;
 		GLint sp_ShaderColor;
@@ -440,6 +441,18 @@ GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader,
 		std::string *diagnostics = nullptr);
 bool CompilePipelineShader(PipelineShader* s);
 extern const char* GouraudSource;
+
+template <typename Shader>
+void glUpdateModVolScale(Shader& shader)
+{
+	bool scalePos = !settings.platform.isNaomi2() && config::ScaleVertexPos;
+	if (shader.scalePos != scalePos)
+	{
+		glcache.DeleteProgram(shader.program);
+		shader.program = 0;
+		shader.scalePos = scalePos;
+	}
+}
 
 extern struct ShaderUniforms_t
 {

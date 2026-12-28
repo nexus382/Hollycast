@@ -282,9 +282,11 @@ add_custom_target(metal-imgui-smoke
     DEPENDS metal_imgui_smoke USES_TERMINAL)
 
 # Older deployment targets can still run the standard Metal renderer.
+find_library(HOLLYCAST_IOKIT_FRAMEWORK IOKit REQUIRED)
 find_library(HOLLYCAST_METALFX_FRAMEWORK MetalFX)
 foreach(target ${PROJECT_NAME} metal_context_smoke metal_context_unavailable_smoke
         metal_context_presentation_smoke metal_imgui_smoke)
+    target_link_libraries(${target} PRIVATE ${HOLLYCAST_IOKIT_FRAMEWORK})
     if(NOT target STREQUAL PROJECT_NAME)
         target_sources(${target} PRIVATE metal_fx.mm)
     endif()

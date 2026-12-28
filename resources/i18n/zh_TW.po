@@ -924,16 +924,6 @@ msgid ""
 "pixels are warping when upscaling in 2D games (MVC2, CVS, KOF, etc.)"
 msgstr "有助於處理升頻時的紋理滲色情況。如果在 2D 遊戲（MVC2、CVS、KOF 等）中升頻時像素出現扭曲，停用此選項可能有所幫助"
 
-#: core/ui/settings_video.cpp:333
-msgid "Native Depth Interpolation"
-msgstr "原生深度內插"
-
-#: core/ui/settings_video.cpp:334
-msgid ""
-"Helps with texture corruption and depth issues on AMD GPUs. Can also help "
-"Intel GPUs in some cases."
-msgstr "有助於解決 AMD GPU 上的紋理損毀和深度問題。在某些情況下也有助於 Intel GPU。"
-
 #: core/ui/settings_video.cpp:335
 msgid "Copy Rendered Textures to VRAM"
 msgstr "將渲染完成的紋理複製到 VRAM"
@@ -5881,16 +5871,6 @@ msgstr "重複影格"
 msgid "Improve pacing on high refresh-rate displays."
 msgstr "改善高更新率顯示器上的流暢度。"
 
-#: core/ui/settings_new.cpp:4856
-msgid ""
-"Duplicate Frames\n"
-"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-"Only available for Vulkan, and only when VSync is disabled."
-msgstr ""
-"重複影格\n"
-"在高更新率螢幕（120 Hz 以上）上重複影格，以改善感受上的流暢度。\n"
-"僅支援 Vulkan，且必須停用 VSync。"
-
 #: core/ui/settings_new.cpp:4872
 msgid "Accurate effects, but extremely expensive."
 msgstr "效果精確，但效能成本極高。"
@@ -6281,16 +6261,6 @@ msgstr ""
 #: core/ui/settings_new.cpp:5287
 msgid "Fix depth/texture issues on some GPUs."
 msgstr "修正部分 GPU 上的深度／紋理問題。"
-
-#: core/ui/settings_new.cpp:5291
-msgid ""
-"Native Depth Interpolation\n"
-"Helps with texture corruption and depth issues on some GPUs (often AMD, sometimes Intel).\n"
-"If you see depth-related flicker or corruption, try enabling this."
-msgstr ""
-"原生深度插值\n"
-"協助修正部分 GPU 上的紋理毀損與深度問題（通常是 AMD，有時也包括 Intel）。\n"
-"若出現深度相關的閃爍或毀損，請嘗試啟用此功能。"
 
 #: core/ui/settings_new.cpp:5300
 msgid "Copy Rendered Textures"
@@ -9034,3 +9004,58 @@ msgstr "हिन्दी"
 msgctxt "Arcade region"
 msgid "Export"
 msgstr "海外"
+
+#: core/ui/settings_osd_tab.cpp:543
+msgid "Show VMU on Secondary Display"
+msgstr "在第二螢幕顯示 VMU"
+
+#: core/ui/settings_osd_tab.cpp:544
+msgid "Show the VMU LCD screen of controller A on the secondary display, if any"
+msgstr "有第二螢幕時，在該螢幕上顯示控制器 A 的 VMU 液晶螢幕畫面。"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Fit"
+msgstr "符合螢幕"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Integer"
+msgstr "整數縮放"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Stretch"
+msgstr "延展"
+
+#: core/ui/settings_osd_tab.cpp:551
+msgid "Secondary Display Scaling"
+msgstr "第二螢幕縮放"
+
+#: core/ui/settings_osd_tab.cpp:560
+msgid "Scale the VMU screen to fill as much of the display as possible while keeping its aspect ratio"
+msgstr "維持長寬比並盡可能放大 VMU 畫面。"
+
+#: core/ui/settings_osd_tab.cpp:561
+msgid "Scale the VMU screen by the largest whole number that fits, for evenly sized pixels"
+msgstr "以螢幕可容納的最大整數倍放大 VMU 畫面，使像素大小一致。"
+
+#: core/ui/settings_osd_tab.cpp:562
+msgid "Stretch the VMU screen to fill the whole display, ignoring its aspect ratio"
+msgstr "忽略長寬比，將 VMU 畫面延展至全螢幕。"
+
+#: core/ui/settings_osd_tab.cpp:567
+msgid "Choose how the VMU fills the secondary display."
+msgstr "選擇 VMU 畫面在第二螢幕上的顯示方式。"
+
+#: core/ui/settings_video_tab.cpp:1441
+msgid "Scale Vertex Position"
+msgstr "縮放頂點位置"
+
+#: core/ui/settings_video_tab.cpp:1445
+msgid "Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases."
+msgstr "有助於解決 AMD 和 Mali GPU 的紋理損毀與深度問題，有時對其他 GPU 也有幫助。"
+
+#: core/ui/settings_video_tab.cpp:892
+msgid ""
+"Duplicate Frames\n"
+"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
+"Available with Vulkan or Metal when VSync is enabled and VRR and Smooth Frame Pacing are off."
+msgstr "重複影格\n在更新率至少為 120 Hz 的螢幕上重複影格，讓畫面更流暢。\n使用 Vulkan 或 Metal 時，開啟垂直同步並關閉 VRR 和影格節奏平滑功能即可使用。"

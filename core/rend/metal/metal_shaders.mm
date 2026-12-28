@@ -1,4 +1,6 @@
+// Copyright 2025 flyinghead
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "metal_shaders.h"
@@ -21,7 +23,7 @@ struct Uniforms {
     uint4 flags; // texture, use alpha, ignore texture alpha, shading instruction
     uint4 flags2; // offset, punch-through, clip-inside, fog mode
     uint4 flags3; // color clamp, bump map, palette mode, palette base
-    uint4 flags4; // gouraud, reconstruction mode, native depth interpolation
+    uint4 flags4; // gouraud, reconstruction mode, scale vertex position
 };
 struct VertexIn {
     float3 position [[attribute(0)]];
@@ -40,24 +42,123 @@ struct Varyings {
 Varyings pvrMakeVertex(VertexIn in, constant Uniforms& u) {
     Varyings out;
     float4 p = u.matrix * float4(in.position, 1.0);
-    if (u.flags4.z) {
-        float invZ = 1.0 / p.z;
-        out.position = float4(p.xy * invZ, invZ, invZ);
-        out.color = in.color;
-        out.offset = in.offset;
-        out.uv = float3(in.uv, invZ);
-    } else {
-        out.position = float4(p.xy, 0.0, 1.0);
-        out.color = in.color * p.z;
-        out.offset = in.offset * p.z;
-        out.uv = float3(in.uv * p.z, p.z);
-    }
+    // Scale clip XY and W together to keep the same screen position.
+    float s = u.flags4.z ? 1.0 / max(1.0, max(abs(p.x), abs(p.y))) : 1.0;
+    out.position = float4(p.xy * s, 0.0, s);
+    float z = p.z * s;
+    out.color = in.color * z;
+    out.offset = in.offset * z;
+    out.uv = float3(in.uv * z, z);
     out.flatColor = in.color;
     out.flatOffset = in.offset;
     return out;
 }
 vertex Varyings pvr_vertex(VertexIn in [[stage_in]], constant Uniforms& u [[buffer(1)]]) {
     return pvrMakeVertex(in, u);
+}
+// Naomi 2 supplies object-space positions, normals and two sets of material
+// inputs. The light table is shared by all polygons in the submitted frame.
+struct N2VertexIn {
+    float3 position [[attribute(0)]];
+    float4 color [[attribute(1)]];
+    float4 offset [[attribute(2)]];
+    float2 uv [[attribute(3)]];
+    float4 color1 [[attribute(4)]];
+    float4 offset1 [[attribute(5)]];
+    float2 uv1 [[attribute(6)]];
+    float3 normal [[attribute(7)]];
+};
+struct N2Uniforms {
+    float4x4 modelView, normal, projection;
+    int2 envMapping;
+    int bumpMapping, lightModel;
+    float2 glossCoef;
+    int2 constantColor;
+};
+struct N2Light {
+    float4 color, direction, position;
+    int parallel, routing, dmode, smode;
+    int2 diffuse, specular;
+    float attnDistA, attnDistB, attnAngleA, attnAngleB;
+    int distAttnMode;
+    int padding[3];
+};
+struct N2LightModel {
+    N2Light lights[16];
+    float4 ambientBase[2], ambientOffset[2];
+    int2 ambientMaterialBase, ambientMaterialOffset;
+    int lightCount, useBaseOver, bumpId1, bumpId2;
+};
+void n2LightMaterial(thread float4& base, thread float4& offset, int area, float3 position, float3 normal,
+                     constant N2Uniforms& u, const device N2LightModel& model) {
+    if (u.constantColor[area]) return;
+    constexpr int specToOffset = 1, diffToOffset = 2, routeAlpha = 4, subtract = 8;
+    float3 diffuse = 0.0, specular = 0.0;
+    float3 reflected = reflect(normalize(position), normal);
+    for (int i = 0; i < model.lightCount && i < 16; ++i) {
+        const device N2Light& light = model.lights[i];
+        float3 color = light.color.rgb;
+        float3 direction = light.parallel ? light.direction.xyz : light.position.xyz - position;
+        float3 toLight = normalize(direction);
+        if (!light.parallel) {
+            if (light.attnDistA != 1.0 || light.attnDistB != 0.0) {
+                float d = length(direction);
+                if (!light.distAttnMode) d = 1.0 / d;
+                color *= saturate(d * light.attnDistB + light.attnDistA);
+            }
+            if (light.attnAngleA != 1.0 || light.attnAngleB != 0.0) {
+                float angle = 1.0 - max(0.0, dot(toLight, light.direction.xyz));
+                color *= saturate(angle * light.attnAngleB + light.attnAngleA);
+            }
+        }
+        float strength = (light.routing & subtract) ? -2.0 : 2.0;
+        if (light.diffuse[area]) {
+            float factor = strength;
+            if (light.dmode == 0) factor *= max(dot(normal, toLight), 0.0);
+            else if (light.dmode == 1) factor *= abs(dot(normal, toLight));
+            if (light.routing & routeAlpha) base.a += color.r * factor;
+            else if (light.routing & diffToOffset) specular += color * factor * base.rgb;
+            else diffuse += color * factor * base.rgb;
+        }
+        if (light.specular[area]) {
+            float factor = strength;
+            float cosine = dot(toLight, reflected);
+            if (light.smode == 0) factor *= saturate(powr(max(cosine, 0.0), u.glossCoef[area]));
+            else if (light.smode == 1) factor *= saturate(powr(abs(cosine), u.glossCoef[area]));
+            if (light.routing & routeAlpha) offset.a += color.r * factor;
+            else if (light.routing & specToOffset) specular += color * factor * offset.rgb;
+            else diffuse += color * factor * offset.rgb;
+        }
+    }
+    base.rgb = diffuse + model.ambientBase[area].rgb * (model.ambientMaterialBase[area] ? base.rgb : float3(1.0));
+    offset.rgb = specular + model.ambientOffset[area].rgb * (model.ambientMaterialOffset[area] ? offset.rgb : float3(1.0));
+    if (model.useBaseOver) offset += max(base - 1.0, 0.0);
+    base = saturate(base);
+    offset = saturate(offset);
+}
+N2VertexIn transformNaomi2(N2VertexIn in, constant N2Uniforms& u, const device N2LightModel* lights,
+                           bool textured, bool twoVolumes) {
+    float4 eye = u.modelView * float4(in.position, 1.0);
+    float3 normal = normalize(float3x3(u.normal[0].xyz, u.normal[1].xyz, u.normal[2].xyz) * in.normal);
+    if (!u.bumpMapping) {
+        n2LightMaterial(in.color, in.offset, 0, eye.xyz, normal, u, lights[u.lightModel]);
+        if (!textured) in.color += in.offset;
+        if (twoVolumes) {
+            n2LightMaterial(in.color1, in.offset1, 1, eye.xyz, normal, u, lights[u.lightModel]);
+            if (!textured) in.color1 += in.offset1;
+        }
+    }
+    if (u.envMapping.x) in.uv = saturate(in.uv + normal.xy * 0.5 + 0.5);
+    if (twoVolumes && u.envMapping.y) in.uv1 = saturate(in.uv1 + normal.xy * 0.5 + 0.5);
+    float4 p = u.projection * eye;
+    // The shared PVR path expects screen coordinates and reciprocal depth.
+    in.position = float3(p.xy / p.w, 1.0 / p.w);
+    return in;
+}
+vertex Varyings pvr_naomi2_vertex(N2VertexIn input [[stage_in]], constant Uniforms& u [[buffer(1)]],
+                                  constant N2Uniforms& n2 [[buffer(2)]], const device N2LightModel* lights [[buffer(3)]]) {
+    N2VertexIn v = transformNaomi2(input, n2, lights, u.flags.x != 0, false);
+    return pvrMakeVertex(VertexIn{v.position, v.color, v.offset, v.uv}, u);
 }
 struct FragmentOut { float4 color [[color(0)]]; float depth [[depth(any)]]; };
 float4 paletteSample(texture2d<float> tex, sampler samp, texture2d<float> palette, float2 uv, uint base) {
@@ -69,9 +170,9 @@ FragmentOut pvrShade(Varyings in, constant Uniforms& u,
     if (u.flags2.z && in.position.x >= u.clip.x && in.position.y >= u.clip.y &&
         in.position.x <= u.clip.z && in.position.y <= u.clip.w) discard_fragment();
     float z = max(in.uv.z, 1e-20);
-    float actualZ = u.flags4.z ? 1.0 / z : z;
-    float4 color = u.flags4.x ? (u.flags4.z ? in.color : in.color / z) : in.flatColor;
-    float4 offset = u.flags4.x ? (u.flags4.z ? in.offset : in.offset / z) : in.flatOffset;
+    float actualZ = u.flags4.z ? z * in.position.w : z;
+    float4 color = u.flags4.x ? in.color / z : in.flatColor;
+    float4 offset = u.flags4.x ? in.offset / z : in.flatOffset;
     if (!u.flags.y) color.a = 1.0;
     float fogZ = clamp(u.values.z * actualZ, 1.0, 255.9999);
     float e = floor(log2(fogZ));
@@ -80,7 +181,7 @@ FragmentOut pvrShade(Varyings in, constant Uniforms& u,
     float fogFactor = fog.sample(fogSampler, float2((floor(m) + e * 16.0 + 0.5) / 128.0, 0.75 - fract(m) / 2.0)).r;
     if (u.flags2.w == 3) color = float4(u.fogColor.rgb, fogFactor);
     if (u.flags.x) {
-        float2 uv = u.flags4.z ? in.uv.xy : in.uv.xy / z;
+        float2 uv = in.uv.xy / z;
         float4 t = tex.sample(samp, uv, bias(u.values.w));
         if (u.flags4.y != 0)
             t = metalSampleReconstruction(tex, samp, palette, u.flags4.y, u.flags.z != 0,
@@ -135,7 +236,7 @@ fragment FragmentOut pvr_secondary(Varyings in [[stage_in]], constant Uniforms& 
     if (u.flags2.z && in.position.x >= u.clip.x && in.position.y >= u.clip.y &&
             in.position.x <= u.clip.z && in.position.y <= u.clip.w) discard_fragment();
     float z = max(in.uv.z, 1e-20);
-    float actualZ = u.flags4.z ? 1.0 / z : z;
+    float actualZ = u.flags4.z ? z * in.position.w : z;
     return {secondary.read(uint2(in.position.xy)), log2(1.0 + max(100000.0 * actualZ, -0.999999)) / 34.0};
 }
 struct MirrorOut { float4 color [[color(0)]]; float depthMirror [[color(1)]]; float depth [[depth(any)]]; };

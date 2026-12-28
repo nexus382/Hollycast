@@ -1,0 +1,350 @@
+{
+  "snapshot_date": "2026-12-28",
+  "flycast_repository": "https://github.com/flyinghead/flycast",
+  "branch": "dev",
+  "hollycast_base": "b769bf3ab7c357b3c720e15aa20f8af8a5b4bb53",
+  "previous_ledger": "docs/upstream/flycast-2026-10-27.json",
+  "last_master_ledger": "docs/upstream/flycast-master-2026-12-25.json",
+  "selection_rule": "PRs merged into Flycast dev since the previous dev snapshot, excluding the most recent seven days by GitHub mergedAt. Preserve earlier master imports. This is a PR selection, not a full branch merge.",
+  "cutoff_utc": "2026-12-21T22:14:06Z",
+  "range": {
+    "base": "917a7552f9919162943438b47d4727871e876cc0",
+    "head": "4dcfd9a4d25f61242cb192a65f4aa7dba5614fb5",
+    "observed_head": "fca27f0acddac84e997ecf4bfb2e6e12a8df8ecc"
+  },
+  "pull_requests": [
+    {
+      "number": 2589,
+      "merged_at": "2026-11-01T17:02:41Z",
+      "sha": "13cfe43858d79c872dbe26346fa448ce94e72b8e",
+      "subject": "Crowdin Translations",
+      "disposition": "adapted",
+      "reason": "Apply shared translation edits while retaining Hollycast support for .lst files."
+    },
+    {
+      "number": 2592,
+      "merged_at": "2026-11-01T17:03:11Z",
+      "sha": "973e569a7dc8cef62a7777428e55e526f804332f",
+      "subject": "picotcp: fix double free racing pico_enqueue() with the pico thread",
+      "disposition": "applied",
+      "reason": "Initialize the shared queue mutex early and return the queue size captured under the lock."
+    },
+    {
+      "number": 2593,
+      "merged_at": "2026-11-01T17:03:33Z",
+      "sha": "7b1df94c8e501f4d9ce97a90a60fe1660cadfc05",
+      "subject": "picoppp: don't terminate when shutting down a disconnected host socket",
+      "disposition": "applied",
+      "reason": "Use nonthrowing close and shutdown on disconnected host sockets."
+    },
+    {
+      "number": 2594,
+      "merged_at": "2026-11-01T17:03:53Z",
+      "sha": "f86e4c6ea47d2d0d5f4543ceed0f9a38a2cbafe7",
+      "subject": "picotcp: don't connect a socket whose quad is already in use",
+      "disposition": "applied",
+      "reason": "Detect duplicate socket tuples and retry with a free local port."
+    },
+    {
+      "number": 2595,
+      "merged_at": "2026-11-01T17:04:13Z",
+      "sha": "6a6038f910c0437acf516f9696cb13487399a8a6",
+      "subject": "picotcp: make room for more than ~1,000 timers",
+      "disposition": "applied",
+      "reason": "Expand the picoTCP timer heap capacity."
+    },
+    {
+      "number": 2596,
+      "merged_at": "2026-11-01T17:04:39Z",
+      "sha": "800d0ec2d86794e670a6f1fba900c1b62f7f0ed0",
+      "subject": "Added arm64-linux build to CI",
+      "disposition": "adapted",
+      "reason": "Build and test a standalone Linux ARM64 AppImage in the main CI matrix. Keep the separate ARM64 Libretro job and existing x64 updater feed."
+    },
+    {
+      "number": 2598,
+      "merged_at": "2026-11-04T17:34:35Z",
+      "sha": "a14c02e2bd571a737d008e6711cc1442c16e48f4",
+      "subject": "libretro: enable the Vulkan device extensions the frontend requires",
+      "disposition": "applied",
+      "reason": "Enable the Vulkan device extensions requested by the Libretro frontend."
+    },
+    {
+      "number": 2586,
+      "merged_at": "2026-11-08T17:11:37Z",
+      "sha": "9f4ad6d6dbd6e381313738886bc40e9fb7e54af1",
+      "subject": "android: update oboe and project",
+      "disposition": "adapted",
+      "reason": "Update Oboe, Gradle, AGP, JDK, NDK and compile SDK. Keep target SDK 36 until the Android 17 LAN permission flow is available."
+    },
+    {
+      "number": 2601,
+      "merged_at": "2026-11-10T18:07:32Z",
+      "sha": "e36b2e5262c0d6d8237de89cf2c4db55902f891a",
+      "subject": "Crowdin Translations",
+      "disposition": "already_present",
+      "reason": "The Traditional Chinese browser help already covers .bin and .dat as well as .lst, which Hollycast still supports."
+    },
+    {
+      "number": 2602,
+      "merged_at": "2026-11-10T18:07:53Z",
+      "sha": "ff777dde1a0b9324dac1efe971594e6e6fa78313",
+      "subject": "ci: update setup-sentry-cli action",
+      "disposition": "not_applicable",
+      "reason": "Hollycast has no setup-sentry-cli step or Sentry symbol upload."
+    },
+    {
+      "number": 2605,
+      "merged_at": "2026-11-12T16:15:32Z",
+      "sha": "b4d21beb2a51d08a053256ca46c253815f1eaea9",
+      "subject": "Crowdin Translations",
+      "disposition": "adapted",
+      "reason": "Merge German and Romanian shared text and Android resources. Register Romanian in the language menu and resource bundle."
+    },
+    {
+      "number": 2603,
+      "merged_at": "2026-11-12T16:31:52Z",
+      "sha": "501f32d1467446e44bb0000c61f8424c6172141c",
+      "subject": "android: show VMU screen on secondary display",
+      "disposition": "adapted",
+      "reason": "Use the synchronized Android VMU frames for a second display and expose scaling in the OSD settings. Exclude Android from host Apple CMake settings."
+    },
+    {
+      "number": 2622,
+      "merged_at": "2026-11-21T15:12:05Z",
+      "sha": "8f6d7b9833bf795e70eec92213cbb324374a0fdd",
+      "subject": "Crowdin Translations",
+      "disposition": "adapted",
+      "reason": "Merge Spanish translations for shared keys and Android resources."
+    },
+    {
+      "number": 2625,
+      "merged_at": "2026-11-22T15:58:35Z",
+      "sha": "bae9a5af572bffbca7f7261dc91e974dc5931b07",
+      "subject": "achievements: log RA events and Discord rich presence",
+      "disposition": "already_present",
+      "reason": "Hollycast already logs unlock, completion, presence and unload events and updates Discord through a synchronized, rate-limited presence cache."
+    },
+    {
+      "number": 2624,
+      "merged_at": "2026-11-22T16:01:40Z",
+      "sha": "50bc3ce45ede1d65c363cffad930b95cc55643e5",
+      "subject": "Fix Ghost Blade, Pier Solar and Ganryu copy protection",
+      "disposition": "adapted",
+      "reason": "Support MCN and per-track ISRC replies. Enable full MMU for T65181N and for Ganryu identified by its product and volume IDs without changing save names."
+    },
+    {
+      "number": 2629,
+      "merged_at": "2026-11-23T12:49:42Z",
+      "sha": "b448d30465f0e6a427f91c903ddc015d9005e1ff",
+      "subject": "Crowdin Translations",
+      "disposition": "adapted",
+      "reason": "Merge applicable catalog updates by message and context, preserving Hollycast translations and placeholder signatures."
+    },
+    {
+      "number": 2631,
+      "merged_at": "2026-11-23T12:50:18Z",
+      "sha": "73476f48fbb0a066007241b75c4c6d98e253aa19",
+      "subject": "maple: stop the DMA at an invalid destination address",
+      "disposition": "applied",
+      "reason": "Stop Maple DMA when the destination is invalid in non-strict mode."
+    },
+    {
+      "number": 2632,
+      "merged_at": "2026-11-23T12:50:48Z",
+      "sha": "40e9377fa9505fd408e970f83615bd1e47e370fa",
+      "subject": "cheats: fix Sturmwind boot with built-in cheats",
+      "disposition": "adapted",
+      "reason": "Keep chained built-in conditions together for Sturmwind and preserve guarded fixes when replacing user cheats."
+    },
+    {
+      "number": 2634,
+      "merged_at": "2026-11-24T15:02:59Z",
+      "sha": "0757d41c53522fabcd19afe11550077ab4b0ef6c",
+      "subject": "ci: use netbsd 11.1",
+      "disposition": "applied",
+      "reason": "Use NetBSD 11.1 in the BSD build matrix."
+    },
+    {
+      "number": 2635,
+      "merged_at": "2026-11-24T15:04:08Z",
+      "sha": "82e41b8a54b07ec1d68f8be3a3a5f716c8e55b0e",
+      "subject": "cheats: fix Yopaz 3D in Orion's Puzzle Collection",
+      "disposition": "applied",
+      "reason": "Apply the Yopaz 3D fix only when both expected instructions match."
+    },
+    {
+      "number": 2643,
+      "merged_at": "2026-12-01T15:28:17Z",
+      "sha": "b52d0c543439405bd2c8702218b8d65f94cfce14",
+      "subject": "Crowdin Translations",
+      "disposition": "adapted",
+      "reason": "Apply additional Spanish text and retain Hollycast branding."
+    },
+    {
+      "number": 2640,
+      "merged_at": "2026-12-01T15:29:02Z",
+      "sha": "061bcf3cb210df4f1d4d1fb10c6f54e2d2730e81",
+      "subject": "Update to DreamPicoPort-API v1.1.2",
+      "disposition": "applied",
+      "reason": "Pin DreamPicoPort-API to v1.1.2."
+    },
+    {
+      "number": 2642,
+      "merged_at": "2026-12-01T15:29:26Z",
+      "sha": "59683e0f276c3ab84b25c582212c469be2f61ecd",
+      "subject": "cfg: don't save options without a name",
+      "disposition": "adapted",
+      "reason": "Skip unnamed options alongside deferred saves. Exercise an unnamed option without relying on a Libretro-only setting."
+    },
+    {
+      "number": 2563,
+      "merged_at": "2026-12-03T13:11:20Z",
+      "sha": "b5141d53ebc7a13ab6c43a5d164bd9960bfe8f89",
+      "subject": "Metal renderer for macOS",
+      "disposition": "adapted",
+      "reason": "Integrate Naomi 2 geometry and lighting, modifier volumes and high-refresh presentation with the existing native Metal backend, MetalFX and shader chain."
+    },
+    {
+      "number": 2649,
+      "merged_at": "2026-12-03T13:12:09Z",
+      "sha": "e5acab2d5a52fd8c6390a87d1dc7ed24da7512b9",
+      "subject": "sdl: defer game loading until the outer UI loop",
+      "disposition": "adapted",
+      "reason": "Defer SDL file opens and drops until the outer frame loop. Respect shutdown and save protection prompts."
+    },
+    {
+      "number": 2650,
+      "merged_at": "2026-12-03T13:12:38Z",
+      "sha": "50ec28ee62ab5c45c156945a56d4cc1e2f804a4f",
+      "subject": "Crowdin Translations",
+      "disposition": "adapted",
+      "reason": "Merge the Spanish catalog refresh on matching keys."
+    },
+    {
+      "number": 2652,
+      "merged_at": "2026-12-05T11:18:04Z",
+      "sha": "f9299e93cc53a100765bf6cc207daf234150589a",
+      "subject": "metal: show the Metal version in About, translate the macOS 12 message",
+      "disposition": "adapted",
+      "reason": "Report the Metal and driver versions and extract Objective-C++ messages. Keep the native backend’s existing OS support."
+    },
+    {
+      "number": 2654,
+      "merged_at": "2026-12-05T11:20:21Z",
+      "sha": "1552e055c2f68d126d31e41356e459a0af7b3fa6",
+      "subject": "Crowdin Translations",
+      "disposition": "adapted",
+      "reason": "Merge German and Romanian catalog corrections."
+    },
+    {
+      "number": 2653,
+      "merged_at": "2026-12-06T16:12:52Z",
+      "sha": "b763392ea8b10ceb9a379719d55c0d7bf11a2457",
+      "subject": "metal: present on a separate command queue",
+      "disposition": "adapted",
+      "reason": "Use a separate Metal presentation queue with GPU synchronization and asynchronous completion."
+    },
+    {
+      "number": 2661,
+      "merged_at": "2026-12-10T18:37:40Z",
+      "sha": "29a2913669a406137c8b767e141c3d94ee64ef5f",
+      "subject": "Crowdin Translations",
+      "disposition": "already_present",
+      "reason": "Both Brazilian Portuguese custom texture diagnostics already have Hollycast translations."
+    },
+    {
+      "number": 2664,
+      "merged_at": "2026-12-10T18:38:15Z",
+      "sha": "e444bdbca483043cdf63e5628b15032050a13cb5",
+      "subject": "macos: sync moltenvk version with ci",
+      "disposition": "applied",
+      "reason": "Match the macOS project generator to the Khronos MoltenVK v1.4.2 release used in CI."
+    },
+    {
+      "number": 2660,
+      "merged_at": "2026-12-11T11:58:06Z",
+      "sha": "003a77fb0713e77ef12c4d1aad887864f6cf5fb8",
+      "subject": "renderers: replace native depth interpolation with normalize position",
+      "disposition": "adapted",
+      "reason": "Replace native depth interpolation with vertex position scaling across renderers, shader caches, settings and Libretro, preserving legacy settings."
+    },
+    {
+      "number": 2665,
+      "merged_at": "2026-12-11T11:58:41Z",
+      "sha": "7dad76187ae31e1d97e5b32a2269442eb7e39dae",
+      "subject": "aw: decrypt with lookup tables",
+      "disposition": "adapted",
+      "reason": "Use the Atomiswave cartridge lookup tables and include the pre-cutoff one-byte read fix 1fc010c."
+    },
+    {
+      "number": 2669,
+      "merged_at": "2026-12-12T10:13:12Z",
+      "sha": "b99fcada5eda597d82e011285480a9e0143fd19a",
+      "subject": "Crowdin Translations",
+      "disposition": "adapted",
+      "reason": "Use the corrected Spanish label for Reset."
+    },
+    {
+      "number": 2671,
+      "merged_at": "2026-12-14T12:33:53Z",
+      "sha": "2790586d6d816040fc5f22a6b2c0c776cf256d4e",
+      "subject": "Fix/arm7 rsb carry",
+      "disposition": "adapted",
+      "reason": "Use reverse subtraction with no-borrow carry on x64 and ARM64. Cover zero and the x64 PC source."
+    },
+    {
+      "number": 2674,
+      "merged_at": "2026-12-16T11:56:41Z",
+      "sha": "c30ce7195d8134685f4ba5054c1218fbc4c0057f",
+      "subject": "picotcp: queue both halves of a split TCP segment, or one is never retransmitted",
+      "disposition": "applied",
+      "reason": "Keep both halves of split TCP segments queued for retransmission."
+    },
+    {
+      "number": 2673,
+      "merged_at": "2026-12-17T16:41:00Z",
+      "sha": "a7babb31b3558cb91df46790f6817ee513aeef85",
+      "subject": "Crowdin Translations",
+      "disposition": "adapted",
+      "reason": "Merge the final pre-cutoff Crowdin translations for common strings and the new display and rendering controls."
+    },
+    {
+      "number": 2680,
+      "merged_at": "2026-12-20T11:03:33Z",
+      "sha": "09efa7007b10adf95c970cd078ebacc1b219dedd",
+      "subject": "vulkan: reuse command pool allocations for per-frame texture uploads",
+      "disposition": "applied",
+      "reason": "Reuse the Vulkan command pool for frame texture uploads."
+    },
+    {
+      "number": 2682,
+      "merged_at": "2026-12-20T11:04:16Z",
+      "sha": "aba0a502c76a27903dde4235baff9d4338264f0e",
+      "subject": "rzip: inflate whole snapshots with two temporary workers",
+      "disposition": "adapted",
+      "reason": "Inflate full-size snapshot chunks with two temporary workers and the caller. Preserve streaming, short-block recovery, size limits and failure reporting."
+    },
+    {
+      "number": 2700,
+      "merged_at": "2026-12-20T11:06:07Z",
+      "sha": "4dcfd9a4d25f61242cb192a65f4aa7dba5614fb5",
+      "subject": "arm7: size the recompiler's entry point index from ARAM_SIZE_MAX",
+      "disposition": "adapted",
+      "reason": "Derive ARM7 dispatcher index widths and the x64 mask from ARAM_SIZE_MAX and check memory sizes at compile time."
+    }
+  ],
+  "held_for_age": [
+    2701,
+    2702,
+    2704,
+    2705,
+    2706,
+    2708,
+    2710,
+    2711,
+    2712,
+    2713,
+    2714
+  ]
+}

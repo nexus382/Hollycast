@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "metal_modvol.h"
@@ -40,7 +41,16 @@ void MetalModifierVolumes::Init(id<MTLDevice> nativeDevice)
         id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
         if (!pipeline)
             throw RendererException(std::string("Metal modifier pipeline: ") + error.localizedDescription.UTF8String);
-        if (final == 0) geometryPipeline = pipeline; else if (final == 1) finalPipeline = pipeline; else clearPipeline = pipeline;
+        if (final == 0) {
+            geometryPipeline = pipeline;
+            descriptor.vertexFunction = [library newFunctionWithName:@"modifierNaomi2Vertex"];
+            naomi2Pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+            if (!naomi2Pipeline) throw RendererException(metalErrorMessage("Metal Naomi 2 modifier pipeline failed", error));
+        } else if (final == 1) {
+            finalPipeline = pipeline;
+        } else {
+            clearPipeline = pipeline;
+        }
     }
     for (int mode = 0; mode < ModeCount; ++mode) {
         MTLStencilDescriptor *stencil = [MTLStencilDescriptor new];
@@ -66,6 +76,7 @@ void MetalModifierVolumes::Term()
 {
     states.fill(nil);
     geometryPipeline = nil;
+    naomi2Pipeline = nil;
     finalPipeline = nil;
     clearPipeline = nil;
     device = nil;
@@ -78,22 +89,16 @@ void MetalModifierVolumes::Draw(id<MTLRenderCommandEncoder> encoder, const rend_
     id<MTLBuffer> vertices = [device newBufferWithBytes:context.modtrig.data()
         length:context.modtrig.size() * sizeof(ModTriangle) options:MTLResourceStorageModeShared];
     if (!vertices) throw RendererException("Metal modifier-volume allocation failed");
-    [encoder setRenderPipelineState:geometryPipeline];
     [encoder setVertexBuffer:vertices offset:0 atIndex:0];
     [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
     ModUniforms uniforms {};
     std::memcpy(&uniforms.matrix, &matrices.GetNormalMatrix()[0][0], sizeof(uniforms.matrix));
-    uniforms.flags.y = config::NativeDepthInterpolation;
-    int base = -1;
+    uniforms.flags.y = !settings.platform.isNaomi2() && config::ScaleVertexPos;
     const auto bind = [&](Mode mode) {
         [encoder setDepthStencilState:states[mode]];
         [encoder setStencilReferenceValue:mode == Final ? 0x81 : mode == Or ? 2 : mode >= Inclusion ? 1 : 0];
     };
-    for (int i = first; i < first + count; ++i) {
-        const ModifierVolumeParam& param = context.global_param_mvo[i];
-        if (!param.count) continue;
-        if (param.isNaomi2()) throw RendererException("Native Metal does not yet support Naomi 2 modifier volumes");
-        if (base == -1) base = param.first;
+    const auto drawVolume = [&](const ModifierVolumeParam& param, Mode mode, u32 start, u32 triangles) {
         Rect clip {};
         TileClipping tile = matrices.getTileClip(param.tileclip, clip);
         Rect scissor = matrices.getBaseScissor();
@@ -101,21 +106,29 @@ void MetalModifierVolumes::Draw(id<MTLRenderCommandEncoder> encoder, const rend_
         int x = std::clamp(scissor.origin.x, 0, width), y = std::clamp(scissor.origin.y, 0, height);
         int right = std::clamp(scissor.origin.x + scissor.size.x, x, width);
         int bottom = std::clamp(scissor.origin.y + scissor.size.y, y, height);
-        if (right <= x || bottom <= y) continue;
+        if (right <= x || bottom <= y) return;
         [encoder setScissorRect:MTLScissorRect{(NSUInteger)x,(NSUInteger)y,(NSUInteger)(right-x),(NSUInteger)(bottom-y)}];
         uniforms.flags.x = tile == TileClipping::Inside;
         uniforms.clip = simd_make_float4(clip.origin.x, clip.origin.y,
             clip.origin.x + clip.size.x, clip.origin.y + clip.size.y);
+        metalBindModifierGeometry(encoder, context, param, geometryPipeline, naomi2Pipeline);
         [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
         [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
         [encoder setCullMode:metalModvolCullMode(param.isp.CullMode)];
-        bind(!param.isp.VolumeLast && param.isp.DepthMode > 0 ? Or : Xor);
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:param.first*3 vertexCount:param.count*3];
+        bind(mode);
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:start*3 vertexCount:triangles*3];
+    };
+    int groupFirst = first;
+    for (int i = first; i < first + count; ++i) {
+        const auto& param = context.global_param_mvo[i];
+        if (!param.count) continue;
+        if (size_t(param.first) + param.count > context.modtrig.size())
+            throw RendererException("Metal modifier range is invalid");
+        drawVolume(param, !param.isp.VolumeLast && param.isp.DepthMode > 0 ? Or : Xor, param.first, param.count);
         if (param.isp.DepthMode == 1 || param.isp.DepthMode == 2) {
-            bind(param.isp.DepthMode == 1 ? Inclusion : Exclusion);
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:base*3
-                        vertexCount:(param.first+param.count-base)*3];
-            base = -1;
+            metalReplayModifierGroup(context.global_param_mvo.data(), groupFirst, i,
+                    param.isp.DepthMode == 1 ? Inclusion : Exclusion, drawVolume);
+            groupFirst = i + 1;
         }
     }
     if (!finalize) return;

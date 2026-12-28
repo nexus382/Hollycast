@@ -1,3 +1,4 @@
+# Portions Copyright 2026 The Hollycast Authors
 msgid ""
 msgstr ""
 "Project-Id-Version: flycast\n"
@@ -881,14 +882,6 @@ msgstr ""
 
 #: core/ui/settings_video.cpp:332
 msgid "Helps with texture bleeding case when upscaling. Disabling it can help if pixels are warping when upscaling in 2D games (MVC2, CVS, KOF, etc.)"
-msgstr ""
-
-#: core/ui/settings_video.cpp:333
-msgid "Native Depth Interpolation"
-msgstr ""
-
-#: core/ui/settings_video.cpp:334
-msgid "Helps with texture corruption and depth issues on AMD GPUs. Can also help Intel GPUs in some cases."
 msgstr ""
 
 #: core/ui/settings_video.cpp:335
@@ -2952,3 +2945,57 @@ msgstr ""
 msgid "Not supported on Switch"
 msgstr ""
 
+#: core/ui/settings_osd_tab.cpp:543
+msgid "Show VMU on Secondary Display"
+msgstr "在第二屏幕顯示 VMU"
+
+#: core/ui/settings_osd_tab.cpp:544
+msgid "Show the VMU LCD screen of controller A on the secondary display, if any"
+msgstr "有第二屏幕時，在該屏幕上顯示控制器 A 的 VMU 液晶屏幕畫面。"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Fit"
+msgstr "符合屏幕"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Integer"
+msgstr "整數縮放"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Stretch"
+msgstr "延展"
+
+#: core/ui/settings_osd_tab.cpp:551
+msgid "Secondary Display Scaling"
+msgstr "第二屏幕縮放"
+
+#: core/ui/settings_osd_tab.cpp:560
+msgid "Scale the VMU screen to fill as much of the display as possible while keeping its aspect ratio"
+msgstr "維持長寬比並盡可能放大 VMU 畫面。"
+
+#: core/ui/settings_osd_tab.cpp:561
+msgid "Scale the VMU screen by the largest whole number that fits, for evenly sized pixels"
+msgstr "以屏幕可容納的最大整數倍放大 VMU 畫面，使像素大小一致。"
+
+#: core/ui/settings_osd_tab.cpp:562
+msgid "Stretch the VMU screen to fill the whole display, ignoring its aspect ratio"
+msgstr "忽略長寬比，將 VMU 畫面延展至全屏幕。"
+
+#: core/ui/settings_osd_tab.cpp:567
+msgid "Choose how the VMU fills the secondary display."
+msgstr "選擇 VMU 畫面在第二屏幕上的顯示方式。"
+
+#: core/ui/settings_video_tab.cpp:1441
+msgid "Scale Vertex Position"
+msgstr "縮放頂點位置"
+
+#: core/ui/settings_video_tab.cpp:1445
+msgid "Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases."
+msgstr "有助於解決 AMD 和 Mali GPU 的紋理損毀與深度問題，有時對其他 GPU 也有幫助。"
+
+#: core/ui/settings_video_tab.cpp:892
+msgid ""
+"Duplicate Frames\n"
+"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
+"Available with Vulkan or Metal when VSync is enabled and VRR and Smooth Frame Pacing are off."
+msgstr "重複影格\n在更新率至少為 120 Hz 的屏幕上重複影格，讓畫面更流暢。\n使用 Vulkan 或 Metal 時，開啟垂直同步並關閉 VRR 和影格節奏平滑功能即可使用。"

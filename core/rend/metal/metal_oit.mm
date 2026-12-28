@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "hw/pvr/Renderer_if.h"
 #include "metal_oit.h"
@@ -26,7 +27,7 @@ void MetalOITBuffers::init(id<MTLDevice> dev, int width, int height, size_t node
     maxCapacity = std::min({nodeBudgetBytes / sizeof(MetalOITNode), (size_t)dev.maxBufferLength / sizeof(MetalOITNode), (size_t)UINT32_MAX});
     if (maxCapacity == 0 || (uint64_t)width * height * sizeof(uint32_t) > dev.maxBufferLength)
         throw RendererException("Metal per-pixel buffer budget or device limit is too small");
-    if (!clearPipeline || !resolvePipeline || !modifierPipeline) {
+    if (!clearPipeline || !resolvePipeline || !modifierPipeline || !naomi2ModifierPipeline) {
     NSError *error = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:metalOITShaderSource] options:nil error:&error];
     if (!lib) throw RendererException(metalErrorMessage("Metal per-pixel shader compilation failed", error));
@@ -43,6 +44,9 @@ void MetalOITBuffers::init(id<MTLDevice> dev, int width, int height, size_t node
     p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8; p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     modifierPipeline = [dev newRenderPipelineStateWithDescriptor:p error:&error];
     if (!modifierPipeline) throw RendererException(metalErrorMessage("Metal translucent modifier pipeline failed", error));
+    p.vertexFunction = [modifierLibrary newFunctionWithName:@"modifierNaomi2Vertex"];
+    naomi2ModifierPipeline = [dev newRenderPipelineStateWithDescriptor:p error:&error];
+    if (!naomi2ModifierPipeline) throw RendererException(metalErrorMessage("Metal Naomi 2 translucent modifier pipeline failed", error));
     }
     headBuffer = [dev newBufferWithLength:(size_t)width * height * sizeof(uint32_t) options:MTLResourceStorageModeShared];
     controlBuffer = [dev newBufferWithLength:sizeof(MetalOITControl) options:MTLResourceStorageModeShared];
@@ -103,9 +107,8 @@ void MetalOITBuffers::modifiers(id<MTLCommandQueue> queue, id<MTLTexture> color,
     if (!vertices) throw RendererException("Metal per-pixel modifier geometry allocation failed");
     ModUniforms u {};
     std::memcpy(&u.matrix, &matrices.GetNormalMatrix()[0][0], sizeof(u.matrix));
-    u.flags.y = config::NativeDepthInterpolation;
+    u.flags.y = !settings.platform.isNaomi2() && config::ScaleVertexPos;
     auto drawVolume = [&](const ModifierVolumeParam& param, unsigned mode, u32 start, u32 triangles) {
-        if (param.isNaomi2()) throw RendererException("Metal per-pixel Naomi 2 modifier volume is not supported");
         Rect clip {glm::ivec2(0),glm::ivec2(0)};
         TileClipping tile = matrices.getTileClip(param.tileclip,clip);
         Rect scissor = matrices.getBaseScissor();
@@ -121,26 +124,29 @@ void MetalOITBuffers::modifiers(id<MTLCommandQueue> queue, id<MTLTexture> color,
         pass.depthAttachment.texture=depth; pass.depthAttachment.loadAction=MTLLoadActionLoad; pass.depthAttachment.storeAction=MTLStoreActionStore;
         pass.stencilAttachment.texture=depth; pass.stencilAttachment.loadAction=MTLLoadActionLoad; pass.stencilAttachment.storeAction=MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:pass];
-        [enc setRenderPipelineState:modifierPipeline]; [enc setVertexBuffer:vertices offset:0 atIndex:0];
+        metalBindModifierGeometry(enc, context, param, modifierPipeline, naomi2ModifierPipeline);
+        [enc setVertexBuffer:vertices offset:0 atIndex:0];
         [enc setVertexBytes:&u length:sizeof(u) atIndex:1]; [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
         [enc setFragmentBytes:&mode length:sizeof(mode) atIndex:2];
         [enc setFragmentBuffer:nodeBuffer offset:0 atIndex:3]; [enc setFragmentBuffer:headBuffer offset:0 atIndex:4]; [enc setFragmentBuffer:controlBuffer offset:0 atIndex:5];
         [enc setFrontFacingWinding:MTLWindingCounterClockwise]; [enc setCullMode:metalModvolCullMode(param.isp.CullMode)];
         [enc setScissorRect:MTLScissorRect{(NSUInteger)x,(NSUInteger)y,(NSUInteger)(right-x),(NSUInteger)(bottom-y)}];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:start*3 vertexCount:triangles*3];
-        [enc endEncoding]; if (track) track(command); [command commit]; [command waitUntilCompleted];
-        if (command.status != MTLCommandBufferStatusCompleted) throw RendererException(metalErrorMessage("Metal per-pixel modifier pass failed",command.error));
+        // The resolve pass follows on this queue and reads the counters back.
+        // No CPU-side result is needed between individual modifier volumes.
+        [enc endEncoding];
+        if (track) track(command);
+        [command commit];
     };
-    int base=-1;
+    int groupFirst = first;
     for (int i=first;i<first+count;i++) {
         const ModifierVolumeParam& p=params[i]; if (!p.count) continue;
-        if (p.first + p.count > context.modtrig.size()) throw RendererException("Metal per-pixel modifier range is invalid");
-        if (base<0) base=p.first;
+        if (size_t(p.first) + p.count > context.modtrig.size()) throw RendererException("Metal per-pixel modifier range is invalid");
         unsigned mode=(!p.isp.VolumeLast && p.isp.DepthMode>0) ? 1 : 0;
         drawVolume(p,mode,p.first,p.count);
         if (p.isp.DepthMode==1 || p.isp.DepthMode==2) {
-            drawVolume(p,p.isp.DepthMode==1 ? 2 : 3,base,p.first+p.count-base);
-            base=-1;
+            metalReplayModifierGroup(params, groupFirst, i, p.isp.DepthMode == 1 ? 2u : 3u, drawVolume);
+            groupFirst = i + 1;
         }
     }
 }

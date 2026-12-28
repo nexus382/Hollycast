@@ -40,6 +40,7 @@ struct alignas(16) Uniforms {
     simd_uint4 flags, flags2, flags3, flags4;
 };
 static_assert(sizeof(Uniforms) == 224, "Metal uniform layout mismatch");
+static_assert(sizeof(N2Light) == 112 && sizeof(N2LightModel) == 1888, "Metal light table layout mismatch");
 
 struct OITGpuTiming {
     std::atomic<u64> elapsed {0};
@@ -84,7 +85,7 @@ protected:
 private:
     id<MTLRenderPipelineState> pipeline(u32 src, u32 dst, bool depthOnly = false,
             bool mirror = false, bool mirrorWrite = false, bool collect = false, bool colorStage = false,
-            bool secondarySource = false);
+            bool secondarySource = false, bool naomi2 = false);
     void draw(id<MTLRenderCommandEncoder> enc, id<MTLBuffer> indices, const PolyParam& poly,
               u32 first, u32 count, MTLPrimitiveType primitive, bool punch, bool sorted, bool depthOnly = false,
               bool mirror = false, MetalOITBuffers *oit = nullptr, id<MTLTexture> opaqueDepth = nil, u32 sequence = 0,
@@ -99,6 +100,7 @@ private:
     rend_context *renderContext = nullptr;
     TransformMatrix matrices { true };
     id<MTLLibrary> library = nil, oitLibrary = nil;
+    id<MTLBuffer> lightModels = nil;
     const bool perPixel;
     MetalRenderTargets targets;
     MetalTemporalUpscaler temporal;
@@ -154,6 +156,7 @@ void MetalRenderer::Term() {
     shaderChain.reset();
     modifiers.Term(); clearTextureCache(); clearGpuPreloadedTextures();
     geometryUploads.clear();
+    lightModels = nil;
     performance_overlay::setGpuTimingSupported(false);
     pvrTimingEvidence.reset();
     regularSecondary = nil; regularSecondaryCopy = nil;
@@ -176,6 +179,15 @@ void MetalRenderer::Process(TA_context *ctx) {
         MetalContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
     // Use degenerate indices for strip joins; no primitive-restart state is required.
     ta_parse(ctx, false);
+    // A submitted command retains its own table while the TA starts the next frame.
+    const auto& models = renderContext->lightModels;
+    if (!models.empty()) {
+        lightModels = [MetalContext::Instance()->GetDevice() newBufferWithBytes:models.data()
+                       length:models.size() * sizeof(N2LightModel) options:MTLResourceStorageModeShared];
+        if (!lightModels) throw RendererException("Metal Naomi 2 light table allocation failed");
+    } else {
+        lightModels = nil;
+    }
     // Allocate a fresh immutable table so queued frames never see later register updates.
     if (updatePalette || !palette) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1024 height:1 mipmapped:NO];
@@ -197,8 +209,8 @@ void MetalRenderer::Process(TA_context *ctx) {
     }
 }
 
-id<MTLRenderPipelineState> MetalRenderer::pipeline(u32 src, u32 dst, bool depthOnly, bool mirror, bool mirrorWrite, bool collect, bool colorStage, bool secondarySource) {
-    unsigned key = src * 8 + dst + (depthOnly ? 64 : 0) + (mirror ? 128 : 0) + (mirrorWrite ? 256 : 0) + (collect ? 512 : 0) + (colorStage ? 1024 : 0) + (secondarySource ? 2048 : 0);
+id<MTLRenderPipelineState> MetalRenderer::pipeline(u32 src, u32 dst, bool depthOnly, bool mirror, bool mirrorWrite, bool collect, bool colorStage, bool secondarySource, bool naomi2) {
+    unsigned key = src * 8 + dst + (depthOnly ? 64 : 0) + (mirror ? 128 : 0) + (mirrorWrite ? 256 : 0) + (collect ? 512 : 0) + (colorStage ? 1024 : 0) + (secondarySource ? 2048 : 0) + (naomi2 ? 4096 : 0);
     auto found = pipelines.find(key);
     if (found != pipelines.end()) return found->second;
     static const MTLBlendFactor source[] = { MTLBlendFactorZero, MTLBlendFactorOne,
@@ -211,7 +223,9 @@ id<MTLRenderPipelineState> MetalRenderer::pipeline(u32 src, u32 dst, bool depthO
         MTLBlendFactorDestinationAlpha, MTLBlendFactorOneMinusDestinationAlpha };
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     id<MTLLibrary> activeLibrary = (collect || colorStage) ? oitLibrary : library;
-    d.vertexFunction = [activeLibrary newFunctionWithName:(collect || colorStage) ? @"pvr_oit_vertex" : @"pvr_vertex"];
+    NSString *vertex = (collect || colorStage) ? (naomi2 ? @"pvr_naomi2_oit_vertex" : @"pvr_oit_vertex")
+                                               : (naomi2 ? @"pvr_naomi2_vertex" : @"pvr_vertex");
+    d.vertexFunction = [activeLibrary newFunctionWithName:vertex];
     d.fragmentFunction = [activeLibrary newFunctionWithName:collect ? @"pvr_collect" : colorStage ? (mirror ? @"pvr_oit_color_mirror" : @"pvr_oit_color") : mirror ? @"pvr_mirror" : secondarySource ? @"pvr_secondary" : @"pvr_fragment"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     d.colorAttachments[0].blendingEnabled = !depthOnly && !collect;
@@ -231,12 +245,16 @@ id<MTLRenderPipelineState> MetalRenderer::pipeline(u32 src, u32 dst, bool depthO
     v.attributes[1].format = MTLVertexFormatUChar4Normalized; v.attributes[1].offset = offsetof(Vertex, col);
     v.attributes[2].format = MTLVertexFormatUChar4Normalized; v.attributes[2].offset = offsetof(Vertex, spc);
     v.attributes[3].format = MTLVertexFormatFloat2; v.attributes[3].offset = offsetof(Vertex, u);
-    if (collect || colorStage) {
+    if (collect || colorStage || naomi2) {
         v.attributes[4].format = MTLVertexFormatUChar4Normalized; v.attributes[4].offset = offsetof(Vertex, col1);
         v.attributes[5].format = MTLVertexFormatUChar4Normalized; v.attributes[5].offset = offsetof(Vertex, spc1);
         v.attributes[6].format = MTLVertexFormatFloat2; v.attributes[6].offset = offsetof(Vertex, u1);
     }
-    for (int i = 0; i < ((collect || colorStage) ? 7 : 4); ++i) v.attributes[i].bufferIndex = 0;
+    if (naomi2) {
+        v.attributes[7].format = MTLVertexFormatFloat3;
+        v.attributes[7].offset = offsetof(Vertex, nx);
+    }
+    for (int i = 0; i < (naomi2 ? 8 : (collect || colorStage) ? 7 : 4); ++i) v.attributes[i].bufferIndex = 0;
     v.layouts[0].stride = sizeof(Vertex);
     d.vertexDescriptor = v;
     NSError *error = nil;
@@ -250,14 +268,13 @@ void MetalRenderer::draw(id<MTLRenderCommandEncoder> enc, id<MTLBuffer> indices,
         const PolyParam& p, u32 first, u32 count, MTLPrimitiveType primitive, bool punch, bool sorted, bool depthOnly,
         bool mirror, MetalOITBuffers *oit, id<MTLTexture> opaqueDepth, u32 sequence, unsigned oitColor) {
     if (count < 3) return;
-    if (p.isNaomi2()) throw RendererException("Metal regular renderer does not yet support Naomi 2 geometry");
     bool stencilStage = oitColor > 0 && oitColor < 4;
     bool colorStage = stencilStage || oitColor == 5;
     bool writeDepth = oitColor == 4 ? (punch || !p.isp.ZWriteDis)
             : stencilStage ? (punch || !p.isp.ZWriteDis)
             : depthOnly || punch || (!sorted && !p.isp.ZWriteDis);
     [enc setRenderPipelineState:pipeline(p.tsp.SrcInstr, p.tsp.DstInstr, depthOnly, mirror, mirror && writeDepth, oit != nullptr, colorStage,
-            !perPixel && !depthOnly && p.tsp.SrcSelect)];
+            !perPixel && !depthOnly && p.tsp.SrcSelect, p.isNaomi2())];
     static const MTLCompareFunction compare[] = { MTLCompareFunctionNever, MTLCompareFunctionLess,
         MTLCompareFunctionEqual, MTLCompareFunctionLessEqual, MTLCompareFunctionGreater,
         MTLCompareFunctionNotEqual, MTLCompareFunctionGreaterEqual, MTLCompareFunctionAlways };
@@ -323,10 +340,29 @@ void MetalRenderer::draw(id<MTLRenderCommandEncoder> enc, id<MTLBuffer> indices,
     unsigned mode = texture && p.tcw.PixelFmt != PixelBumpMap && reconstruction.appliesTo(texture->texture().width) ? reconstruction.mode : 0;
     u.flags3 = simd_make_uint4(p.tsp.ColorClamp && (lo.full != 0 || hi.full != 0xffffffff), p.tcw.PixelFmt == PixelBumpMap, paletted ? (linear ? 2 : 1) : 0,
             p.tcw.PixelFmt == PixelPal4 ? p.tcw.PalSelect << 4 : (p.tcw.PalSelect >> 4) << 8);
-    u.flags4 = simd_make_uint4(p.pcw.Gouraud, mode, config::NativeDepthInterpolation,
+    u.flags4 = simd_make_uint4(p.pcw.Gouraud, mode, !settings.platform.isNaomi2() && config::ScaleVertexPos,
             (oitColor == 2 ? 1u : oitColor == 3 ? 2u : 0u) | (colorStage && p.tsp.SrcSelect ? 4u : 0u));
     u.fogVert.w = FPU_SHAD_SCALE.scale_factor / 256.f;
     [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+    if (p.isNaomi2()) {
+        const auto& transforms = renderContext->matrices;
+        if (size_t(p.mvMatrix) >= transforms.size() || size_t(p.normalMatrix) >= transforms.size()
+                || size_t(p.projMatrix) >= transforms.size() || size_t(p.lightModel) >= renderContext->lightModels.size())
+            throw RendererException("Invalid Metal Naomi 2 transform or light model");
+        MetalNaomi2Uniforms n2 {};
+        std::memcpy(n2.modelView, transforms[p.mvMatrix].mat, sizeof(n2.modelView));
+        std::memcpy(n2.normal, transforms[p.normalMatrix].mat, sizeof(n2.normal));
+        std::memcpy(n2.projection, transforms[p.projMatrix].mat, sizeof(n2.projection));
+        n2.bumpMapping = p.pcw.Texture && p.tcw.PixelFmt == PixelBumpMap;
+        n2.lightModel = p.lightModel;
+        for (int i = 0; i < 2; ++i) {
+            n2.envMapping[i] = p.envMapping[i];
+            n2.glossCoef[i] = p.glossCoef[i];
+            n2.constantColor[i] = p.constantColor[i];
+        }
+        [enc setVertexBytes:&n2 length:sizeof(n2) atIndex:2];
+        [enc setVertexBuffer:lightModels offset:0 atIndex:3];
+    }
     [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
     [enc setFragmentTexture:texture && texture->texture() ? texture->texture() : white atIndex:0];
     [enc setFragmentTexture:palette atIndex:1];

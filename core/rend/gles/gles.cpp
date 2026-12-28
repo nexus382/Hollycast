@@ -241,17 +241,23 @@ void main()
 	vpos.z = depth_scale.x + depth_scale.y * vpos.w;
 	vpos.xy *= vpos.w;
 #else
-	#if DIV_POS_Z == 1
-		vpos /= vpos.z;
-		vpos.z = vpos.w;
-	#endif
-	#if pp_Gouraud == 1 && DIV_POS_Z != 1
+	#if pp_Gouraud == 1
 		vtx_base *= vpos.z;
 		vtx_offs *= vpos.z;
 	#endif
-	vtx_uv = vec3(in_uv, vpos.z);
-	#if DIV_POS_Z != 1
-		vtx_uv.xy *= vpos.z;
+	vtx_uv = vec3(in_uv * vpos.z, vpos.z);
+	#if SCALE_POS == 1
+		// Same screen position, but keep clip coords small so the GPU clipper
+		// never sees huge values. Varyings are pre-multiplied by the clip w and
+		// recovered in the fragment shader with gl_FragCoord.w.
+		highp float s = 1.0 / max(1.0, max(abs(vpos.x), abs(vpos.y)));
+		vpos = vec4(vpos.xy * s, 0.0, s);
+		vtx_uv *= s;
+		#if pp_Gouraud == 1
+			vtx_base *= s;
+			vtx_offs *= s;
+		#endif
+	#else
 		vpos.w = 1.0;
 		vpos.z = 0.0;
 	#endif
@@ -310,8 +316,6 @@ lowp float fog_mode2(highp float w)
 	highp float z = clamp(
 #if TARGET_GL == GLES2
 						  vtx_uv.z
-#elif DIV_POS_Z == 1
-						  sp_FOG_DENSITY / w
 #else
 						  sp_FOG_DENSITY * w
 #endif
@@ -356,7 +360,7 @@ lowp vec4 getPaletteEntry(highp float colorIndex)
 
 lowp vec4 palettePixel(highp vec3 coords)
 {
-#if TARGET_GL == GLES2 || TARGET_GL == GL2 || DIV_POS_Z == 1
+#if TARGET_GL == GLES2 || TARGET_GL == GL2
 	return getPaletteEntry(texture(tex, coords.xy).FOG_CHANNEL);
 #else
 	return getPaletteEntry(textureProj(tex, coords).FOG_CHANNEL);
@@ -368,7 +372,7 @@ lowp vec4 palettePixel(highp vec3 coords)
 
 lowp vec4 palettePixelBilinear(highp vec3 coords)
 {
-#if TARGET_GL != GLES2 && TARGET_GL != GL2 && DIV_POS_Z != 1
+#if TARGET_GL != GLES2 && TARGET_GL != GL2
 	coords.xy /= coords.z;
 #endif
 #if TARGET_GL != GLES2 && TARGET_GL != GL2
@@ -408,11 +412,7 @@ lowp vec4 palettePixelBilinear(highp vec3 coords)
 
 highp vec2 projectTextureCoords(highp vec3 coords)
 {
-#if DIV_POS_Z == 0
 	return coords.xy / coords.z;
-#else
-	return coords.xy;
-#endif
 }
 
 // Decoding and effective alpha belong to the sampled area, not the whole polygon.
@@ -448,11 +448,7 @@ lowp vec4 legacyTextureSample(TextureSampleState state, highp vec3 coords)
 #endif
 	}
 #endif
-#if DIV_POS_Z == 1
-	return texture(tex, coords.xy);
-#else
 	return textureProj(tex, coords);
-#endif
 }
 
 bool sampleTextureFilterEligible()
@@ -769,6 +765,8 @@ lowp vec4 filteredTextureSample(TextureSampleState state, highp vec3 coords)
 
 #if TARGET_GL == GLES2
 #define depth gl_FragCoord.w
+#elif SCALE_POS == 1
+#define depth (vtx_uv.z * gl_FragCoord.w)
 #else
 #define depth vtx_uv.z
 #endif
@@ -785,7 +783,7 @@ void main()
 #if SECACCUM == 0
 	highp vec4 color = vtx_base;
 	highp vec4 offset = vtx_offs;
-	#if pp_Gouraud == 1 && TARGET_GL != GLES2 && DIV_POS_Z != 1
+	#if pp_Gouraud == 1 && TARGET_GL != GLES2
 		color /= vtx_uv.z;
 		offset /= vtx_uv.z;
 	#endif
@@ -807,7 +805,7 @@ void main()
 				lowp vec4 texcol = filteredTextureSample(sampleState, vtx_uv);
 			#endif
 		#elif pp_Palette == 0
-		  #if TARGET_GL == GLES2 || TARGET_GL == GL2 || DIV_POS_Z == 1
+		  #if TARGET_GL == GLES2 || TARGET_GL == GL2
 			lowp vec4 texcol = texture(tex, vtx_uv.xy);
 		  #else
 			lowp vec4 texcol = textureProj(tex, vtx_uv);
@@ -885,8 +883,8 @@ void main()
 #endif
 
 #if TARGET_GL != GLES2
-#if DIV_POS_Z == 1
-	highp float w = 100000.0 / vtx_uv.z;
+#if SCALE_POS == 1
+	highp float w = 100000.0 * vtx_uv.z * gl_FragCoord.w;
 #else
 	highp float w = 100000.0 * vtx_uv.z;
 #endif
@@ -917,8 +915,8 @@ in highp vec3 vtx_uv;
 void main()
 {
 #if TARGET_GL != GLES2
-#if DIV_POS_Z == 1
-	highp float w = 100000.0 / vtx_uv.z;
+#if SCALE_POS == 1
+	highp float w = 100000.0 * vtx_uv.z * gl_FragCoord.w;
 #else
 	highp float w = 100000.0 * vtx_uv.z;
 #endif
@@ -1311,7 +1309,7 @@ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
 	rv <<= 2; rv |= palette;
 	rv <<= 9; rv |= sample_filter::Settings(sampleTextureFilter, maxFilteredTextureSize).key();
 	rv <<= 1; rv |= naomi2;
-	rv <<= 1, rv |= !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
+	rv <<= 1, rv |= !settings.platform.isNaomi2() && config::ScaleVertexPos;
 	rv <<= 1; rv |= dithering;
 	rv <<= 1; rv |= secAccum;
 
@@ -1334,7 +1332,7 @@ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
 		shader->sampleTextureFilter = sampleTextureFilter;
 		shader->maxFilteredTextureSize = maxFilteredTextureSize;
 		shader->naomi2 = naomi2;
-		shader->divPosZ = !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
+		shader->scalePos = !settings.platform.isNaomi2() && config::ScaleVertexPos;
 		shader->dithering = dithering;
 		shader->secAccum = secAccum;
 		CompilePipelineShader(shader);
@@ -1346,9 +1344,9 @@ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
 class VertexSource : public OpenGlSource
 {
 public:
-	VertexSource(bool gouraud, bool divPosZ) : OpenGlSource() {
+	VertexSource(bool gouraud, bool scalePos) : OpenGlSource() {
 		addConstant("pp_Gouraud", gouraud);
-		addConstant("DIV_POS_Z", divPosZ);
+		addConstant("SCALE_POS", scalePos);
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 		addConstant("STEREO_SBS", true);
 #endif
@@ -1379,7 +1377,7 @@ public:
 		addConstant("pp_Palette", s->palette);
 		addConstant("pp_SampleTextureFilter", s->sampleTextureFilter);
 		addConstant("pp_MaxFilteredTextureSize", s->maxFilteredTextureSize);
-		addConstant("DIV_POS_Z", s->divPosZ);
+		addConstant("SCALE_POS", s->scalePos);
 		addConstant("DITHERING", s->dithering);
 		addConstant("SECACCUM", s->secAccum);
 
@@ -1395,7 +1393,7 @@ bool CompilePipelineShader(PipelineShader* s)
 	if (s->naomi2)
 		vertexShader = N2VertexSource(s->pp_Gouraud, false, s->pp_Texture).generate();
 	else
-		vertexShader = VertexSource(s->pp_Gouraud, s->divPosZ).generate();
+		vertexShader = VertexSource(s->pp_Gouraud, s->scalePos).generate();
 	FragmentShaderSource fragmentSource(s);
 
 	s->program = gl_CompileAndLink(vertexShader.c_str(), fragmentSource.generate().c_str());
@@ -1472,29 +1470,31 @@ bool CompilePipelineShader(PipelineShader* s)
 
 static void create_modvol_shader()
 {
-	if (gl.modvol_shader.program != 0)
+	auto& shader = gl.modvol_shader;
+	glUpdateModVolScale(shader);
+	if (shader.program != 0)
 		return;
-	VertexSource vertexShader(false, config::NativeDepthInterpolation);
+	VertexSource vertexShader(false, shader.scalePos);
 
 	OpenGlSource fragmentShader;
 	fragmentShader.addConstant("pp_Gouraud", 0)
-			.addConstant("DIV_POS_Z", config::NativeDepthInterpolation)
+			.addConstant("SCALE_POS", shader.scalePos)
 			.addSource(PixelCompatShader)
 			.addSource(GouraudSource)
 			.addSource(ModifierVolumeShader);
 
-	gl.modvol_shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
-	gl.modvol_shader.ndcMat = glGetUniformLocation(gl.modvol_shader.program, "ndcMat");
+	shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
+	shader.ndcMat = glGetUniformLocation(shader.program, "ndcMat");
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
-	gl.modvol_shader.stereoParams = glGetUniformLocation(gl.modvol_shader.program, "stereoParams");
+	shader.stereoParams = glGetUniformLocation(shader.program, "stereoParams");
 #endif
-	gl.modvol_shader.sp_ShaderColor = glGetUniformLocation(gl.modvol_shader.program, "sp_ShaderColor");
-	gl.modvol_shader.depth_scale = glGetUniformLocation(gl.modvol_shader.program, "depth_scale");
+	shader.sp_ShaderColor = glGetUniformLocation(shader.program, "sp_ShaderColor");
+	shader.depth_scale = glGetUniformLocation(shader.program, "depth_scale");
 
-	if (gl.gl_major >= 3)
+	if (gl.gl_major >= 3 && gl.n2ModVolShader.program == 0)
 	{
 		N2VertexSource n2vertexShader(false, true, false);
-		fragmentShader.setConstant("DIV_POS_Z", false);
+		fragmentShader.setConstant("SCALE_POS", false);
 		gl.n2ModVolShader.program = gl_CompileAndLink(n2vertexShader.generate().c_str(), fragmentShader.generate().c_str());
 		gl.n2ModVolShader.ndcMat = glGetUniformLocation(gl.n2ModVolShader.program, "ndcMat");
 		gl.n2ModVolShader.sp_ShaderColor = glGetUniformLocation(gl.n2ModVolShader.program, "sp_ShaderColor");
@@ -1842,10 +1842,8 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		gl.vbo.backgroundVertices->update(backgroundVertices.data(), backgroundVertices.size());
 		gl.vbo.backgroundVertexCapacity = capacity;
 	}
-	const bool needsModifierShader = config::ModifierVolumes || (stereo && config::TranslucentPolygonDepthMask);
-#else
-	const bool needsModifierShader = config::ModifierVolumes;
 #endif
+	const bool needsModifierShader = config::ModifierVolumes || config::TranslucentPolygonDepthMask;
 
 	float vtx_max_fZ = gl.rendContext->fZ_max;
 

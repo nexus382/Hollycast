@@ -1,5 +1,6 @@
 /*
 	Copyright 2020 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of flycast.
 
@@ -422,6 +423,14 @@ protected:
 		return allocs[(int)r].host_reg;
 	}
 };
+
+// Dispatchers index one entry per word of sound RAM using the low bits of pc >> 2.
+constexpr u32 EntryPointBits = [] {
+	u32 bits = 0;
+	while ((1u << bits) < ARAM_SIZE_MAX / 4)
+		++bits;
+	return bits;
+}();
 
 namespace recompiler {
 

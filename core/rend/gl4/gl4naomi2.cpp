@@ -1,5 +1,6 @@
 /*
 	Copyright 2022 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -33,7 +34,7 @@ static const char *gouraudSource = R"(
 N2Vertex4Source::N2Vertex4Source(const gl4PipelineShader* shader) : OpenGl4Source()
 {
 	addConstant("OIT_RENDER");
-	addConstant("DIV_POS_Z", false);
+	addConstant("SCALE_POS", false);
 	addConstant("MODIFIER_VOLUME", 0);
 	if (shader == nullptr)
 	{

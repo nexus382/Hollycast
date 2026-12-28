@@ -1,5 +1,6 @@
 /*
 	Copyright 2020 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of flycast.
 
@@ -556,21 +557,20 @@ class Arm7Compiler : public Xbyak::CodeGenerator
 			}
 			break;
 		case ArmOp::RSB:
-			if (arg1 == rd)
-				sub(rd, arg0);
+			// rd = op2 - rn, as a real subtraction: ARM's carry is "no borrow",
+			// which -rn + op2 gets wrong (rsbs rd, rn, #1 with rn = 0 must set C).
+			if (arg1.isNone())
+				mov(eax, op.arg[1].getImmediate());
 			else
-			{
-				if (rd != arg0)
-					mov(rd, arg0);
-				neg(rd);
-				if (arg1.isNone())
-					add(rd, op.arg[1].getImmediate());
-				else
-					add(rd, arg1);
-			}
+				mov(eax, arg1);
+			if (arg0.isNone())
+				sub(eax, op.arg[0].getImmediate()); // Rn is the pipelined PC
+			else
+				sub(eax, arg0);
+			mov(rd, eax);
 			if (set_flags)
 			{
-				setb(r10b);
+				setnb(r10b);
 				set_carry_bit = true;
 			}
 			break;
@@ -942,7 +942,7 @@ public:
 		Xbyak::Label arm_dofiq;
 		jne(arm_dofiq);			// if interrupt pending, handle it
 
-		and_(ecx, 0x7ffffc);
+		and_(ecx, ARAM_SIZE_MAX - 4);
 		jmp(qword[rdx + rcx * 2]);
 
 		// arm_dofiq:

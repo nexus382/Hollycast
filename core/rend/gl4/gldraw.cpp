@@ -53,7 +53,7 @@ static gl4PipelineShader *gl4GetProgram(bool cp_AlphaTest, bool pp_InsideClippin
 	rv <<= 9; rv |= sample_filter::Settings(sampleTextureFilter, maxFilteredTextureSize).key();
 	rv <<= 1; rv |= (int)naomi2;
 	rv <<= 2; rv |= (int)pass;
-	rv <<= 1; rv |= (int)(!settings.platform.isNaomi2() && config::NativeDepthInterpolation);
+	rv <<= 1; rv |= (int)(!settings.platform.isNaomi2() && config::ScaleVertexPos);
 	rv <<= 1; rv |= (int)secAccum;
 
 	gl4PipelineShader *shader = &gl4.shaders[rv];
@@ -76,7 +76,7 @@ static gl4PipelineShader *gl4GetProgram(bool cp_AlphaTest, bool pp_InsideClippin
 		shader->maxFilteredTextureSize = maxFilteredTextureSize;
 		shader->naomi2 = naomi2;
 		shader->pass = pass;
-		shader->divPosZ = !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
+		shader->scalePos = !settings.platform.isNaomi2() && config::ScaleVertexPos;
 		shader->secAccum = secAccum;
 		gl4CompilePipelineShader(shader);
 	}

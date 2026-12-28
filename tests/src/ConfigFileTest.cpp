@@ -2,6 +2,7 @@
 #include "gtest/gtest.h"
 #include "types.h"
 #include "cfg/cfg.h"
+#include "cfg/option.h"
 using namespace config;
 
 class ConfigTest : public ::testing::Test {
@@ -66,4 +67,12 @@ TEST_F(ConfigTest, parseCommandLine)
 	argv[2] = "whatever";
 	parseCommandLine(3, argv);
 	ASSERT_TRUE(settings.content.path.empty());
+}
+
+TEST_F(ConfigTest, unnamedOptionNotSaved)
+{
+	// Settings retains every registered option for the lifetime of the process.
+	static Option<bool, false> transient("", true, "UnnamedOptionTest");
+	transient.save();
+	EXPECT_FALSE(hasEntry("UnnamedOptionTest", ""));
 }

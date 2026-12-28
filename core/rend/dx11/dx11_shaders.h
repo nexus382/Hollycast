@@ -72,7 +72,7 @@ private:
 	ComPtr<ID3D11Device> device;
 	std::unordered_map<u64, ComPtr<ID3D11PixelShader>> shaders;
 	ComPtr<ID3D11VertexShader> vertexShaders[8];
-	ComPtr<ID3D11PixelShader> modVolShader;
+	ComPtr<ID3D11PixelShader> modVolShaders[2];
 	ComPtr<ID3D11VertexShader> modVolVertexShaders[6];
 	ComPtr<ID3D11PixelShader> quadPixelShader;
 	ComPtr<ID3D11VertexShader> quadVertexShader;

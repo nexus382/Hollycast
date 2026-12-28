@@ -1,10 +1,11 @@
 /*********************************************************************
    PicoTCP. Copyright (c) 2012-2017 Altran Intelligent Systems. Some rights reserved.
+   Portions Copyright 2026 The Hollycast Authors
    See COPYING, LICENSE.GPLv2 and LICENSE.GPLv3 for usage.
 
  *********************************************************************/
 #define MAX_BLOCK_SIZE 1600
-#define MAX_BLOCK_COUNT 16
+#define MAX_BLOCK_COUNT 1024 /* 16 blocks (~1,000 timers) ran out with a few dozen connections a second */
 
 #define DECLARE_HEAP(type, orderby) \
     struct heap_ ## type {   \

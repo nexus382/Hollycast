@@ -340,10 +340,10 @@ void PipelineManager::CreateModVolPipeline(ModVolMode mode, int cullMode, bool n
 	vk::PipelineDynamicStateCreateInfo pipelineDynamicStateCreateInfo(vk::PipelineDynamicStateCreateFlags(), dynamicStates);
 
 	// The resolve quad uses the shared background vertices. Volume geometry has its own indices.
-	ModVolShaderParams shaderParams { naomi2, !settings.platform.isNaomi2() && config::NativeDepthInterpolation,
+	ModVolShaderParams shaderParams { naomi2, !settings.platform.isNaomi2() && config::ScaleVertexPos,
 			mode != ModVolMode::Final };
 	vk::ShaderModule vertex_module = shaderManager->GetModVolVertexShader(shaderParams);
-	vk::ShaderModule fragment_module = shaderManager->GetModVolShader(!settings.platform.isNaomi2() && config::NativeDepthInterpolation);
+	vk::ShaderModule fragment_module = shaderManager->GetModVolShader(!settings.platform.isNaomi2() && config::ScaleVertexPos);
 
 	std::array<vk::PipelineShaderStageCreateInfo, 2> stages = {
 			vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(), vk::ShaderStageFlagBits::eVertex, vertex_module, "main"),
@@ -477,9 +477,9 @@ void PipelineManager::CreateDepthPassPipeline(int cullMode, bool naomi2)
 	std::array<vk::DynamicState, 2> dynamicStates = { vk::DynamicState::eViewport, vk::DynamicState::eScissor };
 	vk::PipelineDynamicStateCreateInfo pipelineDynamicStateCreateInfo(vk::PipelineDynamicStateCreateFlags(), dynamicStates);
 
-	ModVolShaderParams shaderParams { naomi2, !settings.platform.isNaomi2() && config::NativeDepthInterpolation };
+	ModVolShaderParams shaderParams { naomi2, !settings.platform.isNaomi2() && config::ScaleVertexPos };
 	vk::ShaderModule vertex_module = shaderManager->GetModVolVertexShader(shaderParams);
-	vk::ShaderModule fragment_module = shaderManager->GetModVolShader(!settings.platform.isNaomi2() && config::NativeDepthInterpolation);
+	vk::ShaderModule fragment_module = shaderManager->GetModVolShader(!settings.platform.isNaomi2() && config::ScaleVertexPos);
 
 	std::array<vk::PipelineShaderStageCreateInfo, 2> stages = {
 			vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(), vk::ShaderStageFlagBits::eVertex, vertex_module, "main"),
@@ -650,8 +650,8 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	vk::DynamicState dynamicStates[2] = { vk::DynamicState::eViewport, vk::DynamicState::eScissor };
 	vk::PipelineDynamicStateCreateInfo pipelineDynamicStateCreateInfo(vk::PipelineDynamicStateCreateFlags(), 2, dynamicStates);
 
-	bool divPosZ = !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
-	vk::ShaderModule vertex_module = shaderManager->GetVertexShader(VertexShaderParams { pp.pcw.Gouraud == 1, pp.isNaomi2(), divPosZ, pp.isNaomi2() && pp.pcw.Texture == 1 });
+	bool scalePos = !settings.platform.isNaomi2() && config::ScaleVertexPos;
+	vk::ShaderModule vertex_module = shaderManager->GetVertexShader(VertexShaderParams { pp.pcw.Gouraud == 1, pp.isNaomi2(), scalePos, pp.isNaomi2() && pp.pcw.Texture == 1 });
 	FragmentShaderParams params = {};
 	params.alphaTest = listType == ListType_Punch_Through;
 	params.bumpmap = pp.tcw.PixelFmt == PixelBumpMap;
@@ -670,7 +670,7 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 			config::MaxFilteredTextureSize.get());
 	params.sampleTextureFilter = filter.mode;
 	params.maxFilteredTextureSize = filter.maxSize;
-	params.divPosZ = divPosZ;
+	params.scalePos = scalePos;
 	params.dithering = dithering;
 	params.secAccum = pp.tsp.SrcSelect == 1 && dynamicLocalReadSupported;
 	vk::ShaderModule fragment_module = shaderManager->GetFragmentShader(params);

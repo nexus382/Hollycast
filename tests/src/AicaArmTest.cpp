@@ -574,6 +574,21 @@ TEST_F(AicaArmTest, ArithmeticOpsTest)
 	ASSERT_EQ(arm_Reg[0].I, -2);
 	ASSERT_NZCV_EQ(N_FLAG);	// N
 
+	PrepareOp(0xe2710001);	// rsbs r0, r1, #1
+	ResetNZCV();
+	arm_Reg[1].I = 0;
+	RunOp();
+	ASSERT_EQ(arm_Reg[0].I, 1u);
+	ASSERT_NZCV_EQ(C_FLAG);
+
+#if HOST_CPU == CPU_X64
+	PrepareOp(0xe27f0001);	// rsbs r0, pc, #1
+	ResetNZCV();
+	RunOp();
+	ASSERT_EQ(arm_Reg[0].I, 1u - 0x1008u);
+	ASSERT_NZCV_EQ(N_FLAG);
+#endif
+
 	PrepareOp(0xe0710002);	// rsbs r0, r1, r2
 	arm_Reg[0].I = 0;
 	arm_Reg[1].I = 1;

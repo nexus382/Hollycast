@@ -349,6 +349,69 @@ TEST(SavestateWriteTest, FailedRzipOpenReleasesTheUnclaimedStreamOnce)
 	EXPECT_EQ(storage.state->fileDestructions, 1);
 }
 
+void checkSnapshot(size_t length, size_t split, bool partial, bool truncated, bool legacy = false)
+{
+	std::vector<u8> data(length);
+	for (size_t i = 0; i < length; i++)
+		data[i] = (u8)((i * 13 + (i >> 13) + (i >> 20)) & 255);
+
+	auto state = std::make_shared<FakeStorageState>();
+	std::vector<u8> bytes;
+	RZipFile writer;
+	ASSERT_TRUE(writer.Open(new FakeFile(state, bytes, false), true));
+	if (split != 0)
+		ASSERT_EQ(writer.Write(data.data(), split), split);
+	ASSERT_EQ(writer.Write(data.data() + split, length - split), length - split);
+	ASSERT_TRUE(writer.Finish());
+	ASSERT_GT(bytes.size(), 20u);
+	if (legacy)
+	{
+		// 32-bit writers used a four-byte length after the 12-byte prefix.
+		bytes.erase(bytes.begin() + 16, bytes.begin() + 20);
+	}
+	if (truncated)
+		bytes.pop_back();
+
+	RZipFile reader;
+	ASSERT_TRUE(reader.Open(new FakeFile(state, bytes, true), false));
+	ASSERT_EQ(reader.Size(), length);
+	std::vector<u8> decoded(length);
+	const size_t offset = partial ? 19 : 0;
+	if (partial)
+		ASSERT_EQ(reader.Read(decoded.data(), offset), offset);
+	const auto n = reader.Read(decoded.data() + offset, length - offset);
+	if (truncated)
+	{
+		EXPECT_LT(n, length);
+		EXPECT_FALSE(reader.Finish());
+	}
+	else
+	{
+		ASSERT_EQ(n, length - offset);
+		EXPECT_EQ(decoded, data);
+		EXPECT_TRUE(reader.Finish());
+	}
+}
+
+TEST(RZipTest, WholeSnapshot)
+{
+	checkSnapshot(4_MB, 0, false, false);
+	checkSnapshot(9_MB + 123, 0, false, false);
+	checkSnapshot(6_MB + 97, 0, false, false, true);
+}
+
+TEST(RZipTest, StreamingAndShortInteriorChunks)
+{
+	checkSnapshot(1_MB + 3, 0, false, false);
+	checkSnapshot(5_MB + 123, 0, true, false);
+	checkSnapshot(5_MB + 123, 1_MB + 11, false, false);
+}
+
+TEST(RZipTest, TruncatedSnapshot)
+{
+	checkSnapshot(5_MB + 123, 0, false, true);
+}
+
 TEST(SavestateWriteTest, PartialAndDirectReadsCanShareAStream)
 {
 	auto state = std::make_shared<FakeStorageState>();

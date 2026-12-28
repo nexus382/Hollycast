@@ -8,7 +8,7 @@
 // clang++ -std=c++17 -fobjc-arc -DUSE_SDL -Icore -Icore/deps -Icore/deps/glm \
 //   -Icore/deps/imgui -Icore/deps/nowide/include -Icore/deps/SDL/include \
 //   -I/opt/homebrew/include/SDL2 tests/metal/context_smoke.mm core/rend/metal/metal_context.mm core/rend/metal/metal_fx.mm \
-//   -L/opt/homebrew/lib -lSDL2 -framework Cocoa -framework Metal -weak_framework MetalFX -framework QuartzCore \
+//   -L/opt/homebrew/lib -lSDL2 -framework Cocoa -framework IOKit -framework Metal -weak_framework MetalFX -framework QuartzCore \
 //   -o /tmp/hollycast-metal-context-smoke
 #include "rend/metal/metal_context.h"
 #include "rend/metal/metal_api.h"
@@ -53,6 +53,7 @@ Option<bool> MetalFXUpscaling("fx", false);
 Option<bool> MetalFXTemporal("temporal", false);
 Option<bool> LinearInterpolation("linear", false);
 Option<bool> VSync("vsync", true);
+Option<bool> DupeFrames("dupeFrames", false);
 Option<bool, false> VariableRefreshRate("rend.VariableRefreshRate", false);
 Option<bool> Rotate90("rotate", false);
 Option<bool> FloatVMUs("vmus", false);
@@ -219,6 +220,7 @@ int main()
 		MetalContext *context = MetalContext::Instance();
 		require(context && context->GetDevice(), "context/device initialization");
 		require(metalIsAvailable(), "actual device capability probe");
+		require(context->getDriverVersion().find("Metal ") == 0, "Metal version is reported even without driver metadata");
 		require(context->hasPerPixel() == metalSupportsPerPixel(), "active and default Metal capability agree");
 		std::printf("Per-pixel capability: %s\n", context->hasPerPixel() ? "available" : "unavailable");
 		SDL_SysWMinfo info{};
@@ -434,6 +436,20 @@ int main()
 		context->PresentFrame(texture, 1.f);
 		context->PresentLastFrame();
 		require(layer.maximumDrawableCount == 2, "60 FPS presentation retains two drawables");
+		const auto originalRate = settings.display.refreshRate;
+		settings.display.refreshRate = 120.f;
+		config::DupeFrames = true;
+		const int beforeDuplicates = presents;
+		context->PresentFrame(texture, 1.f);
+		context->PresentLastFrame();
+		require(presents == beforeDuplicates + 2, "120 Hz duplicates a game frame");
+		config::VariableRefreshRate = true;
+		context->PresentFrame(texture, 1.f);
+		context->PresentLastFrame();
+		require(presents == beforeDuplicates + 3, "VRR disables duplicate presentations");
+		config::VariableRefreshRate = false;
+		config::DupeFrames = false;
+		settings.display.refreshRate = originalRate;
 		int initialW = 0, initialH = 0;
 		SDL_Metal_GetDrawableSize(testWindow, &initialW, &initialH);
 		SDL_SetWindowSize(testWindow, 80, 60);

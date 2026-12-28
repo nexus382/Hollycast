@@ -56,6 +56,27 @@ bool placementActive()
 
 void publishScreen(int index, const u32 *pixels, bool active) { frames.publish(index, pixels, active); }
 
+u64 copyScreenIfChanged(int index, u64 revision, s32 *argb)
+{
+	// Use the same synchronized snapshots as the touch overlay, even when that overlay is hidden.
+	const auto frame = frames.snapshotIfChanged(index, revision);
+	if (!frame)
+		return revision;
+	if (!frame->active)
+	{
+		std::fill_n(argb, frame->pixels.size(), 0);
+		return frame->revision;
+	}
+	// The renderer stores RGBA with red in the low byte and the bottom row first.
+	for (int y = LcdHeight - 1; y >= 0; --y)
+		for (int x = 0; x < LcdWidth; ++x)
+		{
+			const u32 p = frame->pixels[y * LcdWidth + x];
+			*argb++ = static_cast<s32>((p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu));
+		}
+	return frame->revision;
+}
+
 void update(bool visible)
 {
 	if (!loaded)

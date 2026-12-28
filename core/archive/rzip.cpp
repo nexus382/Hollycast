@@ -1,5 +1,6 @@
 /*
 	Copyright 2020 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -17,6 +18,8 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "rzip.h"
+#include "util/worker_thread.h"
+#include <array>
 #include <zlib.h>
 
 #include <cstring>
@@ -29,6 +32,49 @@ constexpr u32 MaxPlausibleChunkSize = 64 * RZipFile::WriterChunkSize;
 constexpr u64 maxCompressedChunkSize(u32 chunkSize)
 {
 	return chunkSize + chunkSize / 1000 + 12;
+}
+
+// Regular savestates consist of independent 1 MiB zlib streams. Read on
+// the calling thread and inflate directly into disjoint output ranges.
+bool unpackSnapshot(hostfs::File *file, u8 *dst, size_t length)
+{
+	constexpr u32 block = RZipFile::WriterChunkSize;
+	struct Lane
+	{
+		std::unique_ptr<u8[]> bytes{new u8[compressBound(RZipFile::WriterChunkSize)]};
+		std::future<bool> result;
+		WorkerThread worker{"State inflate"}; // joins before bytes are freed
+
+		bool finish() { return !result.valid() || result.get(); }
+	};
+	std::array<Lane, 3> lanes;
+
+	unsigned next = 0;
+	while (length != 0)
+	{
+		auto& lane = lanes[next++ % lanes.size()];
+		if (!lane.finish())
+			return false;
+		u32 packed;
+		if (file->read(&packed, sizeof(packed), 1) != 1 || packed == 0
+				|| packed > compressBound(block) || file->read(lane.bytes.get(), packed, 1) != 1)
+			return false;
+		const auto count = static_cast<u32>(std::min<size_t>(length, block));
+		auto inflatePart = [src = lane.bytes.get(), packed, dst, count] {
+			uLongf n = count;
+			return uncompress(dst, &n, src, packed) == Z_OK && n == count;
+		};
+		if (&lane == &lanes.back())
+		{
+			if (!inflatePart())
+				return false;
+		}
+		else
+			lane.result = lane.worker.runFuture(inflatePart);
+		length -= count;
+		dst += count;
+	}
+	return lanes[0].finish() && lanes[1].finish();
 }
 }
 
@@ -141,6 +187,27 @@ size_t RZipFile::Read(void *data, size_t length)
 	verify(!write);
 
 	u8 *p = (u8 *)data;
+	if (maxChunkSize == WriterChunkSize && length >= 4_MB && length == size && chunkSize == 0)
+	{
+		const s64 start = file->tell();
+		if (start >= 0 && file->seek(start, SEEK_SET) == 0)
+		{
+			try {
+				if (unpackSnapshot(file, p, length))
+					return length;
+			} catch (const std::system_error&) {
+				// Worker threads unavailable.
+			} catch (const std::bad_alloc&) {
+				// Retry with only the original one-block buffer.
+			}
+			// A valid stream may also contain short interior chunks.
+			if (file->seek(start, SEEK_SET) != 0 || file->tell() != start)
+			{
+				completionSucceeded = false;
+				return 0;
+			}
+		}
+	}
 	size_t rv = 0;
 	const s64 fileSize = file->size();
 	while (rv < length)

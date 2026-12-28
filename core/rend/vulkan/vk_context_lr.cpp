@@ -2,6 +2,7 @@
     Created on: Oct 2, 2019
 
 	Copyright 2019 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -24,6 +25,7 @@
 #include "oslib/oslib.h"
 #include "rend/transform_matrix.h"
 #include "texture.h"
+#include <algorithm>
 #include <set>
 
 #if VULKAN_HPP_DISPATCH_LOADER_DYNAMIC == 1
@@ -189,6 +191,15 @@ bool VkCreateDevice(retro_vulkan_context* context, VkInstance instance, VkPhysic
 						&& tryAddDeviceExtension(vk::KHRDepthStencilResolveExtensionName)
 						&& tryAddDeviceExtension(vk::KHRDynamicRenderingExtensionName)
 						&& tryAddDeviceExtension(vk::KHRDynamicRenderingLocalReadExtensionName);
+
+	// Extensions required by the frontend
+	for (unsigned i = 0; i < num_required_device_extensions; i++)
+	{
+		const std::string_view name = required_device_extensions[i];
+		if (std::none_of(enabledExtensions.begin(), enabledExtensions.end(),
+				[name](const char *ext) { return name == ext; }))
+			tryAddDeviceExtension(name);
+	}
 
 	// Get device features
 

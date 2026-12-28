@@ -33,7 +33,7 @@ jobs:
 
       - uses: actions/setup-java@v5
         with:
-          java-version: '17'
+          java-version: '25'
           distribution: 'temurin'
           cache: 'gradle'
 
@@ -57,8 +57,8 @@ jobs:
 
       - name: Prepare Android Remote Play dependencies
         run: |
-          ndk_version='29.0.14206865'
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_version"
+          ndk_version='30.0.16248370'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_version" "platforms;android-37"
           bash shell/android-studio/prepare-remote-play.sh "$RUNNER_TEMP/hollycast-remote-play" "$ANDROID_HOME/ndk/$ndk_version"
           cp core/deps/opus/COPYING "$RUNNER_TEMP/hollycast-remote-play/notices/licenses/opus.txt"
           cp core/deps/libdatachannel/LICENSE "$RUNNER_TEMP/hollycast-remote-play/notices/licenses/libdatachannel.txt"

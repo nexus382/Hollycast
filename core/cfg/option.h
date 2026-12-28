@@ -101,6 +101,7 @@ private:
 
 	template<typename T, bool PerGameOption>
 	friend class Option;
+	friend class ScalePosOption;
 };
 
 template<typename T, bool PerGameOption = true>
@@ -132,7 +133,7 @@ public:
 
 	void save() const override
 	{
-		if (saveDeferred)
+		if (saveDeferred || name.empty())
 			return;
 		if (overridden) {
 			if (value == overriddenDefault)
@@ -591,6 +592,10 @@ extern Option<int> ScreenStretching;	// in percent. 150 means stretch from 4/3 t
 extern Option<bool> StretchToFill;
 extern Option<bool> Fog;
 extern Option<bool> FloatVMUs;
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+extern Option<bool> VmuSecondaryScreen;
+extern Option<int> VmuSecondaryScreenScaling; // 0 = fit, 1 = integer, 2 = stretch
+#endif
 #ifdef HAVE_MOVABLE_VMUS
 extern Option<bool, false> MovableVMUs;
 extern Option<bool, false> VmuLayoutEnabled;
@@ -637,7 +642,22 @@ extern Option<bool> VblankPacing;
 constexpr bool VblankPacing = false;
 #endif
 extern Option<bool> DupeFrames;
-extern Option<bool> NativeDepthInterpolation;
+#ifndef LIBRETRO
+class ScalePosOption : public Option<bool> {
+public:
+	explicit ScalePosOption(bool defaultValue)
+		: Option<bool>("rend.ScaleVertexPosition", defaultValue)
+	{}
+
+	void load() override;
+	void save() const override;
+	using Option<bool>::operator=;
+
+private:
+	static constexpr const char *legacyName = "rend.NativeDepthInterpolation";
+};
+extern ScalePosOption ScaleVertexPos;
+#endif
 extern Option<bool> EmulateFramebuffer;
 extern Option<bool> StereoSbs;
 extern Option<bool> StereoFullSbs;

@@ -48,6 +48,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/rend/DirectXShaderChainTest.cpp
 		src/rend/SlangFrontendTest.cpp
         src/hw/aica/MixerTest.cpp
+        src/hw/gdrom/GdromSubcodeTest.cpp
         src/hw/modem/v42Test.cpp
         src/hw/modem/v42bisTest.cpp
         src/network/NetworkServiceTest.cpp

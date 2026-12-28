@@ -1,7 +1,7 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Native Metal renderer
 
-Hollycast's native Metal backend is an independently implemented, experimental option for standalone macOS. It uses Metal directly and does not route drawing through Vulkan or MoltenVK. Standalone macOS builds include it by default, and the runtime option appears automatically when usable Metal support is detected. Existing renderer preferences are preserved.
+Hollycast's native Metal backend is an experimental option for standalone macOS. It uses Metal directly and does not route drawing through Vulkan or MoltenVK. Standalone macOS builds include it by default, and the runtime option appears automatically when usable Metal support is detected. Existing renderer preferences are preserved.
 
 ## Build and select
 
@@ -33,11 +33,13 @@ The build option is restricted to standalone macOS. iOS, tvOS and libretro integ
 
 With VSync enabled, games that draw once every two or more guest refreshes use absolute presentation times. For example, an NTSC game drawing every other refresh targets a new image every 33.3 ms. A late frame does not move every subsequent deadline. In this mode Metal can use a third drawable so that preparing the next frame does not have to wait for a display callback. Menus, fast-forward and games that draw every refresh use two drawables.
 
+**Duplicate Frames** reuses the completed picture and overlays on displays running at 120 Hz or higher. It requires VSync and turns off while VRR, Smooth Frame Pacing, fast-forward or the menu is active. The render and presentation queues synchronize on the GPU when shared events are available.
+
 ## Current limitations
 
-This is experimental and does not establish whole-game compatibility parity. Naomi 2 geometry is not implemented. Both regular and per-pixel Metal support the PVR secondary accumulation buffer.
+Both regular and per-pixel Metal support the PVR secondary accumulation buffer and Naomi 2 geometry, lighting, environment mapping and modifier volumes. Naomi 2 bump-map lighting remains incomplete. Whole-game compatibility still needs testing on Mac hardware.
 
-Per-pixel rendering prioritizes correctness over throughput: collection, dependent modifier steps and resolve use explicit GPU ordering/waits, and resolve sorting is quadratic in fragment count. Pixel Buffer Size is a hard budget bounded by the device allocation limit; allocation grows lazily within it and exhaustion reports an error. Maximum Layers keeps the nearest configured number of fragments deterministically and reports truncation. Full-framebuffer dithering runs at the existing CPU readback boundary on RGBA8 pixels; fractional pre-quantization parity with other backends is not guaranteed.
+Per-pixel rendering uses the GPU queue to order modifier volumes and waits for overflow counters after collection and resolve. Resolve sorting is quadratic in fragment count. Pixel Buffer Size is a hard budget bounded by the device allocation limit; allocation grows lazily within it and exhaustion reports an error. Maximum Layers keeps the nearest configured number of fragments deterministically and reports truncation. Full-framebuffer dithering runs at the existing CPU readback boundary on RGBA8 pixels; fractional pre-quantization parity with other backends is not guaranteed.
 
 Broader game and composed-display comparisons, Intel/AMD and older-macOS runtime coverage, long-running resource stress and OBS/third-party Syphon receiver coverage remain necessary. No performance advantage over Vulkan is claimed.
 
@@ -57,7 +59,7 @@ The separate `metal-context-smoke` target creates a real SDL window and exercise
 cmake --build build-metal --target metal-context-smoke
 ```
 
-The updated suite includes a 20,480-channel blend matrix, 216 OpenGL/Metal reconstruction comparisons, hidden-fragment rejection before allocation, buffer growth/retry, layer limits, secondary persistence, two-volume shading, native depth, overlapping modifier truth tables, and separate opaque depth/stencil replay. Two additional real-window targets exercise production presentation transforms and queued ImGui/font-atlas/texture lifetime:
+The updated suite includes a 20,480-channel blend matrix, 216 OpenGL/Metal reconstruction comparisons, hidden-fragment rejection before allocation, buffer growth/retry, layer limits, secondary persistence, two-volume shading, vertex scaling, Naomi 2 lighting and projection, overlapping modifier truth tables, and separate opaque depth/stencil replay. Two additional real-window targets exercise production presentation transforms and queued ImGui/font-atlas/texture lifetime:
 
 ```sh
 cmake --build build-metal --target metal-context-presentation-smoke metal-imgui-smoke

@@ -960,18 +960,6 @@ msgstr ""
 "pikseller kayıyorsa (MVC2, CVS, KOF vb.) devre dışı bırakmak yardımcı "
 "olabilir."
 
-#: core/ui/settings_video.cpp:333
-msgid "Native Depth Interpolation"
-msgstr "Yerel Derinlik Enterpolasyonu"
-
-#: core/ui/settings_video.cpp:334
-msgid ""
-"Helps with texture corruption and depth issues on AMD GPUs. Can also help "
-"Intel GPUs in some cases."
-msgstr ""
-"AMD GPU'larda doku bozulmalarını ve derinlik sorunlarını giderir. Bazı "
-"durumlarda Intel GPU'lara da yardımcı olabilir."
-
 #: core/ui/settings_video.cpp:335
 msgid "Copy Rendered Textures to VRAM"
 msgstr "İşlenen Dokuları VRAM'e Kopyala"
@@ -6085,16 +6073,6 @@ msgstr "Kareleri Çoğalt"
 msgid "Improve pacing on high refresh-rate displays."
 msgstr "Yüksek yenileme hızlı ekranlarda kare akışını iyileştirir."
 
-#: core/ui/settings_new.cpp:4856
-msgid ""
-"Duplicate Frames\n"
-"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-"Only available for Vulkan, and only when VSync is disabled."
-msgstr ""
-"Kareleri Çoğalt\n"
-"Algılanan kare akışını iyileştirmek için yüksek yenileme hızlı monitörlerde (120 Hz ve üzeri) kareleri çoğaltır.\n"
-"Yalnızca Vulkan'da ve VSync devre dışıyken kullanılabilir."
-
 #: core/ui/settings_new.cpp:4872
 msgid "Accurate effects, but extremely expensive."
 msgstr "Doğru efektler sağlar, ancak son derece maliyetlidir."
@@ -6492,16 +6470,6 @@ msgstr ""
 #: core/ui/settings_new.cpp:5287
 msgid "Fix depth/texture issues on some GPUs."
 msgstr "Bazı GPU'lardaki derinlik/doku sorunlarını düzeltir."
-
-#: core/ui/settings_new.cpp:5291
-msgid ""
-"Native Depth Interpolation\n"
-"Helps with texture corruption and depth issues on some GPUs (often AMD, sometimes Intel).\n"
-"If you see depth-related flicker or corruption, try enabling this."
-msgstr ""
-"Yerel Derinlik Enterpolasyonu\n"
-"Bazı GPU'lardaki (genellikle AMD, bazen Intel) doku bozulmalarını ve derinlik sorunlarını giderir.\n"
-"Derinlikle ilgili titreme veya bozulma görürseniz etkinleştirmeyi deneyin."
 
 #: core/ui/settings_new.cpp:5300
 msgid "Copy Rendered Textures"
@@ -9347,3 +9315,58 @@ msgstr "हिन्दी"
 msgctxt "Arcade region"
 msgid "Export"
 msgstr "Yurt dışı"
+
+#: core/ui/settings_osd_tab.cpp:543
+msgid "Show VMU on Secondary Display"
+msgstr "VMU’yu ikinci ekranda göster"
+
+#: core/ui/settings_osd_tab.cpp:544
+msgid "Show the VMU LCD screen of controller A on the secondary display, if any"
+msgstr "Varsa ikinci ekranda A kontrolcüsündeki VMU’nun LCD ekranını gösterir."
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Fit"
+msgstr "Sığdır"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Integer"
+msgstr "Tam sayı"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Stretch"
+msgstr "Uzat"
+
+#: core/ui/settings_osd_tab.cpp:551
+msgid "Secondary Display Scaling"
+msgstr "İkinci ekran ölçeklendirmesi"
+
+#: core/ui/settings_osd_tab.cpp:560
+msgid "Scale the VMU screen to fill as much of the display as possible while keeping its aspect ratio"
+msgstr "VMU görüntüsünü en boy oranını koruyarak olabildiğince büyütür."
+
+#: core/ui/settings_osd_tab.cpp:561
+msgid "Scale the VMU screen by the largest whole number that fits, for evenly sized pixels"
+msgstr "Piksellerin eşit boyutta kalması için ekrana sığan en büyük tam sayı çarpanını kullanır."
+
+#: core/ui/settings_osd_tab.cpp:562
+msgid "Stretch the VMU screen to fill the whole display, ignoring its aspect ratio"
+msgstr "En boy oranını korumadan VMU görüntüsünü tüm ekrana yayar."
+
+#: core/ui/settings_osd_tab.cpp:567
+msgid "Choose how the VMU fills the secondary display."
+msgstr "VMU görüntüsünün ikinci ekrana nasıl sığacağını seçin."
+
+#: core/ui/settings_video_tab.cpp:1441
+msgid "Scale Vertex Position"
+msgstr "Köşe konumlarını ölçekle"
+
+#: core/ui/settings_video_tab.cpp:1445
+msgid "Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases."
+msgstr "AMD ve Mali GPU’larda doku bozulmalarını ve derinlik sorunlarını gidermeye yardımcı olur. Bazen diğer GPU’larda da işe yarar."
+
+#: core/ui/settings_video_tab.cpp:892
+msgid ""
+"Duplicate Frames\n"
+"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
+"Available with Vulkan or Metal when VSync is enabled and VRR and Smooth Frame Pacing are off."
+msgstr "Kareleri çoğalt\n120 Hz ve üzeri monitörlerde daha akıcı bir görüntü için kareleri tekrarlar.\nVulkan veya Metal ile VSync açık, VRR ve kare zamanlama yumuşatma kapalıyken kullanılabilir."

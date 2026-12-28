@@ -962,18 +962,6 @@ msgstr ""
 "अपस्केल करते समय पिक्सेल खिंचें या टेढ़े दिखें, तो इसे बंद करने से मदद मिल "
 "सकती है (MVC2, CVS, KOF आदि)।"
 
-#: core/ui/settings_new.cpp:5286
-msgid "Native Depth Interpolation"
-msgstr "नेटिव डेप्थ इंटरपोलेशन"
-
-#: core/ui/settings_video.cpp:334
-msgid ""
-"Helps with texture corruption and depth issues on AMD GPUs. Can also help "
-"Intel GPUs in some cases."
-msgstr ""
-"AMD GPU पर टेक्सचर बिगड़ने और डेप्थ संबंधी समस्याओं में मदद करता है। कुछ "
-"मामलों में Intel GPU पर भी मदद कर सकता है।"
-
 #: core/ui/settings_video.cpp:335
 msgid "Copy Rendered Textures to VRAM"
 msgstr "रेंडर किए गए टेक्सचर VRAM में कॉपी करें"
@@ -6093,16 +6081,6 @@ msgstr "फ़्रेम डुप्लिकेट करें"
 msgid "Improve pacing on high refresh-rate displays."
 msgstr "ऊँची रिफ़्रेश दर वाले डिस्प्ले पर फ़्रेम समय-निर्धारण बेहतर करें।"
 
-#: core/ui/settings_new.cpp:4856
-msgid ""
-"Duplicate Frames\n"
-"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-"Only available for Vulkan, and only when VSync is disabled."
-msgstr ""
-"फ़्रेम डुप्लिकेट करें\n"
-"दिखाई देने वाली फ़्रेम गति को सहज बनाने के लिए 120 Hz या उससे अधिक रिफ़्रेश दर वाले मॉनिटर पर फ़्रेम डुप्लिकेट करता है।\n"
-"केवल Vulkan के लिए उपलब्ध है, और तभी जब VSync बंद हो।"
-
 #: core/ui/settings_new.cpp:4872
 msgid "Accurate effects, but extremely expensive."
 msgstr "सटीक प्रभाव, लेकिन बेहद अधिक संसाधन खर्च।"
@@ -6500,16 +6478,6 @@ msgstr ""
 #: core/ui/settings_new.cpp:5287
 msgid "Fix depth/texture issues on some GPUs."
 msgstr "कुछ GPU पर डेप्थ/टेक्सचर की समस्याएँ ठीक करें।"
-
-#: core/ui/settings_new.cpp:5291
-msgid ""
-"Native Depth Interpolation\n"
-"Helps with texture corruption and depth issues on some GPUs (often AMD, sometimes Intel).\n"
-"If you see depth-related flicker or corruption, try enabling this."
-msgstr ""
-"नेटिव डेप्थ इंटरपोलेशन\n"
-"कुछ GPU (अक्सर AMD, कभी-कभी Intel) पर टेक्सचर बिगड़ने और डेप्थ की समस्याओं में मदद करता है।\n"
-"डेप्थ से जुड़ी झिलमिलाहट या गड़बड़ी दिखे, तो इसे चालू करके देखें।"
 
 #: core/ui/settings_new.cpp:5300
 msgid "Copy Rendered Textures"
@@ -9340,3 +9308,58 @@ msgstr "हिन्दी"
 msgctxt "Arcade region"
 msgid "Export"
 msgstr "विदेश"
+
+#: core/ui/settings_osd_tab.cpp:543
+msgid "Show VMU on Secondary Display"
+msgstr "दूसरी स्क्रीन पर VMU दिखाएँ"
+
+#: core/ui/settings_osd_tab.cpp:544
+msgid "Show the VMU LCD screen of controller A on the secondary display, if any"
+msgstr "दूसरी स्क्रीन उपलब्ध होने पर उस पर कंट्रोलर A की VMU का LCD दिखाता है।"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Fit"
+msgstr "फ़िट करें"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Integer"
+msgstr "पूर्णांक"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Stretch"
+msgstr "फैलाएँ"
+
+#: core/ui/settings_osd_tab.cpp:551
+msgid "Secondary Display Scaling"
+msgstr "दूसरी स्क्रीन का स्केल"
+
+#: core/ui/settings_osd_tab.cpp:560
+msgid "Scale the VMU screen to fill as much of the display as possible while keeping its aspect ratio"
+msgstr "अनुपात बनाए रखते हुए VMU की छवि को जितना संभव हो बड़ा करता है।"
+
+#: core/ui/settings_osd_tab.cpp:561
+msgid "Scale the VMU screen by the largest whole number that fits, for evenly sized pixels"
+msgstr "पिक्सेल एक समान रखने के लिए स्क्रीन पर समाने वाले सबसे बड़े पूर्णांक गुणक से VMU की छवि को बड़ा करता है।"
+
+#: core/ui/settings_osd_tab.cpp:562
+msgid "Stretch the VMU screen to fill the whole display, ignoring its aspect ratio"
+msgstr "अनुपात को अनदेखा कर VMU की छवि को पूरी स्क्रीन पर फैलाता है।"
+
+#: core/ui/settings_osd_tab.cpp:567
+msgid "Choose how the VMU fills the secondary display."
+msgstr "चुनें कि दूसरी स्क्रीन पर VMU कैसे दिखाई दे।"
+
+#: core/ui/settings_video_tab.cpp:1441
+msgid "Scale Vertex Position"
+msgstr "शीर्ष बिंदुओं की स्थिति स्केल करें"
+
+#: core/ui/settings_video_tab.cpp:1445
+msgid "Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases."
+msgstr "AMD और Mali GPU पर टेक्सचर और गहराई की समस्याएँ सुधारने में मदद करता है। कभी-कभी दूसरे GPU पर भी उपयोगी है।"
+
+#: core/ui/settings_video_tab.cpp:892
+msgid ""
+"Duplicate Frames\n"
+"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
+"Available with Vulkan or Metal when VSync is enabled and VRR and Smooth Frame Pacing are off."
+msgstr "फ़्रेम दोहराएँ\n120 Hz या उससे अधिक के मॉनिटर पर गति को बेहतर दिखाने के लिए फ़्रेम दोहराता है।\nVulkan या Metal के साथ उपलब्ध है जब VSync चालू हो और VRR और स्मूद फ़्रेम पेसिंग बंद हों।"

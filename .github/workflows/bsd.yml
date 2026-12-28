@@ -22,7 +22,7 @@ jobs:
             # FreeBSD packages the command-line build tools separately from the CMake GUI.
             pkginstall: sudo pkg upgrade -y && sudo pkg install -y alsa-lib ccache cmake-core evdev-proto git libao libcdio libevdev libudev-devd libzip lua54 miniupnpc ninja pkgconf pulseaudio sdl2
           - operating_system: netbsd
-            version: '11.0'
+            version: '11.1'
             # Use NetBSD's base compiler and clear downloaded packages to leave room for the build.
             pkginstall: sudo pkgin update && sudo pkgin -y install alsa-lib ccache cmake git libao libcdio libusb1 libzip lua54 miniupnpc ninja-build pkgconf pulseaudio SDL2 && sudo pkgin clean
           - operating_system: openbsd

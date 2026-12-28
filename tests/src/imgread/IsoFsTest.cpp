@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "imgread/common.h"
 #include "imgread/iso9660.h"
@@ -42,7 +43,7 @@ protected:
 		disc.LeadOut.StartFAD = 200;
 		disc.EndFAD = 200;
 
-		auto *pvd = reinterpret_cast<iso9660_pvd_t *>(track->bytes.data() + 16 * 2048);
+		pvd = reinterpret_cast<iso9660_pvd_t *>(track->bytes.data() + 16 * 2048);
 		pvd->type = 1;
 		memcpy(pvd->id, ISO_STANDARD_ID, 5);
 		pvd->version = 1;
@@ -59,7 +60,25 @@ protected:
 		memset(track->bytes.data() + 18 * 2048, 0x5a, 16);
 	}
 	Disc disc;
+	iso9660_pvd_t *pvd = nullptr;
 };
+}
+
+TEST_F(IsoFsTest, VolumeId)
+{
+	IsoFs filesystem(&disc);
+	memset(pvd->volume_id, ' ', sizeof(pvd->volume_id));
+	memcpy(pvd->volume_id, "GANRYU", 6);
+	EXPECT_EQ("GANRYU", filesystem.getVolumeId());
+	memcpy(pvd->volume_id + 6, "\0EXTRA", 6);
+	EXPECT_EQ("GANRYU", filesystem.getVolumeId());
+}
+
+TEST_F(IsoFsTest, NoVolumeDescriptor)
+{
+	memcpy(pvd->volume_id, "GANRYU", 6);
+	pvd->type = 0;
+	EXPECT_TRUE(IsoFs(&disc).getVolumeId().empty());
 }
 
 TEST_F(IsoFsTest, ReadsValidFileAndReturnsZeroAfterItsEnd)

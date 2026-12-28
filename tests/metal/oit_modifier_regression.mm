@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Tests actual per-pixel modifier shader with overlapping geometry and
 // separate GPU encoder boundaries between dependent operations.
@@ -29,10 +30,18 @@ int main(){ @autoreleasepool {
  const float vertices[]={-1,-1,1, 3,-1,1, -1,3,1, -1,-1,1, 3,-1,1, -1,3,1};
  id<MTLBuffer> vb=[d newBufferWithBytes:vertices length:sizeof(vertices) options:MTLResourceStorageModeShared];
  ModUniforms u{};u.matrix=matrix_identity_float4x4;
- auto run=[&](unsigned mode,int vertexCount,id<MTLBuffer> geometry=nil){
+ p.vertexFunction = [l newFunctionWithName:@"modifierNaomi2Vertex"];
+ id<MTLRenderPipelineState> n2Pipeline = [d newRenderPipelineStateWithDescriptor:p error:&error];
+ require(n2Pipeline != nil, "Naomi 2 modifier pipeline");
+ auto run=[&](unsigned mode,int vertexCount,id<MTLBuffer> geometry=nil, float clipW=0.f){
   id<MTLCommandBuffer> cb=[q commandBuffer];MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
   pass.colorAttachments[0].texture=color;pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;pass.colorAttachments[0].storeAction=MTLStoreActionDontCare;
-  id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:pass];[e setRenderPipelineState:pipeline];[e setVertexBuffer:geometry ? geometry : vb offset:0 atIndex:0];
+  id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:pass];[e setRenderPipelineState:clipW > 0 ? n2Pipeline : pipeline];[e setVertexBuffer:geometry ? geometry : vb offset:0 atIndex:0];
+  if (clipW > 0) {
+   simd_float4x4 transforms[] = {matrix_identity_float4x4, matrix_identity_float4x4};
+   transforms[0].columns[0].x = transforms[0].columns[1].y = transforms[1].columns[3].w = clipW;
+   [e setVertexBytes:transforms length:sizeof(transforms) atIndex:2];
+  }
   [e setVertexBytes:&u length:sizeof(u) atIndex:1];[e setFragmentBytes:&u length:sizeof(u) atIndex:1];[e setFragmentBytes:&mode length:sizeof(mode) atIndex:2];
   [e setFragmentBuffer:nodes offset:0 atIndex:3];[e setFragmentBuffer:heads offset:0 atIndex:4];[e setFragmentBuffer:ctl offset:0 atIndex:5];
   [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertexCount];[e endEncoding];[cb commit];[cb waitUntilCompleted];
@@ -48,14 +57,20 @@ int main(){ @autoreleasepool {
   const uint32_t inclusionExpected[4]={4,6,6,6};
   for (uint32_t bits=0;bits<4;bits++) {node->flags=4|bits;run(2,3);require(node->flags==inclusionExpected[bits],"inclusion truth table");}
  }
- // Both depth interpolation modes must make identical near/far decisions.
+ // Both vertex scaling modes must make identical near/far decisions.
  float farVertices[9]={-1,-1,.25f, 3,-1,.25f, -1,3,.25f};
  float nearVertices[9]={-1,-1,4.f, 3,-1,4.f, -1,3,4.f};
  id<MTLBuffer> farGeometry=[d newBufferWithBytes:farVertices length:sizeof(farVertices) options:MTLResourceStorageModeShared];
  id<MTLBuffer> nearGeometry=[d newBufferWithBytes:nearVertices length:sizeof(nearVertices) options:MTLResourceStorageModeShared];
- for(unsigned native=0;native<2;native++) {
-  u.flags.y=native; node->depth=.45f; node->flags=4; run(1,3,farGeometry); require(node->flags==4,"far modifier leaves fragment unshadowed");
+ for(unsigned scale=0;scale<2;scale++) {
+  u.flags.y=scale; node->depth=.45f; node->flags=4; run(1,3,farGeometry); require(node->flags==4,"far modifier leaves fragment unshadowed");
   node->flags=4; run(1,3,nearGeometry); require(node->flags==5,"near modifier marks fragment shadowed");
  }
- std::puts("Metal OIT overlapping modifiers, inclusion/exclusion and native depth passed");return 0;
+ u.flags.y = 0;
+ node->flags = 4;
+ run(1, 3, vb, 4.f);
+ require(node->flags == 4, "far Naomi 2 modifier leaves fragment unshadowed");
+ run(1, 3, vb, 1.f);
+ require(node->flags == 5, "near Naomi 2 modifier marks fragment shadowed");
+ std::puts("Metal OIT overlapping modifiers, inclusion/exclusion, vertex scaling and Naomi 2 projection passed");return 0;
 } }

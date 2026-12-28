@@ -134,6 +134,10 @@ Option<int> ScreenStretching("rend.ScreenStretching", 100);
 Option<bool> StretchToFill("rend.StretchToFill");
 Option<bool> Fog("rend.Fog", true);
 Option<bool> FloatVMUs("rend.FloatVMUs");
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+Option<bool> VmuSecondaryScreen("rend.VmuSecondaryScreen", true);
+Option<int> VmuSecondaryScreenScaling("rend.VmuSecondaryScreenScaling", 0);
+#endif
 #ifdef HAVE_MOVABLE_VMUS
 Option<bool, false> MovableVMUs("rend.MovableVMUs", false);
 // Retain custom placement when the movement toggle is switched off.
@@ -184,11 +188,44 @@ Option<int> SampleTextureFilter("rend.SampleTextureFilter", 0);
 Option<bool> ThreadedRendering("rend.ThreadedRendering", true);
 Option<bool> DupeFrames("rend.DupeFrames", false);
 Option<int> PerPixelLayers("rend.PerPixelLayers", 32);
+
+void ScalePosOption::load()
+{
+	// Prefer the new key, including an explicit false, over the old GPU workaround.
+	if (settings.hasPerGameConfig())
+	{
+		const std::string key = section + "." + name;
+		set(doLoad(settings.gameId, hasEntry(settings.gameId, key) ? key : section + "." + legacyName));
+	}
+	else
+	{
+		const std::string key = hasEntry(section, name) ? name : legacyName;
+		set(doLoad(section, key));
+		if (isTransient(section, key))
+			override(value);
+	}
+}
+
+void ScalePosOption::save() const
+{
+	if (!settings.hasPerGameConfig() || overridden || saveDeferred)
+		return Option<bool>::save();
+
+	// Dropping a per-game override must not uncover its legacy value on the next load.
+	deleteEntry(settings.gameId, section + "." + legacyName);
+	const std::string key = section + "." + name;
+	if (value == loadBool(section, hasEntry(section, name) ? name : legacyName, defaultValue))
+		deleteEntry(settings.gameId, key);
+	else
+		doSave(settings.gameId, key);
+}
+
 #ifdef TARGET_UWP
-Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", true);
+ScalePosOption ScaleVertexPos(true);
 #else
-Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", false);
+ScalePosOption ScaleVertexPos(false);
 #endif
+
 Option<bool> EmulateFramebuffer("rend.EmulateFramebuffer", false);
 // Keep the configuration keys used by the first Vulkan prototype.
 Option<bool> StereoSbs("rend.VulkanStereoSbs", false);

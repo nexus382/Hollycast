@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Portions Copyright 2026 The Hollycast Authors
 """Run isolated Metal option smoke captures from a local game savestate.
 
 This checks startup, backend selection, state loading, GPU validation and visible
@@ -47,7 +48,7 @@ def cases():
             yield f"{group}-{value}", 8, settings
     booleans = {
         "fog": "rend.Fog", "shadows": "rend.ModifierVolumes",
-        "native-depth": "rend.NativeDepthInterpolation", "rtt-vram": "rend.RenderToTextureBuffer",
+        "scale-vertex-position": "rend.ScaleVertexPosition", "rtt-vram": "rend.RenderToTextureBuffer",
         "framebuffer": "rend.EmulateFramebuffer", "delay-swap": "rend.DelayFrameSwapping",
         "bleeding-edge": "rend.FixUpscaleBleedingEdge", "mipmaps": "rend.UseMipmaps",
         "translucent-depth-mask": "rend.TranslucentPolygonDepthMask", "threaded": "rend.ThreadedRendering",

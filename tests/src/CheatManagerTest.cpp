@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "types.h"
 #include "cfg/ini.h"
@@ -96,6 +97,12 @@ cheats = "1"
 	ASSERT_EQ(4u, mgr.cheats[0].repeatAddressIncrement);
 	ASSERT_EQ(16u, mgr.cheats[0].repeatValueIncrement);
 	ASSERT_EQ(7890u, mgr.cheats[0].destAddress);
+
+	mgr.cheats.emplace_back(Cheat::Type::setValue, "game fix", true, 32, 0, 0, true);
+	mgr.loadCheatFile("test.cht");
+	ASSERT_EQ(2u, mgr.cheatCount());
+	EXPECT_EQ("widescreen", mgr.cheatDescription(0));
+	EXPECT_TRUE(mgr.cheats[1].builtIn);
 }
 
 TEST_F(CheatManagerTest, TestGameShark)
@@ -343,4 +350,59 @@ cheats = "2"
 	mgr.apply();
 	ASSERT_EQ(2, ReadMem8_nommu(0x8c010001));
 
+}
+
+TEST_F(CheatManagerTest, TestBuiltInConditions)
+{
+	mem_map_default();
+	emu.dc_reset(true);
+
+	// Sturmwind built-in cheats: each patch has two conditions that must both be true
+	CheatManager mgr;
+	mgr.reset("DR001");
+
+	// loader code present but not running yet
+	WriteMem32_nommu(0x8cf4091c, 0xd42d6583);
+	WriteMem32_nommu(0x8cf400a8, 0);
+	mgr.apply();
+	ASSERT_EQ(0xd42d6583u, ReadMem32_nommu(0x8cf4091c));
+
+	// An individually disabled guard must not turn a conditional patch into a write.
+	ASSERT_GT(mgr.cheatCount(), 0u);
+	ASSERT_EQ(mgr.cheatDescription(0), "loader running");
+	mgr.enableCheat(0, false);
+	mgr.apply();
+	EXPECT_EQ(0xd42d6583u, ReadMem32_nommu(0x8cf4091c));
+	mgr.enableCheat(0, true);
+
+	// loader running
+	WriteMem32_nommu(0x8cf400a8, 0x40000001);
+	mgr.apply();
+	ASSERT_EQ(0x64836583u, ReadMem32_nommu(0x8cf4091c));
+
+	// something else running at 8cf40000
+	WriteMem32_nommu(0x8cf4091c, 0x12345678);
+	mgr.apply();
+	ASSERT_EQ(0x12345678u, ReadMem32_nommu(0x8cf4091c));
+
+	// menu program loaded but not running yet
+	WriteMem32_nommu(0x8c0107a4, 0x410bd439);
+	WriteMem32_nommu(0x8c0100a8, 0);
+	mgr.apply();
+	ASSERT_EQ(0x410bd439u, ReadMem32_nommu(0x8c0107a4));
+
+	// menu program running
+	WriteMem32_nommu(0x8c0100a8, 0x40000001);
+	mgr.apply();
+	ASSERT_EQ(0x410b6483u, ReadMem32_nommu(0x8c0107a4));
+
+	// Orion's Puzzle Collection must match both instructions before patching Yopaz 3D.
+	mgr.reset("T0042");
+	WriteMem32_nommu(0x8c02f8e8, 0);
+	WriteMem32_nommu(0x8c02f8ec, 0x0009400b);
+	mgr.apply();
+	EXPECT_EQ(0x0009400bu, ReadMem32_nommu(0x8c02f8ec));
+	WriteMem32_nommu(0x8c02f8e8, 0xd0150009);
+	mgr.apply();
+	EXPECT_EQ(0x00090009u, ReadMem32_nommu(0x8c02f8ec));
 }

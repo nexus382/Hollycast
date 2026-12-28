@@ -2545,6 +2545,7 @@ static void renderSettingsContentTab(SettingsTab tab)
 				{ Tnop("日本語"), "ja" },
 				{ Tnop("한국어"), "ko" },
 				{ Tnop("Português (Brasil)"), "pt_BR" },
+				{ Tnop("Română"), "ro" },
 				{ Tnop("Svenska"), "sv" },
 				{ Tnop("Türkçe"), "tr" },
 				{ Tnop("简体中文"), "zh_CN" },

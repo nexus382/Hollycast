@@ -160,7 +160,7 @@ msgstr "Zurück"
 
 #: core/sdl/sdl_gamepad.cpp:550
 msgid "Guide"
-msgstr "Guide"
+msgstr "Guide-Taste"
 
 #: core/sdl/sdl_gamepad.cpp:551 core/ui/settings_controls.cpp:218
 #: core/ui/settings_controls.cpp:274
@@ -964,18 +964,6 @@ msgstr ""
 "Hilft bei Texturbluten beim Upscaling. Wenn Pixel beim Upscaling in "
 "2D-Spielen verzerrt werden (MVC2, CVS, KOF usw.), kann das Deaktivieren "
 "dieser Option helfen."
-
-#: core/ui/settings_video.cpp:333
-msgid "Native Depth Interpolation"
-msgstr "Native Tiefeninterpolation"
-
-#: core/ui/settings_video.cpp:334
-msgid ""
-"Helps with texture corruption and depth issues on AMD GPUs. Can also help "
-"Intel GPUs in some cases."
-msgstr ""
-"Hilft bei Texturfehlern und Problemen mit der Tiefenberechnung auf AMD-GPUs."
-" Kann in manchen Fällen auch bei Intel-GPUs helfen."
 
 #: core/ui/settings_video.cpp:335
 msgid "Copy Rendered Textures to VRAM"
@@ -2573,7 +2561,7 @@ msgstr "Deaktivieren, um als Spieler 2 zu spielen"
 
 #: core/ui/settings_network.cpp:82 core/ui/settings_network.cpp:208
 msgid "Peer"
-msgstr "Peer"
+msgstr "Gegenstelle"
 
 #: core/ui/settings_network.cpp:84
 msgid "Your peer IP address and optional port"
@@ -3639,7 +3627,7 @@ msgstr "Möchtest du ihn laden?"
 #: core/ui/gui.cpp:997
 #, c-format
 msgid "UID: %s"
-msgstr "UID: %s"
+msgstr "Benutzer-ID: %s"
 
 #: core/ui/gui.cpp:1127 core/ui/gui.cpp:1128 core/ui/settings_new.cpp:3329
 #: core/ui/settings_new.cpp:8684
@@ -6120,16 +6108,6 @@ msgid "Improve pacing on high refresh-rate displays."
 msgstr ""
 "Frame-Ausgabe auf Bildschirmen mit hoher Bildwiederholrate verbessern."
 
-#: core/ui/settings_new.cpp:4856
-msgid ""
-"Duplicate Frames\n"
-"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
-"Only available for Vulkan, and only when VSync is disabled."
-msgstr ""
-"Frames duplizieren\n"
-"Dupliziert Frames auf Monitoren mit hoher Bildwiederholrate (120 Hz und höher), damit die Bildausgabe gleichmäßiger wirkt.\n"
-"Nur mit Vulkan und nur bei deaktiviertem VSync verfügbar."
-
 #: core/ui/settings_new.cpp:4872
 msgid "Accurate effects, but extremely expensive."
 msgstr "Genaue Effekte, aber extrem hohe Leistungskosten."
@@ -6532,16 +6510,6 @@ msgstr ""
 #: core/ui/settings_new.cpp:5287
 msgid "Fix depth/texture issues on some GPUs."
 msgstr "Tiefen- und Texturprobleme auf einigen GPUs beheben."
-
-#: core/ui/settings_new.cpp:5291
-msgid ""
-"Native Depth Interpolation\n"
-"Helps with texture corruption and depth issues on some GPUs (often AMD, sometimes Intel).\n"
-"If you see depth-related flicker or corruption, try enabling this."
-msgstr ""
-"Native Tiefeninterpolation\n"
-"Hilft bei Texturfehlern und Tiefenproblemen auf einigen GPUs (häufig AMD, manchmal Intel).\n"
-"Wenn du Flimmern oder Fehler bei der Tiefendarstellung bemerkst, aktiviere diese Option."
 
 #: core/ui/settings_new.cpp:5300
 msgid "Copy Rendered Textures"
@@ -9401,3 +9369,58 @@ msgstr "हिन्दी"
 msgctxt "Arcade region"
 msgid "Export"
 msgstr "Ausland"
+
+#: core/ui/settings_osd_tab.cpp:543
+msgid "Show VMU on Secondary Display"
+msgstr "VMU auf dem zweiten Bildschirm anzeigen"
+
+#: core/ui/settings_osd_tab.cpp:544
+msgid "Show the VMU LCD screen of controller A on the secondary display, if any"
+msgstr "Die LCD-Anzeige der VMU von Controller A auf dem zweiten Bildschirm anzeigen, falls vorhanden"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Fit"
+msgstr "Einpassen"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Integer"
+msgstr "Ganzzahlig"
+
+#: core/ui/settings_osd_tab.cpp:548
+msgid "Stretch"
+msgstr "Strecken"
+
+#: core/ui/settings_osd_tab.cpp:551
+msgid "Secondary Display Scaling"
+msgstr "Skalierung auf dem zweiten Bildschirm"
+
+#: core/ui/settings_osd_tab.cpp:560
+msgid "Scale the VMU screen to fill as much of the display as possible while keeping its aspect ratio"
+msgstr "VMU-Bildschirm unter Beibehaltung des Seitenverhältnisses so groß wie möglich anzeigen"
+
+#: core/ui/settings_osd_tab.cpp:561
+msgid "Scale the VMU screen by the largest whole number that fits, for evenly sized pixels"
+msgstr "VMU-Bildschirm um den größten passenden ganzzahligen Faktor skalieren, damit die Pixel gleich groß bleiben"
+
+#: core/ui/settings_osd_tab.cpp:562
+msgid "Stretch the VMU screen to fill the whole display, ignoring its aspect ratio"
+msgstr "VMU-Bildschirm auf den gesamten Bildschirm strecken, ohne das Seitenverhältnis beizubehalten"
+
+#: core/ui/settings_video_tab.cpp:1441
+msgid "Scale Vertex Position"
+msgstr "Vertexposition skalieren"
+
+#: core/ui/settings_video_tab.cpp:1445
+msgid "Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases."
+msgstr "Hilft bei Texturfehlern und Problemen mit der Tiefendarstellung auf AMD- und Mali-GPUs. Kann in manchen Fällen auch bei anderen GPUs helfen."
+
+#: core/ui/settings_osd_tab.cpp:567
+msgid "Choose how the VMU fills the secondary display."
+msgstr "Lege fest, wie die VMU auf dem zweiten Bildschirm dargestellt wird."
+
+#: core/ui/settings_video_tab.cpp:892
+msgid ""
+"Duplicate Frames\n"
+"Duplicates frames on high refresh-rate monitors (120 Hz and above) to improve perceived pacing.\n"
+"Available with Vulkan or Metal when VSync is enabled and VRR and Smooth Frame Pacing are off."
+msgstr "Frames duplizieren\nWiederholt Frames für eine flüssigere Darstellung auf Monitoren ab 120 Hz.\nVerfügbar mit Vulkan oder Metal bei aktivem VSync und deaktiviertem VRR und Smooth Frame Pacing."

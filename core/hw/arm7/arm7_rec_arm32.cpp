@@ -1,5 +1,6 @@
 /*
 	Copyright 2020 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of flycast.
 
@@ -530,7 +531,7 @@ void arm7backend_flush()
 	loadReg(r1, INTR_PEND);					// load Interrupt
 	ass.Cmp(r3, 0);
 	ass.B(le, &arm_exit);					// exit if counter <= 0
-	ass.Ubfx(r2, r0, 2, 21);				// assuming 8 MB address space max (23 bits)
+	ass.Ubfx(r2, r0, 2, EntryPointBits);	// r2 = pc >> 2, inside the EntryPoints table
 	ass.Cmp(r1, 0);
 	ass.B(ne, &arm_dofiq);					// if interrupt pending, handle it
 

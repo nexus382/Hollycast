@@ -31,6 +31,7 @@
 #include "oslib/storage.h"
 #include "oslib/i18n.h"
 
+#include <algorithm>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -446,7 +447,10 @@ void CheatManager::loadCheatFile(const std::string& filename)
 	delete cheatfile;
 
 	int count = cfg.getInt("", "cheats", 0);
-	cheats.clear();
+	// Replacing a user file must not remove the game's built-in fixes.
+	cheats.erase(std::remove_if(cheats.begin(), cheats.end(),
+			[](const Cheat& cheat) { return !cheat.builtIn; }), cheats.end());
+	const size_t builtInCount = cheats.size();
 	for (int i = 0; count == 0 || i < count; i++)
 	{
 		std::string prefix = "cheat" + std::to_string(i) + "_";
@@ -477,9 +481,12 @@ void CheatManager::loadCheatFile(const std::string& filename)
 		if (cheat.type != Cheat::Type::disabled)
 			cheats.push_back(cheat);
 	}
+	// Keep user entries first, as when the same file is loaded at boot.
+	std::rotate(cheats.begin(), cheats.begin() + builtInCount, cheats.end());
 	setActive(!cheats.empty());
-	INFO_LOG(COMMON, "%d cheats loaded", (int)cheats.size());
-	if (!cheats.empty())
+	const size_t loaded = cheats.size() - builtInCount;
+	INFO_LOG(COMMON, "%zu cheats loaded", loaded);
+	if (loaded != 0)
 		config::saveStr("cheats", gameId, filename);
 #endif
 }
@@ -625,6 +632,28 @@ found_cheats:
 		else if (gameId == "HDR-0006") {	// Nettou Golf
 			cheats.emplace_back(Cheat::Type::runNextIfEq, "bypass auth ifeq", true, 32, 0x0d5fbc, 0x2fd62fe6, true);
 			cheats.emplace_back(Cheat::Type::setValue, "bypass dricas auth",  true, 32, 0x0d5fbc, 0xe000000b, true);
+		}
+		else if (gameId == "DR001") {		// Sturmwind
+			// The loader at 8cf40000 and the menu program at 8c010000 check each other with MD5,
+			// and both copy the digest over the start of the program they're about to jump to.
+			// This only works on hardware because the digest stays in the operand cache, which
+			// is invalidated before it reaches memory. Write the digest to the MD5 context instead.
+			// Each program must be running before it's patched, or the other one's check fails.
+			cheats.emplace_back(Cheat::Type::runNextIfEq, "loader running",       true, 32, 0x00f400a8, 0x40000001, true); // saved SR
+			cheats.emplace_back(Cheat::Type::runNextIfEq, "loader md5 ifeq",      true, 32, 0x00f4091c, 0xd42d6583, true);
+			cheats.emplace_back(Cheat::Type::setValue,    "loader md5 digest",    true, 16, 0x00f4091e, 0x6483, true);     // mov r8,r4
+			cheats.emplace_back(Cheat::Type::runNextIfEq, "menu running",         true, 32, 0x000100a8, 0x40000001, true); // saved SR
+			cheats.emplace_back(Cheat::Type::runNextIfEq, "menu md5 ifeq",        true, 32, 0x000107a4, 0x410bd439, true);
+			cheats.emplace_back(Cheat::Type::setValue,    "menu md5 digest",      true, 16, 0x000107a4, 0x6483, true);     // mov r8,r4
+		}
+		else if (gameId == "T0042") {		// Orion's Puzzle Collection
+			// The menu runs a game with arch_exec() on its mmapped file, but arch_shutdown()
+			// frees that buffer after it was flushed from the cache. On hardware the free list
+			// pointers stay in the operand cache, which is invalidated before the copy. Here they
+			// overwrite the start of Yopaz 3D. Skip the call that frees it.
+			cheats.emplace_back(Cheat::Type::runNextIfEq, "menu exec ifeq",       true, 32, 0x0002f8e8, 0xd0150009, true);
+			cheats.emplace_back(Cheat::Type::runNextIfEq, "menu exec ifeq2",      true, 32, 0x0002f8ec, 0x0009400b, true);
+			cheats.emplace_back(Cheat::Type::setValue,    "menu exec no free",    true, 16, 0x0002f8ec, 0x0009, true);     // nop
 		}
 		else if (gameId == "SEGA STRIKE FIGHTER IN JPN-SLAVE")
 		{
@@ -834,11 +863,16 @@ void CheatManager::apply()
 			if (!cheat.builtIn && settings.network.online)
 				continue;
 			if (skipCheat) {
-				skipCheat = false;
+				// For built-in cheats, consecutive conditions must all be true
+				if (!cheat.builtIn || !cheat.isCondition())
+					skipCheat = false;
 				continue;
 			}
-			if (!cheat.enabled)
+			if (!cheat.enabled) {
+				// Disabling a built-in guard must also suppress the write it protects.
+				skipCheat = cheat.builtIn && cheat.isCondition();
 				continue;
+			}
 
 			bool setValue = false;
 			u32 valueToSet = 0;

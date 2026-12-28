@@ -7,7 +7,7 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 cd "$script_dir/../../"
 source "$script_dir/init_submodules.sh"
 
-MOLTENVK_TAG="v1.4.2-pre.973bb08"
+MOLTENVK_TAG="v1.4.2"
 MOLTENVK_ROOT="$PWD/build/deps/MoltenVK-${MOLTENVK_TAG}"
 
 moltenvk_root=""
@@ -63,7 +63,7 @@ find_molten_vk() {
 download_molten_vk() {
     local extract_tmp="$MOLTENVK_ROOT.tmp"
     local archive="$PWD/build/deps/MoltenVK-macos-${MOLTENVK_TAG}.tar"
-    local url="https://github.com/vkedwardli/MoltenVK/releases/download/${MOLTENVK_TAG}/MoltenVK-macos.tar"
+    local url="https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_TAG}/MoltenVK-macos.tar"
 
     mkdir -p "$(dirname "$archive")"
     curl -fL "$url" -o "$archive"
@@ -188,7 +188,7 @@ else
         use_vulkan="ON"
     else
         echo $'\033[1mMoltenVK is required for Vulkan.\033[0m'
-        echo "Download URL: https://github.com/vkedwardli/MoltenVK/releases/download/${MOLTENVK_TAG}/MoltenVK-macos.tar"
+        echo "Download URL: https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_TAG}/MoltenVK-macos.tar"
         read -p $'Type \033[1;32my\033[0m to download MoltenVK from the configured release URL: ' v
         if [ "$v" = "y" ]; then
             download_molten_vk

@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "rend/transform_matrix.h"
@@ -39,7 +40,7 @@ private:
     id<MTLDevice> device = nil;
     id<MTLBuffer> nodeBuffer = nil, headBuffer = nil, controlBuffer = nil;
     id<MTLComputePipelineState> clearPipeline = nil, resolvePipeline = nil;
-    id<MTLRenderPipelineState> modifierPipeline = nil;
+    id<MTLRenderPipelineState> modifierPipeline = nil, naomi2ModifierPipeline = nil;
     size_t maxCapacity = 0, configuredBudget = 0;
     MetalOITControl *state() const { return static_cast<MetalOITControl *>(controlBuffer.contents); }
 };

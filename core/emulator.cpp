@@ -23,6 +23,7 @@
 #include "cfg/option.h"
 #include "hw/aica/aica_if.h"
 #include "imgread/common.h"
+#include "imgread/isofs.h"
 #include "hw/naomi/naomi_cart.h"
 #include "reios/reios.h"
 #include "hw/sh4/modules/mmu.h"
@@ -71,6 +72,7 @@
 #include <utility>
 
 settings_t settings;
+extern Disc *disc;
 constexpr char const *BIOS_TITLE = "Dreamcast BIOS";
 static std::atomic<bool> skipAutoSaveOnNextUnload{false};
 
@@ -408,12 +410,6 @@ static void loadSpecialSettings()
 		{
 			NOTICE_LOG(BOOT, "Forcing English Language");
 			config::Language.override(1);
-		}
-		if (prod_id == "T-9701N"			// Mortal Kombat (US)
-				|| prod_id == "T9701D")		// Mortal Kombat (EU)
-		{
-			NOTICE_LOG(BOOT, "Disabling Native Depth Interpolation");
-			config::NativeDepthInterpolation.override(false);
 		}
 		// Per-pixel transparent layers
 		int layers = 0;
@@ -1109,6 +1105,14 @@ void loadGameSpecificSettings()
 		settings.content.gameId = trim_trailing_ws(std::string(ip_meta.product_number, sizeof(ip_meta.product_number)));
 		// in case there is a null character followed by garbage, which happens
 		settings.content.gameId = settings.content.gameId.c_str();
+
+		// These games depend on store queue writes raising TLB misses. Ganryu
+		// shares a product number with other discs, so also check its volume.
+		const auto& id = settings.content.gameId;
+		settings.content.fullMmu = id == "T65181N"  // Ghost Blade, Pier Solar
+				|| (id == "T0000" && disc != nullptr && IsoFs(disc).getVolumeId() == "GANRYU");
+		if (settings.content.fullMmu)
+			NOTICE_LOG(BOOT, "Enabling full MMU");
 
 		if (settings.content.gameId.empty())
 			return;

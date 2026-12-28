@@ -40,6 +40,7 @@ import com.hollycast.emulator.emu.HttpClient;
 import com.hollycast.emulator.emu.JNIdc;
 import com.hollycast.emulator.periph.InputDeviceManager;
 import com.hollycast.emulator.periph.SipEmulator;
+import com.hollycast.emulator.vmu.SecondaryDisplayManager;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -67,6 +68,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
     private String pendingIntentUrl;
     private boolean hasKeyboard = false;
     private AndroidStorage storage;
+    private SecondaryDisplayManager secondaryDisplayManager;
     private final SwappyDisplayMode swappyDisplayMode = new SwappyDisplayMode();
 
     // SwappyDisplayManager delivers legacy display requests on the UI thread.
@@ -170,6 +172,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
 
         Log.i("hollycast", "Initializing input devices");
         InputDeviceManager.getInstance().startListening(getApplicationContext());
+        secondaryDisplayManager = new SecondaryDisplayManager(this);
         register(this);
         PlayAppUpdater.observe(BaseGLActivity::appUpdateSnapshotChanged);
         audioBackend = new AudioBackend();
@@ -304,6 +307,8 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         paused = true;
         InputDeviceManager.getInstance().stopListening();
         register(null);
+        if (secondaryDisplayManager != null)
+            secondaryDisplayManager.stop();
         if (audioBackend != null)
             audioBackend.release();
         Emulator.setCurrentActivity(null);
@@ -316,6 +321,8 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         AppUpdateInstaller.pause(this);
         PlayAppUpdater.pause(this);
         resumedCalled = false;
+        if (secondaryDisplayManager != null)
+            secondaryDisplayManager.stop();
         handleStateChange(true);
     }
 
@@ -326,6 +333,8 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         PlayAppUpdater.resume(this);
         resumedCalled = true;
         handleStateChange(false);
+        if (secondaryDisplayManager != null)
+            secondaryDisplayManager.start();
     }
 
     @Override
@@ -556,6 +565,11 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         if (dir == null)
             dir = getFilesDir();
         return dir.getAbsolutePath();
+    }
+
+    // Native game events supply the scaling mode, or -1 when no VMU should be shown.
+    private void setVmuDisplayMode(int mode) {
+        runOnUiThread(() -> secondaryDisplayManager.setScaleMode(mode));
     }
 
     // Called from native code

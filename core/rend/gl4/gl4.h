@@ -135,7 +135,7 @@ struct gl4PipelineShader
 	int sampleTextureFilter;
 	int maxFilteredTextureSize;
 	bool naomi2;
-	bool divPosZ;
+	bool scalePos;
 	bool secAccum;
 };
 
@@ -156,6 +156,7 @@ struct gl4_ctx
 	struct
 	{
 		GLuint program;
+		bool scalePos;
 
 		GLuint ndcMat;
 	} modvol_shader;

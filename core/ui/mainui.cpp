@@ -20,6 +20,9 @@
 
 #include "audio/ui_sound.h"
 #include "mainui.h"
+#ifdef USE_SDL
+#include "sdl/sdl.h"
+#endif
 #include "rend/frame_pacer.h"
 #include "rewind.h"
 #include "test_harness.h"
@@ -136,6 +139,11 @@ bool mainui_rend_frame()
 	SettingsNew::processShaderLoading();
 	os_DoEvents();
 	os_UpdateInputState();
+#ifdef USE_SDL
+	// Processing a quit event must not let a pending load race shutdown.
+	if (mainui_enabled)
+		sdl_start_pending_game();
+#endif
 	rewind_state::poll(gui_state == GuiState::Loading && !game_started);
 	test_harness::poll();
 	gui_poll_debugger();

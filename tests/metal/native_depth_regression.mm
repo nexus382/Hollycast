@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Compare actual shader paths over varying PVR inverse depths and vertex colors.
@@ -77,7 +78,7 @@ int main() { @autoreleasepool {
     [firstCopy copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(4,4,1) toBuffer:standard destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:1024];
     [firstCopy endEncoding]; [cb commit]; [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) return 2;
-    // Repeat the identical scene with Metal's perspective interpolation path.
+    // Repeat the identical scene with normalized clip coordinates.
     cb = [queue commandBuffer]; e = [cb renderCommandEncoderWithDescriptor:pass];
     u.flags4.z = 1;
     [e setRenderPipelineState:pipeline]; [e setDepthStencilState:ds]; [e setVertexBuffer:vb offset:0 atIndex:0];
@@ -91,7 +92,7 @@ int main() { @autoreleasepool {
     auto *a=static_cast<const unsigned char *>(standard.contents); auto *b=static_cast<const unsigned char *>(result.contents);
     for (int y=0;y<4;y++) for (int x=0;x<4;x++) for (int channel=0;channel<4;channel++) {
         int i=y*256+x*4+channel;
-        if (std::abs(int(a[i])-int(b[i]))>2) { std::fprintf(stderr,"native depth interpolation mismatch at (%d,%d) channel %d: %u vs %u\n",x,y,channel,a[i],b[i]); return 1; }
+        if (std::abs(int(a[i])-int(b[i]))>2) { std::fprintf(stderr,"vertex scaling mismatch at (%d,%d) channel %d: %u vs %u\n",x,y,channel,a[i],b[i]); return 1; }
     }
-    std::puts("Metal native depth interpolation matches projected Gouraud scene"); return 0;
+    std::puts("Metal vertex scaling matches projected Gouraud scene"); return 0;
 } }

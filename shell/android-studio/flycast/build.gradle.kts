@@ -21,17 +21,16 @@ android {
     }
     namespace = "com.hollycast.emulator"
     buildFeatures { buildConfig = true }
-    ndkVersion = "29.0.14206865"
+    ndkVersion = "30.0.16248370"
     compileSdk {
-        version = release(36) {
-            minorApiLevel = 1
-        }
+        version = release(37)
     }
 
     defaultConfig {
         buildConfigField("boolean", "GITHUB_UPDATES", githubUpdates.toString())
         applicationId = "com.hollycast.emu"
         minSdk = 21
+        // Target 37 requires runtime ACCESS_LOCAL_NETWORK handling for LAN play and Phone VMU.
         targetSdk = 36
         versionCode = 8
         versionName = gitVersionName()
@@ -137,7 +136,8 @@ dependencies {
     implementation(fileTree("libs") { include("*.aar", "*.jar") })
     implementation(libs.documentfile)
     testImplementation(libs.junit)
-    testImplementation("org.mockito:mockito-core:5.14.2")
+    // JDK 25 unit tests require Mockito with Byte Buddy 1.17 or newer.
+    testImplementation("org.mockito:mockito-core:5.18.0")
     testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.espresso.core)
     androidTestImplementation(libs.ext.junit)

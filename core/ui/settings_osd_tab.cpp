@@ -536,6 +536,36 @@ void renderOnScreenDisplayTab()
 				T("25% keeps the default transparency. Desktop VMUs dim further in menus. Changes apply immediately and are saved with your settings."));
 		}
 #endif
+#ifdef __ANDROID__
+		RenderGeneralToggleSettingRow(
+			"VmuSecondaryScreen",
+			ICON_FA_DISPLAY,
+			T("Show VMU on Secondary Display"),
+			T("Show the VMU LCD screen of controller A on the secondary display, if any"),
+			config::VmuSecondaryScreen.get(),
+			[](bool enabled) { config::VmuSecondaryScreen.set(enabled); });
+
+		const char* scalingModes[] = { T("Fit"), T("Integer"), T("Stretch") };
+		SettingsUI::PopupConfig scalingCfg {};
+		scalingCfg.type = SettingsUI::PopupType::Options;
+		scalingCfg.options.label = T("Secondary Display Scaling");
+		scalingCfg.options.icon = ICON_FA_DISPLAY;
+		scalingCfg.options.popupID = Tnop("VmuSecondaryScreenScalingPopup");
+		scalingCfg.options.options = scalingModes;
+		scalingCfg.options.optionCount = IM_ARRAYSIZE(scalingModes);
+		scalingCfg.options.currentValue = &config::VmuSecondaryScreenScaling.get();
+		scalingCfg.options.valueWidth = 220.0f;
+		scalingCfg.options.onOptionHighlight = [](int mode, const char*) {
+			const char* descriptions[] = {
+				T("Scale the VMU screen to fill as much of the display as possible while keeping its aspect ratio"),
+				T("Scale the VMU screen by the largest whole number that fits, for evenly sized pixels"),
+				T("Stretch the VMU screen to fill the whole display, ignoring its aspect ratio")
+			};
+			SetSettingsFooterText(descriptions[mode]);
+		};
+		RenderGeneralPopupSettingRow(Tnop("VmuSecondaryScreenScaling"),
+			T("Choose how the VMU fills the secondary display."), scalingCfg, nullptr, !config::VmuSecondaryScreen);
+#endif
 	}
 
 #ifdef HAVE_PHONE_VMU

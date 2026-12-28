@@ -30,10 +30,10 @@ struct VertexShaderParams
 {
 	bool gouraud;
 	bool naomi2;
-	bool divPosZ;
+	bool scalePos;
 	bool texture;
 
-	u32 hash() { return (u32)gouraud | ((u32)naomi2 << 1) | ((u32)divPosZ << 2) | ((u32)texture << 3); }
+	u32 hash() { return (u32)gouraud | ((u32)naomi2 << 1) | ((u32)scalePos << 2) | ((u32)texture << 3); }
 };
 
 struct FragmentShaderParams
@@ -53,7 +53,7 @@ struct FragmentShaderParams
 	int palette;
 	int sampleTextureFilter;
 	int maxFilteredTextureSize;
-	bool divPosZ;
+	bool scalePos;
 	bool dithering;
 	bool secAccum;
 
@@ -63,7 +63,7 @@ struct FragmentShaderParams
 			| ((u32)texture << 3) | ((u32)ignoreTexAlpha << 4) | (shaderInstr << 5)
 			| ((u32)offset << 7) | ((u32)fog << 8) | ((u32)gouraud << 10)
 			| ((u32)bumpmap << 11) | ((u32)clamping << 12) | ((u32)trilinear << 13)
-			| ((u32)palette << 14) | ((u32)divPosZ << 16) | ((u32)dithering << 17)
+			| ((u32)palette << 14) | ((u32)scalePos << 16) | ((u32)dithering << 17)
 			| ((u32)secAccum << 18)
 			| (sample_filter::Settings(sampleTextureFilter, maxFilteredTextureSize).key() << 19);
 		return hash;
@@ -73,10 +73,10 @@ struct FragmentShaderParams
 struct ModVolShaderParams
 {
 	bool naomi2;
-	bool divPosZ;
+	bool scalePos;
 	bool stereo = true;
 
-	u32 hash() { return (u32)naomi2 | ((u32)divPosZ << 1) | ((u32)stereo << 2); }
+	u32 hash() { return (u32)naomi2 | ((u32)scalePos << 1) | ((u32)stereo << 2); }
 };
 
 // std140 alignment required
@@ -119,11 +119,11 @@ public:
 	vk::ShaderModule GetFragmentShader(const FragmentShaderParams& params) { return getShader(fragmentShaders, params); }
 	vk::ShaderModule GetModVolVertexShader(const ModVolShaderParams& params) { return getShader(modVolVertexShaders, params); }
 
-	vk::ShaderModule GetModVolShader(bool divPosZ)
+	vk::ShaderModule GetModVolShader(bool scalePos)
 	{
-		auto& modVolShader = modVolShaders[divPosZ];
+		auto& modVolShader = modVolShaders[scalePos];
 		if (!modVolShader)
-			modVolShader = compileModVolFragmentShader(divPosZ);
+			modVolShader = compileModVolFragmentShader(scalePos);
 		return *modVolShader;
 	}
 	vk::ShaderModule GetQuadVertexShader(bool rotate = false)
@@ -184,7 +184,7 @@ private:
 	vk::UniqueShaderModule compileShader(const VertexShaderParams& params);
 	vk::UniqueShaderModule compileShader(const FragmentShaderParams& params);
 	vk::UniqueShaderModule compileShader(const ModVolShaderParams& params);
-	vk::UniqueShaderModule compileModVolFragmentShader(bool divPosZ);
+	vk::UniqueShaderModule compileModVolFragmentShader(bool scalePos);
 	vk::UniqueShaderModule compileQuadVertexShader(bool rotate);
 	vk::UniqueShaderModule compileQuadFragmentShader(bool ignoreTexAlpha);
 

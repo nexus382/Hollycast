@@ -1,4 +1,5 @@
 // Copyright 2026 The Hollycast Authors
+// Portions Copyright 2026 The Hollycast Authors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "metal_oit_shaders.h"
 
@@ -149,15 +150,23 @@ struct OITVaryings {
     float4 position [[position]]; float4 color; float4 offset; float4 flatColor [[flat]]; float4 flatOffset [[flat]]; float3 uv;
     float4 color1; float4 offset1; float4 flatColor1 [[flat]]; float4 flatOffset1 [[flat]]; float2 uv1;
 };
-vertex OITVaryings pvr_oit_vertex(OITVertexIn input [[stage_in]], constant Uniforms& u [[buffer(1)]]) {
+OITVaryings makeOITVertex(OITVertexIn input, constant Uniforms& u) {
     VertexIn basic; basic.position=input.position; basic.color=input.color; basic.offset=input.offset; basic.uv=input.uv;
     Varyings v=pvrMakeVertex(basic,u); OITVaryings out;
     out.position=v.position; out.color=v.color; out.offset=v.offset; out.flatColor=v.flatColor; out.flatOffset=v.flatOffset; out.uv=v.uv;
-    out.color1=u.flags4.z ? input.color1 : input.color1*v.uv.z;
-    out.offset1=u.flags4.z ? input.offset1 : input.offset1*v.uv.z;
+    out.color1=input.color1 * v.uv.z;
+    out.offset1=input.offset1 * v.uv.z;
     out.flatColor1=input.color1; out.flatOffset1=input.offset1;
-    out.uv1=u.flags4.z ? input.uv1 : input.uv1*v.uv.z;
+    out.uv1=input.uv1 * v.uv.z;
     return out;
+}
+vertex OITVaryings pvr_oit_vertex(OITVertexIn input [[stage_in]], constant Uniforms& u [[buffer(1)]]) {
+    return makeOITVertex(input, u);
+}
+vertex OITVaryings pvr_naomi2_oit_vertex(N2VertexIn input [[stage_in]], constant Uniforms& u [[buffer(1)]],
+        constant N2Uniforms& n2 [[buffer(2)]], const device N2LightModel* lights [[buffer(3)]]) {
+    N2VertexIn v = transformNaomi2(input, n2, lights, u.flags.x != 0, true);
+    return makeOITVertex(OITVertexIn{v.position, v.color, v.offset, v.uv, v.color1, v.offset1, v.uv1}, u);
 }
 FragmentOut oitShadeColor(OITVaryings in, constant Uniforms& u, texture2d<float> tex,
         texture2d<float> palette, texture2d<float> fog, texture2d<float, access::read> secondary, sampler samp) {
@@ -168,7 +177,7 @@ FragmentOut oitShadeColor(OITVaryings in, constant Uniforms& u, texture2d<float>
     if ((u.flags4.w & 4u) != 0) {
         if (u.flags2.z && in.position.x >= u.clip.x && in.position.y >= u.clip.y &&
                 in.position.x <= u.clip.z && in.position.y <= u.clip.w) discard_fragment();
-        float z=max(in.uv.z,1e-20); float actualZ=u.flags4.z ? 1.0 / z : z;
+        float z=max(in.uv.z,1e-20); float actualZ=u.flags4.z ? z * in.position.w : z;
         return {secondary.read(uint2(in.position.xy)), log2(1.0 + max(100000.0 * actualZ, -0.999999)) / 34.0};
     }
     return pvrShade(base,u,tex,samp,palette,fog);
@@ -210,7 +219,7 @@ fragment void oitModifier(V in [[stage_in]], constant U& u [[buffer(1)]], consta
     if (u.flags.x && all(in.position.xy >= u.clip.xy) && all(in.position.xy < u.clip.zw)) discard_fragment();
     uint2 pos = uint2(in.position.xy);
     if (pos.x >= ctl->width || pos.y >= ctl->height) return;
-    float z = u.flags.y ? 1.0 / max(in.z, 1e-20) : in.z;
+    float z = u.flags.y ? in.z * in.position.w : in.z;
     float depth = log2(1.0 + max(100000.0 * z, -0.999999)) / 34.0;
     for (uint i = atomic_load_explicit(&heads[pos.y * ctl->width + pos.x], memory_order_relaxed);
          i != OIT_END && i < ctl->capacity; i = nodes[i].next) {

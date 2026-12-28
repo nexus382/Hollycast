@@ -22,6 +22,7 @@
 #endif
 #include <SDL.h>
 #include <SDL_metal.h>
+#include <IOKit/IOKitLib.h>
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +45,11 @@ struct MetalContext::Impl
 	}
 	static constexpr NSUInteger drawableCount = 3;
 	dispatch_semaphore_t slots = dispatch_semaphore_create(drawableCount);
+	id<MTLCommandQueue> presentQueue = nil;
+	id<MTLSharedEvent> handoff = nil;
+	uint64_t serial = 0;
+	bool stallReported = false;
+	std::string driverVersion;
 	int swapInterval = 1;
 	double videoRefreshRate = 60.0;
 	CFTimeInterval nextPresentationTime = 0;
@@ -177,6 +183,16 @@ MetalContext::MetalContext(void *window, void *display)
 		throw FlycastException("Metal initialization failed: no Metal device available");
 	if (!queue)
 		throw FlycastException("Metal initialization failed: command queue creation failed");
+	// A second queue keeps VSync from holding up the next scene. Fall back to
+	// queue ordering on devices that cannot allocate the synchronization objects.
+	impl->handoff = [device newSharedEvent];
+	if (impl->handoff)
+		impl->presentQueue = [device newCommandQueue];
+	if (!impl->presentQueue)
+	{
+		impl->handoff = nil;
+		impl->presentQueue = queue;
+	}
 	impl->layer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(impl->view);
 	impl->layer.device = device;
 	impl->layer.maximumDrawableCount = 2;
@@ -211,12 +227,14 @@ MetalContext::~MetalContext()
 }
 void MetalContext::WaitIdle()
 {
-	if (queue)
-	{
-		id<MTLCommandBuffer> b = [queue commandBuffer];
-		[b commit];
-		[b waitUntilCompleted];
-	}
+	auto drain = [](id<MTLCommandQueue> source) {
+		id<MTLCommandBuffer> barrier = [source commandBuffer];
+		[barrier commit];
+		[barrier waitUntilCompleted];
+	};
+	drain(queue);
+	if (impl->presentQueue != queue)
+		drain(impl->presentQueue);
 }
 void MetalContext::setSwapInterval(int interval)
 {
@@ -253,7 +271,57 @@ void MetalContext::resize()
 		settings.display.pointScale = (float)w / ww;
 }
 std::string MetalContext::getDriverName() { return device.name.UTF8String ?: "Metal"; }
-std::string MetalContext::getDriverVersion() { return "Metal"; }
+
+// Metal GPU families count up from 5000: 5001 is Metal 3, 5002 is Metal 4.
+// 5000 itself isn't a family, so Metal 2 is the floor. The raw numbers build
+// with any SDK, and macOS says NO to families it doesn't know.
+static int metalVersion(id<MTLDevice> device)
+{
+	int version = 2;
+	while (version < 10 && [device supportsFamily:(MTLGPUFamily)(5000 + version - 1)])
+		version++;
+	return version;
+}
+
+// The GPU's Metal driver bundle, e.g. AMDRadeonX6000MTLDriver. Read from the
+// GPU's IORegistry entry: not documented, so it may be missing.
+static NSString *metalDriverName(id<MTLDevice> device)
+{
+	// MACH_PORT_NULL is the default main port on every macOS version
+	io_registry_entry_t entry = IOServiceGetMatchingService(MACH_PORT_NULL,
+			IORegistryEntryIDMatching(device.registryID));
+	if (entry == IO_OBJECT_NULL)
+		return nil;
+	CFTypeRef value = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, CFSTR("MetalPluginName"),
+			kCFAllocatorDefault, kIORegistryIterateRecursively | kIORegistryIterateParents);
+	IOObjectRelease(entry);
+	if (value == nullptr)
+		return nil;
+	if (CFGetTypeID(value) != CFStringGetTypeID()) {
+		CFRelease(value);
+		return nil;
+	}
+	return (__bridge_transfer NSString *)value;
+}
+
+// "Metal 3 - AGXMetalG14X 282.14", or just "Metal 3" if the driver isn't found
+std::string MetalContext::getDriverVersion()
+{
+	auto& version = impl->driverVersion;
+	if (!version.empty())
+		return version;
+	version = "Metal " + std::to_string(metalVersion(device));
+	NSString *name = metalDriverName(device);
+	if (name == nil)
+		return version;
+	version += " - " + std::string(name.UTF8String);
+	NSString *path = [NSString stringWithFormat:@"/System/Library/Extensions/%@.bundle", name];
+	NSString *driverVersion = [NSBundle bundleWithPath:path].infoDictionary[@"CFBundleShortVersionString"];
+	if (driverVersion != nil)
+		version += " " + std::string(driverVersion.UTF8String);
+	return version;
+}
+
 void MetalContext::PresentFrame(id<MTLTexture> texture, float aspectRatio, id<MTLTexture> temporalOutput,
 		int temporalWidth, int temporalHeight)
 {
@@ -293,6 +361,17 @@ void MetalContext::SetShaderOutput(id<MTLTexture> texture, bool transformed, boo
 	impl->shaderFullPresentation = texture && fullPresentation;
 	impl->gameArea = gameArea;
 }
+// Metal skips encoded signals if a command buffer fails. Release the other
+// queue from the completion callback so a failed frame cannot block teardown.
+static void signalHandoff(id<MTLCommandBuffer> command, id<MTLSharedEvent> event, uint64_t value)
+{
+	[command encodeSignalEvent:event value:value];
+	[command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+		if (completed.status == MTLCommandBufferStatusError && event.signaledValue < value)
+			event.signaledValue = value;
+	}];
+}
+
 void MetalContext::PresentLastFrame()
 {
 	@autoreleasepool
@@ -332,8 +411,10 @@ void MetalContext::PresentLastFrame()
 		if (impl->layer.displaySyncEnabled != synchronized)
 			impl->layer.displaySyncEnabled = synchronized;
 		// Let VRR or the shared guest-frame pacer determine when each frame is ready to present.
-		const bool paceGame = synchronized && !variableRefresh && !mainui_frame_pacing_active()
-				&& impl->swapInterval > 1 && !gui_is_open();
+		const bool syncGame = synchronized && !variableRefresh && !mainui_frame_pacing_active() && !gui_is_open();
+		const bool paceGame = syncGame && impl->swapInterval > 1;
+		const int copies = syncGame && impl->gameFramePending && config::DupeFrames && settings.display.refreshRate >= 119.5f
+				? (int)((settings.display.refreshRate + 0.5f) / 60.f) * impl->swapInterval : 1;
 		const NSUInteger drawableCount = paceGame ? Impl::drawableCount : 2;
 		if (impl->layer.maximumDrawableCount != drawableCount)
 			impl->layer.maximumDrawableCount = drawableCount;
@@ -364,30 +445,55 @@ void MetalContext::PresentLastFrame()
 			if (lead > 0)
 				std::this_thread::sleep_for(std::chrono::duration<double>(lead));
 		}
-		if (dispatch_semaphore_wait(impl->slots, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0)
+		id<CAMetalDrawable> drawable = nil;
+		id<MTLCommandBuffer> cmd = nil;
+		auto acquire = [&]() {
+			if (dispatch_semaphore_wait(impl->slots, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0)
+			{
+				if (!impl->stallReported)
+					WARN_LOG(RENDERER, "Metal is still waiting for a presentation slot");
+				impl->stallReported = true;
+				return false;
+			}
+			impl->stallReported = false;
+			// Release the previous drawable before asking the small layer pool for another.
+			drawable = nil;
+			cmd = nil;
+			@autoreleasepool
+			{
+				drawable = [impl->layer nextDrawable];
+				cmd = [impl->presentQueue commandBuffer];
+			}
+			if (!drawable || !cmd)
+			{
+				dispatch_semaphore_signal(impl->slots);
+				return false;
+			}
+			dispatch_semaphore_t slots = impl->slots;
+			[cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+				if (completed.status == MTLCommandBufferStatusError)
+					ERROR_LOG(RENDERER, "Metal presentation failed: %s",
+							completed.error.localizedDescription.UTF8String ?: "unknown GPU error");
+				dispatch_semaphore_signal(slots);
+			}];
+			return true;
+		};
+		if (!acquire())
 			return;
-		id<CAMetalDrawable> drawable = [impl->layer nextDrawable];
-		if (!drawable)
-		{
-			dispatch_semaphore_signal(impl->slots);
-			return;
-		}
-		id<MTLCommandBuffer> cmd = [queue commandBuffer];
-		if (!cmd)
-		{
-			dispatch_semaphore_signal(impl->slots);
-			return;
-		}
-		dispatch_semaphore_t slots = impl->slots;
-		[cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-		  if (completed.status == MTLCommandBufferStatusError)
-			  ERROR_LOG(RENDERER, "Metal presentation failed: %s",
-						completed.error.localizedDescription.UTF8String ?: "unknown GPU error");
-		  dispatch_semaphore_signal(slots);
-		}];
 		id<MTLTexture> renderTarget = drawable.texture;
 #if defined(VIDEO_ROUTING) && defined(TARGET_MAC)
-		if (config::VideoRouting)
+		const bool routing = config::VideoRouting;
+		if (!routing)
+		{
+			os_VideoRoutingTermMetal();
+			impl->routingScaled = nil;
+		}
+#else
+		const bool routing = false;
+#endif
+		// Duplicate the completed image, including overlays, without advancing
+		// temporal filters or shader history more than once per game frame.
+		if (routing || copies > 1)
 		{
 			NSUInteger w = drawable.texture.width, h = drawable.texture.height;
 			if (!impl->routingFrame || impl->routingFrame.width != w || impl->routingFrame.height != h)
@@ -405,15 +511,9 @@ void MetalContext::PresentLastFrame()
 				renderTarget = impl->routingFrame;
 		}
 		else
-		{
-			os_VideoRoutingTermMetal();
 			impl->routingFrame = nil;
-			impl->routingScaled = nil;
-		}
-#endif
-		// Reprocess the retained scene once per presentation so paused settings
-		// and live parameter edits use the same path as running gameplay. Submit
-		// those commands before this presentation buffer on the shared queue.
+		// Process the retained scene before signaling the presentation queue so
+		// it also sees any shader changes made while the game was paused.
 		const bool guiOpen = gui_is_open();
 		bool showFrame = impl->lastFrame && (!guiOpen || renderer);
 		const auto hikaruShader = impl->hikaruFrameShader.lock();
@@ -448,6 +548,27 @@ void MetalContext::PresentLastFrame()
 		// During gameplay, Hikaru owns the retained frame even when shaders are off.
 		if (showFrame && renderer && (guiOpen || !hikaruShader))
 			showFrame = renderer->RenderLastFrame();
+		id<MTLCommandBuffer> resume = nil;
+		if (impl->handoff)
+		{
+			// PVR, Hikaru and post-processing all submit to the render queue.
+			// Bracket presentation there to protect reused color and depth textures.
+			id<MTLCommandBuffer> ready = [queue commandBuffer];
+			resume = [queue commandBuffer];
+			if (!ready || !resume)
+			{
+				dispatch_semaphore_signal(impl->slots);
+				return;
+			}
+			[ready addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+				if (completed.status == MTLCommandBufferStatusError)
+					ERROR_LOG(RENDERER, "Metal render handoff failed: %s",
+							completed.error.localizedDescription.UTF8String ?: "unknown GPU error");
+			}];
+			signalHandoff(ready, impl->handoff, ++impl->serial);
+			[cmd encodeWaitForEvent:impl->handoff value:impl->serial];
+			[ready commit];
+		}
 		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
 		pass.colorAttachments[0].texture = renderTarget;
 		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -518,25 +639,24 @@ void MetalContext::PresentLastFrame()
 								settings.display.uiScale, config::FloatVMUs, true);
 		metalDrawImGui(enc, (int)drawable.texture.width, (int)drawable.texture.height);
 		[enc endEncoding];
-#if defined(VIDEO_ROUTING) && defined(TARGET_MAC)
-		if (renderTarget != drawable.texture)
+		auto copyTo = [&](id<MTLTexture> target)
 		{
-			auto copyTo = [&](id<MTLTexture> target)
-			{
-				MTLRenderPassDescriptor *copyPass = [MTLRenderPassDescriptor renderPassDescriptor];
-				copyPass.colorAttachments[0].texture = target;
-				copyPass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-				copyPass.colorAttachments[0].storeAction = MTLStoreActionStore;
-				id<MTLRenderCommandEncoder> copy = [cmd renderCommandEncoderWithDescriptor:copyPass];
-				float scale[4] = {0, 0, 0, 0};
-				[copy setRenderPipelineState:impl->pipeline];
-				[copy setVertexBytes:scale length:sizeof(scale) atIndex:0];
-				[copy setFragmentTexture:renderTarget atIndex:0];
-				[copy setFragmentSamplerState:impl->sampler atIndex:0];
-				[copy drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-				[copy endEncoding];
-			};
-			copyTo(drawable.texture);
+			MTLRenderPassDescriptor *copyPass = [MTLRenderPassDescriptor renderPassDescriptor];
+			copyPass.colorAttachments[0].texture = target;
+			copyPass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+			copyPass.colorAttachments[0].storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> copy = [cmd renderCommandEncoderWithDescriptor:copyPass];
+			float scale[4] = {0, 0, 0, 0};
+			[copy setRenderPipelineState:impl->pipeline];
+			[copy setVertexBytes:scale length:sizeof(scale) atIndex:0];
+			[copy setFragmentTexture:renderTarget atIndex:0];
+			[copy setFragmentSamplerState:impl->sampler atIndex:0];
+			[copy drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			[copy endEncoding];
+		};
+#if defined(VIDEO_ROUTING) && defined(TARGET_MAC)
+		if (routing && renderTarget != drawable.texture)
+		{
 			id<MTLTexture> routed = renderTarget;
 			if (config::VideoRoutingScale)
 			{
@@ -569,30 +689,49 @@ void MetalContext::PresentLastFrame()
 			if (scheduleTime - presentationTime > 3 * framePeriod)
 				presentationTime = scheduleTime + framePeriod;
 			impl->nextPresentationTime = presentationTime;
-			[cmd presentDrawable:drawable atTime:presentationTime];
 		}
 		else
-		{
 			impl->nextPresentationTime = 0;
-			[cmd presentDrawable:drawable];
-		}
-		bool recordsDisplayTime = false;
-		if (@available(macOS 10.15.4, *))
+		for (int i = 0; i < copies; ++i)
+		@autoreleasepool
 		{
-			recordsDisplayTime = true;
-			const bool collectPresentation = performance_overlay::isPresentationTimingRequested();
-			const std::uint32_t epoch = performance_overlay::getPresentationTimingEpoch();
-			if (collectPresentation)
-				[drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-					const double seconds = presented.presentedTime;
-					if (std::isfinite(seconds) && seconds > 0
-							&& seconds < static_cast<double>(std::numeric_limits<std::uint64_t>::max()) / 1000000.0)
-						performance_overlay::recordPresentedFrameAt(static_cast<std::uint64_t>(seconds * 1000000.0), epoch);
-				}];
+			if (i > 0 && !acquire())
+				break;
+			if (renderTarget != drawable.texture)
+				copyTo(drawable.texture);
+			if (presentationTime > 0)
+				[cmd presentDrawable:drawable atTime:presentationTime + i * framePeriod / copies];
+			else
+				[cmd presentDrawable:drawable];
+			if (@available(macOS 10.15.4, *))
+			{
+				if (performance_overlay::isPresentationTimingRequested())
+				{
+					const std::uint32_t epoch = performance_overlay::getPresentationTimingEpoch();
+					[drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+						const double seconds = presented.presentedTime;
+						if (std::isfinite(seconds) && seconds > 0
+								&& seconds < static_cast<double>(std::numeric_limits<std::uint64_t>::max()) / 1000000.0)
+							performance_overlay::recordPresentedFrameAt(static_cast<std::uint64_t>(seconds * 1000000.0), epoch);
+					}];
+				}
+			}
+			else
+				performance_overlay::recordPresentedFrame();
+			if (i == 0 && resume)
+			{
+				// Further copies only use the presentation queue's private image.
+				signalHandoff(cmd, impl->handoff, ++impl->serial);
+				[resume encodeWaitForEvent:impl->handoff value:impl->serial];
+			}
+			[cmd commit];
+			if (i == 0)
+			{
+				[resume commit];
+				if (renderTarget == drawable.texture)
+					break;
+			}
 		}
-		[cmd commit];
-		if (!recordsDisplayTime)
-			performance_overlay::recordPresentedFrame();
 		impl->gameFramePending = false;
 		if (paceGame && gameFrame)
 			impl->lastGameFrameTime = CACurrentMediaTime();

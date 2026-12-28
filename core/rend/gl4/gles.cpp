@@ -88,20 +88,16 @@ flat out uint vtx_index;
 void main()
 {
 	vec4 vpos = ndcMat * in_pos;
-	#if DIV_POS_Z == 1
-		vpos /= vpos.z;
-		vpos.z = vpos.w;
-	#endif
 	vtx_base = in_base;
 	vtx_offs = in_offs;
-	vtx_uv = vec3(in_uv, vpos.z);
+	vtx_uv = vec3(in_uv * vpos.z, vpos.z);
 	#if pp_TwoVolumes == 1
 		vtx_base1 = in_base1;
 		vtx_offs1 = in_offs1;
-		vtx_uv1 = in_uv1;
+		vtx_uv1 = in_uv1 * vpos.z;
 	#endif
 	vtx_index = uint(pp_Number) + uint(gl_VertexID);
-	#if pp_Gouraud == 1 && DIV_POS_Z != 1
+	#if pp_Gouraud == 1
 		vtx_base *= vpos.z;
 		vtx_offs *= vpos.z;
 		#if pp_TwoVolumes == 1
@@ -110,11 +106,22 @@ void main()
 		#endif
 	#endif
 	
-	#if DIV_POS_Z != 1
-		vtx_uv.xy *= vpos.z;
+	#if SCALE_POS == 1
+		highp float s = 1.0 / max(1.0, max(abs(vpos.x), abs(vpos.y)));
+		vpos = vec4(vpos.xy * s, 0.0, s);
+		vtx_uv *= s;
 		#if pp_TwoVolumes == 1
-			vtx_uv1 *= vpos.z;
+			vtx_uv1 *= s;
 		#endif
+		#if pp_Gouraud == 1
+			vtx_base *= s;
+			vtx_offs *= s;
+			#if pp_TwoVolumes == 1
+				vtx_base1 *= s;
+				vtx_offs1 *= s;
+			#endif
+		#endif
+	#else
 		vpos.w = 1.0;
 		vpos.z = 0.0;
 	#endif
@@ -187,13 +194,7 @@ flat in uint vtx_index;
 
 float fog_mode2(float w)
 {
-	float z = clamp(
-#if DIV_POS_Z == 1
-					sp_FOG_DENSITY / w
-#else
-					sp_FOG_DENSITY * w
-#endif
-									  , 1.0, 255.9999);
+	float z = clamp(sp_FOG_DENSITY * w, 1.0, 255.9999);
 	float exp = floor(log2(z));
 	float m = z * 16.0 / pow(2.0, exp) - 16.0;
 	float idx = floor(m) + exp * 16.0 + 0.5;
@@ -225,20 +226,14 @@ vec4 getPaletteEntry(float colIdx)
 
 vec4 palettePixel(sampler2D tex, vec3 coords)
 {
-#if DIV_POS_Z == 1
-	return getPaletteEntry(texture(tex, coords.xy).r);
-#else
 	return getPaletteEntry(textureProj(tex, coords).r);
-#endif
 }
 
 #elif pp_Palette == 2
 
 vec4 palettePixelBilinear(sampler2D tex, vec3 coords)
 {
-#if DIV_POS_Z == 0
 	coords.xy /= coords.z;
-#endif
 	vec2 texSize = vec2(textureSize(tex, 0));
 	vec2 pixCoord = coords.xy * texSize - 0.5;			// coordinates of top left pixel
 	vec2 originPixCoord = floor(pixCoord);
@@ -265,11 +260,7 @@ vec4 palettePixelBilinear(sampler2D tex, vec3 coords)
 
 vec2 projectTextureCoords(vec3 coords)
 {
-#if DIV_POS_Z == 0
 	return coords.xy / coords.z;
-#else
-	return coords.xy;
-#endif
 }
 
 // Decoding and effective alpha belong to the sampled area, not the whole polygon.
@@ -305,11 +296,7 @@ vec4 legacyTextureSample(TextureSampleState state, sampler2D sourceTex, vec3 coo
 #endif
 	}
 #endif
-#if DIV_POS_Z == 1
-	return texture(sourceTex, coords.xy);
-#else
 	return textureProj(sourceTex, coords);
-#endif
 }
 
 bool sampleTextureFilterEligible(sampler2D sourceTex)
@@ -636,9 +623,15 @@ uint getNextPixelIndex()
 
 #endif
 
+#if SCALE_POS == 1
+#define fragDepth (vtx_uv.z * gl_FragCoord.w)
+#else
+#define fragDepth vtx_uv.z
+#endif
+
 void main()
 {
-	setFragDepth(vtx_uv.z);
+	setFragDepth(fragDepth);
 	
 	#if PASS == PASS_OIT
 		// Manual depth testing
@@ -679,7 +672,7 @@ void main()
 			}
 		#endif
 	#endif
-	#if pp_Gouraud == 1 && DIV_POS_Z != 1
+	#if pp_Gouraud == 1
 		color /= vtx_uv.z;
 		offset /= vtx_uv.z;
 	#endif
@@ -690,7 +683,7 @@ void main()
 	#endif
 	#if pp_FogCtrl==3 || pp_TwoVolumes == 1 // LUT Mode 2
 		IF(cur_fog_control == 3)
-			color = vec4(sp_FOG_COL_RAM.rgb, fog_mode2(vtx_uv.z));
+			color = vec4(sp_FOG_COL_RAM.rgb, fog_mode2(fragDepth));
 	#endif
 	#if pp_Texture==1
 	{
@@ -709,11 +702,7 @@ void main()
 				#if pp_SampleTextureFilter != 0
 					texcol = filteredTextureSample(sampleState, tex1, vec3(vtx_uv1.xy, vtx_uv.z));
 				#else
-				#if DIV_POS_Z == 1
-					texcol = texture(tex1, vtx_uv1);
-				#else
 					texcol = textureProj(tex1, vec3(vtx_uv1.xy, vtx_uv.z));
-				#endif
 				#endif
 			}
 			else
@@ -721,11 +710,7 @@ void main()
 		#if pp_SampleTextureFilter != 0
 			texcol = filteredTextureSample(sampleState, tex0, vtx_uv);
 		#elif pp_Palette == 0
-			#if DIV_POS_Z == 1
-				texcol = texture(tex0, vtx_uv.xy);
-			#else
-				texcol = textureProj(tex0, vtx_uv);
-			#endif
+			texcol = textureProj(tex0, vtx_uv);
 		#elif pp_Palette == 1
 			texcol = palettePixel(tex0, vtx_uv);
 		#else
@@ -787,7 +772,7 @@ void main()
 	#if pp_FogCtrl==0 || pp_TwoVolumes == 1 // LUT
 		IF(cur_fog_control == 0)
 		{
-			color.rgb = mix(color.rgb, sp_FOG_COL_RAM.rgb, fog_mode2(vtx_uv.z)); 
+			color.rgb = mix(color.rgb, sp_FOG_COL_RAM.rgb, fog_mode2(fragDepth));
 		}
 	#endif
 	#if pp_Offset==1 && pp_BumpMap == 0 && (pp_FogCtrl == 1 || pp_TwoVolumes == 1)  // Per vertex
@@ -841,18 +826,22 @@ in vec3 vtx_uv;
 
 void main()
 {
+#if SCALE_POS == 1
+	setFragDepth(vtx_uv.z * gl_FragCoord.w);
+#else
 	setFragDepth(vtx_uv.z);
+#endif
 }
 )";
 
 class Vertex4Source : public OpenGl4Source
 {
 public:
-	Vertex4Source(bool gouraud, bool divPosZ, bool twoVolumes) : OpenGl4Source()
+	Vertex4Source(bool gouraud, bool scalePos, bool twoVolumes) : OpenGl4Source()
 	{
 		addConstant("pp_TwoVolumes", twoVolumes);
 		addConstant("pp_Gouraud", gouraud);
-		addConstant("DIV_POS_Z", divPosZ);
+		addConstant("SCALE_POS", scalePos);
 
 		addSource(VertexShaderSource);
 	}
@@ -880,7 +869,7 @@ public:
 		addConstant("pp_MaxFilteredTextureSize", s->maxFilteredTextureSize);
 		addConstant("NOUVEAU", gl.mesa_nouveau);
 		addConstant("PASS", (int)s->pass);
-		addConstant("DIV_POS_Z", s->divPosZ);
+		addConstant("SCALE_POS", s->scalePos);
 		addConstant("SECACCUM", s->secAccum);
 
 		addSource(ShaderHeader);
@@ -901,7 +890,7 @@ bool gl4CompilePipelineShader(gl4PipelineShader* s, const char *fragment_source 
 	if (s->naomi2)
 		vertexSource = N2Vertex4Source(s).generate();
 	else
-		vertexSource = Vertex4Source(s->pp_Gouraud, s->divPosZ, s->pp_TwoVolumes).generate();
+		vertexSource = Vertex4Source(s->pp_Gouraud, s->scalePos, s->pp_TwoVolumes).generate();
 	Fragment4ShaderSource fragmentSource(s);
 
 	s->program = gl_CompileAndLink(vertex_source != nullptr ? vertex_source : vertexSource.c_str(),
@@ -1025,20 +1014,24 @@ static void gl4_term()
 
 static void create_modvol_shader()
 {
-	if (gl4.modvol_shader.program != 0)
+	auto& shader = gl4.modvol_shader;
+	glUpdateModVolScale(shader);
+	if (shader.program != 0)
 		return;
-	Vertex4Source vertexShader(false, config::NativeDepthInterpolation, false);
+	Vertex4Source vertexShader(false, shader.scalePos, false);
 	OpenGl4Source fragmentShader;
-	fragmentShader.addConstant("DIV_POS_Z", config::NativeDepthInterpolation)
+	fragmentShader.addConstant("SCALE_POS", shader.scalePos)
 		.addSource(ShaderHeader)
 		.addSource(ModifierVolumeShader);
 
-	gl4.modvol_shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
-	gl4.modvol_shader.ndcMat = glGetUniformLocation(gl4.modvol_shader.program, "ndcMat");
+	shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
+	shader.ndcMat = glGetUniformLocation(shader.program, "ndcMat");
 
+	if (gl4.n2ModVolShader.program != 0)
+		return;
 	N2Vertex4Source n2VertexShader;
 	n2VertexShader.setConstant("MODIFIER_VOLUME", true);
-	fragmentShader.setConstant("DIV_POS_Z", false);
+	fragmentShader.setConstant("SCALE_POS", false);
 	gl4.n2ModVolShader.program = gl_CompileAndLink(n2VertexShader.generate().c_str(), fragmentShader.generate().c_str());
 	gl4.n2ModVolShader.ndcMat = glGetUniformLocation(gl4.n2ModVolShader.program, "ndcMat");
 	gl4.n2ModVolShader.mvMat = glGetUniformLocation(gl4.n2ModVolShader.program, "mvMat");
