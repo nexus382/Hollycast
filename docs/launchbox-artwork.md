@@ -1,5 +1,8 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 <!-- Copyright 2026 The Hollycast Authors -->
 # LaunchBox artwork and shared provider adapter
+
+LaunchBox has no mapping for **Box Texture**. If that choice appears, use ScreenScraper for that artwork.
 
 Select **Settings > Library > Artwork Downloads > Artwork Provider > LaunchBox**.
 LaunchBox uses the same image choices, download actions, retry control, progress,

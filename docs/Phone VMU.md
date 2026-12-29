@@ -2,6 +2,8 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Use your phone as a VMU
 
+You can also pair from **Settings → Phone Accessories**. To move a complete memory card or save state between installations, use [Transfer Saves](Transfer%20Saves.md).
+
 Standalone Hollycast on Windows, macOS, Linux and Android can share the Dreamcast
 VMU LCD and standalone VMU mini-games with another device's browser. No client
 app or internet connection is required.
@@ -31,6 +33,7 @@ settings. Choose **Hide controls** or tap outside the panel to resume play.
   grid. Enable button vibration on supported phones. **LCD only** hides the
   casing. Tap the screen and choose **Display > Show buttons** to restore it.
   The browser remembers these preferences, including LCD rotation, for this site.
+- **Fullscreen** expands the VMU display when the browser supports it.
 - **Mini-games** contains local game loading, sound, speed and BIOS controls.
 - **Memory card** contains file management and card downloads.
 - **VMU Link** contains invitations, connection status and disconnect controls.

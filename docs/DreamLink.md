@@ -1,3 +1,4 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # DreamLink
 
 ## Summary
@@ -41,9 +42,9 @@ When determining what Hollycast should do under some particular conditions, it i
 
 ### Physical memory access
 
-A DreamLink implementation can indicate support for memory access on external VMUs. At time of writing, DreamConn doesn't support this, but DreamPicoPort and DreamPotato do. The user setting "Use Physical VMU Memory" controls whether to use the physical memory, or to use Flycast's built-in memory card files instead (similarly to if a DreamLink were not being used at all).
+A DreamLink implementation can indicate support for memory access on external VMUs. At time of writing, DreamConn doesn't support this, but DreamPicoPort and DreamPotato do. In **Settings → Controls**, enable **Use External VMU Storage** to use the device’s memory with DreamPicoPort or standalone DreamPotato. Leave it off to use Hollycast’s local cards.
 
-When the DreamLink supports physical memory, and the user enables the option, then VMU read/write messages will be forwarded through the DreamLink and fulfilled by the external device.
+[Integrated DreamPotato](DreamPotato%20Integrated%20Mode.md) always handles VMU reads and writes using the card file selected by Hollycast, regardless of that switch.
 
 ### Save states
 
@@ -108,7 +109,7 @@ If the DreamConn Utility is sent a message in an unexpected format, it will repl
 
 #### DreamPotato transport
 
-Currently, DreamPotato uses the same format and set of TCP ports as DreamConn. This may change in the future, to e.g.:
+Integrated mode uses an automatically assigned loopback port. Standalone DreamPotato uses the same format and set of TCP ports as DreamConn. This may change in the future, to e.g.:
 - use a different set of ports
 - use configurable ports
 - write binary data instead of ASCII hex lines
