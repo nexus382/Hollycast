@@ -71,7 +71,7 @@ void gui_request_initial_auto_load();
 void gui_start_game(const std::string& path);
 void gui_error(const std::string& what);
 void gui_setOnScreenKeyboardCallback(void (*callback)(bool show));
-void gui_loadState(int slot, const std::string& statePath = {});
+void gui_loadState(int slot, const std::string& statePath = {}, bool resume = true);
 void gui_loadState(bool inRam = false);
 #ifdef TARGET_MAC
 void gui_open_save_state_popup(bool saving);
@@ -89,8 +89,12 @@ void gui_download_all_theme_media();
 void gui_display_library_download_progress();
 void gui_refresh_custom_boxart(bool force = true);
 void gui_takeScreenshot();
+// Writes the last frame to path as a PNG. UI thread only.
+bool gui_saveScreenshot(const std::string& path);
+// Always defer to the main loop, even on the UI thread during shared rendering.
 void gui_runOnUiThread(std::function<void()> function);
-void gui_runOnUiThread(const std::chrono::steady_clock::time_point& tp, const std::function<void()>& function);
+void gui_runOnUiThread(const std::chrono::steady_clock::time_point& tp, std::function<void()> function);
+void gui_processUiTasks();
 
 template <typename Rep, typename Period>
 void gui_runOnUiThread(std::chrono::duration<Rep, Period> duration, const std::function<void()>& function) {

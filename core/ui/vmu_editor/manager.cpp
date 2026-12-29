@@ -445,7 +445,7 @@ void perform()
 	} else {
 		require(e && e->issue.empty(), "Select a valid save.");
 		if (a.op == Action::Delete) {
-			backups = commit(s, {p.path, p.bytes, erase(p.bytes, e->offset)}, backup);
+			backups = commit(s, {p.path, p.bytes, vmu_editor::erase(p.bytes, e->offset)}, backup);
 			completed = "Deleted " + e->name + ".";
 		} else if (a.op == Action::Copy || a.op == Action::Move) {
 			require(!s.same(p.path, other.path), "Choose two different cards.");
@@ -455,7 +455,7 @@ void perform()
 				backups = commit(s, dest, backup, nullptr, &source);
 				completed = "Copied " + e->name + ".";
 			} else {
-				const Change src{p.path, p.bytes, erase(p.bytes, e->offset)};
+				const Change src{p.path, p.bytes, vmu_editor::erase(p.bytes, e->offset)};
 				backups = commit(s, dest, backup, &src);
 				completed = "Moved " + e->name + ".";
 			}

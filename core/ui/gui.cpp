@@ -107,6 +107,7 @@
 using namespace i18n;
 #include "gui_menu.h"
 #include "performance_overlay.h"
+#include <nowide/cstdio.hpp>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -114,6 +115,7 @@ using namespace i18n;
 #include <unistd.h>
 #endif
 #include <mutex>
+#include <map>
 #include <condition_variable>
 #include <algorithm>
 #include <array>
@@ -420,7 +422,8 @@ using LockGuard = std::lock_guard<std::recursive_mutex>;
 
 static Toast toast;
 static std::atomic<bool> cheatAvailabilityPending{false};
-static ScheduledThreadRunner<std::chrono::steady_clock::time_point> uiThreadRunner;
+static std::mutex uiTasksMutex;
+static std::multimap<std::chrono::steady_clock::time_point, std::function<void()>> uiTasks;
 
 static constexpr float GAME_INFO_LONG_PRESS_SECONDS = 3.f;
 static bool resetLibraryGameInfoHoverState;
@@ -598,7 +601,6 @@ void gui_updateStyle()
 	styleReloadRequested = false;
 
 	verify(inited);
-	uiThreadRunner.init();
 
 #if !defined(TARGET_UWP) && !defined(__SWITCH__)
 	const float dpiScale = std::max(1.f, settings.display.dpi / 100.f * 0.75f);
@@ -5653,7 +5655,6 @@ void gui_display_ui()
 #endif
 		ImGui::Render();
 		gui_endFrame(gui_open);
-		uiThreadRunner.execTasks(std::chrono::steady_clock::now());
 		ImguiFileTexture::resetLoadCount();
 	};
 
@@ -5922,7 +5923,6 @@ void gui_draw_osd()
 	drawStereoPointer(io.WantCaptureMouse || (menuHeight > 0.f && io.MousePos.y <= menuHeight));
 #endif
 	ImGui::Render();
-	uiThreadRunner.execTasks(std::chrono::steady_clock::now());
 }
 
 void gui_display_osd(bool redrawGame) {
@@ -6067,25 +6067,23 @@ static void pauseForQuickState()
 #endif
 }
 
-void gui_loadState(int slot, const std::string& statePath)
+void gui_loadState(int slot, const std::string& statePath, bool resume)
 {
 	const LockGuard lock(guiMutex);
 
 	if (dc_savestateAllowed())
 	{
 		try {
-			// Close UI if it's open (menu selection scenario)
-			if (gui_state != GuiState::Closed)
-			{
+			// Lua can load a state while paused and manage resuming separately.
+			if (resume && gui_state != GuiState::Closed)
 				gui_setState(GuiState::Closed);
-			}
 
 			pauseForQuickState();
 			const StateLoadResult result = statePath.empty()
 					? dc_loadstateResult(slot) : dc_loadstateForPathResult(statePath);
 			if (result == StateLoadResult::PartialApplyFailure)
 				gui_stop_game("", false);
-			else
+			else if (resume)
 				emu.start();
 		} catch (const FlycastException& e) {
 			gui_stop_game(e.what());
@@ -6369,11 +6367,31 @@ void gui_download_all_theme_media()
 }
 
 void gui_runOnUiThread(std::function<void()> function) {
-	uiThreadRunner.runOnThread(function);
+	// Immediate tasks run in submission order before timed device requests.
+	gui_runOnUiThread(std::chrono::steady_clock::time_point::min(), std::move(function));
 }
 
-void gui_runOnUiThread(const std::chrono::steady_clock::time_point& tp, const std::function<void()>& function) {
-	uiThreadRunner.runOnThread(tp, function);
+void gui_runOnUiThread(const std::chrono::steady_clock::time_point& tp, std::function<void()> function) {
+	const std::lock_guard lock(uiTasksMutex);
+	uiTasks.emplace(tp, std::move(function));
+}
+
+void gui_processUiTasks()
+{
+	// A pause callback can request a resume. Leave new requests for the next
+	// loop so the current transition finishes before another one starts.
+	std::vector<std::function<void()>> ready;
+	{
+		const std::lock_guard lock(uiTasksMutex);
+		const auto now = std::chrono::steady_clock::now();
+		while (!uiTasks.empty() && uiTasks.begin()->first <= now)
+		{
+			ready.push_back(std::move(uiTasks.begin()->second));
+			uiTasks.erase(uiTasks.begin());
+		}
+	}
+	for (auto& task : ready)
+		task();
 }
 
 void gui_takeScreenshot()
@@ -6401,6 +6419,23 @@ void gui_takeScreenshot()
 			}
 		}
 	});
+}
+
+bool gui_saveScreenshot(const std::string& path)
+{
+	std::vector<u8> data;
+	getScreenshot(data);
+	if (data.empty())
+		return false;
+	FILE *f = nowide::fopen(path.c_str(), "wb");
+	if (f == nullptr)
+		return false;
+	bool success = std::fwrite(data.data(), data.size(), 1, f) == 1;
+	if (std::fclose(f) != 0)
+		success = false;
+	if (!success)
+		nowide::remove(path.c_str());
+	return success;
 }
 
 struct SaveMenuSlot

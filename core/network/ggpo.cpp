@@ -283,9 +283,6 @@ std::string internetIPv4Address()
 	return address.empty() ? lookupObservedPublicIPv4() : address;
 }
 
-constexpr u32 BTN_TRIGGER_LEFT	= DC_BTN_BITMAPPED_LAST << 1;
-constexpr u32 BTN_TRIGGER_RIGHT	= DC_BTN_BITMAPPED_LAST << 2;
-
 // Protocol 8 coordinates return to play after a GGPO interruption.
 static constexpr u32 GGPO_PROTOCOL_VERSION = 8;
 static constexpr int INTERRUPT_NOTICE_MS = 1000;
@@ -306,7 +303,7 @@ struct VerificationData
 	u8 stateMD5[16] { };
 	u16 inputSize = 0;
 	u8 analogAxes = 0;
-	u8 inputFlags = 0;	// 1: absolute pointer, 2: keyboard, 4: mouse
+	u8 inputFlags = 0;	// 1: absolute pointer, 2: keyboard, 4: mouse, 8: extended arcade buttons
 	u8 mapleDevices[MAPLE_PORTS * 6] { };
 };
 static_assert(sizeof(VerificationData) == 64);
@@ -357,6 +354,7 @@ static int analogAxes;
 static bool absPointerPos;
 static bool keyboardGame;
 static bool mouseGame;
+static ButtonLayout buttonLayout;
 static int inputSize;
 static void (*chatCallback)(int playerNum, const std::string& msg);
 
@@ -429,8 +427,6 @@ static std::atomic<int> timesyncOccurred{ 0 };
 static std::atomic<bool> haveOverlayStats{ false };
 
 #pragma pack(push, 1)
-static_assert(BTN_TRIGGER_RIGHT < (1 << 20));
-
 struct GameEvent
 {
 	enum : char {
@@ -1131,6 +1127,19 @@ static void resetReconnectState()
 	nextResumeStatus = {};
 }
 
+static ButtonLayout getButtonLayout()
+{
+	if (settings.platform.isConsole())
+		return ButtonLayout::Dreamcast;
+	if (settings.platform.isNaomi() && !settings.input.keyboardGame && !settings.input.mouseGame)
+	{
+		for (u32 key = DC_BTN_9; key <= DC_BTN_BITMAPPED_LAST; key <<= 1)
+			if (GetCurrentGameButtonName(static_cast<DreamcastKey>(key)) != nullptr)
+				return ButtonLayout::ExtendedArcade;
+	}
+	return ButtonLayout::Arcade;
+}
+
 void startSession(int localPort, int localPlayerNum)
 {
 	haveOverlayStats = false;
@@ -1146,6 +1155,7 @@ void startSession(int localPort, int localPlayerNum)
 	absPointerPos = false;
 	keyboardGame = false;
 	mouseGame = false;
+	buttonLayout = getButtonLayout();
 
 	GGPOSessionCallbacks cb{};
 	cb.begin_game      = begin_game;
@@ -1308,6 +1318,10 @@ void startSession(int localPort, int localPlayerNum)
 	verif.inputSize = static_cast<u16>(inputSize);
 	verif.analogAxes = static_cast<u8>(analogAxes);
 	verif.inputFlags = static_cast<u8>((absPointerPos ? 1 : 0) | (keyboardGame ? 2 : 0) | (mouseGame ? 4 : 0));
+	// GGPO compares the full verification block. Reject older peers only for
+	// games where ignoring an extra button could desynchronize the session.
+	if (buttonLayout == ButtonLayout::ExtendedArcade)
+		verif.inputFlags |= 8;
 	mcfg_GetDeviceTypes(verif.mapleDevices);
 	std::copy(gameDigest.begin(), gameDigest.end(), verif.gameMD5);
 	auto& digest = settings.network.md5.savestate;
@@ -1421,7 +1435,7 @@ void getInput(MapleInputState inputState[4])
 		MapleInputState& state = inputState[player];
 		Inputs inputs{};
 		memcpy(&inputs, inputData.data() + player * inputSize, inputSize);
-		state.kcode = ~inputs.kcode;
+		state.kcode = inputs.getButtons(buttonLayout, state.halfAxes[PJTI_L], state.halfAxes[PJTI_R]);
 		if (analogAxes > 0)
 		{
 			state.fullAxes[PJAI_X1] = inputs.u.analog.x << 8;
@@ -1436,21 +1450,14 @@ void getInput(MapleInputState inputState[4])
 		else if (keyboardGame)
 		{
 			memcpy(state.keyboard.key, inputs.u.keys, sizeof(state.keyboard.key));
-			state.keyboard.shift = inputs.kbModifiers;
+			state.keyboard.shift = inputs.auxiliary >> 4;
 		}
 		else if (mouseGame)
 		{
 			state.relPos.x = inputs.u.relPos.x;
 			state.relPos.y = inputs.u.relPos.y;
 			state.relPos.wheel = inputs.u.relPos.wheel;
-			state.mouseButtons = ~inputs.mouseButtons;
-		}
-		if (settings.platform.isConsole())
-			inputs.getDreamcastTriggers(state.halfAxes[PJTI_L], state.halfAxes[PJTI_R]);
-		else
-		{
-			state.halfAxes[PJTI_R] = (state.kcode & BTN_TRIGGER_RIGHT) == 0 ? 0xffff : 0;
-			state.halfAxes[PJTI_L] = (state.kcode & BTN_TRIGGER_LEFT) == 0 ? 0xffff : 0;
+			state.mouseButtons = ~(inputs.auxiliary & 0xf);
 		}
 	}
 }
@@ -1635,20 +1642,7 @@ bool nextFrame()
 		if (!config::ThreadedRendering)
 			os_UpdateInputState();
 		Inputs inputs{};
-		inputs.kcode = ~kcode[0];
-		if (settings.platform.isConsole())
-			inputs.setDreamcastTriggers(lt[0], rt[0]);
-		else
-		{
-			if (rt[0] >= 0x4000)
-				inputs.kcode |= BTN_TRIGGER_RIGHT;
-			else
-				inputs.kcode &= ~BTN_TRIGGER_RIGHT;
-			if (lt[0] >= 0x4000)
-				inputs.kcode |= BTN_TRIGGER_LEFT;
-			else
-				inputs.kcode &= ~BTN_TRIGGER_LEFT;
-		}
+		inputs.setButtons(buttonLayout, kcode[0], lt[0], rt[0]);
 		if (analogAxes > 0)
 		{
 			inputs.u.analog.x = joyx[0] >> 8;
@@ -1662,13 +1656,13 @@ bool nextFrame()
 		}
 		else if (keyboardGame)
 		{
-			inputs.kbModifiers = kb_shift[0];
+			inputs.auxiliary = static_cast<u32>(kb_shift[0]) << 4;
 			memcpy(inputs.u.keys, kb_key[0], sizeof(kb_key[0]));
 		}
 		else if (mouseGame)
 		{
 			std::lock_guard<std::mutex> lock(relPosMutex);
-			inputs.mouseButtons = ~mo_buttons[0];
+			inputs.auxiliary = ~mo_buttons[0] & 0xf;
 			inputs.setMouseDeltas(mo_x_delta[0], mo_y_delta[0], mo_wheel_delta[0]);
 		}
 		int delayChange = 0;
@@ -1747,9 +1741,7 @@ bool nextFrame()
 #ifdef SYNC_TEST
 	const int port = 1 - localPlayerNum;
 	Inputs input{};
-	input.kcode = ~kcode[port];
-	if (settings.platform.isConsole())
-		input.setDreamcastTriggers(lt[port], rt[port]);
+	input.setButtons(buttonLayout, kcode[port], lt[port], rt[port]);
 	GGPOErrorCode result = ggpo_add_local_input(ggpoSession, remotePlayer, &input, inputSize);
 	if (result != GGPO_OK)
 		WARN_LOG(NETWORK, "ggpo_add_local_input(2) failed %d", result);

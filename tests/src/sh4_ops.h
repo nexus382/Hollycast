@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -73,8 +74,8 @@ protected:
 	u32& r(u32 regNum) { checkedRegs.insert(&ctx->r[regNum]); return ctx->r[regNum]; }
 	u32& gbr() { checkedRegs.insert(&ctx->gbr); return ctx->gbr; }
 	u64& mac() { return ctx->mac.full; }
-	u32& mach() { return ctx->mac.l; }
-	u32& macl() { return ctx->mac.h; }
+	u32& mach() { return ctx->mac.h; }
+	u32& macl() { return ctx->mac.l; }
 	sr_t& sr() { return ctx->sr; }
 	f32& fr(int regNum) { checkedRegs.insert((u32 *)&ctx->fr[regNum]); return ctx->fr[regNum]; }
 	double getDr(int regNum) {
@@ -1454,6 +1455,15 @@ protected:
 		PrepareOp(0xF23D);	// ftrc dr1, fpul
 		RunOp();
 		ASSERT_EQ(ctx->fpul, 100u);
+		setDr(1, 2147483648.0);
+		RunOp();
+		ASSERT_EQ(ctx->fpul, 0x7fffffffu);
+		setDr(1, -2147483649.0);
+		RunOp();
+		ASSERT_EQ(ctx->fpul, 0x80000000u);
+		setDr(1, std::numeric_limits<double>::quiet_NaN());
+		RunOp();
+		ASSERT_EQ(ctx->fpul, 0x80000000u);
 		AssertState();
 
 		ClearRegs();
@@ -1469,5 +1479,87 @@ protected:
 		RunOp();
 		ASSERT_EQ(*(float *)&ctx->fpul, 0.25f);
 		AssertState();
+	}
+
+	void MacLTest()
+	{
+		ClearRegs();
+		ctx->sr.S = 0;
+		r(0) = 0x8C001000;
+		addrspace::write32(r(0), 1 << 30);
+		addrspace::write32(r(0) + 4, 1 << 30);
+		r(1) = 0x8C002000;
+		addrspace::write32(r(1), 1 << 29);
+		addrspace::write32(r(1) + 4, -(1 << 29));
+		PrepareOp(0x001f);	// mac.l @R1+, @R0+
+		RunOp();
+		ASSERT_EQ(r(0), 0x8C001004);
+		ASSERT_EQ(r(1), 0x8C002004);
+		ASSERT_EQ(mac(), 0x40000000ll * 0x20000000ll);
+		AssertState();
+		mac() = 0;
+		RunOp();
+		ASSERT_EQ(r(0), 0x8C001008);
+		ASSERT_EQ(r(1), 0x8C002008);
+		ASSERT_EQ(mac(), -0x40000000ll * 0x20000000ll);
+		AssertState();
+
+		ClearRegs();
+		ctx->sr.S = 1;
+		r(0) = 0x8C001000;
+		addrspace::write32(r(0), 1 << 30);
+		addrspace::write32(r(0) + 4, 1 << 30);
+		r(1) = 0x8C002000;
+		addrspace::write32(r(1), 1 << 29);
+		addrspace::write32(r(1) + 4, -(1 << 29));
+		PrepareOp(0x001f);	// mac.l @R1+, @R0+
+		RunOp();
+		ASSERT_EQ(r(0), 0x8C001004);
+		ASSERT_EQ(r(1), 0x8C002004);
+		ASSERT_EQ(mac(), 0x7fffffffffffll);
+		AssertState();
+		mac() = 0;
+		RunOp();
+		ASSERT_EQ(r(0), 0x8C001008);
+		ASSERT_EQ(r(1), 0x8C002008);
+		ASSERT_EQ(mac(), -0x800000000000ll);
+		AssertState();
+	}
+
+	void MacWTest()
+	{
+		// Four products at either extreme overflow MACL on the third addition.
+		for (s32 operand : {0x7fff, -0x8000})
+			for (bool saturate : {false, true})
+			{
+				ClearRegs();
+				ctx->sr.S = saturate;
+				r(0) = 0x8C001000;
+				r(1) = 0x8C002000;
+				for (int i = 0; i < 4; i++)
+				{
+					addrspace::write16(r(0) + 2 * i, 0x7fff);
+					addrspace::write16(r(1) + 2 * i, (u16)operand);
+				}
+				PrepareOp(0x401f);	// mac.w @R1+, @R0+
+				s64 acc = 0;
+				for (int i = 0; i < 4; i++)
+				{
+					RunOp();
+					ASSERT_EQ(r(0), 0x8C001002 + 2 * i);
+					ASSERT_EQ(r(1), 0x8C002002 + 2 * i);
+					acc += 0x7fff * operand;
+					if (saturate)
+					{
+						const bool overflow = acc > 0x7fffffff || acc < -0x80000000ll;
+						const u32 limit = operand > 0 ? 0x7fffffffu : 0x80000000u;
+						ASSERT_EQ(macl(), overflow ? limit : (u32)acc);
+						ASSERT_EQ(mach() & 1, (u32)overflow);
+					}
+					else
+						ASSERT_EQ(mac(), (u64)acc);
+					AssertState();
+				}
+			}
 	}
 };
