@@ -1,5 +1,6 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
+#include "rend/osd.h"
 #include "ui/graphics_motion.h"
 #include "ui/graphics_compare_view.h"
 #include "ui/graphics_profile.h"
@@ -503,8 +504,10 @@ TEST_F(GraphicsProfileTest, UpscalingPresetsFollowTheGameAreaAndPreserveManualRe
 	config::ScreenStretching.set(100);
 	config::PostProcessShaders.set({});
 	config::PostProcessShader.set("");
+	// Some hosts reserve menu bar space above the drawable game area.
+	const int topInset = getScaledTopInset();
 	settings.display.width = 1920;
-	settings.display.height = 1080;
+	settings.display.height = 1080 + topInset;
 
 	selectUpscaleMethod(1);
 	EXPECT_TRUE(config::fastSelected());
@@ -519,7 +522,7 @@ TEST_F(GraphicsProfileTest, UpscalingPresetsFollowTheGameAreaAndPreserveManualRe
 	settings.display.width = 1280;
 	EXPECT_EQ(640, getInternalRenderHeight()); // Width limits a 4:3 game to 960p.
 	settings.display.width = 3840;
-	settings.display.height = 2160;
+	settings.display.height = 2160 + topInset;
 	EXPECT_EQ(1440, getInternalRenderHeight());
 	config::IntegerScale.set(true);
 	EXPECT_EQ(600, getInternalRenderHeight());
@@ -530,7 +533,7 @@ TEST_F(GraphicsProfileTest, UpscalingPresetsFollowTheGameAreaAndPreserveManualRe
 	config::EmulateFramebuffer.set(true);
 	EXPECT_EQ(600, getInternalRenderHeight());
 	config::EmulateFramebuffer.set(false);
-	settings.display.height = 0;
+	settings.display.height = topInset; // No drawable height remains.
 	EXPECT_EQ(600, getInternalRenderHeight());
 	settings.display.width = width;
 	settings.display.height = height;
