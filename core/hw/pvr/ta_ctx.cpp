@@ -54,7 +54,7 @@ bool SetRender(TA_context* ctx)
 	verify(ctx != 0);
 
 	bool skipFrame = !rend_is_enabled();
-	if (!skipFrame)
+	if (!skipFrame && !emu.steppingFrame())
 	{
 		RenderCount++;
 		if (RenderCount % (config::SkipFrame + 1) != 0)

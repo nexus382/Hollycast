@@ -13,7 +13,7 @@ import { summarizePerformance } from './telemetry.mjs';
 export { summarizePerformance };
 
 const BUTTONS = new Set(['A', 'B', 'C', 'D', 'X', 'Y', 'Z', 'START', 'UP', 'DOWN', 'LEFT', 'RIGHT',
-  'UP2', 'DOWN2', 'LEFT2', 'RIGHT2', 'RELOAD', 'INSERT_CARD']);
+  'UP2', 'DOWN2', 'LEFT2', 'RIGHT2', 'RELOAD', 'INSERT_CARD', 'PAUSE', 'FRAME_STEP']);
 const ID = /^[0-9a-f]{32}$/;
 const SETTINGS_PAGES = new Set(['general', 'library', 'video', 'osd', 'audio', 'controls', 'phone', 'network', 'advanced', 'about']);
 const UI_MODIFIERS = new Set(['Ctrl', 'Shift', 'Alt']);

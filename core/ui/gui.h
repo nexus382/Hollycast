@@ -81,6 +81,7 @@ void gui_captureStateThumbnail(std::vector<u8>& pngData);
 void gui_saveState(bool stopRestart = true, bool inRam = false);
 void gui_cycleSaveStateSlot(int step);
 void gui_togglePause();
+bool gui_poll_frame_step();
 std::string gui_getCurGameBoxartUrl();
 void gui_refresh_boxart_cache();
 void gui_download_library_media(u32 requestedMedia, bool retryUnavailable = false, const std::string& label = "Selected library media");

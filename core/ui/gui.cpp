@@ -21,6 +21,7 @@
 #include "gui_debugger.h"
 #include "rewind.h"
 #include "debug/assembly_debugger.h"
+#include "debug/gdb_server.h"
 #include "app_updater.h"
 #include "gui_dcnet.h"
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
@@ -36,6 +37,7 @@
 #include "imgui_internal.h"
 #include "imgui_stdlib.h"
 #include "network/net_handshake.h"
+#include "network/netservice.h"
 #include "network/ggpo.h"
 #include "ggpo_lobby.h"
 #ifdef HOLLYCAST_HAVE_WEBRTC
@@ -1310,6 +1312,8 @@ void gui_request_restart_game()
 void gui_set_restart_suspended(bool suspended)
 {
 	const LockGuard lock(guiMutex);
+	if (suspended)
+		GamepadDevice::ClearFrameStep();
 	pendingRestart.store(suspended ? PendingRestart::Suspended : PendingRestart::Idle);
 }
 
@@ -5835,6 +5839,14 @@ void gui_draw_osd()
 	gui_newFrame();
 	ImGui::NewFrame();
 
+	if (emu.steppingFrame())
+	{
+		toast.draw();
+		drawPauseIcon();
+		ImGui::Render();
+		return;
+	}
+
 #ifdef USE_RACHIEVEMENTS
 	const bool showingAchievement = achievements::notifier.draw();
 #else
@@ -6170,8 +6182,41 @@ void gui_togglePause()
 	}
 }
 
+bool gui_poll_frame_step()
+{
+	if (!GamepadDevice::ConsumeFrameStep(std::chrono::steady_clock::now()))
+		return false;
+
+	const LockGuard lock(guiMutex);
+	if (!game_started || showAutoLoadDialog || showExitSaveDialog || pendingRestart != PendingRestart::Idle
+			|| settings.raHardcoreMode || settings.network.online || config::GGPOEnable || ggpo::active()
+			|| config::BattleCableEnable || NetworkHandshake::instance != nullptr || ice::getState() != ice::Offline
+			|| net::modbba::isCapcomDirectActive() || settings.naomi.multiboard || settings.naomi.slave
+			|| settings.naomi.drivingSimSlave
+			|| assembly_debugger::active() || debugger::isRegistered())
+	{
+		GamepadDevice::ClearFrameStep();
+		return false;
+	}
+	if (gui_state == GuiState::Closed && emu.running())
+		gui_togglePause();
+	if (gui_state != GuiState::Pause)
+	{
+		GamepadDevice::ClearFrameStep();
+		return false;
+	}
+
+	// Some video intervals reuse the previous image. In that case the main
+	// loop still needs to draw the pause UI on the last complete frame.
+	const int uiFrame = ImGui::GetFrameCount();
+	emu.stepFrame();
+	return ImGui::GetFrameCount() != uiFrame;
+}
+
 void gui_setState(GuiState newState)
 {
+	if (newState != GuiState::Pause)
+		GamepadDevice::ClearFrameStep();
 	if (newState != GuiState::Closed)
 	{
 		rewind_state::setButtonInputAllowed(false);
