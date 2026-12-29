@@ -1065,7 +1065,7 @@ void VulkanContext::CreateSwapChain()
 	{
 		device->waitIdle();
 		comparisonReadback.reset();
-		fsrPass.reset();
+		upscale = {};
 #ifdef HOLLYCAST_HAVE_FG
 		// Provider-owned descriptors and fences belong to this swapchain.
 		if (frameGeneration->requested)
@@ -1417,8 +1417,8 @@ void VulkanContext::BeginRenderPass()
 {
 	if (!IsValid())
 		return;
-	if (fsrPass || config::fsrSelected())
-		PrepareFSR();
+	if (upscale.scaled || config::upscalerSelected())
+		PrepareUpscale();
 	const std::array<vk::ClearValue, 2> clear_colors = { getBorderColor(), vk::ClearDepthStencilValue{ 0.f, 0 } };
 	vk::CommandBuffer commandBuffer = *commandBuffers[currentImage];
 	commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(*renderPass, *framebuffers[currentImage], vk::Rect2D({0, 0}, {width, height}), clear_colors),
@@ -1724,25 +1724,37 @@ static fsr::FrameStatus spatialScaleStatus(vk::Extent2D input, vk::Extent2D outp
 	return fsr::FrameStatus::Active;
 }
 
-bool VulkanContext::FastUpscales(vk::Extent2D input, float aspectRatio) const
+static vk::Extent2D upscaleTarget(vk::Extent2D output)
 {
-	return spatialScaleStatus(input, getPresentRect(width, height, aspectRatio).extent) == fsr::FrameStatus::Active;
+	const auto size = getUpscaleTargetSize();
+	return size.x > 0 ? vk::Extent2D(size.x, size.y) : output;
 }
 
-// RCAS needs the four adjacent *upscaled* pixels. Render EASU once at the
-// unrotated game viewport, retaining the original image for other profiles.
-// All reads and writes are on the graphics queue. The incoming dependency
-// lets successive frames share one attachment instead of one per swap image.
-struct VulkanContext::FsrPass final : Deletable
+bool VulkanContext::FastUpscales(vk::Extent2D input, float aspectRatio) const
 {
-	FsrPass(VulkanContext& context, vk::Extent2D output)
+	auto output = getPresentRect(width, height, aspectRatio).extent;
+	if (config::Rotate90)
+		std::swap(output.width, output.height);
+	return spatialScaleStatus(input, upscaleTarget(output)) == fsr::FrameStatus::Active;
+}
+
+// Reconstruct offscreen only when the target differs from the viewport or
+// FSR sharpening needs adjacent upscaled pixels. All reads and writes use
+// the graphics queue, so each stage can share one attachment across frames.
+struct VulkanContext::UpscalePass final : Deletable
+{
+	UpscalePass(VulkanContext& context, vk::Extent2D output)
 		: extent(output), attachment(context.physicalDevice, *context.device) {}
 
 	void init(VulkanContext& context)
 	{
+		const auto limits = context.physicalDevice.getProperties().limits;
+		if (extent.width > std::min(limits.maxFramebufferWidth, limits.maxImageDimension2D)
+				|| extent.height > std::min(limits.maxFramebufferHeight, limits.maxImageDimension2D))
+			throw std::runtime_error("Upscale target exceeds device limits");
 		constexpr auto format = vk::Format::eR8G8B8A8Unorm;
 		attachment.Init(extent.width, extent.height, format,
-				vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled, "FSR 1 EASU");
+				vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled, "Upscale target");
 		const vk::AttachmentDescription color({}, format, vk::SampleCountFlagBits::e1,
 				vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eStore,
 				vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
@@ -1765,29 +1777,37 @@ struct VulkanContext::FsrPass final : Deletable
 		drawer.Init(&pipeline);
 	}
 
-	vk::ImageView view(uint64_t id, vk::Extent2D output) const
+	vk::ImageView view(const FramePresentation& frame) const
 	{
-		return sourceId == id && extent == output && !failed ? attachment.GetImageView() : vk::ImageView{};
+		// A paused frame can be re-used after a sharpness or edge AA edit.
+		if (failed || sourceId != frame.id || extent != frame.target || effect.scaling != frame.filter.scaling
+				|| effect.detail.sharpness != frame.filter.detail.sharpness || effect.detail.edgeAA != frame.filter.detail.edgeAA)
+			return {};
+		return attachment.GetImageView();
 	}
 
-	static vk::ImageView prepare(std::unique_ptr<FsrPass>& pass, VulkanContext& context,
-			vk::CommandBuffer cmd, vk::ImageView input, uint64_t id, vk::Extent2D output)
+	static vk::ImageView prepare(std::unique_ptr<UpscalePass>& pass, VulkanContext& context,
+			vk::CommandBuffer cmd, vk::ImageView input, const FramePresentation& frame, const QuadFilter& filter)
 	{
-		if (pass && pass->extent != output)
+		const auto output = frame.target;
+		if (pass && (pass->extent != output || pass->effect.scaling != frame.filter.scaling))
 			context.addToFlight(pass.release());
-		if (pass && (pass->failed || pass->sourceId == id))
-			return pass->view(id, output);
+		if (pass)
+		{
+			const auto cached = pass->view(frame);
+			if (cached || pass->failed)
+				return cached;
+		}
 		bool recording = false;
 		try {
 			if (!pass)
 			{
-				pass = std::make_unique<FsrPass>(context, output);
+				pass = std::make_unique<UpscalePass>(context, output);
+				pass->effect = frame.filter;
 				pass->init(context);
 			}
 			pass->drawer.PrepareFrame(context.GetCurrentImageIndex());
-			QuadFilter easu;
-			easu.scaling = config::fsrFinalScaling;
-			if (!pass->pipeline.BindPipeline(cmd, easu))
+			if (!pass->pipeline.BindPipeline(cmd, filter))
 			{
 				pass->failed = true;
 				return {};
@@ -1798,21 +1818,23 @@ struct VulkanContext::FsrPass final : Deletable
 			recording = true;
 			cmd.setViewport(0, vk::Viewport(0, 0, output.width, output.height));
 			cmd.setScissor(0, rect);
-			pass->drawer.Draw(cmd, input, nullptr, true, nullptr, QuadDrawer::UnclampedU, easu);
+			pass->drawer.Draw(cmd, input, nullptr, false, nullptr, QuadDrawer::UnclampedU, filter);
 			cmd.endRenderPass();
-			pass->sourceId = id;
+			pass->sourceId = frame.id;
+			pass->effect = frame.filter;
 			return pass->attachment.GetImageView();
 		} catch (const std::exception& e) {
 			if (recording)
 				cmd.endRenderPass();
 			if (pass)
 				pass->failed = true;
-			WARN_LOG(RENDERER, "Vulkan FSR 1 unavailable: %s", e.what());
+			WARN_LOG(RENDERER, "Vulkan upscaling unavailable: %s", e.what());
 			return {};
 		}
 	}
 
 	const vk::Extent2D extent;
+	QuadFilter effect;
 	uint64_t sourceId = 0;
 	bool failed = false;
 	FramebufferAttachment attachment;
@@ -1822,22 +1844,52 @@ struct VulkanContext::FsrPass final : Deletable
 	QuadDrawer drawer;
 };
 
-void VulkanContext::PrepareFSR()
+vk::ImageView VulkanContext::UpscaleTargets::view(const FramePresentation& frame) const
 {
-	if (lastFrameView && lastPresentation && config::fsrSelected()
-			&& config::FSRSharpness.get() > 0)
+	const auto& pass = frame.needsFit() && frame.needsSharpen() ? sharpened : scaled;
+	return pass ? pass->view(frame) : vk::ImageView{};
+}
+
+vk::ImageView VulkanContext::UpscaleTargets::prepare(VulkanContext& context, vk::CommandBuffer cmd,
+		vk::ImageView input, const FramePresentation& frame)
+{
+	// EASU uses a zero sharpening amount. RCAS must sample the EASU result
+	// at 1:1, so it runs on the final quad only for a matching viewport.
+	QuadFilter filter = frame.filter;
+	if (frame.needsSharpen())
+		filter.detail.sharpness = 0.f;
+	const auto image = UpscalePass::prepare(scaled, context, cmd, input, frame, filter);
+	if (image && frame.needsFit() && frame.needsSharpen())
+		return UpscalePass::prepare(sharpened, context, cmd, image, frame, frame.filter);
+	if (sharpened)
+		context.addToFlight(sharpened.release());
+	return image;
+}
+
+void VulkanContext::UpscaleTargets::release(VulkanContext& context)
+{
+	if (scaled)
+		context.addToFlight(scaled.release());
+	if (sharpened)
+		context.addToFlight(sharpened.release());
+}
+
+void VulkanContext::PrepareUpscale()
+{
+	if (lastFrameView && lastPresentation && config::upscalerSelected())
 	{
-		auto output = getPresentRect(width, height, lastFrameSourceAR).extent;
-		if (config::Rotate90)
-			std::swap(output.width, output.height);
-		if (spatialScaleStatus(lastFrameExtent, output) == fsr::FrameStatus::Active)
+		FramePresentation frame;
+		frame.id = lastPresentation->id;
+		frame.extent = getPresentRect(width, height, lastFrameSourceAR).extent;
+		frame.rotate = config::Rotate90;
+		frame.updateFilter(lastFrameSourceExtent, lastFrameExtent);
+		if (frame.needsPass())
 		{
-			FsrPass::prepare(fsrPass, *this, GetCurrentCommandBuffer(), lastFrameView, lastPresentation->id, output);
+			upscale.prepare(*this, GetCurrentCommandBuffer(), lastFrameView, frame);
 			return;
 		}
 	}
-	if (fsrPass)
-		addToFlight(fsrPass.release());
+	upscale.release(*this);
 }
 
 static QuadFilter getFinalFilter(vk::Extent2D scene, vk::Extent2D texture, vk::Extent2D output)
@@ -1872,35 +1924,34 @@ static QuadFilter getFinalFilter(vk::Extent2D scene, vk::Extent2D texture, vk::E
 void VulkanContext::FramePresentation::updateFilter(vk::Extent2D scene, vk::Extent2D texture)
 {
 	fsrState = fsr::FrameStatus::Inactive;
+	target = vk::Extent2D{};
 	const auto output = outputExtent();
-	if (config::fastSelected())
+	if (config::upscalerSelected())
 	{
+		const auto requested = upscaleTarget(output);
+		const auto status = spatialScaleStatus(texture, requested);
 		filter = {};
-		if (spatialScaleStatus(texture, output) == fsr::FrameStatus::Active)
-		{
-			filter.scaling = config::fastFinalScaling;
-			filter.detail.sharpness = std::clamp(config::FastSharpness.get(), 0, 100) * 0.01f;
-			filter.detail.edgeAA = std::clamp(config::FinalEdgeAA.get(), 0, 100) * 0.01f;
-			nearest = false;
-		}
-		else
-			nearest = !config::LinearInterpolation
-					&& !config::fractionalFinalScale(texture.width, texture.height, output.width, output.height);
-		return;
-	}
-	if (config::fsrSelected())
-	{
-		fsrState = spatialScaleStatus(texture, output);
-		filter = {};
-		if (fsrState == fsr::FrameStatus::Active)
-		{
-			filter.scaling = config::fsrFinalScaling;
-			filter.detail.sharpness = std::clamp(config::FSRSharpness.get(), 0, 100) * 0.01f;
-		}
-		// The FSR kernels always use point taps. Keep Auto interpolation
-		// ready for native sizes, downscaling and optional pipeline failure.
 		nearest = !config::LinearInterpolation
 				&& !config::fractionalFinalScale(texture.width, texture.height, output.width, output.height);
+		if (config::fsrSelected())
+			fsrState = status;
+		if (status == fsr::FrameStatus::Active)
+		{
+			target = requested;
+			filter.scaling = config::FinalScaling;
+			if (config::fastSelected())
+			{
+				filter.detail.sharpness = std::clamp(config::FastSharpness.get(), 0, 100) * 0.01f;
+				filter.detail.edgeAA = std::clamp(config::FinalEdgeAA.get(), 0, 100) * 0.01f;
+				nearest = false;
+			}
+			else
+			{
+				filter.detail.sharpness = std::clamp(config::FSRSharpness.get(), 0, 100) * 0.01f;
+				if (needsFit())
+					nearest = false;
+			}
+		}
 		return;
 	}
 	filter = getFinalFilter(scene, texture, output);
@@ -1974,23 +2025,25 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 		frame.updateFilter(extent, lastFrameExtent);
 		frame.border = getBorderColor();
 		std::copy_n(vtx, 4, frame.vertices);
-		if (frame.needsEasuPass())
+		if (frame.needsPass())
 		{
-			const auto upscaled = fsrPass ? fsrPass->view(frame.id, frame.outputExtent()) : vk::ImageView{};
-			if (upscaled)
+			if (const auto upscaled = upscale.view(frame))
 				imageView = upscaled;
 			else
 			{
 				frame.filter = {};
-				frame.fsrState = fsr::FrameStatus::Unavailable;
+				frame.target = vk::Extent2D{};
+				if (frame.fsrState == fsr::FrameStatus::Active)
+					frame.fsrState = fsr::FrameStatus::Unavailable;
 			}
 		}
 	}
-	const auto& filter = lastPresentation ? lastPresentation->filter : QuadDrawer::Unfiltered;
+	const auto& filter = lastPresentation ? lastPresentation->finalFilter() : QuadDrawer::Unfiltered;
 	if (!(rotateAtPresentation ? *quadRotatePipeline : *quadPipeline).BindPipeline(commandBuffer, filter)
 			&& lastPresentation)
 	{
 		lastPresentation->filter = {};
+		lastPresentation->target = vk::Extent2D{};
 		if (lastPresentation->fsrState == fsr::FrameStatus::Active)
 		{
 			imageView = lastFrameView;
@@ -2008,7 +2061,7 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 		displayedFsr.store(fsrState, std::memory_order_relaxed);
 		if (fsrState == fsr::FrameStatus::Active)
 			INFO_LOG(RENDERER, "Vulkan FSR 1 EASU %ux%u -> %ux%u, RCAS %.0f%%", sourceWidth, extent.height,
-					presentRect.extent.width, presentRect.extent.height, filter.detail.sharpness * 100.f);
+					lastPresentation->target.width, lastPresentation->target.height, lastPresentation->filter.detail.sharpness * 100.f);
 	}
 	const bool nearest = lastPresentation ? lastPresentation->nearest : !config::LinearInterpolation;
 
@@ -2336,7 +2389,7 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 				if (generated && lastFrameView == generated)
 				{
 					// Restore the game view before EndFrame can capture it for
-					// Remote Play. Its FSR pass must not reuse the midpoint.
+					// Remote Play. Its upscale pass must not reuse the midpoint.
 					lastFrameView = imageView;
 					lastPresentation->id = ++nextSourceId;
 				}
@@ -2403,7 +2456,7 @@ void VulkanContext::term()
 	frameGeneration.reset();
 #endif
 	comparisonReadback.reset();
-	fsrPass.reset();
+	upscale = {};
 	displayedFsr.store(fsr::FrameStatus::Inactive, std::memory_order_relaxed);
 	capturedFsr.store(fsr::FrameStatus::Inactive, std::memory_order_relaxed);
 #ifdef SWAPPY
@@ -2696,16 +2749,14 @@ struct VulkanContext::FrameReadback
 				vk::PipelineStageFlagBits::eFragmentShader, {}, sourceReady, nullptr, nullptr);
 		fsrState = presentation ? presentation->fsrState : fsr::status();
 		vk::ImageView upscaled;
-		if (presentation && presentation->needsEasuPass())
+		if (presentation && presentation->needsPass())
 		{
-			// Only a retained profile change can require a new EASU pass.
-			// Keep its descriptors separate from the in-flight display draw.
-			const auto output = presentation->outputExtent();
-			if (context.fsrPass)
-				upscaled = context.fsrPass->view(presentation->id, output);
+			// A retained profile edit can require another upscale. Keep its
+			// descriptors separate from the in-flight display draw.
+			upscaled = context.upscale.view(*presentation);
 			if (!upscaled)
-				upscaled = FsrPass::prepare(fsrPass, context, *commandBuffer, source, presentation->id, output);
-			if (!upscaled)
+				upscaled = upscale.prepare(context, *commandBuffer, source, *presentation);
+			if (!upscaled && fsrState == fsr::FrameStatus::Active)
 				fsrState = fsr::FrameStatus::Unavailable;
 		}
 		vk::ClearValue clearValue{};
@@ -2729,7 +2780,7 @@ struct VulkanContext::FrameReadback
 		const bool nearest = presentation && presentation->nearest;
 		{
 			const auto *filter = presentation && fsrState != fsr::FrameStatus::Unavailable
-					? &presentation->filter : &QuadDrawer::Unfiltered;
+					? &presentation->finalFilter() : &QuadDrawer::Unfiltered;
 			if (!pipeline.BindPipeline(*commandBuffer, *filter))
 			{
 				if (fsrState != fsr::FrameStatus::Active)
@@ -2805,7 +2856,7 @@ struct VulkanContext::FrameReadback
 	const bool rotate, nativeRgb8;
 	bool pending = false;
 	fsr::FrameStatus fsrState = fsr::FrameStatus::Inactive;
-	std::unique_ptr<FsrPass> fsrPass;
+	UpscaleTargets upscale;
 	FramebufferAttachment attachment;
 	vk::UniqueRenderPass renderPass;
 	vk::UniqueFramebuffer framebuffer;
@@ -2973,6 +3024,16 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height,
 		else {
 			width = w;
 			height = h;
+		}
+		// A bounded capture should reduce the reconstructed image, not
+		// silently change the resolution at which the upscaler runs.
+		if (presentation->target.width && (width != w || height != h))
+		{
+			if (!preview)
+				preview = *presentation;
+			preview->extent = vk::Extent2D(width, height);
+			preview->nearest = false;
+			presentation = &*preview;
 		}
 	}
 	else if (width != 0) {

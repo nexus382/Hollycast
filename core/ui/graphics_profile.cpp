@@ -126,7 +126,7 @@ void visitOptions(const Visit& visit)
 	};
 
 	visit(RendererType, "Renderer", rendererName, "pvr.rend");
-	visit(RenderResolution, "Internal resolution", resolution, "rend.Resolution");
+	visit(RenderResolution, "Resolution", resolution, "rend.Resolution");
 #ifdef USE_METAL
 	visit(MetalFXUpscaling, "MetalFX", toggle);
 	visit(MetalFXTemporal, "MetalFX temporal", toggle);
@@ -230,7 +230,9 @@ void Profile::capture()
 
 	using namespace config;
 	description = rendererName(RendererType.get()) + " | ";
-	description += std::to_string(getInternalRenderHeight()) + "p";
+	if (const int input = getAutomaticUpscaleHeight())
+		description += std::to_string(input) + "p -> ";
+	description += std::to_string(RenderResolution.get()) + "p";
 	if (fsrSelected())
 		description += " | AMD FSR 1 " + std::to_string(FSRSharpness.get()) + "%";
 	else if (fastSelected())

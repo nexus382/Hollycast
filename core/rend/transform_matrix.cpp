@@ -21,7 +21,6 @@
 #include "transform_matrix.h"
 #if defined(USE_VULKAN) && !defined(LIBRETRO)
 #include "cfg/final_scaling.h"
-#include "osd.h"
 #include "postprocess/shader_chain.h"
 #include "ui/settings_new.h"
 #endif
@@ -275,7 +274,7 @@ TileClipping TransformMatrix::getTileClip(u32 val, Rect& clipRect)
 	return tileClippingMode;
 }
 
-int getAutomaticUpscaleHeight()
+int getAutomaticUpscaleHeight(int target)
 {
 #if defined(USE_VULKAN) && !defined(LIBRETRO)
 	if (!config::upscalerSelected() || config::UpscalingQuality == 0
@@ -285,34 +284,37 @@ int getAutomaticUpscaleHeight()
 			|| (config::RenderResolution.isReadOnly() && !config::isTransient("config", "rend.Resolution")))
 		return 0;
 
-	const int width = settings.display.width;
-	const int height = settings.display.height - std::max(0, getScaledTopInset());
-	if (width <= 0 || height <= 0)
+	// Presets use the saved vertical resolution, independent of window size,
+	// borders and rotation. Round to the nearest even number of scanlines.
+	if (target < 240 || target > 16384)
 		return 0;
-	const float aspect = getOutputFramebufferAspectRatio();
-	if (!(aspect > 0.f) || !std::isfinite(aspect))
-		return 0;
-	// Fit both axes of the actual game area, including rotation and stretched output.
-	const float gameWidth = std::min(float(width), height * aspect);
-	const float gameHeight = std::min(float(height), width / aspect);
-	const float sourceAspect = 4.f / 3.f * (config::Widescreen && !config::Rotate90 ? getWidescreenHorizontalScale() : 1.f);
-	const float available = config::Rotate90 ? std::min(gameWidth, gameHeight / sourceAspect)
-			: std::min(gameHeight, gameWidth / sourceAspect);
-	float ratio;
+	int ninths;
 	switch (static_cast<config::UpscalePreset>(config::UpscalingQuality.get()))
 	{
-	case config::UpscalePreset::Performance: ratio = 2.f / 3.f; break;
-	case config::UpscalePreset::Balanced:    ratio = 7.f / 9.f; break;
-	case config::UpscalePreset::Quality:     ratio = 8.f / 9.f; break;
+	case config::UpscalePreset::Performance: ninths = 6; break;
+	case config::UpscalePreset::Balanced:    ninths = 7; break;
+	case config::UpscalePreset::Quality:     ninths = 8; break;
 	default: return 0;
 	}
-	if (!(available > 240.f))
-		return 0;
-	// Keep even dimensions and stay within the renderer's manual range.
-	return int(std::clamp(std::round(available * ratio / 2.f) * 2.f, 240.f, 4320.f));
+	return (target * ninths + 9) / 18 * 2;
 #else
+	(void)target;
 	return 0;
 #endif
+}
+
+glm::ivec2 getUpscaleTargetSize()
+{
+	if (!getAutomaticUpscaleHeight())
+		return {};
+	// The target is in game coordinates. Rotation and stretch are applied
+	// only when the reconstructed frame is fitted to the window.
+	const int height = config::RenderResolution.get();
+	const float scale = config::Widescreen && !config::Rotate90 ? getWidescreenHorizontalScale() : 1.f;
+	const float width = height * (4.f / 3.f) * scale;
+	if (!(width > 0.f && width <= 65536.f))
+		return {};
+	return { int(std::round(width / 2.f)) * 2, height };
 }
 
 int getInternalRenderHeight()

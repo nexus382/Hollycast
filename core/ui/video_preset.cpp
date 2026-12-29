@@ -20,7 +20,6 @@
 
 #include "video_preset.h"
 #include "cfg/option.h"
-#include "cfg/final_scaling.h"
 
 namespace SettingsNew {
 
@@ -205,8 +204,6 @@ static void applySetting(const PresetSetting& setting) {
 	std::string name = setting.name;
 
 	if (name == "RenderResolution") {
-		if (config::upscalerSelected() && !config::UpscalingQuality.isReadOnly())
-			config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Manual));
 		config::RenderResolution.set(std::get<int>(setting.value));
 	}
 	else if (name == "Sh4Clock") {
@@ -338,8 +335,7 @@ VideoPresetLevel detectCurrentPreset() {
 
 			// Check if setting matches current value
 			if (name == "RenderResolution") {
-				if ((config::upscalerSelected() && config::UpscalingQuality != 0)
-						|| config::RenderResolution.get() != std::get<int>(setting.value))
+				if (config::RenderResolution.get() != std::get<int>(setting.value))
 					match = false;
 			}
 			else if (name == "Sh4Clock") {

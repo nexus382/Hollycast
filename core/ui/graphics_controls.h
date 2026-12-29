@@ -48,7 +48,7 @@ inline Choices<4> scaling()
 inline Choices<3> upscaleMethod()
 {
 	return {
-		T("Enlarge a smaller game image to the display area. Frame generation works independently."),
+		T("Render the game at a lower resolution and upscale it to the selected target. Frame generation works independently."),
 		{ T("Off"), T("Fast Edge"), T("AMD FSR 1") },
 		{
 			T("Use the manual internal resolution and the resize filter under Advanced scaling."),
@@ -61,13 +61,13 @@ inline Choices<3> upscaleMethod()
 inline Choices<4> upscaleQuality()
 {
 	return {
-		T("Choose how much of the game area to render before upscaling. Presets follow window size and aspect ratio. Adaptive Resolution can reduce the input further."),
-		{ T("Manual"), T("Performance"), T("Balanced"), T("Quality") },
+		T("Choose how much detail to render before upscaling to Target Resolution. Adaptive Resolution can lower the input further."),
+		{ T("Quality"), T("Balanced"), T("Performance"), T("Manual") },
 		{
-			T("Use your saved Internal Resolution. The upscaler only runs when the game image is smaller than its display area."),
-			T("Render at about 67% of each dimension. A 1080p game area uses 720p input for the lowest GPU cost of these presets."),
-			T("Render at about 78% of each dimension. A 1080p game area uses 840p input to balance detail and GPU cost."),
-			T("Render at about 89% of each dimension. A 1080p game area uses 960p input to preserve fine detail.")
+			T("Render at about 89% of each target dimension for finer detail. A 1080p target uses 960p input."),
+			T("Render at about 78% of each target dimension to balance detail and GPU cost. A 1080p target uses 840p input."),
+			T("Render at about 67% of each target dimension to reduce scene rendering work. A 1080p target uses 720p input."),
+			T("Choose the input size yourself. The upscaler enlarges it to the game area in the window when there is room.")
 		}
 	};
 }
@@ -260,15 +260,17 @@ inline void selectScaling(int mode)
 
 inline const char *resolutionHelp()
 {
-	if (config::fsrSelected())
-		return T("Choose a fixed input size for FSR 1. Selecting a size switches Upscaling Quality to Manual. Try 720p for a 1080p game area or 1440p for 4K.");
-	if (config::fastSelected())
-		return T("Choose a fixed input size for Fast Edge. Selecting a size switches Upscaling Quality to Manual. Use a smaller size than the game area to see the effect.");
+	if (getAutomaticUpscaleHeight())
+		return T("Choose the resolution the upscaler produces. The game renders below this size. Match the game area in your window to avoid a second resize.");
+	if (config::upscalerSelected())
+		return T("Choose the size the game renders. Use an input smaller than the game area to upscale directly to the window.");
 	return T("Choose the size the game renders before fitting the display. Raise it to smooth edges or lower it to reduce GPU work. Widescreen changes the width.");
 }
 
 inline std::string resolutionTip(int height)
 {
+	if (const int input = getAutomaticUpscaleHeight(height))
+		return strprintf(T("Render at %dp and upscale to %dp with the selected preset. A higher target increases GPU work."), input, height);
 	if (height == 480)
 		return T("480p is the native 1x reference. It keeps the original detail and uses less GPU time than rendering larger images.");
 	const double scale = height / 480.0;
@@ -303,17 +305,31 @@ inline void selectUpscaleMethod(int method)
 	selectScaling(modes[method]);
 }
 
+// List the highest quality first without changing saved preset values.
+inline constexpr config::UpscalePreset qualityOrder[] = {
+	config::UpscalePreset::Quality, config::UpscalePreset::Balanced,
+	config::UpscalePreset::Performance, config::UpscalePreset::Manual
+};
+
+inline int qualityIndex()
+{
+	const auto preset = static_cast<config::UpscalePreset>(config::UpscalingQuality.get());
+	for (size_t i = 0; i < std::size(qualityOrder); ++i)
+		if (qualityOrder[i] == preset)
+			return static_cast<int>(i);
+	return static_cast<int>(std::size(qualityOrder) - 1);
+}
+
+inline void selectQuality(int index)
+{
+	if (index >= 0 && size_t(index) < std::size(qualityOrder) && !qualityLocked())
+		config::UpscalingQuality.set(static_cast<int>(qualityOrder[index]));
+}
+
 inline void selectResolution(int height)
 {
-	if (resolutionLocked())
-		return;
-	if (config::upscalerSelected() && config::UpscalingQuality != 0)
-	{
-		if (locked(config::UpscalingQuality))
-			return;
-		config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Manual));
-	}
-	config::RenderResolution.set(height);
+	if (!resolutionLocked())
+		config::RenderResolution.set(height);
 }
 
 inline constexpr int quickResolutions[] = { 240, 360, 480, 600, 720, 840, 960, 1080, 1200, 1440, 1920, 2160 };
@@ -346,7 +362,7 @@ inline void drawUpscalerInput(const char *upscaler, [[maybe_unused]] bool showLa
 		return;
 	}
 	if (const int height = getAutomaticUpscaleHeight())
-		ImGui::TextWrapped(T("Internal resolution target — %dp"), height);
+		ImGui::TextWrapped(T("Render at %dp, upscale to %dp"), height, config::RenderResolution.get());
 	else if (config::IntegerScale)
 		ImGui::TextWrapped("%s", T("Integer Scaling uses the manual resolution. Turn it off under Advanced scaling to use automatic input sizes."));
 	else if (resolutionLocked())
@@ -388,7 +404,7 @@ inline bool section(const char *label, const char *help)
 }
 
 
-inline void drawQuickScalingControls()
+inline void drawQuickUpscalingMethod()
 {
 	using i18n::T;
 	if (!isVulkan(config::RendererType))
@@ -399,12 +415,19 @@ inline void drawQuickScalingControls()
 	if (graphics_help::combo(T("Upscaling method"), method, methods.labels, methods.description, methods.tips))
 		options::selectUpscaleMethod(method);
 	ImGui::EndDisabled();
-	if (config::upscalerSelected())
-	{
-		ImGui::BeginDisabled(options::qualityLocked());
-		options::combo(T("Upscaling quality"), config::UpscalingQuality, options::upscaleQuality());
-		ImGui::EndDisabled();
-	}
+}
+
+inline void drawQuickScalingControls()
+{
+	using i18n::T;
+	if (!config::upscalerSelected())
+		return;
+	const auto quality = options::upscaleQuality();
+	int index = options::qualityIndex();
+	ImGui::BeginDisabled(options::qualityLocked());
+	if (graphics_help::combo(T("Upscaling quality"), index, quality.labels, quality.description, quality.tips))
+		options::selectQuality(index);
+	ImGui::EndDisabled();
 	if (config::fsrSelected())
 	{
 		options::slider(T("FSR sharpness"), config::FSRSharpness, options::fsrSharpnessHelp());

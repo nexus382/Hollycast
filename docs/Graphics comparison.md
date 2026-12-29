@@ -21,22 +21,24 @@ Use **Frame Generation Diagnostics (B)** before starting to inspect [generated f
 
 ## Saving settings
 
-For a three-way test, use linear scaling on A, Fast Edge on B and [AMD FSR 1](AMD%20FSR.md) on C. Keep the internal resolution the same on all three and below the display area. Compare lettering, thin lines and moving edges.
+For a three-way test, use linear scaling on A, Fast Edge on B and [AMD FSR 1](AMD%20FSR.md) on C. Use **Manual** for both upscalers and set the same input resolution below the display area on all three. Compare lettering, thin lines and moving edges.
 
-To compare spatial scaling on a 1080p screen, try **A** at 1080p with Upscaling Method off, **B** with Fast Edge at Performance and **C** with AMD FSR 1 at Performance. A 4:3 picture occupies 1440 × 1080 pixels on this screen. A 720p input supplies 960 × 720 pixels. Compare at the same window size. The spatial upscalers bypass pictures that already fill or exceed the game area.
+To compare spatial scaling on a 1080p screen, try **A** at 1080p with Upscaling Method off, **B** with Fast Edge and **C** with AMD FSR 1. Set both upscalers to a 1080p target and **Performance**. A 4:3 picture occupies 1440 × 1080 pixels on this screen. A 720p input supplies 960 × 720 pixels. Compare at the same window size. This compares the two reconstructed images against a full-resolution render.
 
 ### Vulkan rendering options
 
-In **Settings > Video > Rendering Options** or **Compare Graphics > Quick settings**, choose **Upscaling Method**. Off keeps your manual resolution. Fast Edge and AMD FSR 1 add an **Upscaling Quality** selector. This setting works independently of [frame generation](Frame%20generation.md).
+In **Settings > Video > Rendering Options** or **Compare Graphics > Quick settings**, choose **Upscaling Method**. With **Fast Edge** or **AMD FSR 1**, choose **Target Resolution**, then **Upscaling Quality**. The same resolution selector sets **Internal Resolution** when the method is Off or the quality is Manual. [Frame generation](Frame%20generation.md) is independent.
 
-| Upscaling Quality | Input for a 1080p game area | Use it for |
+| Upscaling Quality | Input for a 1080p target | Scene pixels vs. full resolution |
 | --- | --- | --- |
-| Performance | 720p | More GPU headroom |
-| Balanced | 840p | A compromise between detail and speed |
-| Quality | 960p | Preserving fine detail |
-| Manual | Your saved Internal Resolution | A fixed input size |
+| Quality | 960p | 79% |
+| Balanced | 840p | 60% |
+| Performance | 720p | 44% |
+| Manual | Your chosen input | Depends on the input |
 
-The automatic presets follow the game area as the window changes. Switching off upscaling restores your manual resolution. Existing profiles keep their original input sizes. Selecting an internal resolution in Quick settings switches that side to Manual. Integer scaling, full framebuffer emulation and display shaders suspend automatic sizing. The **Advanced scaling** section in Video holds the resize filter, integer scaling, edge smoothing and scene options.
+Changing the target keeps the preset. At 4:3, Quality renders a typical scene at 1280 × 960 and reconstructs it at 1440 × 1080. At 16:9, the same 1080p target produces 1920 × 1080. Resizing the window keeps the target height. Match the target to the visible game area to avoid a final resize. Higher targets can add work even if the window is small. The percentages describe the scene pixel count. Actual GPU savings depend on the game and the cost of the upscaler.
+
+**Manual** enlarges your chosen input directly to the game area when it is smaller. Turning upscaling off renders at the selected resolution. Older profiles without a quality setting keep their original input sizes. Integer scaling, full framebuffer emulation and display shaders suspend automatic sizing. **Advanced scaling** in Video holds the resize filter, integer scaling, edge smoothing and scene options.
 
 **Fast Edge** smooths along diagonals to reduce stair steps. It uses a narrower filter on high-contrast strokes to keep small letters and digits distinct. Sharpness defaults to 60%. Existing settings and saved profiles keep their values. Zero keeps edge smoothing active. Raise sharpness if textures look soft, or lower it if you see grain or flickering edges. Compare thin railings, text and slow camera pans. Raise **Output Edge AA** to smooth diagonal steps further. Reduce it if you start losing fine detail.
 

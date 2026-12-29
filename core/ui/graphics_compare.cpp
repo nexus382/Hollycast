@@ -1333,12 +1333,11 @@ namespace
 {
 void quickControls()
 {
-	graphics_compare::drawQuickScalingControls();
-	const int height = getInternalRenderHeight();
+	graphics_compare::drawQuickUpscalingMethod();
+	const int height = config::RenderResolution.get();
 	const std::string current = std::to_string(height) + "p";
-	ImGui::BeginDisabled(options::resolutionLocked() || (config::upscalerSelected()
-			&& config::UpscalingQuality != 0 && options::locked(config::UpscalingQuality)));
-	if (ImGui::BeginCombo(T("Internal resolution"), current.c_str()))
+	ImGui::BeginDisabled(options::resolutionLocked());
+	if (ImGui::BeginCombo(getAutomaticUpscaleHeight() ? T("Target resolution") : T("Internal resolution"), current.c_str()))
 	{
 		for (int value : options::quickResolutions)
 		{
@@ -1352,6 +1351,7 @@ void quickControls()
 	else
 		graphics_help::tooltip(options::resolutionHelp());
 	ImGui::EndDisabled();
+	graphics_compare::drawQuickScalingControls();
 	ImGui::BeginDisabled(config::LinearInterpolation.isReadOnly());
 	ImGui::Checkbox(T("Linear interpolation"), &config::LinearInterpolation.get());
 	graphics_help::tooltip(options::linearHelp());

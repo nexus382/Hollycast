@@ -1,6 +1,5 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
-#include "rend/osd.h"
 #include "ui/graphics_motion.h"
 #include "ui/graphics_compare_view.h"
 #include "ui/graphics_profile.h"
@@ -487,7 +486,7 @@ TEST_F(GraphicsProfileTest, SavesSelectiveAndMixedSettingsButLeavesAdaptiveResol
 
 
 #ifdef USE_VULKAN
-TEST_F(GraphicsProfileTest, UpscalingPresetsFollowTheGameAreaAndPreserveManualResolution)
+TEST_F(GraphicsProfileTest, UpscalingPresetsRenderBelowTheSelectedTarget)
 {
 	using namespace graphics_compare::options;
 	const int width = settings.display.width;
@@ -495,54 +494,90 @@ TEST_F(GraphicsProfileTest, UpscalingPresetsFollowTheGameAreaAndPreserveManualRe
 	config::RendererType.set(RenderType::Vulkan);
 	config::FinalScaling.set(0);
 	config::UpscalingQuality.set(0);
-	config::RenderResolution.set(600);
+	config::RenderResolution.set(1080);
 	config::IntegerScale.set(false);
 	config::EmulateFramebuffer.set(false);
 	config::Widescreen.set(false);
+	config::SuperWidescreen.set(false);
 	config::Rotate90.set(false);
-	config::StretchToFill.set(false);
-	config::ScreenStretching.set(100);
+	config::StereoSbs.set(false);
 	config::PostProcessShaders.set({});
 	config::PostProcessShader.set("");
-	// Some hosts reserve menu bar space above the drawable game area.
-	const int topInset = getScaledTopInset();
 	settings.display.width = 1920;
-	settings.display.height = 1080 + topInset;
+	settings.display.height = 1080;
 
 	selectUpscaleMethod(1);
 	EXPECT_TRUE(config::fastSelected());
+	EXPECT_EQ(0, qualityIndex());
 	EXPECT_EQ(960, getInternalRenderHeight());
-	config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Balanced));
+	EXPECT_EQ(glm::ivec2(1440, 1080), getUpscaleTargetSize());
+	Profile quality;
+	quality.capture();
+	EXPECT_NE(std::string::npos, quality.summary().find("960p -> 1080p"));
+	selectQuality(1);
 	EXPECT_EQ(840, getInternalRenderHeight());
-	config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Performance));
+	selectQuality(2);
 	EXPECT_EQ(720, getInternalRenderHeight());
-	selectUpscaleMethod(2);
-	EXPECT_TRUE(config::fsrSelected());
-	EXPECT_EQ(720, getInternalRenderHeight());
-	settings.display.width = 1280;
-	EXPECT_EQ(640, getInternalRenderHeight()); // Width limits a 4:3 game to 960p.
-	settings.display.width = 3840;
-	settings.display.height = 2160 + topInset;
-	EXPECT_EQ(1440, getInternalRenderHeight());
-	config::IntegerScale.set(true);
-	EXPECT_EQ(600, getInternalRenderHeight());
-	config::IntegerScale.set(false);
-	config::PostProcessShader.set("display.slangp");
-	EXPECT_EQ(600, getInternalRenderHeight());
-	config::PostProcessShader.set("");
-	config::EmulateFramebuffer.set(true);
-	EXPECT_EQ(600, getInternalRenderHeight());
-	config::EmulateFramebuffer.set(false);
-	settings.display.height = topInset; // No drawable height remains.
-	EXPECT_EQ(600, getInternalRenderHeight());
+
+	// Neither a smaller window nor a higher DPI display changes the target.
+	for (int h : { 720, 2160 })
+	{
+		settings.display.width = h * 16 / 9;
+		settings.display.height = h;
+		EXPECT_EQ(720, getInternalRenderHeight());
+		EXPECT_EQ(glm::ivec2(1440, 1080), getUpscaleTargetSize());
+	}
 	settings.display.width = width;
 	settings.display.height = height;
-	selectUpscaleMethod(0);
-	EXPECT_EQ(600, getInternalRenderHeight());
-	selectUpscaleMethod(1);
-	selectResolution(480);
+
+	selectResolution(2160);
+	EXPECT_EQ(2, qualityIndex());
+	EXPECT_EQ(1440, getInternalRenderHeight());
+	EXPECT_EQ(glm::ivec2(2880, 2160), getUpscaleTargetSize());
+	config::Widescreen.set(true);
+	EXPECT_EQ(glm::ivec2(3840, 2160), getUpscaleTargetSize());
+	config::Rotate90.set(true);
+	EXPECT_EQ(glm::ivec2(2880, 2160), getUpscaleTargetSize());
+	config::Rotate90.set(false);
+	selectUpscaleMethod(2);
+	EXPECT_TRUE(config::fsrSelected());
+	EXPECT_EQ(1440, getInternalRenderHeight());
+	selectResolution(240);
+	EXPECT_EQ(160, getInternalRenderHeight());
+	selectQuality(3);
 	EXPECT_EQ(0, config::UpscalingQuality.get());
-	EXPECT_EQ(480, getInternalRenderHeight());
+	EXPECT_EQ(240, getInternalRenderHeight());
+	EXPECT_EQ(glm::ivec2(0), getUpscaleTargetSize());
+	quality.apply();
+	EXPECT_EQ(1080, config::RenderResolution.get());
+	EXPECT_EQ(960, getInternalRenderHeight());
+}
+
+TEST_F(GraphicsProfileTest, IncompatibleUpscalingModesLeaveTheResolutionIntact)
+{
+	using namespace graphics_compare::options;
+	config::RendererType.set(RenderType::Vulkan);
+	config::FinalScaling.set(config::fastFinalScaling);
+	config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Quality));
+	config::RenderResolution.set(1080);
+	config::IntegerScale.set(true);
+	config::StereoSbs.set(false);
+	config::EmulateFramebuffer.set(false);
+	config::PostProcessShaders.set({});
+	config::PostProcessShader.set("");
+	EXPECT_EQ(1080, getInternalRenderHeight());
+	config::IntegerScale.set(false);
+	config::PostProcessShader.set("display.slangp");
+	EXPECT_EQ(1080, getInternalRenderHeight());
+	config::PostProcessShader.set("");
+	config::EmulateFramebuffer.set(true);
+	EXPECT_EQ(1080, getInternalRenderHeight());
+	config::EmulateFramebuffer.set(false);
+	selectUpscaleMethod(0);
+	EXPECT_EQ(1080, getInternalRenderHeight());
+	EXPECT_EQ(glm::ivec2(0), getUpscaleTargetSize());
+	selectUpscaleMethod(1);
+	EXPECT_EQ(960, getInternalRenderHeight());
 }
 
 TEST_F(GraphicsProfileTest, UpscalingProfilesValidatePresetsAndKeepLegacySizes)

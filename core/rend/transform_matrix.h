@@ -89,8 +89,9 @@ private:
 };
 
 void getPvrFramebufferSize(const rend_context& rendCtx, int& width, int& height);
-// A zero automatic height leaves the user's manual internal resolution in effect.
-int getAutomaticUpscaleHeight();
+// Zero means the saved resolution is the input and the game viewport is the output.
+int getAutomaticUpscaleHeight(int target = config::RenderResolution.get());
+glm::ivec2 getUpscaleTargetSize();
 int getInternalRenderHeight();
 void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& height);
 float getOutputFramebufferAspectRatio(float displayAspect = 0.f);

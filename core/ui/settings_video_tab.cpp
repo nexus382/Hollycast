@@ -329,7 +329,7 @@ static void renderInternalResolution()
 	const int configuredRenderResolution = config::RenderResolution.get();
 	// Read both toggles every frame so labels also preview widescreen cheats before a game is loaded.
 	float widthScale = 1.f;
-	if (!settings.platform.isHikaru() && (config::Widescreen || config::WidescreenGameHacks)
+	if (!settings.platform.isHikaru() && (config::Widescreen || (config::WidescreenGameHacks && !getAutomaticUpscaleHeight()))
 			&& !config::Rotate90 && !config::EmulateFramebuffer)
 	{
 		widthScale = config::Widescreen && config::SuperWidescreen
@@ -353,7 +353,7 @@ static void renderInternalResolution()
 
 	SettingsUI::PopupConfig internalResCfg {};
 	internalResCfg.type = SettingsUI::PopupType::Options;
-	internalResCfg.options.label = T("Internal Resolution");
+	internalResCfg.options.label = getAutomaticUpscaleHeight() ? T("Target Resolution") : T("Internal Resolution");
 	internalResCfg.options.icon = ICON_FA_DISPLAY;
 	internalResCfg.options.popupID = Tnop("InternalResPopup");
 	internalResCfg.options.options = resolutionLabelPtrs.data();
@@ -416,14 +416,12 @@ static void renderOutputControls(bool vulkan)
 		filterChoiceRow("UpscalingMethod", "UpscalingMethodPopup", T("Upscaling Method"),
 				choices::upscaleMethodIndex(), choices::upscaleMethod(), choices::selectUpscaleMethod,
 				choices::locked(config::FinalScaling));
+		renderInternalResolution();
 		if (config::upscalerSelected())
 		{
 			filterChoiceRow("UpscalingQuality", "UpscalingQualityPopup", T("Upscaling Quality"),
-					config::UpscalingQuality.get(), choices::upscaleQuality(),
-					[](int index) { config::UpscalingQuality.set(index); }, choices::qualityLocked());
+					choices::qualityIndex(), choices::upscaleQuality(), choices::selectQuality, choices::qualityLocked());
 		}
-		if (!getAutomaticUpscaleHeight())
-			renderInternalResolution();
 		if (config::fsrSelected())
 		{
 			filterSlider("FSRSharpness", "FSRSharpnessPopup", T("FSR Sharpness"),

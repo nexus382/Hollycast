@@ -260,7 +260,7 @@ private:
 	bool InitInstance(const char** extensions, uint32_t extensions_count);
 	void InitImgui();
 	void DoSwapAutomation();
-	void PrepareFSR();
+	void PrepareUpscale();
 	void DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 			bool presentationTransformApplied, bool fullPresentation, bool precomposed);
 	void DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio, bool packed);
@@ -360,8 +360,6 @@ private:
 	std::unique_ptr<QuadDrawer> quadRotateDrawer;
 	std::unique_ptr<ShaderManager> shaderManager;
 	std::unique_ptr<VulkanShaderChain> shaderChain;
-	struct FsrPass;
-	std::unique_ptr<FsrPass> fsrPass;
 #ifdef HOLLYCAST_HAVE_FG
 	struct FrameGeneration;
 	std::unique_ptr<FrameGeneration> frameGeneration;
@@ -377,9 +375,13 @@ private:
 	{
 		void updateFilter(vk::Extent2D scene, vk::Extent2D texture);
 		vk::Extent2D outputExtent() const { return rotate ? vk::Extent2D(extent.height, extent.width) : extent; }
-		bool needsEasuPass() const { return fsrState == fsr::FrameStatus::Active && filter.detail.sharpness > 0.f; }
+		bool needsFit() const { return target.width && target != outputExtent(); }
+		bool needsSharpen() const { return fsrState == fsr::FrameStatus::Active && filter.detail.sharpness > 0.f; }
+		bool needsPass() const { return needsFit() || needsSharpen(); }
+		const QuadFilter& finalFilter() const { return needsFit() ? QuadDrawer::Unfiltered : filter; }
 		uint64_t id = 0;
 		vk::Extent2D extent;
+		vk::Extent2D target;
 		QuadFilter filter;
 		fsr::FrameStatus fsrState = fsr::FrameStatus::Inactive;
 		QuadVertex vertices[4];
@@ -387,6 +389,16 @@ private:
 		bool nearest = false;
 		bool rotate = false;
 	};
+	struct UpscalePass;
+	struct UpscaleTargets
+	{
+		vk::ImageView view(const FramePresentation& frame) const;
+		vk::ImageView prepare(VulkanContext& context, vk::CommandBuffer cmd, vk::ImageView input, const FramePresentation& frame);
+		void release(VulkanContext& context);
+		std::unique_ptr<UpscalePass> scaled;
+		std::unique_ptr<UpscalePass> sharpened;
+	};
+	UpscaleTargets upscale;
 	std::optional<FramePresentation> lastPresentation;
 	struct FrameReadback;
 	std::unique_ptr<FrameReadback> comparisonReadback;

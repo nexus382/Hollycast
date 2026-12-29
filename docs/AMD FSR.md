@@ -3,7 +3,7 @@
 
 In standalone Hollycast, choose **Settings > Video > Graphics API > Vulkan**. Under **Rendering Options**, set **Upscaling Method** to **AMD FSR 1**. In [Compare Graphics](Graphics%20comparison.md), use **Quick settings > Upscaling method**. Each profile remembers its method, quality and sharpness.
 
-Start with **Quality** for fine detail. If the GPU needs more headroom, try **Balanced** or **Performance**. For a 4:3 game on a 1920 × 1080 display, Performance normally renders 960 × 720 and enlarges it to 1440 × 1080. Choose **Manual** to set Internal Resolution yourself.
+Set **Target Resolution** to the size you want FSR to produce. Start with **Quality** for fine detail. If the GPU needs more headroom, try **Balanced** or **Performance**. For a 4:3 game with a 1080p target, Performance normally renders 960 × 720 and enlarges it to 1440 × 1080. Match the target to the game area to avoid an additional resize. Choose **Manual** to set Internal Resolution yourself and upscale directly to the window.
 
 FSR 1 estimates edge shapes from the current picture to enlarge it. It uses neither jitter nor earlier frames. **FSR Sharpness** at zero uses only the upscaling pass (EASU). Higher values add contrast-adaptive sharpening (RCAS) on the enlarged image. Start with 50% and lower it if text or thin lines acquire bright outlines. FSR 1 bypasses the regular sharpening and Output Edge AA controls.
 
