@@ -55,6 +55,7 @@ if(NOT LIBRETRO)
             game_scanner.cpp
             game_scanner.h
             imgui_driver.h
+            graphics_capture.h
             graphics_compare.cpp
             graphics_compare.h
             graphics_compare_view.cpp

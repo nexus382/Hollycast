@@ -134,7 +134,7 @@ public:
 	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 			vk::Image depthImage = {}, vk::ImageView depthView = {}, bool hikaru = false,
 			vk::ImageAspectFlags depthAspects = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
-			StereoSource stereoSource = StereoSource::None) noexcept;
+			StereoSource stereoSource = StereoSource::None, vk::Extent2D unscaledExtent = {}) noexcept;
 	bool HikaruShaderNeedsSceneDepth() const;
 	void PresentLastFrame();
 	bool LastFrameIsStereoSbs() const;
@@ -382,6 +382,7 @@ private:
 		const QuadFilter& finalFilter() const { return needsFit() ? QuadDrawer::Unfiltered : filter; }
 		uint64_t id = 0;
 		vk::Extent2D extent;
+		vk::Extent2D shiftExtent;
 		vk::Extent2D target;
 		QuadFilter filter;
 		fsr::FrameStatus fsrState = fsr::FrameStatus::Inactive;

@@ -335,7 +335,7 @@ public:
 	void RetainColorFrom(const ScreenDrawer& source);
 
 	void EndRenderPass() override;
-	bool PresentFrame();
+	bool PresentFrame(vk::Extent2D unscaledExtent);
 
 protected:
 	vk::CommandBuffer BeginRenderPass() override;

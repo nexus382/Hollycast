@@ -20,6 +20,7 @@
 #include "rend/CustomTexture.h"
 #include "rend/sample_filter.h"
 #include "rend/osd.h"
+#include "ui/graphics_compare.h"
 #include "ui/performance_overlay.h"
 #include "ui/settings_new.h"
 #include "ui/shader_preview_layout.h"
@@ -991,6 +992,11 @@ bool MetalRenderer::RenderLastFrame() {
         bool transformed = false, fullPresentation = false;
         shaderChain->render(targets.frameOutput, targets.frameDepth, frame, output, transformed, fullPresentation);
         MetalContext::Instance()->SetShaderOutput(output, transformed, fullPresentation, { 0, getScaledTopInset(), width, height });
+        if (graphics_compare::needsImage()) {
+            graphics_compare::setFrameDimensions(frame.sourceWidth, frame.sourceHeight, frame.viewportWidth, frame.viewportHeight);
+            // A failed or bypassed pass reads back the original scene without borders.
+            graphics_compare::setShaderPresentation(output && fullPresentation ? frame.presentation : postprocess::ShaderPresentation{});
+        }
     }
     return true;
 }

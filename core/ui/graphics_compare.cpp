@@ -1,5 +1,6 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "graphics_compare.h"
+#include "graphics_capture.h"
 #include "graphics_compare_view.h"
 #include "graphics_help.h"
 #include "graphics_motion.h"
@@ -52,7 +53,7 @@ std::atomic_bool previewSettings { false };
 struct Scene
 {
 	std::vector<std::unique_ptr<TA_context>> passes;
-	rend_context initial {};
+	CapturedRenderState initial;
 	size_t dataSize = 0;
 	double time = 0.;
 
@@ -60,10 +61,7 @@ struct Scene
 	{
 		passes.clear();
 		dataSize = 0;
-		initial = source.rend;
-		for (auto *list : { &initial.global_param_op, &initial.global_param_pt, &initial.global_param_tr })
-			for (auto& poly : *list)
-				poly.texture = poly.texture1 = nullptr;
+		initial.capture(source.rend, config::RendererType);
 		for (TA_context *pass = &source; pass; pass = pass->nextContext)
 		{
 			const auto bytes = pass->getTADataEnd() - pass->getTADataBegin();
@@ -96,7 +94,7 @@ struct Scene
 	bool render()
 	{
 		auto& first = *passes.front();
-		first.rend = initial;
+		initial.restore(first.rend, config::RendererType);
 		int width, height;
 		getScaledFramebufferSize(first.rend, width, height);
 		first.rend.framebufferWidth = width;
@@ -159,22 +157,13 @@ struct Image
 		}
 #endif
 
-		// A display-space pass can include the window bars. Only compare the
-		// game rectangle, so the divider crosses the same pixels on each side.
 		const int stride = width;
-		int x = 0, y = 0;
-		if (presentation.hasBorders())
-		{
-			const auto scale = [](int position, int source, int output) {
-				return int((int64_t(position) * output + source / 2) / source);
-			};
-			x = scale(presentation.x, presentation.width, width);
-			y = scale(presentation.y, presentation.height, height);
-			width = scale(presentation.x + presentation.contentWidth, presentation.width, width) - x;
-			height = scale(presentation.y + presentation.contentHeight, presentation.height, height) - y;
-			if (width <= 0 || height <= 0)
-				return false;
-		}
+		const auto area = captureRect(presentation, width, height);
+		const int x = area.origin.x, y = area.origin.y;
+		width = area.size.x;
+		height = area.size.y;
+		if (width <= 0 || height <= 0)
+			return false;
 		nearest = !config::LinearInterpolation && (!isVulkan(config::RendererType) || config::FinalScaling.get() <= 0);
 		const int sourceWidth = width, sourceHeight = height;
 		// Limit retained images even when the backend returns an ultrawide

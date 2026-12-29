@@ -916,7 +916,7 @@ void ScreenDrawer::EndRenderPass()
 	Drawer::EndRenderPass();
 }
 
-bool ScreenDrawer::PresentFrame()
+bool ScreenDrawer::PresentFrame([[maybe_unused]] vk::Extent2D unscaledExtent)
 {
 	EndRenderPass();
 	if (!frameRendered)
@@ -928,7 +928,7 @@ bool ScreenDrawer::PresentFrame()
 			, preserveSceneDepth ? depthAttachment->GetImage() : vk::Image {},
 			preserveSceneDepth ? depthAttachment->GetImageView() : vk::ImageView {}, false,
 			vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
-			stereo ? VulkanContext::StereoSource::Packed : VulkanContext::StereoSource::None
+			stereo ? VulkanContext::StereoSource::Packed : VulkanContext::StereoSource::None, unscaledExtent
 #endif
 	);
 

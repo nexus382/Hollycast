@@ -1,6 +1,7 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "ui/graphics_motion.h"
+#include "ui/graphics_capture.h"
 #include "ui/graphics_compare_view.h"
 #include "ui/graphics_profile.h"
 #include "ui/graphics_controls.h"
@@ -10,6 +11,70 @@
 namespace
 {
 using graphics_compare::Profile;
+
+TEST(GraphicsCaptureTest, ReplayConvertsOnlyTheCopyWhenColorLayoutsDiffer)
+{
+	rend_context scene {};
+	scene.Clear();
+	// Four background vertices and one predecoded two-volume vertex.
+	scene.verts.resize(5);
+	for (auto& v : scene.verts)
+	{
+		v.x = 17.f;
+		v.u = 0.25f;
+		for (auto color : { v.col, v.spc, v.col1, v.spc1 })
+		{
+			color[0] = 11;
+			color[1] = 22;
+			color[2] = 33;
+			color[3] = 44;
+		}
+	}
+
+	for (auto source : { RenderType::Vulkan, RenderType::DirectX11 })
+	{
+		graphics_compare::CapturedRenderState saved;
+		saved.capture(scene, source);
+		rend_context replay {};
+		for (auto target : { RenderType::DirectX9, RenderType::OpenGL, RenderType::DirectX11_OIT,
+				RenderType::Metal, source })
+		{
+			saved.restore(replay, target);
+			ASSERT_EQ(scene.verts.size(), replay.verts.size());
+			const bool swap = isDirectX(source) != isDirectX(target);
+			for (auto& v : replay.verts)
+			{
+				EXPECT_EQ(17.f, v.x);
+				EXPECT_EQ(0.25f, v.u);
+				for (auto color : { v.col, v.spc, v.col1, v.spc1 })
+				{
+					EXPECT_EQ(swap ? 33 : 11, color[0]);
+					EXPECT_EQ(22, color[1]);
+					EXPECT_EQ(swap ? 11 : 33, color[2]);
+					EXPECT_EQ(44, color[3]);
+				}
+			}
+			replay.verts.front().col[0] = 0;
+		}
+	}
+}
+
+TEST(GraphicsCaptureTest, CropsDisplayShadersInReadbackCoordinates)
+{
+	using graphics_compare::captureRect;
+	const auto pillarbox = captureRect({ 1920, 1080, 240, 0, 1440, 1080 }, 960, 540);
+	EXPECT_EQ(glm::ivec2(120, 0), pillarbox.origin);
+	EXPECT_EQ(glm::ivec2(720, 540), pillarbox.size);
+
+	// Rounding both endpoints preserves the center of an odd-sized readback.
+	const auto letterbox = captureRect({ 8, 12, 0, 2, 8, 8 }, 8, 9);
+	EXPECT_EQ(glm::ivec2(0, 2), letterbox.origin);
+	EXPECT_EQ(glm::ivec2(8, 6), letterbox.size);
+
+	const auto plain = captureRect({}, 640, 480);
+	EXPECT_EQ(glm::ivec2(0), plain.origin);
+	EXPECT_EQ(glm::ivec2(640, 480), plain.size);
+}
 
 class GraphicsProfileTest : public ::testing::Test
 {

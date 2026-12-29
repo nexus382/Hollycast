@@ -1993,8 +1993,11 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 	if (!precomposed) {
 		float shiftX, shiftY;
 		getVideoShift(shiftX, shiftY);
-		shiftX /= sourceWidth;
-		shiftY /= extent.height;
+		// Video offsets are expressed in pixels before adaptive downscaling.
+		// A repeated frame must keep its own scale even if the controller has advanced.
+		const auto reference = lastPresentation ? lastPresentation->shiftExtent : vk::Extent2D(sourceWidth, extent.height);
+		shiftX /= reference.width;
+		shiftY /= reference.height;
 		if (presentationTransformApplied && config::Rotate90) {
 			const float sourceShiftX = shiftX;
 			shiftX = shiftY;
@@ -2272,7 +2275,8 @@ bool VulkanContext::HikaruShaderNeedsSceneDepth() const
 }
 
 void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
-		vk::Image depthImage, vk::ImageView depthView, bool hikaru, vk::ImageAspectFlags depthAspects, StereoSource stereoSource) noexcept
+		vk::Image depthImage, vk::ImageView depthView, bool hikaru, vk::ImageAspectFlags depthAspects,
+		StereoSource stereoSource, vk::Extent2D unscaledExtent) noexcept
 {
 	lastFrameView = imageView;
 	lastFrameSourceExtent = extent;
@@ -2344,6 +2348,7 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 					// and readbacks must leave chained output-only edits valid.
 					auto& frame = lastPresentation.emplace();
 					frame.id = ++nextSourceId;
+					frame.shiftExtent = unscaledExtent.width && unscaledExtent.height ? unscaledExtent : extent;
 				}
 			}
 			lastFrameView = imageView;

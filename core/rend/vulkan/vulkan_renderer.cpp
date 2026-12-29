@@ -389,7 +389,8 @@ public:
 			}
 			if (!ctx->rend.isRTT)
 			{
-				vk::Extent2D extent(ctx->rend.framebufferWidth, ctx->rend.framebufferHeight);
+				unscaledExtent = vk::Extent2D(ctx->rend.framebufferWidth, ctx->rend.framebufferHeight);
+				auto extent = unscaledExtent;
 #ifndef LIBRETRO
 				bool adaptiveEnabled = config::AdaptiveResolution && !config::EmulateFramebuffer
 						&& !config::StereoSbs && !config::Rotate90 && !config::SelectiveSupersampling
@@ -406,9 +407,6 @@ public:
 						: 0.f;
 				adaptiveEnabled = GetContext()->ConfigureAdaptiveResolution(adaptiveEnabled, targetMs,
 						config::AdaptiveMinPercent.get());
-#endif
-#ifndef LIBRETRO
-				const vk::Extent2D unscaledExtent = extent;
 				if (adaptiveEnabled)
 				{
 #ifdef __ANDROID__
@@ -479,7 +477,7 @@ public:
 		try {
 			if (config::EmulateFramebuffer || framebufferRendered)
 				return presentFramebuffer();
-			if (!screenDrawer->PresentFrame())
+			if (!screenDrawer->PresentFrame(unscaledExtent))
 				return false;
 			if (previousScreenDrawer)
 				texCommandPool.addToFlight(new Deleter(std::move(previousScreenDrawer)));
@@ -573,6 +571,7 @@ private:
 	std::unique_ptr<ScreenDrawer> screenDrawer = std::make_unique<ScreenDrawer>();
 	std::unique_ptr<ScreenDrawer> previousScreenDrawer;
 	TextureDrawer textureDrawer;
+	vk::Extent2D unscaledExtent;
 	bool stereo = false;
 	bool emulateFramebuffer = false;
 #ifndef LIBRETRO
