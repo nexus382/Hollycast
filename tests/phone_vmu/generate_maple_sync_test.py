@@ -99,6 +99,7 @@ struct maple_sega_vmu : maple_base {
  char logical_port[3] = "B1";
  bool fullSaveNeeded = false, accessed_blocks_valid = false;
  bool memoryOnly = false;
+ std::string unusedGameCard;
  u64 last_write_tick = 0;
  bool fullSave();
  bool linkStatus() override;
@@ -144,7 +145,9 @@ void testMapleSync(Address address)
  check(queue('1', progress).find("HTTP/1.1 202") == 0, "Progress was not queued");
  check(state('1').find("HTTP/1.1 202") == 0 && vmu.flash_data[123] == 0x55, "HTTP thread changed live flash or falsely acknowledged persistence");
  const unsigned invalidationsBeforeProgressSave = rewindInvalidationCount;
+ vmu.unusedGameCard = diskPath;
  check(!vmu.linkStatus(), "Checkpoint reinserted VMU before return");
+ check(vmu.unusedGameCard.empty(), "Phone checkpoint left the VMU eligible for deletion");
  const auto progressSave = state('1');
  check(progressSave.find("HTTP/1.1 200") == 0 && vmu.flash_data[123] == 42, "Emulation thread failed to commit progress");
  check(rewindInvalidationCount == invalidationsBeforeProgressSave + 1, "Successful phone VMU persistence did not invalidate rewind history");

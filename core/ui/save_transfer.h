@@ -14,4 +14,6 @@ void open();
 void draw();
 void stop();
 unsigned generation();
+// Frontend-thread query: the native VMU editor must not race a transfer worker.
+bool cardIOPending();
 }

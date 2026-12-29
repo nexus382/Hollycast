@@ -56,6 +56,7 @@
 #include "library_media.h"
 #include "gui_util.h"
 #include "save_transfer.h"
+#include "vmu_editor/manager.h"
 #include "gui_font.h"
 #include "imgread/common.h"
 #include "imgread/disc_image.h"
@@ -5795,8 +5796,10 @@ void gui_display_ui()
 	if (!game_started && (gui_state == GuiState::Main || gui_state == GuiState::Settings))
 	{
 		const auto transferGeneration = save_transfer::generation();
+		const auto vmuGeneration = vmu_editor::ui::generation();
+		vmu_editor::ui::draw();
 		save_transfer::draw();
-		if (transferGeneration != save_transfer::generation())
+		if (transferGeneration != save_transfer::generation() || vmuGeneration != vmu_editor::ui::generation())
 			librarySavestateCacheInvalidated = true;
 	}
 

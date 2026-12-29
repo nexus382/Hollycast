@@ -72,6 +72,9 @@ public:
 	virtual int eof() = 0;
 	virtual int error() = 0;
 	virtual bool flush() = 0;
+	// Opt-in durability barrier for transactions that rely on a prior write.
+	// Providers without this guarantee must fail closed.
+	virtual bool syncToDisk() { return false; }
 	virtual bool close() = 0;
 };
 
@@ -152,6 +155,18 @@ public:
 	}
 
 	bool flush() override { return file != nullptr && std::fflush(file) == 0; }
+	bool syncToDisk() override
+	{
+		if (!flush())
+			return false;
+#if defined(__SWITCH__) || defined(NINTENDO_SWITCH) || defined(TARGET_UWP)
+		return false;
+#elif defined(_WIN32)
+		return _commit(_fileno(file)) == 0;
+#else
+		return ::fsync(fileno(file)) == 0;
+#endif
+	}
 	bool close() override
 	{
 		if (file == nullptr)
