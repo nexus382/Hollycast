@@ -108,7 +108,6 @@ if(NOT LIBRETRO)
             settings_controls_tab.cpp
             settings_network_tab.cpp
             settings_new.cpp
-            settings_chd.cpp
             settings_new_internal.h
             settings_new.h
             video_preset.cpp

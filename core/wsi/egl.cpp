@@ -45,14 +45,8 @@ void EGLGraphicsContext::Create(void *window, void *display)
 EGLGraphicsContext::EGLGraphicsContext(void *window, void *display)
 	: GLGraphicsContext(window, display)
 {
-	try {
-		if (!init())
-			throw FlycastException("OpenGL initialization failed");
-	} catch (...) {
-		// A failed constructor skips our destructor. Release the window before Vulkan tries it.
-		releaseEgl();
-		throw;
-	}
+	if (!init())
+		throw FlycastException("OpenGL initialization failed");
 }
 
 bool EGLGraphicsContext::makeCurrent()
@@ -86,7 +80,6 @@ bool EGLGraphicsContext::init()
 	if (!eglInitialize(display, &maj, &min))
 	{
 		ERROR_LOG(RENDERER, "EGL Error: eglInitialize failed");
-		display = EGL_NO_DISPLAY;
 		return false;
 	}
 
@@ -208,16 +201,9 @@ bool EGLGraphicsContext::init()
 				return false;
 			}
 
-			if (!makeCurrent())
-			{
-				ERROR_LOG(RENDERER, "eglMakeCurrent() failed: %x", eglGetError());
-				return false;
-			}
+			makeCurrent();
 			if (!gladLoadGLES2((GLADloadfunc) eglGetProcAddress))
-			{
 				ERROR_LOG(RENDERER, "gladLoadGLES2() failed");
-				return false;
-			}
 		}
 		eglGetConfigAttrib(display, config, EGL_MAX_SWAP_INTERVAL, &maxSwapInterval);
 	}
@@ -252,19 +238,10 @@ void EGLGraphicsContext::term()
 	{
 		glFlush();
 		glFinish();
-	}
-	releaseEgl();
-}
+		eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 
-void EGLGraphicsContext::releaseEgl()
-{
-	if (display != EGL_NO_DISPLAY)
-	{
 		if (context != EGL_NO_CONTEXT)
-		{
-			eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 			eglDestroyContext(display, context);
-		}
 
 		if (surface != EGL_NO_SURFACE)
 			eglDestroySurface(display, surface);

@@ -74,8 +74,7 @@ Hollycast builds on Flycast's RetroAchievements, resolution upscaling and widesc
 ### Game library, artwork and themes
 
 - **First-run setup.** The Ready to Play checklist helps you add a game folder, pick a library theme, locate BIOS files and check your controller. Use the search box in Settings to find an option later.
-- **[System filters and scanning](docs/Library%20and%20saves.md#filter-by-system).** Browse all systems together or turn on individual system buttons under **Settings → Library**. You can also open the last saved scan at startup.
-- **[CHD Convert](docs/Library%20and%20saves.md#convert-disc-images-to-chd).** Convert a disc or a folder of games, compare compression profiles and verify the results. Your original files stay in place.
+- **System filters.** Browse Dreamcast, Naomi 1, Naomi 2, Atomiswave, System SP or Hikaru games and search within the selected system.
 - **Continue Playing and favourites.** Resume a game's newest manual save state or autosave from **Continue Playing**, or choose **Start Fresh** for a normal boot. Star games to keep them in **Favourites**. In list view, sort your collection by title, region, play time or file size.
 - **Box art and game media.** Show covers or VMU save icons in the library. Download missing covers automatically, choose extra media such as screenshots or disc scans, or reuse your existing ES-DE media folders. Available artwork varies by provider. [ScreenScraper](docs/screenscraper.md) · [LaunchBox](docs/launchbox-artwork.md) · [TheGamesDB](docs/thegamesdb.md)
 - **Library themes.** Choose from eight bundled layouts, including the default Demo Disc, the jewel-case shelves of CD Rack and the VMU-style Pocket Dimension. Preview and install community themes under **Settings → Library → Browse themes**. [All eight library themes](themes/README.md) · [Library theme guide](docs/Themes.md)

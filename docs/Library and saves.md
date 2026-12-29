@@ -7,18 +7,7 @@ Choose **All Games** to browse your folders. Star a game to put it in **Favourit
 
 ### Filter by system
 
-**All Games** combines every system by default. Turn on **Settings → Library → Show system selectors** to browse **Dreamcast**, **Naomi 1**, **Naomi 2**, **Atomiswave**, **System SP** or **Hikaru** separately. Use **Filter** or the magnifying glass to search that system. Clear the search and choose **All Games** to return to the full list.
-
-To reuse your last scan, turn off **Scan for ROMs on startup** under **Settings → Library**. The change takes effect the next time you open HollyCast. Choose **Rescan Content** after adding or moving games, or if you have no saved scan yet.
-
-## Convert disc images to CHD
-
-1. Extract any ZIP or 7z archives. Keep each CUE or GDI file with its tracks.
-2. Open **Settings → CHD Convert**. Choose the input type and **Browse source**. Select one game or a mixed folder to include subfolders. For a standalone ISO, choose DVD or data CD as appropriate. Use a CUE sheet for a mixed-mode CD.
-3. Choose **Browse output** and pick a writable folder. Run **Preconvert check** to find missing tracks, unsupported CDI layouts, duplicate names and space issues.
-4. Pick a compression profile, leave **Verify CHD before saving** on and select **Run conversion now**. HollyCast keeps the originals and skips existing outputs. After correcting a problem, choose **Retry failed conversions** to rerun just those games.
-
-For a folder of games, **Convert two games at once** can run two conversions in parallel. **Benchmark all profiles** writes a separate CHD for each profile, so allow extra disk space. To see the results in your library, include the output folder in your content folders and choose **Rescan Content**.
+Choose **Dreamcast**, **Naomi 1**, **Naomi 2**, **Atomiswave**, **System SP** or **Hikaru** in the library. Use **Filter** to search inside that system. In themes with a magnifying glass, select it to open the search field. Clear the search and choose **All Games** to return to the full list.
 
 ## Switch layouts and fill missing artwork
 

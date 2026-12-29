@@ -42,7 +42,6 @@ enum class SettingsTab
 	RetroAchievements,
 #endif
 	Advanced,
-	ChdSystem,
 	About,
 	Count  // Sentinel value for iteration
 };
@@ -96,8 +95,6 @@ void renderNetworkTab();
 void renderGgpoLocalAddresses(int port = 0);
 void renderGgpoInternetAddress(bool host);
 void renderAdvancedTab();
-void renderChdSystemTab();
-void shutdownChdConversionWorker();
 void renderAboutTab();
 void focusBoxArtSection();
 void openTab(SettingsTab tab);

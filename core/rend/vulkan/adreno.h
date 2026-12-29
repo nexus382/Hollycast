@@ -1,6 +1,5 @@
 /*
 	Copyright 2024 flyinghead
-	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -19,20 +18,8 @@
 */
 #pragma once
 #include "vulkan.h"
-#include <string>
-#include <vector>
 
 PFN_vkGetInstanceProcAddr loadVulkanDriver();
 void unloadVulkanDriver();
-
-struct GpuDriverInfo
-{
-	std::string id, name, description, vendor, version;
-};
-
-std::vector<GpuDriverInfo> listGpuDrivers();
-std::string installGpuDriver(const std::string& zipPath);
-void selectGpuDriver(const std::string& id);
-std::string selectedGpuDriver();
-std::string activeGpuDriver();
-GpuDriverInfo activeGpuDriverInfo();
+bool getCustomGpuDriverInfo(std::string& name, std::string& description, std::string& vendor, std::string& version);
+void uploadCustomGpuDriver(const std::string& zipPath);

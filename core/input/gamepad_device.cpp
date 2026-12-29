@@ -104,8 +104,6 @@ void GamepadDevice::setButtonState(int port, DreamcastKey key, bool pressed)
 		kcode[port] |= key;
 		pressedButtons[port] &= ~key;
 	}
-	if (port == 0)
-		gui_gamepad_button(key, pressed);
 }
 
 void GamepadDevice::ToggleFastForward()

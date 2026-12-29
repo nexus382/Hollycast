@@ -98,8 +98,7 @@ public:
 		jni::String jtemporary(jni::env()->CallObjectMethod(jstorage, jcreateTemporaryFile, (jstring)jdestination));
 		checkException();
 		temporaryPath = jtemporary;
-		// The provider already created the document. Request a seekable update descriptor.
-		return temporaryPath.empty() ? nullptr : openFile(temporaryPath, "r+b");
+		return temporaryPath.empty() ? nullptr : openFile(temporaryPath, "wb");
 	}
 
 	bool replaceFile(const std::string& temporaryPath, const std::string& destination) override

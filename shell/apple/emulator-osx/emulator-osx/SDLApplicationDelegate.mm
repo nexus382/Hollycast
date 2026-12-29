@@ -349,11 +349,6 @@ static void addMenuSeparator(NSMenu *menu)
 	runMenuAction([]() { GuiMenu::openNetworkSettings(); });
 }
 
-- (void)openChdSystem:(id)sender
-{
-	runMenuAction([]() { GuiMenu::openChdSystemSettings(); });
-}
-
 - (void)openAdvancedSettings:(id)sender
 {
 	runMenuAction([]() { GuiMenu::openAdvancedSettings(); });
@@ -512,7 +507,7 @@ static void setupHollycastMenus(void)
 
 	NSMenuItem *toolsMenuItem = [[NSMenuItem alloc] initWithTitle:@"Tools" action:nil keyEquivalent:@""];
 	NSMenu *toolsMenu = [[NSMenu alloc] initWithTitle:@"Tools"];
-	addMenuItem(toolsMenu, @"CHD Convert", @selector(openChdSystem:), @"", 0);
+	addMenuItem(toolsMenu, @"CHD Convert", nil, @"", MENU_TAG_DISABLED);
 	addMenuItem(toolsMenu, @"Assembly Debugger", @selector(openAssemblyDebugger:), @"", MENU_TAG_ASSEMBLY_DEBUGGER);
 	addMenuItem(toolsMenu, @"Custom Boxart", @selector(openCustomBoxart:), @"", 0);
 	[toolsMenuItem setSubmenu:toolsMenu];

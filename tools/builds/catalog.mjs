@@ -25,15 +25,9 @@ export function standaloneDownloads(files) {
     ['UWP', /(?:uwp|xbox)-x64(?:\.appx|\.msix)?(?:\.zip)?$/i],
   ];
   return targets.flatMap(([platform, pattern]) => {
-    const matches = files.filter(candidate => !candidate.support && candidate.platform === platform &&
+    const file = files.find(candidate => !candidate.support && candidate.platform === platform &&
       !/libretro|msvc/i.test(candidate.name) && pattern.test(candidate.name));
-    const direct = matches.find(file => !/\.zip$/i.test(file.name));
-    const archive = matches.find(file => /\.zip$/i.test(file.name));
-    // Keep url pointing to the ZIP for installed updaters. Each public link
-    // uses the direct file's own name, size and URL from the same build.
-    if (direct && archive && (platform === 'Android' || platform === 'Linux'))
-      return [{ ...archive, direct }];
-    return matches.length ? [direct || archive] : [];
+    return file ? [file] : [];
   });
 }
 

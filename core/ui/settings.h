@@ -37,7 +37,6 @@ enum class GuiSettingsTab
 	Controls,
 	Network,
 	Advanced,
-	ChdSystem,
 	About,
 	Shader,
 };

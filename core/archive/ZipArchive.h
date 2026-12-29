@@ -2,7 +2,6 @@
     Created on: Nov 23, 2018
 
 	Copyright 2018 flyinghead
-	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of reicast.
 
@@ -35,7 +34,6 @@ public:
 	bool Open(hostfs::File *file) override;
 	bool Open(const void *data, size_t size);
 
-	zip_int64_t entryCount() const { return zip_get_num_entries(zip, 0); }
 	ArchiveFile *OpenFirstFile();
 	ArchiveFile *OpenFileByIndex(size_t index);
 

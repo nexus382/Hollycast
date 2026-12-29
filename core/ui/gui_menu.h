@@ -106,7 +106,6 @@ void openOnScreenDisplaySettings();
 void openAudioSettings();
 void openControlsSettings();
 void openNetworkSettings();
-void openChdSystemSettings();
 void openAdvancedSettings();
 void openAboutSettings();
 bool isGameRunning();
