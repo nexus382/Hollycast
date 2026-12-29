@@ -148,7 +148,12 @@ vec4 colorClamp(vec4 col)
 vec4 getPaletteEntry(float colIdx)
 {
 	vec2 c = vec2(colIdx * 255.0 / 1023.0 + pushConstants.palette_index, 0.5);
+#if defined(pp_EdgeSampling) && pp_EdgeSampling == 4
+	// The HUD selects its sampling pattern in potentially nonuniform control flow.
+	return textureLod(palette, c, 0.0);
+#else
 	return texture(palette, c);
+#endif
 }
 
 #endif
@@ -593,6 +598,15 @@ static const char FragmentShaderMain[] = R"(
 // Integrate four samples of the sprite in premultiplied space. Decode palette
 // indices before averaging and weight RGB by opacity so transparent atlas
 // colors cannot darken the glyph. The guest still blends straight alpha.
+vec4 hudTexel(vec2 pixel, vec2 size)
+{
+	vec4 c = textureLod(tex, (pixel + 0.5) / size, 0.0);
+#if pp_Palette != 0
+	c = getPaletteEntry(c.r);
+#endif
+	return vec4(c.rgb * c.a, c.a);
+}
+
 vec4 sampleEdgeMaterial()
 {
 	vec2 size = vec2(textureSize(tex, 0));
@@ -603,35 +617,30 @@ vec4 sampleEdgeMaterial()
 #endif
 	vec2 dx = dFdx(pos);
 	vec2 dy = dFdy(pos);
-	const vec2 taps[4] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375),
-			vec2(0.375, 0.125), vec2(-0.125, 0.375));
+	vec4 sum;
 #if pp_EdgeSampling == 4
-	// Linear sprites already allow neighboring texels. Use continuous
-	// coverage when magnified so a glyph edge is not limited to four steps.
-	vec2 footprint = abs(dx) + abs(dy);
-	bool magnified = all(lessThanEqual(footprint, vec2(1.0)));
-	vec2 base = floor(pos - 0.5);
-	vec2 phase = clamp((pos - base - 1.0) / max(footprint, vec2(0.8)) + 0.5, 0.0, 1.0);
-#endif
-	vec4 sum = vec4(0.0);
-	for (int i = 0; i < 4; ++i)
+	// Keep the game's bilinear weights. Narrowing the transition here
+	// sharpens the glyph twice when Fast Edge reconstructs the frame.
+	if (all(lessThanEqual(abs(dx) + abs(dy), vec2(1.0))))
 	{
-		vec2 p = floor(pos + taps[i].x * dx + taps[i].y * dy);
-		float weight = 0.25;
-#if pp_EdgeSampling == 4
-		if (magnified)
+		vec2 pixel = pos - 0.5;
+		vec2 base = floor(pixel);
+		vec2 phase = pixel - base;
+		vec4 top = mix(hudTexel(base, size), hudTexel(base + vec2(1, 0), size), phase.x);
+		vec4 bottom = mix(hudTexel(base + vec2(0, 1), size), hudTexel(base + vec2(1, 1), size), phase.x);
+		sum = mix(top, bottom, phase.y);
+	}
+	else
+#endif
+	{
+		const vec2 taps[4] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375),
+				vec2(0.375, 0.125), vec2(-0.125, 0.375));
+		sum = vec4(0.0);
+		for (int i = 0; i < 4; ++i)
 		{
-			vec2 corner = vec2(i & 1, i >> 1);
-			vec2 coverage = mix(1.0 - phase, phase, corner);
-			p = base + corner;
-			weight = coverage.x * coverage.y;
+			vec2 p = floor(pos + taps[i].x * dx + taps[i].y * dy);
+			sum += hudTexel(p, size) * 0.25;
 		}
-#endif
-		vec4 c = textureLod(tex, (p + 0.5) / size, 0.0);
-#if pp_Palette != 0
-		c = getPaletteEntry(c.r);
-#endif
-		sum += vec4(c.rgb * c.a, c.a) * weight;
 	}
 	return vec4(sum.rgb / max(sum.a, 0.000001), sum.a);
 }
