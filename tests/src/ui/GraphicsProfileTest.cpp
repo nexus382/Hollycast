@@ -485,19 +485,94 @@ TEST_F(GraphicsProfileTest, SavesSelectiveAndMixedSettingsButLeavesAdaptiveResol
 }
 
 
-TEST_F(GraphicsProfileTest, SuggestsAnFSRInputBelowTheGameArea)
+#ifdef USE_VULKAN
+TEST_F(GraphicsProfileTest, UpscalingPresetsFollowTheGameAreaAndPreserveManualResolution)
 {
-	using graphics_compare::options::suggestedFSRHeight;
-	EXPECT_EQ(0, suggestedFSRHeight(0, false));
-	EXPECT_EQ(0, suggestedFSRHeight(240, false));
-	EXPECT_EQ(480, suggestedFSRHeight(720, false));
-	EXPECT_EQ(720, suggestedFSRHeight(1080, false));
-	EXPECT_EQ(960, suggestedFSRHeight(1440, false));
-	EXPECT_EQ(1440, suggestedFSRHeight(2160, false));
-	EXPECT_EQ(480, suggestedFSRHeight(1080, true));
-	EXPECT_EQ(720, suggestedFSRHeight(1440, true));
+	using namespace graphics_compare::options;
+	const int width = settings.display.width;
+	const int height = settings.display.height;
+	config::RendererType.set(RenderType::Vulkan);
+	config::FinalScaling.set(0);
+	config::UpscalingQuality.set(0);
+	config::RenderResolution.set(600);
+	config::IntegerScale.set(false);
+	config::EmulateFramebuffer.set(false);
+	config::Widescreen.set(false);
+	config::Rotate90.set(false);
+	config::StretchToFill.set(false);
+	config::ScreenStretching.set(100);
+	config::PostProcessShaders.set({});
+	config::PostProcessShader.set("");
+	settings.display.width = 1920;
+	settings.display.height = 1080;
+
+	selectUpscaleMethod(1);
+	EXPECT_TRUE(config::fastSelected());
+	EXPECT_EQ(960, getInternalRenderHeight());
+	config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Balanced));
+	EXPECT_EQ(840, getInternalRenderHeight());
+	config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Performance));
+	EXPECT_EQ(720, getInternalRenderHeight());
+	selectUpscaleMethod(2);
+	EXPECT_TRUE(config::fsrSelected());
+	EXPECT_EQ(720, getInternalRenderHeight());
+	settings.display.width = 1280;
+	EXPECT_EQ(640, getInternalRenderHeight()); // Width limits a 4:3 game to 960p.
+	settings.display.width = 3840;
+	settings.display.height = 2160;
+	EXPECT_EQ(1440, getInternalRenderHeight());
+	config::IntegerScale.set(true);
+	EXPECT_EQ(600, getInternalRenderHeight());
+	config::IntegerScale.set(false);
+	config::PostProcessShader.set("display.slangp");
+	EXPECT_EQ(600, getInternalRenderHeight());
+	config::PostProcessShader.set("");
+	config::EmulateFramebuffer.set(true);
+	EXPECT_EQ(600, getInternalRenderHeight());
+	config::EmulateFramebuffer.set(false);
+	settings.display.height = 0;
+	EXPECT_EQ(600, getInternalRenderHeight());
+	settings.display.width = width;
+	settings.display.height = height;
+	selectUpscaleMethod(0);
+	EXPECT_EQ(600, getInternalRenderHeight());
+	selectUpscaleMethod(1);
+	selectResolution(480);
+	EXPECT_EQ(0, config::UpscalingQuality.get());
+	EXPECT_EQ(480, getInternalRenderHeight());
 }
 
+TEST_F(GraphicsProfileTest, UpscalingProfilesValidatePresetsAndKeepLegacySizes)
+{
+	using Json = nlohmann::json;
+	using namespace graphics_compare::options;
+	config::RendererType.set(RenderType::Vulkan);
+	config::FinalScaling.set(config::fsrFinalScaling);
+	config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Balanced));
+	config::RenderResolution.set(720);
+	Profile automatic;
+	automatic.capture();
+	Json saved = Json::parse(Profile::serializeCurrent("Automatic input"));
+	EXPECT_EQ(2, saved["graphics"]["rend.UpscalingQuality"]);
+	config::FinalScaling.set(0);
+	EXPECT_FALSE(automatic.onlyOutputChanges());
+	config::UpscalingQuality.set(0);
+	config::RenderResolution.set(480);
+	ASSERT_TRUE(Profile::loadSaved(saved.dump()));
+	EXPECT_TRUE(automatic.matchesCurrent());
+	for (int invalid : { -1, 4 })
+	{
+		saved["graphics"]["rend.UpscalingQuality"] = invalid;
+		saved["graphics"]["rend.Resolution"] = 960;
+		EXPECT_FALSE(Profile::loadSaved(saved.dump()));
+		EXPECT_TRUE(automatic.matchesCurrent());
+	}
+	saved["graphics"].erase("rend.UpscalingQuality");
+	ASSERT_TRUE(Profile::loadSaved(saved.dump()));
+	EXPECT_EQ(0, config::UpscalingQuality.get());
+	EXPECT_EQ(960, getInternalRenderHeight());
+}
+#endif
 
 TEST(GraphicsMotionTest, ThreeWayViewCyclesEachSideAndRestoresPairModes)
 {

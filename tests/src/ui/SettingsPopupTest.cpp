@@ -142,6 +142,16 @@ protected:
 	int changes = 0;
 };
 
+TEST_F(SettingsPopupTest, OptionsRemainUsableWithoutTheSettingsIconFont)
+{
+	settingsIconFont = nullptr;
+	frame(true);
+	frame();
+	EXPECT_NE(popup(), nullptr);
+	EXPECT_EQ(1, value);
+	EXPECT_EQ(0, changes);
+}
+
 TEST_F(SettingsPopupTest, ExitSavePromptKeepsCancelVisibleAndReachableInNarrowWindows)
 {
 	const char* message = "Do you want to save state before returning to the library?";

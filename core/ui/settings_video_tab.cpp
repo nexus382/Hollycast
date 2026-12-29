@@ -391,9 +391,57 @@ static void renderInternalResolution()
 	);
 }
 
+static void renderIntegerScaling()
+{
+	RenderGeneralToggleSettingRow(
+		"IntegerScaling",
+		ICON_FA_COMPRESS,
+		T("Integer Scaling"),
+		T("Pixel-perfect scaling using whole-number multiples."),
+		static_cast<bool>(config::IntegerScale),
+		[](bool enabled) { config::IntegerScale.set(enabled); },
+		T(
+			"Integer Scaling\n"
+			"Scales the output by the maximum whole-number multiple allowed by your display (1x, 2x, 3x, ...).\n"
+			"Best for pixel-art/2D content because it avoids uneven scaling artifacts.\n\n"
+			"Tip: for the crispest result, pair Integer Scaling with nearest-neighbor (disable Linear Interpolation)."
+		));
+}
+
 static void renderOutputControls(bool vulkan)
 {
 	namespace choices = graphics_compare::options;
+	if (vulkan)
+	{
+		filterChoiceRow("UpscalingMethod", "UpscalingMethodPopup", T("Upscaling Method"),
+				choices::upscaleMethodIndex(), choices::upscaleMethod(), choices::selectUpscaleMethod,
+				choices::locked(config::FinalScaling));
+		if (config::upscalerSelected())
+		{
+			filterChoiceRow("UpscalingQuality", "UpscalingQualityPopup", T("Upscaling Quality"),
+					config::UpscalingQuality.get(), choices::upscaleQuality(),
+					[](int index) { config::UpscalingQuality.set(index); }, choices::qualityLocked());
+		}
+		if (!getAutomaticUpscaleHeight())
+			renderInternalResolution();
+		if (config::fsrSelected())
+		{
+			filterSlider("FSRSharpness", "FSRSharpnessPopup", T("FSR Sharpness"),
+					choices::fsrSharpnessHelp(), config::FSRSharpness, config::defaultFSRSharpness);
+			choices::drawUpscalerInput(T("FSR 1"), game_started && !graphics_compare::ownsConfig(), true);
+		}
+		else if (config::fastSelected())
+		{
+			filterSlider("FastSharpness", "FastSharpnessPopup", T("Fast Edge Sharpness"),
+					choices::fastSharpnessHelp(), config::FastSharpness, config::defaultFastSharpness);
+			filterSwitch("FastHud", T("HUD Enhancement"), choices::fastHudHelp(), config::FastHud);
+			choices::drawUpscalerInput(T("Fast Edge"), game_started && !graphics_compare::ownsConfig());
+		}
+		if (!choices::section(T("Advanced scaling"),
+				T("Adjust integer scaling, resize filters, edge smoothing and how the scene is rendered.")))
+			return;
+	}
+	renderIntegerScaling();
 	RenderGeneralToggleSettingRow(
 		"LinearInterpolation",
 		ICON_FA_WAND_MAGIC,
@@ -405,33 +453,19 @@ static void renderOutputControls(bool vulkan)
 
 	if (vulkan)
 	{
-		filterChoiceRow("FinalScaling", "FinalScalingPopup", T("Final Scaling"),
-				config::FinalScaling.get(), choices::scaling(), choices::selectScaling, choices::locked(config::FinalScaling));
-		if (config::fsrSelected())
+		if (!config::upscalerSelected())
 		{
-			filterSlider("FSRSharpness", "FSRSharpnessPopup", T("FSR Sharpness"),
-					choices::fsrSharpnessHelp(), config::FSRSharpness, config::defaultFSRSharpness);
-			choices::drawUpscalerInput(T("FSR 1"), game_started && !graphics_compare::ownsConfig(), true);
+			filterChoice("FinalScaling", "FinalScalingPopup", T("Resize Filter"), config::FinalScaling, choices::scaling());
+			filterSwitch("FinalAntiRinging", T("Anti-ringing"), choices::antiRingingHelp(), config::FinalAntiRinging);
+			filterChoice("FinalSharpening", "FinalSharpeningPopup", T("Sharpening Method"),
+					config::FinalSharpening, choices::sharpen());
+			if (config::FinalSharpening != 0)
+				filterSlider("FinalSharpness", "FinalSharpnessPopup", T("Output Sharpness"),
+						choices::outputSharpnessHelp(), config::FinalSharpness, 0);
 		}
-		else if (config::fastSelected())
-		{
-			filterSlider("FastSharpness", "FastSharpnessPopup", T("Fast Edge Sharpness"),
-					choices::fastSharpnessHelp(), config::FastSharpness, config::defaultFastSharpness);
-			filterSwitch("FastHud", T("Fast Edge HUD Sampling"), choices::fastHudHelp(), config::FastHud);
-			choices::drawUpscalerInput(T("Fast Edge"), game_started && !graphics_compare::ownsConfig());
-		}
-		ImGui::BeginDisabled(config::fsrSelected() || config::fastSelected());
-		filterSwitch("FinalAntiRinging", T("Anti-ringing"), choices::antiRingingHelp(), config::FinalAntiRinging);
-		filterChoice("FinalSharpening", "FinalSharpeningPopup", T("Sharpening Method"),
-				config::FinalSharpening, choices::sharpen());
-		if (config::FinalSharpening != 0)
-			filterSlider("FinalSharpness", "FinalSharpnessPopup", T("Output Sharpness"),
-					choices::outputSharpnessHelp(), config::FinalSharpness, 0);
-		ImGui::EndDisabled();
-		ImGui::BeginDisabled(config::fsrSelected());
-		filterSlider("FinalEdgeAA", "FinalEdgeAAPopup", T("Output Edge AA"),
-				choices::outputEdgeHelp(), config::FinalEdgeAA, 0);
-		ImGui::EndDisabled();
+		if (!config::fsrSelected())
+			filterSlider("FinalEdgeAA", "FinalEdgeAAPopup", T("Output Edge AA"),
+					choices::outputEdgeHelp(), config::FinalEdgeAA, 0);
 		if (!config::EmulateFramebuffer && !isPerPixel(config::RendererType))
 		{
 			filterSwitch("SelectiveSupersampling", T("Selective texture supersampling"),
@@ -448,6 +482,7 @@ static void renderOutputControls(bool vulkan)
 				filterSlider("AdaptiveMinPercent", "AdaptiveMinPercentPopup", T("Minimum Internal Resolution"),
 						choices::adaptiveMinHelp(), config::AdaptiveMinPercent, 67, 50, 100);
 		}
+		ImGui::TreePop();
 	}
 }
 
@@ -741,7 +776,7 @@ void renderVideoTab()
 				case 0:
 					return T("Use the OpenGL driver to draw the game. Try it if another renderer shows missing textures or crashes.");
 				case 1:
-					return T("Use Vulkan for AMD FSR 1, final scaling and sharpening. Try it if other renderers struggle at higher resolutions.");
+					return T("Use Vulkan for Fast Edge, AMD FSR 1 and 30 to 60 FPS frame generation.");
 				case 2:
 					return T("Use the legacy Windows renderer for older graphics hardware. Per-pixel sorting and sample texture filters are unavailable.");
 				case 3:
@@ -883,7 +918,8 @@ void renderVideoTab()
 	// Rendering Options section
 	if (RenderCollapsingHeader("RenderingOptionsSection", ICON_FA_SLIDERS, T("Rendering Options"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
-		renderInternalResolution();
+		if (renderApi != 1)
+			renderInternalResolution();
 
 #ifdef USE_METAL
 		if (renderApi == 4)
@@ -919,20 +955,6 @@ void renderVideoTab()
 			}
 		}
 #endif
-
-		RenderGeneralToggleSettingRow(
-			"IntegerScaling",
-			ICON_FA_COMPRESS,
-			T("Integer Scaling"),
-			T("Pixel-perfect scaling using whole-number multiples."),
-			static_cast<bool>(config::IntegerScale),
-			[](bool enabled) { config::IntegerScale.set(enabled); },
-			T(
-				"Integer Scaling\n"
-				"Scales the output by the maximum whole-number multiple allowed by your display (1x, 2x, 3x, ...).\n"
-				"Best for pixel-art/2D content because it avoids uneven scaling artifacts.\n\n"
-				"Tip: for the crispest result, pair Integer Scaling with nearest-neighbor (disable Linear Interpolation)."
-			));
 
 		renderOutputControls(renderApi == 1);
 

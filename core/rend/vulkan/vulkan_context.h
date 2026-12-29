@@ -111,7 +111,6 @@ public:
 	u32 GetGraphicsQueueFamilyIndex() const { return graphicsQueueIndex; }
 	bool SupportsGraphicsCompute() const { return graphicsComputeSupported; }
 #ifdef HOLLYCAST_HAVE_FG
-	vk::Fence GetFrameGenDrawFence(u32 index) const { return *drawFences[index]; }
 	void SetFrameGenerationTime(float milliseconds);
 	std::array<u32, 20>& GetFrameGenHud() { return frameGenHud; }
 	std::array<u32, 4>& GetFrameGenGeometry() { return frameGenGeometry; }

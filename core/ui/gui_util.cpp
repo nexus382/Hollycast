@@ -2514,7 +2514,7 @@ void SettingIcon(const char* icon, const ImVec2& size)
 		iconSize = ImVec2(settings.display.uiScale * 16, settings.display.uiScale * 16);
 
 	const ImVec2 iconPos = ImGui::GetCursorScreenPos();
-	ImFont* font = settingsIconFont;
+	ImFont* font = settingsIconFont != nullptr ? settingsIconFont : ImGui::GetFont();
 
 	// FontAwesome glyphs do not always fit their box at every UI scale, so measure
 	// and shrink only when needed before drawing the icon centered in the row slot.

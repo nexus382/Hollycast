@@ -443,10 +443,7 @@ void main() {
 			}
 			break;
 		}
-		// Quality includes diagonals on both rings. Balanced checks
-		// them only on the final one-pixel refinement.
-		int directionsToTry = multiscale && radius == 2 && pc.tileSize == 8 ? 4 : 8;
-		for (int i = 0; i < directionsToTry; ++i) {
+		for (int i = 0; i < 8; ++i) {
 			vec2 candidate = origin + directions[i] * float(radius);
 			consider(candidate, center, pixel, distanceCost, v, best, bestScore, second);
 		}

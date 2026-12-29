@@ -255,11 +255,6 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 		descriptorSets.bindPerPolyDescriptorSets(cmdBuffer, poly, index, curMainBuffer, offset, offsets.lightsOffset,
 				listType == ListType_Punch_Through);
 	}
-	DrawPolyIndexed(cmdBuffer, listType, poly, first, count);
-}
-
-void Drawer::DrawPolyIndexed(const vk::CommandBuffer& cmdBuffer, u32 listType, const PolyParam& poly, u32 first, u32 count, bool depthOnly)
-{
 	cmdBuffer.drawIndexed(count, 1, first, 0, 0);
 }
 
@@ -286,7 +281,7 @@ void Drawer::DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<So
 			cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
 			vk::Rect2D scissorRect;
 			SetTileClip(cmdBuffer, polyParam.tileclip, scissorRect);
-			DrawPolyIndexed(cmdBuffer, ListType_Translucent, polyParam, param.first, param.count, true);
+			cmdBuffer.drawIndexed(param.count, 1, param.first, 0, 0);
 		}
 	}
 }
@@ -830,7 +825,7 @@ void ScreenDrawer::createAttachments(vk::CommandBuffer cmdBuffer)
 vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 {
 #ifdef HOLLYCAST_HAVE_FG
-	const float targetMs = (rendContext->palVideoMode ? 20.f : 1000.f / 60.f) * std::max(1, rendContext->swapInterval);
+	const float targetMs = rendContext->frameGenIntervalMs;
 	// The current cadence determines whether a FIFO display can fit a midpoint.
 	GetContext()->SetFrameGenerationTime(targetMs);
 	const bool firstScene = !renderPassStarted;

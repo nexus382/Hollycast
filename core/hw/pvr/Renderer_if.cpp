@@ -6,6 +6,7 @@
 #include "rend/CustomTexture.h"
 #include "rend/texconv.h"
 #include "rend/transform_matrix.h"
+#include "rend/frame_pacer.h"
 #include "pvr_mem.h"
 #include "cfg/option.h"
 #include "emulator.h"
@@ -462,6 +463,10 @@ public:
 		return currentInterval;
 	}
 
+	float averageRenderCycles() const {
+		return avgRenderInterval;
+	}
+
 	void reset()
 	{
 		lastInterval = 1;
@@ -735,6 +740,11 @@ void rend_start_render()
 			ctx->rend.swapInterval = swapIntervalDetector.swapInterval();
 		else
 			ctx->rend.swapInterval = 1;
+#if defined(USE_VULKAN) && !defined(LIBRETRO)
+		// Snapshot guest timing before the render thread consumes this scene.
+		ctx->rend.frameGenIntervalMs = FramePacer::stableFrameTimeMs(spg_getFrameCycles(),
+				ctx->rend.swapInterval, swapIntervalDetector.averageRenderCycles(), SH4_MAIN_CLOCK);
+#endif
 	}
 
 	if (SetRender(ctx))

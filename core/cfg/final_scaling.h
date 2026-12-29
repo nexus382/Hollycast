@@ -9,6 +9,9 @@ inline Option<int, false> FinalScaling("rend.FinalScaling", 0);
 inline constexpr int automaticFinalScaling = 3;
 inline constexpr int fsrFinalScaling = 4;
 inline constexpr int fastFinalScaling = 5;
+// Manual preserves the input resolution of existing installations and profiles.
+enum class UpscalePreset { Manual, Performance, Balanced, Quality };
+inline Option<int, false> UpscalingQuality("rend.UpscalingQuality", static_cast<int>(UpscalePreset::Manual));
 inline constexpr int defaultFSRSharpness = 50;
 inline Option<int, false> FSRSharpness("rend.FSRSharpness", defaultFSRSharpness);
 inline constexpr int defaultFastSharpness = 60;
@@ -29,6 +32,10 @@ inline bool fastSelected()
 	return isVulkan(RendererType) && FinalScaling == fastFinalScaling;
 }
 
+inline bool upscalerSelected()
+{
+	return fastSelected() || fsrSelected();
+}
 
 // Fractional enlargements repeat a different number of pixels per column.
 // Leave exact multiples, including 1:1, under the user's interpolation setting.

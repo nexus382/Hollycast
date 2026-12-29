@@ -11,6 +11,7 @@
 #include "Renderer_if.h"
 #include "cfg/option.h"
 #include "rend/CustomTexture.h"
+#include "rend/transform_matrix.h"
 
 #include <algorithm>
 #include <utility>
@@ -1202,7 +1203,7 @@ static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, re
 	const bool perPixel = isPerPixel(config::RendererType);
 	const bool mergeTranslucent = config::PerStripSorting || perPixel;
 
-	if (config::RenderResolution > 480 && !config::EmulateFramebuffer && config::FixUpscaleBleedingEdge)
+	if (config::FixUpscaleBleedingEdge && !config::EmulateFramebuffer && getInternalRenderHeight() > 480)
 	{
 		fix_texture_bleeding(ctx.global_param_op, previousPass.op_count, pass.op_count, ctx);
 		fix_texture_bleeding(ctx.global_param_pt, previousPass.pt_count, pass.pt_count, ctx);

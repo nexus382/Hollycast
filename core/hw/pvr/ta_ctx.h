@@ -261,6 +261,9 @@ struct rend_context
 	u32 framebufferHeight;
 	int swapInterval;
 	bool palVideoMode = false;
+#if defined(USE_VULKAN) && !defined(LIBRETRO)
+	float frameGenIntervalMs = 0.f;
+#endif
 
 	RGBAColor fog_clamp_min;
 	RGBAColor fog_clamp_max;

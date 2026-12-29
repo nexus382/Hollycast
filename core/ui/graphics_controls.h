@@ -31,18 +31,43 @@ struct Choices
 	const char *tips[N];
 };
 
-inline Choices<6> scaling()
+inline Choices<4> scaling()
 {
 	return {
-		T("Choose how Vulkan fits the game image to the display. FSR 1 and Fast Edge work when the game renders below the display size."),
-		{ T("Standard"), T("Bicubic"), T("Lanczos"), T("Automatic"), T("AMD FSR 1"), T("Fast Edge") },
+		T("Choose the resize filter used when Upscaling Method is Off."),
+		{ T("Standard"), T("Bicubic"), T("Lanczos"), T("Automatic") },
 		{
 			T("Follow Linear Interpolation. Turn it off for crisp pixel blocks or on for smoother transitions."),
 			T("Blend a wider area for smoother curves and fewer blocky steps. Fine detail can look softer than Lanczos."),
 			T("Preserve more fine detail when resizing. Bright or dark outlines can appear near strong edges. Try Anti-ringing if you see them."),
-			T("Use linear filtering for uneven scaling to avoid irregular pixel widths. Whole-number scales follow Linear Interpolation."),
-			T("AMD FidelityFX Super Resolution 1 enlarges each frame using its edges, then applies optional sharpening. When the image already fits or needs shrinking, Vulkan uses regular scaling."),
-			T("Fast Edge smooths along diagonal edges to reduce stair steps, then restores contrast in the same pass. It only runs when the game image is smaller than the display area.")
+			T("Use linear filtering for uneven scaling to avoid irregular pixel widths. Whole-number scales follow Linear Interpolation.")
+		}
+	};
+}
+
+inline Choices<3> upscaleMethod()
+{
+	return {
+		T("Enlarge a smaller game image to the display area. Frame generation works independently."),
+		{ T("Off"), T("Fast Edge"), T("AMD FSR 1") },
+		{
+			T("Use the manual internal resolution and the resize filter under Advanced scaling."),
+			T("Smooth diagonal steps and restore contrast in one pass. Use HUD enhancement for small text and counters."),
+			T("Use AMD FidelityFX Super Resolution 1 to reconstruct edges, then sharpen the enlarged image in a second pass.")
+		}
+	};
+}
+
+inline Choices<4> upscaleQuality()
+{
+	return {
+		T("Choose how much of the game area to render before upscaling. Presets follow window size and aspect ratio. Adaptive Resolution can reduce the input further."),
+		{ T("Manual"), T("Performance"), T("Balanced"), T("Quality") },
+		{
+			T("Use your saved Internal Resolution. The upscaler only runs when the game image is smaller than its display area."),
+			T("Render at about 67% of each dimension. A 1080p game area uses 720p input for the lowest GPU cost of these presets."),
+			T("Render at about 78% of each dimension. A 1080p game area uses 840p input to balance detail and GPU cost."),
+			T("Render at about 89% of each dimension. A 1080p game area uses 960p input to preserve fine detail.")
 		}
 	};
 }
@@ -182,6 +207,8 @@ inline bool locked(const config::Option<int, false>& setting)
 		return false;
 	if (&setting == &config::FinalScaling)
 		return !config::isTransient("config", "rend.FinalScaling");
+	if (&setting == &config::UpscalingQuality)
+		return !config::isTransient("config", "rend.UpscalingQuality");
 	if (&setting == &config::FSRSharpness)
 		return !config::isTransient("config", "rend.FSRSharpness");
 	if (&setting == &config::FastSharpness)
@@ -234,7 +261,9 @@ inline void selectScaling(int mode)
 inline const char *resolutionHelp()
 {
 	if (config::fsrSelected())
-		return T("Set the input size for FSR 1. Try 720p for a 1080p game area or 1440p for 4K. Smaller inputs save rendering time but lose fine detail.");
+		return T("Choose a fixed input size for FSR 1. Selecting a size switches Upscaling Quality to Manual. Try 720p for a 1080p game area or 1440p for 4K.");
+	if (config::fastSelected())
+		return T("Choose a fixed input size for Fast Edge. Selecting a size switches Upscaling Quality to Manual. Use a smaller size than the game area to see the effect.");
 	return T("Choose the size the game renders before fitting the display. Raise it to smooth edges or lower it to reduce GPU work. Widescreen changes the width.");
 }
 
@@ -254,30 +283,40 @@ inline bool resolutionLocked()
 	return config::RenderResolution.isReadOnly() && !config::isTransient("config", "rend.Resolution");
 }
 
+inline bool qualityLocked()
+{
+	return resolutionLocked() || locked(config::UpscalingQuality);
+}
+
+inline int upscaleMethodIndex()
+{
+	return config::fastSelected() ? 1 : config::fsrSelected() ? 2 : 0;
+}
+
+inline void selectUpscaleMethod(int method)
+{
+	if (method < 0 || method > 2 || method == upscaleMethodIndex() || locked(config::FinalScaling))
+		return;
+	if (method != 0 && !config::upscalerSelected() && !qualityLocked() && config::UpscalingQuality == 0)
+		config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Quality));
+	constexpr int modes[] = { 0, config::fastFinalScaling, config::fsrFinalScaling };
+	selectScaling(modes[method]);
+}
+
 inline void selectResolution(int height)
 {
 	if (resolutionLocked())
 		return;
+	if (config::upscalerSelected() && config::UpscalingQuality != 0)
+	{
+		if (locked(config::UpscalingQuality))
+			return;
+		config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Manual));
+	}
 	config::RenderResolution.set(height);
 }
 
 inline constexpr int quickResolutions[] = { 240, 360, 480, 600, 720, 840, 960, 1080, 1200, 1440, 1920, 2160 };
-
-// Suggest a roughly 1.5x enlargement. Integer scaling needs room for at least
-// 2x. The suggestion never changes a user's chosen input until they accept it.
-inline int suggestedFSRHeight(int available, bool integer)
-{
-	const int ideal = integer ? available / 2 : available * 2 / 3;
-	int best = 0;
-	for (int height : quickResolutions)
-	{
-		if (height >= available || (integer && height > ideal))
-			break;
-		if (!best || std::abs(height - ideal) < std::abs(best - ideal))
-			best = height;
-	}
-	return best;
-}
 
 inline void drawUpscalerInput(const char *upscaler, [[maybe_unused]] bool showLastFrame,
 		[[maybe_unused]] bool showFSRStatus = false)
@@ -306,30 +345,14 @@ inline void drawUpscalerInput(const char *upscaler, [[maybe_unused]] bool showLa
 		ImGui::TextWrapped(T("Full framebuffer emulation sets the input size. %s only runs when the game area is larger."), upscaler);
 		return;
 	}
-	const int width = settings.display.width;
-	const int height = settings.display.height - getScaledTopInset();
-	if (width <= 0 || height <= 0)
-		return;
-	const float aspect = getOutputFramebufferAspectRatio();
-	if (aspect <= 0.f)
-		return;
-	// Bound both axes, including games stretched into a narrower window.
-	const int gameWidth = std::min(width, int(height * aspect));
-	const int gameHeight = std::min(height, int(width / aspect));
-	const float sourceAspect = 4.f / 3.f * (config::Widescreen && !config::Rotate90 ? getWidescreenHorizontalScale() : 1.f);
-	const int available = config::Rotate90 ? std::min(gameWidth, int(gameHeight / sourceAspect))
-			: std::min(gameHeight, int(gameWidth / sourceAspect));
-	if (config::IntegerScale && config::RenderResolution > available / 2)
-		ImGui::TextWrapped(T("Integer Scaling needs room for a 2x image. Lower Internal Resolution or turn off Integer Scaling to use %s."), upscaler);
-	const int input = suggestedFSRHeight(available, config::IntegerScale);
-	if (input > 0 && input != config::RenderResolution.get())
-	{
-		ImGui::BeginDisabled(resolutionLocked());
-		if (ImGui::Button(strprintf(T("Use %dp %s input"), input, upscaler).c_str()))
-			selectResolution(input);
-		graphics_help::tooltip(strprintf(T("Set Internal Resolution to a suggested size for %s in this window. Aim for about 1.5x enlargement, or at least 2x with Integer Scaling. You can still choose any input manually."), upscaler).c_str());
-		ImGui::EndDisabled();
-	}
+	if (const int height = getAutomaticUpscaleHeight())
+		ImGui::TextWrapped(T("Internal resolution target — %dp"), height);
+	else if (config::IntegerScale)
+		ImGui::TextWrapped("%s", T("Integer Scaling uses the manual resolution. Turn it off under Advanced scaling to use automatic input sizes."));
+	else if (resolutionLocked())
+		ImGui::TextWrapped("%s", T("An override fixes the internal resolution for this game."));
+	else if (config::UpscalingQuality != 0)
+		ImGui::TextWrapped("%s", T("Automatic sizing is unavailable. Using the manual internal resolution."));
 }
 
 template<size_t N>
@@ -370,12 +393,18 @@ inline void drawQuickScalingControls()
 	using i18n::T;
 	if (!isVulkan(config::RendererType))
 		return;
-	const auto choices = options::scaling();
-	int mode = config::FinalScaling;
+	const auto methods = options::upscaleMethod();
+	int method = options::upscaleMethodIndex();
 	ImGui::BeginDisabled(options::locked(config::FinalScaling));
-	if (graphics_help::combo(T("Final scaling"), mode, choices.labels, choices.description, choices.tips))
-		options::selectScaling(mode);
+	if (graphics_help::combo(T("Upscaling method"), method, methods.labels, methods.description, methods.tips))
+		options::selectUpscaleMethod(method);
 	ImGui::EndDisabled();
+	if (config::upscalerSelected())
+	{
+		ImGui::BeginDisabled(options::qualityLocked());
+		options::combo(T("Upscaling quality"), config::UpscalingQuality, options::upscaleQuality());
+		ImGui::EndDisabled();
+	}
 	if (config::fsrSelected())
 	{
 		options::slider(T("FSR sharpness"), config::FSRSharpness, options::fsrSharpnessHelp());
@@ -384,7 +413,7 @@ inline void drawQuickScalingControls()
 	else if (config::fastSelected())
 	{
 		options::slider(T("Fast Edge sharpness"), config::FastSharpness, options::fastSharpnessHelp());
-		options::toggle(T("Fast Edge HUD sampling"), config::FastHud, options::fastHudHelp());
+		options::toggle(T("HUD enhancement"), config::FastHud, options::fastHudHelp());
 		options::drawUpscalerInput(T("Fast Edge"), false);
 	}
 }
@@ -395,15 +424,16 @@ inline void drawQuickOutputFilters()
 	if (!isVulkan(config::RendererType) || !options::section(T("Output filters"),
 			T("Adjust Vulkan scaling, sharpness and edge smoothing. FSR 1 and Fast Edge have their own sharpness controls.")))
 		return;
-	ImGui::BeginDisabled(config::fsrSelected() || config::fastSelected());
-	options::toggle(T("Anti-ringing"), config::FinalAntiRinging, options::antiRingingHelp());
-	options::combo(T("Sharpening"), config::FinalSharpening, options::sharpen());
-	if (config::FinalSharpening != 0)
-		options::slider(T("Output sharpness"), config::FinalSharpness, options::outputSharpnessHelp());
-	ImGui::EndDisabled();
-	ImGui::BeginDisabled(config::fsrSelected());
-	options::slider(T("Output Edge AA"), config::FinalEdgeAA, options::outputEdgeHelp());
-	ImGui::EndDisabled();
+	if (!config::upscalerSelected())
+	{
+		options::combo(T("Resize filter"), config::FinalScaling, options::scaling());
+		options::toggle(T("Anti-ringing"), config::FinalAntiRinging, options::antiRingingHelp());
+		options::combo(T("Sharpening"), config::FinalSharpening, options::sharpen());
+		if (config::FinalSharpening != 0)
+			options::slider(T("Output sharpness"), config::FinalSharpness, options::outputSharpnessHelp());
+	}
+	if (!config::fsrSelected())
+		options::slider(T("Output Edge AA"), config::FinalEdgeAA, options::outputEdgeHelp());
 	if (!config::EmulateFramebuffer && !isPerPixel(config::RendererType))
 	{
 		options::toggle(T("Selective texture supersampling"), config::SelectiveSupersampling,

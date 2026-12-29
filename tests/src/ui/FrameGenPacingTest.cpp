@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Portions Copyright 2026 The Hollycast Authors
 #include "rend/vulkan/framegen_pacing.h"
+#include "rend/frame_pacer.h"
 
 #include <gtest/gtest.h>
 #include <limits>
@@ -11,6 +12,30 @@ using namespace std::chrono_literals;
 using Time = FrameGenPacing::Clock::time_point;
 using BudgetSample = FrameGenPacing::BudgetSample;
 constexpr Time start{};
+
+TEST(FrameGenPacingTest, GuestFieldTimingKeepsFractionalPhaseAndRejectsStaleIntervals)
+{
+	constexpr unsigned clock = 200'000'000;
+	constexpr unsigned field = 3'336'675;
+	const float frameMs = FramePacer::stableFrameTimeMs(field, 2, 2 * field, clock);
+	ASSERT_TRUE(FrameGenPacing::eligible(frameMs, 59.94, true));
+	EXPECT_NEAR(29.97, 1000.0 / frameMs, 0.001);
+	FrameGenPacing pacing;
+	pacing.begin(frameMs, start);
+	pacing.presentedReal(start);
+	const auto fieldDuration = std::chrono::nanoseconds(field * 5);
+	for (int i = 1; i <= 600; ++i)
+	{
+		const auto due = start + fieldDuration * (2 * i);
+		ASSERT_FALSE(pacing.begin(frameMs, due));
+		ASSERT_TRUE(pacing.midpointDeadline(due));
+		pacing.presentedMidpoint(due);
+		pacing.presentedReal(due + fieldDuration);
+	}
+	EXPECT_EQ(0.f, FramePacer::stableFrameTimeMs(0, 2, 2 * field, clock));
+	EXPECT_EQ(0.f, FramePacer::stableFrameTimeMs(field, 2, 3 * field, clock));
+	EXPECT_EQ(0.f, FramePacer::stableFrameTimeMs(field, 2, field, clock));
+}
 
 TEST(FrameGenPacingTest, OnlyGeneratesForThirtyFpsGames)
 {

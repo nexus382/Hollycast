@@ -19,7 +19,15 @@
 */
 #define GLM_FORCE_SWIZZLE 1
 #include "transform_matrix.h"
+#if defined(USE_VULKAN) && !defined(LIBRETRO)
+#include "cfg/final_scaling.h"
+#include "osd.h"
+#include "postprocess/shader_chain.h"
+#include "ui/settings_new.h"
+#endif
 #include <glm/gtx/transform.hpp>
+#include <algorithm>
+#include <cmath>
 
 static void getTAViewport(const rend_context& rendCtx, int& width, int& height) {
 	width = rendCtx.globClip.x;
@@ -267,6 +275,52 @@ TileClipping TransformMatrix::getTileClip(u32 val, Rect& clipRect)
 	return tileClippingMode;
 }
 
+int getAutomaticUpscaleHeight()
+{
+#if defined(USE_VULKAN) && !defined(LIBRETRO)
+	if (!config::upscalerSelected() || config::UpscalingQuality == 0
+			|| config::EmulateFramebuffer || config::IntegerScale || config::StereoSbs
+			|| settings.platform.isHikaru() || postprocess::hasConfiguredShaderSelection()
+			|| SettingsNew::shaderLiveTuneActive()
+			|| (config::RenderResolution.isReadOnly() && !config::isTransient("config", "rend.Resolution")))
+		return 0;
+
+	const int width = settings.display.width;
+	const int height = settings.display.height - std::max(0, getScaledTopInset());
+	if (width <= 0 || height <= 0)
+		return 0;
+	const float aspect = getOutputFramebufferAspectRatio();
+	if (!(aspect > 0.f) || !std::isfinite(aspect))
+		return 0;
+	// Fit both axes of the actual game area, including rotation and stretched output.
+	const float gameWidth = std::min(float(width), height * aspect);
+	const float gameHeight = std::min(float(height), width / aspect);
+	const float sourceAspect = 4.f / 3.f * (config::Widescreen && !config::Rotate90 ? getWidescreenHorizontalScale() : 1.f);
+	const float available = config::Rotate90 ? std::min(gameWidth, gameHeight / sourceAspect)
+			: std::min(gameHeight, gameWidth / sourceAspect);
+	float ratio;
+	switch (static_cast<config::UpscalePreset>(config::UpscalingQuality.get()))
+	{
+	case config::UpscalePreset::Performance: ratio = 2.f / 3.f; break;
+	case config::UpscalePreset::Balanced:    ratio = 7.f / 9.f; break;
+	case config::UpscalePreset::Quality:     ratio = 8.f / 9.f; break;
+	default: return 0;
+	}
+	if (!(available > 240.f))
+		return 0;
+	// Keep even dimensions and stay within the renderer's manual range.
+	return int(std::clamp(std::round(available * ratio / 2.f) * 2.f, 240.f, 4320.f));
+#else
+	return 0;
+#endif
+}
+
+int getInternalRenderHeight()
+{
+	const int automatic = getAutomaticUpscaleHeight();
+	return automatic ? automatic : config::RenderResolution.get();
+}
+
 void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& height)
 {
 	getPvrFramebufferSize(rendCtx, width, height);
@@ -275,7 +329,7 @@ void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& heig
 		// Render to screen
 		if (!config::EmulateFramebuffer)
 		{
-			float upscaling = config::RenderResolution / 480.f;
+			const float upscaling = getInternalRenderHeight() / 480.f;
 			float w = width * upscaling;
 			float h = height * upscaling;
 			if (config::Widescreen && !config::Rotate90)
@@ -294,7 +348,7 @@ void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& heig
 		{
 			if (!config::EmulateFramebuffer)
 			{
-				float upscaling = config::RenderResolution / 480.f;
+				const float upscaling = getInternalRenderHeight() / 480.f;
 				float w = width * upscaling;
 				float h = height * upscaling;
 				width = std::round(w);
@@ -460,8 +514,9 @@ void getVideoShift(float& x, float& y, float displayAspect)
 	}
 	if (!config::EmulateFramebuffer)
 	{
-		x *= config::RenderResolution / 480.f;
-		y *= config::RenderResolution / 480.f;
+		const float scale = getInternalRenderHeight() / 480.f;
+		x *= scale;
+		y *= scale;
 	}
 	if (config::StretchToFill)
 	{

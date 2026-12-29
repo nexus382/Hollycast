@@ -128,7 +128,7 @@ struct Image
 			[[maybe_unused]] uint64_t retainedId = 0) try
 	{
 		std::vector<u8> rgb;
-		if (config::RenderResolution > 2160)
+		if (getInternalRenderHeight() > 2160)
 			height = 2160;
 #if defined(USE_VULKAN) && !defined(LIBRETRO)
 		if (retainedId)
@@ -509,6 +509,7 @@ struct Comparison
 	int cursor = -1;
 	bool expanded = false;
 #ifdef HOLLYCAST_HAVE_FG
+	bool originalSupportsFrameGen = false;
 	bool startFrameGenPreview = false;
 	int frameGenDebug = 0;
 #endif
@@ -868,6 +869,8 @@ struct Comparison
 	{
 		original.capture();
 #ifdef HOLLYCAST_HAVE_FG
+		// The live trial restores the original renderer before it resumes.
+		originalSupportsFrameGen = settings.platform.isConsole() && config::RendererType.get() == RenderType::Vulkan;
 		frameGenDebug = static_cast<int>(framegen::debugView());
 #endif
 		previewSettings = true;
@@ -887,8 +890,8 @@ struct Comparison
 		// until C is requested. Never present a copy of B as a rendered C.
 		if (editable(config::RenderResolution, "rend.Resolution"))
 		{
-			const int current = config::RenderResolution;
-			config::RenderResolution.set(current < 1440 ? 1440 : std::max(2160, current));
+			const int current = getInternalRenderHeight();
+			options::selectResolution(current < 1440 ? 1440 : std::max(2160, current));
 		}
 		if (editable(config::FinalScaling, "rend.FinalScaling"))
 			config::FinalScaling.set(0);
@@ -912,7 +915,8 @@ struct Comparison
 				&& dimensions.width > 0 && dimensions.height > 0
 				&& dimensions.width <= dimensions.displayWidth && dimensions.height <= dimensions.displayHeight
 				&& (dimensions.width < dimensions.displayWidth || dimensions.height < dimensions.displayHeight)
-				&& !options::locked(config::FinalScaling))
+				&& !options::locked(config::FinalScaling)
+				&& (config::upscalerSelected() || config::UpscalingQuality == 0 || !options::locked(config::UpscalingQuality)))
 		{
 			// A and B share the same input size. Replay the alternate scene
 			// because Fast Edge HUD sampling takes place before the resize.
@@ -920,7 +924,9 @@ struct Comparison
 			const int alternate = fast ? 0 : 1;
 			if (fast)
 			{
+				const int height = getInternalRenderHeight();
 				options::selectScaling(0);
+				options::selectResolution(height);
 				if (editable(config::LinearInterpolation, "rend.LinearInterpolation"))
 					config::LinearInterpolation.set(true);
 				if (editable(config::FinalSharpness, "rend.FinalSharpness"))
@@ -929,7 +935,12 @@ struct Comparison
 					config::FinalEdgeAA.set(0);
 			}
 			else
+			{
+				// A dormant preset must not change B's input size.
+				if (!config::upscalerSelected() && config::UpscalingQuality != 0)
+					config::UpscalingQuality.set(static_cast<int>(config::UpscalePreset::Manual));
 				options::selectScaling(config::fastFinalScaling);
+			}
 			banks[alternate].captureProfile();
 			banks[alternate].stale = true;
 			schedule(alternate);
@@ -1322,13 +1333,16 @@ namespace
 {
 void quickControls()
 {
-	const std::string current = std::to_string(config::RenderResolution.get()) + "p";
-	ImGui::BeginDisabled(options::resolutionLocked());
+	graphics_compare::drawQuickScalingControls();
+	const int height = getInternalRenderHeight();
+	const std::string current = std::to_string(height) + "p";
+	ImGui::BeginDisabled(options::resolutionLocked() || (config::upscalerSelected()
+			&& config::UpscalingQuality != 0 && options::locked(config::UpscalingQuality)));
 	if (ImGui::BeginCombo(T("Internal resolution"), current.c_str()))
 	{
 		for (int value : options::quickResolutions)
 		{
-			if (ImGui::Selectable((std::to_string(value) + "p").c_str(), value == config::RenderResolution.get()))
+			if (ImGui::Selectable((std::to_string(value) + "p").c_str(), value == height))
 				options::selectResolution(value);
 			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 				graphics_help::tooltip(options::resolutionTip(value).c_str());
@@ -1338,7 +1352,6 @@ void quickControls()
 	else
 		graphics_help::tooltip(options::resolutionHelp());
 	ImGui::EndDisabled();
-	graphics_compare::drawQuickScalingControls();
 	ImGui::BeginDisabled(config::LinearInterpolation.isReadOnly());
 	ImGui::Checkbox(T("Linear interpolation"), &config::LinearInterpolation.get());
 	graphics_help::tooltip(options::linearHelp());
@@ -1462,7 +1475,7 @@ void panelContents(Capture& capture)
 			T("Choose the next loop's playback resolution. Pausing and Difference always use full detail."), qualityHelp);
 	ImGui::EndDisabled();
 #ifdef HOLLYCAST_HAVE_FG
-	if (settings.platform.isConsole() && config::RendererType.get() == RenderType::Vulkan)
+	if (session.originalSupportsFrameGen)
 	{
 		const auto choices = options::frameGenDebug();
 		ImGui::TextUnformatted(T("Frame Generation Diagnostics (B)"));

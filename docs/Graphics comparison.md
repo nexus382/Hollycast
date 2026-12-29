@@ -23,19 +23,30 @@ Use **Frame Generation Diagnostics (B)** before starting to inspect [generated f
 
 For a three-way test, use linear scaling on A, Fast Edge on B and [AMD FSR 1](AMD%20FSR.md) on C. Keep the internal resolution the same on all three and below the display area. Compare lettering, thin lines and moving edges.
 
-To compare spatial scaling on a 1080p screen, try **A** at 1080p with Automatic scaling, **B** at 720p with Fast Edge and **C** at 720p with AMD FSR 1. A 4:3 picture occupies 1440 × 1080 pixels on this screen. A 720p input supplies 960 × 720 pixels. Compare at the same window size. The spatial upscalers bypass pictures that already fill or exceed the game area.
+To compare spatial scaling on a 1080p screen, try **A** at 1080p with Upscaling Method off, **B** with Fast Edge at Performance and **C** with AMD FSR 1 at Performance. A 4:3 picture occupies 1440 × 1080 pixels on this screen. A 720p input supplies 960 × 720 pixels. Compare at the same window size. The spatial upscalers bypass pictures that already fill or exceed the game area.
 
 ### Vulkan rendering options
 
+In **Settings > Video > Rendering Options** or **Compare Graphics > Quick settings**, choose **Upscaling Method**. Off keeps your manual resolution. Fast Edge and AMD FSR 1 add an **Upscaling Quality** selector. This setting works independently of [frame generation](Frame%20generation.md).
+
+| Upscaling Quality | Input for a 1080p game area | Use it for |
+| --- | --- | --- |
+| Performance | 720p | More GPU headroom |
+| Balanced | 840p | A compromise between detail and speed |
+| Quality | 960p | Preserving fine detail |
+| Manual | Your saved Internal Resolution | A fixed input size |
+
+The automatic presets follow the game area as the window changes. Switching off upscaling restores your manual resolution. Existing profiles keep their original input sizes. Selecting an internal resolution in Quick settings switches that side to Manual. Integer scaling, full framebuffer emulation and display shaders suspend automatic sizing. The **Advanced scaling** section in Video holds the resize filter, integer scaling, edge smoothing and scene options.
+
 **Fast Edge** smooths along diagonals to reduce stair steps. It uses a narrower filter on high-contrast strokes to keep small letters and digits distinct. Sharpness defaults to 60%. Existing settings and saved profiles keep their values. Zero keeps edge smoothing active. Raise sharpness if textures look soft, or lower it if you see grain or flickering edges. Compare thin railings, text and slow camera pans. Raise **Output Edge AA** to smooth diagonal steps further. Reduce it if you start losing fine detail.
 
-**Fast Edge HUD Sampling** averages four samples for small, flat, alpha-blended rectangles. It weights each color by opacity to keep transparent texels from staining the edges of letters. This happens at the internal resolution before upscaling. Switch it off to compare thin type and sprites. Use Per Triangle or Per Strip sorting, automatic texture filtering and no extra sample filter. Depth, clipping and draw order stay with the original scene.
+**HUD Enhancement** for Fast Edge averages four samples for small, flat, alpha-blended rectangles. It weights each color by opacity to keep transparent texels from staining the edges of letters. This happens at the internal resolution before upscaling. Switch it off to compare thin type and sprites. Use Per Triangle or Per Strip sorting, automatic texture filtering and no extra sample filter. Depth, clipping and draw order stay with the original scene.
 
 **Selective texture supersampling** takes additional samples on high-contrast opaque textures. On GPUs with Vulkan triangle coordinates it also samples near triangle edges and excludes samples outside the triangle. Polygon coverage stays unchanged. This adds work and has no effect on punch-through polygons, translucent surfaces, paletted textures, bump maps, advanced texture filters or render-to-texture passes.
 
 **Mixed Resolution** draws GPU render-to-texture effects at their original guest size while keeping the main scene at the selected resolution. It only affects games that use these passes. It skips textures copied back to video memory. Check mirrors, monitors and reflections in live play because a paused replay can reuse textures from the original frame.
 
-**Adaptive Resolution** uses GPU timing to reduce the main scene's size under sustained load and restore detail when there is headroom. Internal Resolution sets the ceiling. Minimum Internal Resolution sets the floor as a percentage of that height. The controller cannot speed up a CPU-bound game. It pauses during Compare Graphics so each profile has a repeatable resolution. Use live play to evaluate it.
+**Adaptive Resolution** uses GPU timing to reduce the main scene's size under sustained load and restore detail when there is headroom. The selected input resolution sets the ceiling. Minimum Internal Resolution sets the floor as a percentage of that height. The controller cannot speed up a CPU-bound game. It pauses during Compare Graphics so each profile has a repeatable resolution. Use live play to evaluate it.
 
 When Fast Edge or mixed resolution is selected, the controller reserves 10% of the frame budget for work outside the timed screen pass. Android Battery Saver or a moderate thermal warning can limit the scale to 90%. Severe thermal pressure can limit it to 80%. The user’s minimum takes precedence. These limits only affect Adaptive Resolution. When pressure drops, the controller recovers detail gradually.
 

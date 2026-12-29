@@ -3,6 +3,7 @@
 #include "graphics_help.h"
 #include "settings_new_internal.h"
 #include "rend/postprocess/shader_chain.h"
+#include "rend/transform_matrix.h"
 #include "json.hpp"
 #ifdef USE_METAL
 #include "rend/metal/metal_api.h"
@@ -133,9 +134,10 @@ void visitOptions(const Visit& visit)
 	visit(IntegerScale, "Integer scaling", toggle);
 	visit(LinearInterpolation, "Linear interpolation", toggle);
 	visit(FinalScaling, "Final scaling", [](int v) { return choice(v, { "Standard", "Bicubic", "Lanczos", "Automatic", "AMD FSR 1", "Fast Edge" }); }, "rend.FinalScaling");
+	visit(UpscalingQuality, "Upscaling quality", [](int v) { return choice(v, { "Manual", "Performance", "Balanced", "Quality" }); }, "rend.UpscalingQuality");
 	visit(FSRSharpness, "FSR sharpness", percent, "rend.FSRSharpness");
 	visit(FastSharpness, "Fast Edge sharpness", percent, "rend.FastSharpness");
-	visit(FastHud, "Fast Edge HUD sampling", toggle, "rend.FastHud");
+	visit(FastHud, "HUD enhancement", toggle, "rend.FastHud");
 	visit(FinalAntiRinging, "Anti-ringing", toggle, "rend.FinalAntiRinging");
 	visit(FinalSharpening, "Sharpening", [](int v) { return choice(v, { "Off", "Contrast adaptive", "Edge aware", "Automatic" }); }, "rend.FinalSharpening");
 	visit(FinalSharpness, "Output sharpness", percent, "rend.FinalSharpness");
@@ -228,7 +230,7 @@ void Profile::capture()
 
 	using namespace config;
 	description = rendererName(RendererType.get()) + " | ";
-		description += std::to_string(RenderResolution.get()) + "p";
+	description += std::to_string(getInternalRenderHeight()) + "p";
 	if (fsrSelected())
 		description += " | AMD FSR 1 " + std::to_string(FSRSharpness.get()) + "%";
 	else if (fastSelected())
@@ -354,6 +356,8 @@ bool readValue(const Json& data, V& value, const config::BaseOption *key)
 			return value >= 0 && value <= 100;
 		if (key == &FinalScaling)
 			return value >= 0 && value <= fastFinalScaling;
+		if (key == &UpscalingQuality)
+			return value >= 0 && value <= static_cast<int>(UpscalePreset::Quality);
 		if (key == &FinalSharpening)
 			return value >= 0 && value <= 3;
 	}
@@ -409,6 +413,12 @@ bool Profile::loadSaved(const std::string& data)
 		else if (static_cast<const config::BaseOption *>(&option) == &config::RendererType
 				|| static_cast<const config::BaseOption *>(&option) == &config::RenderResolution)
 			valid = false;
+		else if constexpr (std::is_same_v<decltype(value), int>)
+		{
+			// Profiles saved before automatic upscaling always used their stored height.
+			if (static_cast<const config::BaseOption *>(&option) == &config::UpscalingQuality)
+				value = static_cast<int>(config::UpscalePreset::Manual);
+		}
 		loaded.values.emplace_back(std::move(value));
 	});
 	// Validate the complete selection before changing any live setting.
@@ -521,12 +531,17 @@ bool Profile::onlyOutputChanges() const
 		const BaseOption *key = &option;
 		// HUD coverage is computed in the scene pass before the final resize.
 		if constexpr (std::is_same_v<std::decay_t<decltype(value)>, int>)
+		{
 			if (key == &FinalScaling && FastHud && (value == fastFinalScaling || FinalScaling == fastFinalScaling))
 				reusable = false;
+			// Crossing into or out of an automatic preset changes the scene size.
+			if (key == &FinalScaling && UpscalingQuality != 0
+					&& (value >= fsrFinalScaling) != (FinalScaling >= fsrFinalScaling))
+				reusable = false;
+		}
 		if (key != &FinalScaling && key != &FSRSharpness && key != &FastSharpness
 				&& key != &FinalAntiRinging && key != &LinearInterpolation
-				&& key != &FinalSharpening && key != &FinalSharpness && key != &FinalEdgeAA
-				)
+				&& key != &FinalSharpening && key != &FinalSharpness && key != &FinalEdgeAA)
 			reusable = false;
 	});
 	return changed && reusable;
