@@ -22,7 +22,7 @@
 find_package(Git REQUIRED)
 set(writer_dir "${CMAKE_CURRENT_BINARY_DIR}/writer")
 file(GLOB writer_files RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/upstream"
-	"upstream/src/lib/util/*" "upstream/src/osd/modules/file/stdfile.cpp")
+	"upstream/src/lib/util/*" "upstream/src/osd/osdcore.cpp" "upstream/src/osd/modules/file/stdfile.cpp")
 foreach(path IN LISTS writer_files)
 	if(NOT IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/upstream/${path}")
 		configure_file("upstream/${path}" "${writer_dir}/${path}" @ONLY NEWLINE_STYLE LF)
@@ -56,7 +56,7 @@ set(HOLLYCAST_CHDWRITER_SOURCES
 	${writer_dir}/src/lib/util/strformat.cpp
 	${writer_dir}/src/lib/util/unicode.cpp
 	${writer_dir}/src/lib/util/vecstream.cpp
-	upstream/src/osd/osdcore.cpp
+	${writer_dir}/src/osd/osdcore.cpp
 	${writer_dir}/src/osd/modules/file/stdfile.cpp
 	upstream/src/osd/strconv.cpp
 	upstream/3rdparty/utf8proc/utf8proc.c
@@ -81,6 +81,11 @@ if(NOT TARGET FLAC::FLAC)
 	if(WIN32)
 		# Static libcdio also exports fopen_utf8. Keep FLAC's copy private to FLAC.
 		target_compile_definitions(FLAC PRIVATE fopen_utf8=hollycast_flac_fopen_utf8)
+	elseif(ANDROID AND CMAKE_SIZEOF_VOID_P EQUAL 4 AND CMAKE_SYSTEM_VERSION LESS 24)
+		# The NDK exposes weak API 24 seek declarations that clash with FLAC's
+		# pre-24 fseek/ftell fallback. Only FLAC uses these stdio offsets. The
+		# CHD writer supplies stream callbacks and keeps its own 64-bit offsets.
+		target_compile_definitions(FLAC PRIVATE _FILE_OFFSET_BITS=32)
 	endif()
 endif()
 

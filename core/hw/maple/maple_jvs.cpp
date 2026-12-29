@@ -60,7 +60,15 @@ const u32 naomi_button_mapping[32] = {
 		NAOMI_BTN7_KEY,		// DC_DPAD2_RIGHT
 
 		NAOMI_RELOAD_KEY,	// DC_BTN_RELOAD
-		NAOMI_BTN8_KEY,
+		// Preserve P1 activity on legacy boards that repurpose P2 inputs.
+		// Keep the card outside the JVS switch word and distinct from button 9.
+		NAOMI_INSERT_CARD_KEY, // DC_BTN_INSERT_CARD
+		NAOMI_BTN8_KEY,		// DC_BTN_9
+		NAOMI_BTN9_KEY,		// DC_BTN_10
+		NAOMI_BTN10_KEY,	// DC_BTN_11
+		NAOMI_BTN11_KEY,	// DC_BTN_12
+		NAOMI_BTN12_KEY,	// DC_BTN_13
+		NAOMI_BTN13_KEY,	// DC_BTN_14
 };
 extern u32 awave_button_mapping[32];
 extern u32 awavelg_button_mapping[32];
@@ -90,8 +98,10 @@ const char *GetCurrentGameButtonName(DreamcastKey key)
 		const u32* mapping = settings.input.lightgunGame ? awavelg_button_mapping : awave_button_mapping;
 		arcade_key = mapping[pos];
 	}
-	for (int i = 0; NaomiGameInputs->buttons[i].source != 0; i++)
-		if (NaomiGameInputs->buttons[i].source == arcade_key)
+	if (arcade_key == 0)
+		return nullptr;
+	for (size_t i = 0; i < std::size(NaomiGameInputs->buttons) && NaomiGameInputs->buttons[i].source != 0; i++)
+		if (NaomiGameInputs->buttons[i].source == arcade_key && NaomiGameInputs->buttons[i].target != 0xffffffff)
 			return NaomiGameInputs->buttons[i].name;
 
 	return nullptr;
@@ -158,10 +168,10 @@ struct MIEImpl : public MIE
 	bool hotd2p = false;
 	bool derby = false;
 
-	u8 jvs_repeat_request[32][256];
-	u8 jvs_receive_buffer[32][258];
+	u8 jvs_repeat_request[32][256] {};
+	u8 jvs_receive_buffer[32][258] {};
 	u32 jvs_receive_length[32] = { 0 };
-	u8 eeprom[128];
+	u8 eeprom[128] {};
 
 	MIEImpl();
 	~MIEImpl() {
@@ -241,7 +251,7 @@ protected:
 				if (cur_mapping[i] == 0xffffffff)
 				{
 					if (p2_mapping[i] == 0)
-						v[player - first_player] |= 1 << i;
+						v[player - first_player] |= 1u << i;
 					else if (player == 0)
 						v[1] |= p2_mapping[i];
 				}
@@ -264,12 +274,12 @@ protected:
 			if (player == 1)
 			{
 				for (u32 i = 0; i < p1_mapping.size(); i++)
-					if ((keycode & (1 << i)) != 0)
+					if ((keycode & (1u << i)) != 0)
 						v[0] |= p1_mapping[i];
 			}
 			// normal mapping
 			for (u32 i = 0; i < cur_mapping.size(); i++)
-				if ((keycode & (1 << i)) != 0 && cur_mapping[i] != 0xffffffff)
+				if ((keycode & (1u << i)) != 0 && cur_mapping[i] != 0xffffffff)
 					v[player - first_player] |= cur_mapping[i];
 			// P2 mapping (only for P1)
 			if (player == 0)
@@ -277,7 +287,7 @@ protected:
 				bool found = false;
 				for (u32 i = 0; i < p2_mapping.size(); i++)
 				{
-					if ((keycode & (1 << i)) != 0)
+					if ((keycode & (1u << i)) != 0)
 						v[1] |= p2_mapping[i];
 					if (p2_mapping[i] != 0)
 						found = true;
@@ -348,7 +358,7 @@ private:
 		p1_mapping.fill(0);
 		p2_mapping.fill(0);
 		for (u32 i = 0; i < cur_mapping.size(); i++)
-			cur_mapping[i] = 1 << i;
+			cur_mapping[i] = 1u << i;
 		if (NaomiGameInputs == nullptr)
 			// Use default mapping
 			return;
@@ -2269,7 +2279,7 @@ u32 jvs_io_board::handle_jvs_message(const u8 *buffer_in, u32 length_in, u8 *buf
 #else
 			for (u32 i = 0; i < std::size(naomi_button_mapping); i++)
 				for (int p = 0; p < 4; p++)
-					if ((mapleInputState[p].kcode & (1 << i)) == 0)
+					if ((mapleInputState[p].kcode & (1u << i)) == 0)
 						buttons[p] |= naomi_button_mapping[i];
 #endif
 			for (u32& button : buttons)

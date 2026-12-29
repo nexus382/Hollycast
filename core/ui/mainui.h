@@ -28,6 +28,7 @@ bool mainui_rend_frame();
 void mainui_init();
 void mainui_term();
 void mainui_loop(bool forceStart = true);
+bool mainui_is_running();
 void mainui_start();
 void mainui_stop();
 void mainui_reinit();

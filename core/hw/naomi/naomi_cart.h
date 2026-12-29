@@ -177,7 +177,7 @@ struct AxisDescriptor
 
 struct InputDescriptors
 {
-   ButtonDescriptor buttons[18];
+   ButtonDescriptor buttons[32];
    AxisDescriptor axes[16];
 };
 

@@ -513,40 +513,15 @@ sh4op(i1111_nnnn_0110_1101)
 //ftrc <FREG_N>, FPUL
 sh4op(i1111_nnnn_0011_1101)
 {
-	if (ctx->fpscr.PR == 0)
-	{
-		u32 n = GetN(op);
-		if (std::isnan(ctx->fr[n])) {
-			ctx->fpul = 0x80000000;
-		}
-		else
-		{
-			ctx->fpul = (u32)(s32)ctx->fr[n];
-			if ((s32)ctx->fpul > 0x7fffff80)
-				ctx->fpul = 0x7fffffff;
-#if HOST_CPU == CPU_X86 || HOST_CPU == CPU_X64
-			// Intel CPUs convert out of range float numbers to 0x80000000. Manually set the correct sign
-			else if (ctx->fpul == 0x80000000 && ctx->fr[n] > 0)
-				ctx->fpul--;
-#endif
-		}
-	}
+	// A host conversion outside the signed 32-bit range is undefined. Check the
+	// SH-4 saturation bounds first, including NaNs and infinities in either mode.
+	const double value = ctx->fpscr.PR == 0 ? ctx->fr[GetN(op)] : getDRn(ctx, op);
+	if (std::isnan(value) || value <= -2147483648.0)
+		ctx->fpul = 0x80000000u;
+	else if (value >= 2147483648.0)
+		ctx->fpul = 0x7fffffffu;
 	else
-	{
-		f64 f = getDRn(ctx, op);
-		if (std::isnan(f)) {
-			ctx->fpul = 0x80000000;
-		}
-		else
-		{
-			ctx->fpul = (u32)(s32)f;
-#if HOST_CPU == CPU_X86 || HOST_CPU == CPU_X64
-			// Intel CPUs convert out of range float numbers to 0x80000000. Manually set the correct sign
-			if (ctx->fpul == 0x80000000 && f > 0)
-				ctx->fpul--;
-#endif
-		}
-	}
+		ctx->fpul = (u32)(s32)value;
 }
 
 

@@ -57,12 +57,13 @@
 #if defined(_WIN32) && !defined(TARGET_UWP)
 #include <windows.h>
 #endif
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
 
-static bool mainui_enabled;
+static std::atomic<bool> mainui_enabled{false};
 u32 MainFrameCount;
 static bool forceReinit;
 
@@ -139,6 +140,7 @@ bool mainui_rend_frame()
 	SettingsNew::processShaderLoading();
 	os_DoEvents();
 	os_UpdateInputState();
+	gui_processUiTasks();
 #ifdef USE_SDL
 	// Processing a quit event must not let a pending load race shutdown.
 	if (mainui_enabled)
@@ -240,6 +242,10 @@ bool mainui_rend_frame()
 
 void mainui_init()
 {
+#ifdef TARGET_IPHONE
+	// The iOS display link calls mainui_rend_frame() directly.
+	mainui_start();
+#endif
 	framePacer.reset();
 	if (!rend_init_renderer()) {
 		ERROR_LOG(RENDERER, "Renderer initialization failed");
@@ -383,6 +389,11 @@ void mainui_loop(bool forceStart)
 	}
 
 	mainui_term();
+}
+
+bool mainui_is_running()
+{
+	return mainui_enabled;
 }
 
 void mainui_start()

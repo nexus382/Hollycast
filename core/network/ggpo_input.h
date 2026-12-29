@@ -18,6 +18,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #pragma once
+#include "input/gamepad.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -28,12 +29,15 @@ namespace ggpo
 // Protocol 11 carries the pressure of both Dreamcast triggers on every frame.
 constexpr std::uint32_t DREAMCAST_SESSION_PROTOCOL_VERSION = 11;
 
+enum class ButtonLayout { Dreamcast, Arcade, ExtendedArcade };
+
 #pragma pack(push, 1)
 struct Inputs
 {
 	std::uint32_t kcode:20;
-	std::uint32_t mouseButtons:4;
-	std::uint32_t kbModifiers:8;
+	// Protocol 8 uses the low four bits for mouse buttons and the high eight
+	// for keyboard modifiers. Extended arcade games reuse this space.
+	std::uint32_t auxiliary:12;
 
 	union {
 		struct {
@@ -53,6 +57,45 @@ struct Inputs
 		} relPos;
 		std::uint8_t keys[6];
 	} u;
+
+	// Arcade triggers occupy wire bits 18 and 19 even though the local kcode
+	// now uses those positions for buttons 9 and 10.
+	static constexpr std::uint32_t TriggerLeft = 1u << 18;
+	static constexpr std::uint32_t TriggerRight = 1u << 19;
+	static constexpr std::uint32_t BaseMask = TriggerLeft - 1;
+	static constexpr std::uint32_t ExtraMask = ((DC_BTN_BITMAPPED_LAST << 1) - 1) >> 18;
+	static_assert(DC_BTN_9 == TriggerLeft && ExtraMask < (1u << 12));
+
+	void setButtons(ButtonLayout layout, std::uint32_t released, std::uint16_t left, std::uint16_t right)
+	{
+		const std::uint32_t pressed = ~released;
+		kcode = pressed & BaseMask;
+		auxiliary = layout == ButtonLayout::ExtendedArcade ? (pressed >> 18) & ExtraMask : 0;
+		if (layout == ButtonLayout::Dreamcast)
+			setDreamcastTriggers(left, right);
+		else
+		{
+			if (left >= 0x4000)
+				kcode |= TriggerLeft;
+			if (right >= 0x4000)
+				kcode |= TriggerRight;
+		}
+	}
+
+	std::uint32_t getButtons(ButtonLayout layout, std::uint16_t& left, std::uint16_t& right) const
+	{
+		std::uint32_t pressed = kcode & BaseMask;
+		if (layout == ButtonLayout::Dreamcast)
+			getDreamcastTriggers(left, right);
+		else
+		{
+			left = (kcode & TriggerLeft) ? 0xffff : 0;
+			right = (kcode & TriggerRight) ? 0xffff : 0;
+			if (layout == ButtonLayout::ExtendedArcade)
+				pressed |= (auxiliary & ExtraMask) << 18;
+		}
+		return ~pressed;
+	}
 
 	// A stall can accumulate more movement than a single signed wire value.
 	// Leave any excess in the accumulator for the next accepted input.
