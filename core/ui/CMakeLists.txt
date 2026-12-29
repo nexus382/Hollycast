@@ -79,6 +79,11 @@ if(NOT LIBRETRO)
             gui_debugger.h
             gui_util.cpp
             gui_util.h
+            vmu_editor/card.cpp
+            vmu_editor/formats.cpp
+            vmu_editor/transaction.cpp
+            vmu_editor/host_store.cpp
+            vmu_editor/manager.cpp
             save_transfer.cpp
             save_transfer_bundle.cpp
             save_transfer_lan.cpp

@@ -108,6 +108,9 @@ public:
 	explicit HarnessGamepad(int port) : GamepadDevice(port, ControllerApiName, false)
 	{
 		input_mapper = std::make_shared<IdentityInputMapping>();
+		// The last two protocol bits are emulator bindings, outside the guest button mask.
+		input_mapper->set_button(EMU_BTN_PAUSE, 1u << 18);
+		input_mapper->set_button(EMU_BTN_FRAME_STEP, 1u << 19);
 		input_mapper->dead_zone = 0;
 		input_mapper->addTrigger(DC_AXIS_LT, false);
 		input_mapper->addTrigger(DC_AXIS_RT, false);

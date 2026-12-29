@@ -19,6 +19,7 @@
  */
 #include "gui_menu.h"
 #include "gui_debugger.h"
+#include "vmu_editor/manager.h"
 #include "debug/assembly_debugger.h"
 #include "app_updater.h"
 #include "gui.h"
@@ -633,6 +634,10 @@ void renderToolsMenu()
 {
 	if (ImGui::BeginMenu(T("Tools")))
 	{
+		if (ImGui::MenuItem(T("VMU Save Manager"), nullptr, false, !::game_started
+				&& (gui_state == GuiState::Main || gui_state == GuiState::Settings)))
+			vmu_editor::ui::open();
+
 		if (ImGui::MenuItem(T("CHD Convert")))
 			openChdSystemSettings();
 

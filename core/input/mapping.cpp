@@ -54,6 +54,7 @@ button_list[] =
 	{ EMU_BTN_MENU, "emulator", "btn_menu" },
 	{ EMU_BTN_ESCAPE, "emulator", "btn_escape" },
 	{ EMU_BTN_PAUSE, "emulator", "btn_pause" },
+	{ EMU_BTN_FRAME_STEP, "emulator", "btn_frame_step" },
 	{ EMU_BTN_FFORWARD, "emulator", "btn_fforward" },
 	{ EMU_BTN_FFORWARD_HOLD, "emulator", "btn_fforward_hold" },
 	{ DC_AXIS_LT, "compat", "btn_trigger_left" },

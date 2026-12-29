@@ -33,6 +33,7 @@
 #include "theme_browser.h"
 #include "gui_util.h"
 #include "save_transfer.h"
+#include "vmu_editor/manager.h"
 #ifdef HOLLYCAST_TEST_HARNESS
 #include "test_harness.h"
 #include "test_harness_ui.h"
@@ -320,6 +321,7 @@ static constexpr MappingEntry dcButtons_src[] = {
 	{ EMU_BTN_MENU, Tnop("Menu") },
 	{ EMU_BTN_ESCAPE, Tnop("Exit") },
 	{ EMU_BTN_PAUSE, Tnop("Pause") },
+	{ EMU_BTN_FRAME_STEP, Tnop("Frame Step") },
 	{ EMU_BTN_FFORWARD, Tnop("Fast Forward (Toggle)") },
 	{ EMU_BTN_FFORWARD_HOLD, Tnop("Fast Forward (Hold)") },
 	{ EMU_BTN_REWIND, Tnop("Rewind (hold)") },
@@ -385,6 +387,7 @@ static constexpr MappingEntry arcadeButtons_src[] = {
 	{ EMU_BTN_MENU, Tnop("Menu") },
 	{ EMU_BTN_ESCAPE, Tnop("Exit") },
 	{ EMU_BTN_PAUSE, Tnop("Pause") },
+	{ EMU_BTN_FRAME_STEP, Tnop("Frame Step") },
 	{ EMU_BTN_FFORWARD, Tnop("Fast Forward (Toggle)") },
 	{ EMU_BTN_FFORWARD_HOLD, Tnop("Fast Forward (Hold)") },
 	{ EMU_BTN_REWIND, Tnop("Rewind (hold)") },
@@ -954,6 +957,8 @@ static void controller_mapping_popup(const std::shared_ptr<GamepadDevice>& gamep
 	char key_id[32];
 	ImGui::BeginChild(ImGui::GetID("buttons"), ImVec2(0, 0),
 		ImGuiChildFlags_FrameStyle, ImGuiWindowFlags_DragScrolling);
+	const ImRect bindingArea = ImGui::GetCurrentWindow()->ClipRect;
+	const ImU32 dividerColor = ImGui::GetColorU32(ImGuiCol_Text, 0.10f);
 	for (; systemMapping->name != nullptr; systemMapping++)
 	{
 		if (systemMapping->key == EMU_BTN_NONE)
@@ -1027,6 +1032,16 @@ static void controller_mapping_popup(const std::shared_ptr<GamepadDevice>& gamep
 		if (ImGui::Button(T("Unmap")))
 			unmapControl(input_mapping, g_gamepad_port_for_mapping, systemMapping->key);
 		ImGui::NextColumn();
+
+		// After the last column, the cursor accounts for multi-line bindings. Use the existing gap.
+		const float y = std::floor(ImGui::GetCursorScreenPos().y - style.ItemSpacing.y * 0.5f);
+		if (systemMapping[1].key != EMU_BTN_NONE && y >= bindingArea.Min.y && y < bindingArea.Max.y)
+		{
+			ImGui::PushColumnsBackground();
+			ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(bindingArea.Min.x, y),
+					ImVec2(bindingArea.Max.x, y + 1.0f), dividerColor);
+			ImGui::PopColumnsBackground();
+		}
 	}
 	ImGui::Columns(1, nullptr, false);
 	scrollWhenDraggingOnVoid();
@@ -1330,6 +1345,7 @@ static void renderVmuCardManager()
 	static std::vector<hostfs::FileInfo> cachedVmuFiles;
 	static bool refreshVmuList = true;
 	static unsigned transferGeneration = 0;
+	static unsigned managerGeneration = 0;
 
 	const bool perGameEnabled = static_cast<bool>(config::PerGameVmu);
 
@@ -1339,11 +1355,13 @@ static void renderVmuCardManager()
 	if (perGameEnabled)
 		ImGui::TextDisabled("%s", T("Per Game VMU manages A1 automatically; other shared slots remain editable."));
 
-	if (refreshVmuList || transferGeneration != save_transfer::generation())
+	if (refreshVmuList || transferGeneration != save_transfer::generation()
+			|| managerGeneration != vmu_editor::ui::generation())
 	{
 		listVmuCardFiles(cachedVmuFiles);
 		refreshVmuList = false;
 		transferGeneration = save_transfer::generation();
+		managerGeneration = vmu_editor::ui::generation();
 	}
 
 	int selectedIndex = -1;
@@ -1357,6 +1375,8 @@ static void renderVmuCardManager()
 	}
 	const bool hasSelection = selectedIndex >= 0 && selectedIndex < static_cast<int>(cachedVmuFiles.size());
 	const std::string selectedName = hasSelection ? cachedVmuFiles[selectedIndex].name : "";
+	if (!game_started && ImGui::Button(T("Open VMU Save Manager")))
+		vmu_editor::ui::open(hasSelection ? cachedVmuFiles[selectedIndex].path : std::string());
 
 	int selectedBus = -1;
 	int selectedSlot = -1;
