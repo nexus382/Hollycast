@@ -3,6 +3,7 @@
 
 namespace portable_framegen_shaders
 {
+// Keep each raw literal below MSVC's 16 KiB limit. Adjacent literals form one shader at compile time.
 // A linear sample between four texel centers is a 2x2 box. Both endpoints
 // share a texture so the coarse search can filter them in the same cache.
 inline constexpr char pyramid[] = R"glsl(#version 450
@@ -326,7 +327,8 @@ vec2 geometryHint(vec2 uv) {
 	}
 	return nearest == 0u ? vec2(0.0) : vec2(uvec2(nearest, nearest >> 8) & 255u) - 128.0;
 }
-
+)glsl"
+R"glsl(
 void main() {
 	ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 grid = imageSize(motionMap) / ivec2(1,2);
@@ -834,7 +836,8 @@ void recoverPan(ivec2 tile, ivec2 grid, float still, vec2 pan, inout vec2 motion
 		confidence = 0.76 + 0.18 * strength;
 	}
 }
-
+)glsl"
+R"glsl(
 float flowVote(vec3 tap, vec2 seed) {
 	vec2 delta = tap.xy - seed;
 	return tap.z * (1.0 - smoothstep(1.0, 9.0, dot(delta, delta)));
@@ -1314,7 +1317,8 @@ bool sideCrossing(vec2 pan, vec2 center, vec2 tile, ivec2 grid, vec2 size, vec4 
 	color = early.rgb;
 	return true;
 }
-
+)glsl"
+R"glsl(
 vec4 reconstruct(ivec2 p, ivec2 extent, vec4 hold, vec3 now, float still,
 		vec4 flags, vec4 raw, inout bool pinned, inout float stroke) {
 	float oldDepth = hold.a;
@@ -1607,7 +1611,8 @@ vec4 reconstruct(ivec2 p, ivec2 extent, vec4 hold, vec3 now, float still,
 	float evidence = smoothstep(0.025, 0.14, still - residual) * (1.0 - smoothstep(0.01, 0.06, residual));
 	risk *= 1.0 - evidence * smoothstep(0.30, 0.68, field.b);
 	vec3 estimate = (a + b) * 0.5;
-
+)glsl"
+R"glsl(
 	// A thin foreground feature can disappear if both motion samples
 	// land on the background. Check whether the previous surface can be
 	// found at its predicted location in the current image.
@@ -1820,7 +1825,8 @@ vec4 reconstruct(ivec2 p, ivec2 extent, vec4 hold, vec3 now, float still,
 			agreement = max(agreement, match);
 			risk *= 1.0 - match;
 			occlusion *= 1.0 - match;
-		}
+		})glsl"
+R"glsl(
 		// A displacement wider than a narrow contour can match the
 		// exposed background on both sides. Limit abrupt losses of
 		// color when that match spans multiple tiles or is uncertain.
