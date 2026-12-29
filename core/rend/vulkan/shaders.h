@@ -36,7 +36,7 @@ struct VertexShaderParams
 	u32 hash() { return (u32)gouraud | ((u32)naomi2 << 1) | ((u32)scalePos << 2) | ((u32)texture << 3); }
 };
 
-enum class EdgeSampling : u8 { Off, Texture, Triangle, Hud };
+enum class EdgeSampling : u8 { Off, Texture, Triangle, Hud, HudLinear };
 
 struct FragmentShaderParams
 {

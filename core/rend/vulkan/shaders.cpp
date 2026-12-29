@@ -589,8 +589,8 @@ vec4 filteredTextureSample(TextureSampleState state, sampler2D sourceTex, vec3 c
 )";
 
 static const char FragmentShaderMain[] = R"(
-#if pp_EdgeSampling == 3
-// Integrate the sprite's texels at four subpixel positions. Decode palette
+#if pp_EdgeSampling == 3 || pp_EdgeSampling == 4
+// Integrate four samples of the sprite in premultiplied space. Decode palette
 // indices before averaging and weight RGB by opacity so transparent atlas
 // colors cannot darken the glyph. The guest still blends straight alpha.
 vec4 sampleEdgeMaterial()
@@ -605,17 +605,35 @@ vec4 sampleEdgeMaterial()
 	vec2 dy = dFdy(pos);
 	const vec2 taps[4] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375),
 			vec2(0.375, 0.125), vec2(-0.125, 0.375));
+#if pp_EdgeSampling == 4
+	// Linear sprites already allow neighboring texels. Use continuous
+	// coverage when magnified so a glyph edge is not limited to four steps.
+	vec2 footprint = abs(dx) + abs(dy);
+	bool magnified = all(lessThanEqual(footprint, vec2(1.0)));
+	vec2 base = floor(pos - 0.5);
+	vec2 phase = clamp((pos - base - 1.0) / max(footprint, vec2(0.8)) + 0.5, 0.0, 1.0);
+#endif
 	vec4 sum = vec4(0.0);
 	for (int i = 0; i < 4; ++i)
 	{
 		vec2 p = floor(pos + taps[i].x * dx + taps[i].y * dy);
+		float weight = 0.25;
+#if pp_EdgeSampling == 4
+		if (magnified)
+		{
+			vec2 corner = vec2(i & 1, i >> 1);
+			vec2 coverage = mix(1.0 - phase, phase, corner);
+			p = base + corner;
+			weight = coverage.x * coverage.y;
+		}
+#endif
 		vec4 c = textureLod(tex, (p + 0.5) / size, 0.0);
 #if pp_Palette != 0
 		c = getPaletteEntry(c.r);
 #endif
-		sum += vec4(c.rgb * c.a, c.a);
+		sum += vec4(c.rgb * c.a, c.a) * weight;
 	}
-	return vec4(sum.rgb / max(sum.a, 0.000001), sum.a * 0.25);
+	return vec4(sum.rgb / max(sum.a, 0.000001), sum.a);
 }
 #elif pp_EdgeSampling != 0
 // Keep gradients out of divergent flow. Only pixels near a triangle boundary
@@ -1480,13 +1498,13 @@ vk::UniqueShaderModule ShaderManager::compileShader(const FragmentShaderParams& 
 		.addSource(FragmentShaderTop)
 		.addSource(FragmentShaderCommon)
 		.addSource(FragmentShaderMain);
-	if (params.edgeSampling == EdgeSampling::Triangle || params.edgeSampling == EdgeSampling::Hud)
+	const bool hud = params.edgeSampling == EdgeSampling::Hud || params.edgeSampling == EdgeSampling::HudLinear;
+	if (params.edgeSampling == EdgeSampling::Triangle || hud)
 	{
 		vk::UniqueShaderModule shader;
 		std::string error;
 		if (ShaderCompiler::TryCompile(vk::ShaderStageFlagBits::eFragment, src.generate(), shader, error))
 			return shader;
-		const bool hud = params.edgeSampling == EdgeSampling::Hud;
 		WARN_LOG(RENDERER, "Vulkan %s sampling unavailable: %s", hud ? "HUD" : "triangle edge", error.c_str());
 		auto fallback = params;
 		fallback.edgeSampling = hud ? EdgeSampling::Off : EdgeSampling::Texture;

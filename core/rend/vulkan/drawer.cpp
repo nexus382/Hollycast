@@ -222,7 +222,7 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 					matrices.GetNormalMatrix()))
 	{
 		if (fastHud)
-			edges = EdgeSampling::Hud;
+			edges = poly.tsp.FilterMode == 0 ? EdgeSampling::Hud : EdgeSampling::HudLinear;
 		if (protectFrameGenHud)
 			fast_hud::markSprites(GetContext()->GetFrameGenHud(), *rendContext, first, count,
 					sortTriangles && !perStripSorting, matrices.GetViewportMatrix(), viewport.width, viewport.height);
@@ -1165,7 +1165,8 @@ void DynamicRender::beginRender(vk::CommandBuffer cmdBuffer, int index)
 	colorAttachments[1].imageView = this->secAccum->GetImageView();
 	colorAttachments[1].imageLayout = vk::ImageLayout::eRenderingLocalReadKHR;
 	colorAttachments[1].loadOp = vk::AttachmentLoadOp::eClear;
-	colorAttachments[1].storeOp = vk::AttachmentStoreOp::eStore;
+	// The secondary accumulator is read only within this rendering instance.
+	colorAttachments[1].storeOp = vk::AttachmentStoreOp::eDontCare;
 	colorAttachments[1].clearValue.color = vk::ClearColorValue{};
 
 	vk::RenderingAttachmentInfoKHR depthAttachment {};

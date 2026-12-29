@@ -83,14 +83,24 @@ bool QuadPipeline::BindPipeline(vk::CommandBuffer commandBuffer, const QuadFilte
 		const bool fsr = filter.scaling == config::fsrFinalScaling;
 		const bool fastEdge = filter.scaling == config::fastFinalScaling;
 		const bool sharpen = filter.detail.sharpness > 0.f;
-		auto& variant = fsr ? (sharpen ? rcas : easu) : (fastEdge ? fast : filtered);
+		FastPath path = FastPath::Cubic;
+		if (fastEdge && filter.detail.sharpness <= 0.60f)
+			path = filter.detail.edgeAA == 0.f ? FastPath::SingleTap : FastPath::EdgeAA;
+		auto& variant = fsr ? (sharpen ? rcas : easu)
+				: (fastEdge ? fast[static_cast<size_t>(path)] : filtered);
 		if (!variant.pipeline && !variant.failed)
 		{
 			try {
 				const auto fragment = fsr ? shaderManager->GetFSRFragmentShader(sharpen)
 						: (fastEdge ? shaderManager->GetFastFragmentShader() : shaderManager->GetFinalFragmentShader());
 				if (fragment)
-					variant.pipeline = CreatePipeline(fragment, *pipelineLayout);
+				{
+					// All filtered fragments output alpha 1. Keep blending for ordinary
+					// quads, which also draw translucent overlays and tinted images.
+					const vk::SpecializationMapEntry entry(0, 0, sizeof(path));
+					const vk::SpecializationInfo spec(1, &entry, sizeof(path), &path);
+					variant.pipeline = CreatePipeline(fragment, false, fastEdge ? &spec : nullptr);
+				}
 			} catch (const vk::SystemError& e) {
 				WARN_LOG(RENDERER, "Vulkan final scaling unavailable: %s", e.what());
 			}
@@ -103,13 +113,14 @@ bool QuadPipeline::BindPipeline(vk::CommandBuffer commandBuffer, const QuadFilte
 		}
 	}
 	if (!pipeline)
-		pipeline = CreatePipeline(shaderManager->GetQuadFragmentShader(ignoreTexAlpha), *pipelineLayout);
+		pipeline = CreatePipeline(shaderManager->GetQuadFragmentShader(ignoreTexAlpha), true);
 	commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
 	return !filter.enabled();
 }
 
 
-vk::UniquePipeline QuadPipeline::CreatePipeline(vk::ShaderModule fragment, vk::PipelineLayout layout)
+vk::UniquePipeline QuadPipeline::CreatePipeline(vk::ShaderModule fragment, bool blend,
+		const vk::SpecializationInfo *specialization)
 {
 	vk::PipelineVertexInputStateCreateInfo pipelineVertexInputStateCreateInfo = GetQuadInputStateCreateInfo(true);
 
@@ -130,7 +141,7 @@ vk::UniquePipeline QuadPipeline::CreatePipeline(vk::ShaderModule fragment, vk::P
 	// Color flags and blending
 	vk::PipelineColorBlendAttachmentState pipelineColorBlendAttachmentState
 	(
-		true,								// blendEnable
+		blend,								// blendEnable
 		vk::BlendFactor::eSrcAlpha,			// srcColorBlendFactor
 		vk::BlendFactor::eOneMinusSrcAlpha, // dstColorBlendFactor
 		vk::BlendOp::eAdd,					// colorBlendOp
@@ -154,7 +165,7 @@ vk::UniquePipeline QuadPipeline::CreatePipeline(vk::ShaderModule fragment, vk::P
 
 	std::array<vk::PipelineShaderStageCreateInfo, 2> stages = {
 			vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(), vk::ShaderStageFlagBits::eVertex, shaderManager->GetQuadVertexShader(rotate), "main"),
-			vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(), vk::ShaderStageFlagBits::eFragment, fragment, "main"),
+			vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(), vk::ShaderStageFlagBits::eFragment, fragment, "main", specialization),
 	};
 	vk::GraphicsPipelineCreateInfo graphicsPipelineCreateInfo
 	(
@@ -169,7 +180,7 @@ vk::UniquePipeline QuadPipeline::CreatePipeline(vk::ShaderModule fragment, vk::P
 	  &pipelineDepthStencilStateCreateInfo,       // pDepthStencilState
 	  &pipelineColorBlendStateCreateInfo,         // pColorBlendState
 	  &pipelineDynamicStateCreateInfo,            // pDynamicState
-	  layout,                                     // layout
+	  *pipelineLayout,                            // layout
 	  renderPass,                                 // renderPass
 	  subpass                                     // subpass
 	);

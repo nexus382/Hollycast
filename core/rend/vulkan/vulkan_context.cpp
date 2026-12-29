@@ -1724,10 +1724,26 @@ static fsr::FrameStatus spatialScaleStatus(vk::Extent2D input, vk::Extent2D outp
 	return fsr::FrameStatus::Active;
 }
 
-static vk::Extent2D upscaleTarget(vk::Extent2D output)
+static vk::Extent2D upscaleTarget(vk::Extent2D input, vk::Extent2D output)
 {
 	const auto size = getUpscaleTargetSize();
-	return size.x > 0 ? vk::Extent2D(size.x, size.y) : output;
+	if (size.x <= 0)
+		return output;
+	const vk::Extent2D target(size.x, size.y);
+	// A screen-sized preset can miss the game area by just the menu bar.
+	// Reconstruct directly there instead of filtering the whole image again.
+	// Keep explicit supersampling, rotated output and other window sizes intact.
+	if (size.y == settings.display.height && size.x <= settings.display.width
+			&& output.height < target.height && output.width <= target.width
+			&& input.width < output.width && input.height < output.height && !config::Rotate90
+			&& int(target.height - output.height) == getScaledTopInset())
+	{
+		// Allow for rounding the preset width and the two side borders.
+		const float fittedWidth = float(target.width) * output.height / target.height;
+		if (std::abs(fittedWidth - output.width) <= 2.f)
+			return output;
+	}
+	return target;
 }
 
 bool VulkanContext::FastUpscales(vk::Extent2D input, float aspectRatio) const
@@ -1735,7 +1751,7 @@ bool VulkanContext::FastUpscales(vk::Extent2D input, float aspectRatio) const
 	auto output = getPresentRect(width, height, aspectRatio).extent;
 	if (config::Rotate90)
 		std::swap(output.width, output.height);
-	return spatialScaleStatus(input, upscaleTarget(output)) == fsr::FrameStatus::Active;
+	return spatialScaleStatus(input, upscaleTarget(input, output)) == fsr::FrameStatus::Active;
 }
 
 // Reconstruct offscreen only when the target differs from the viewport or
@@ -1928,7 +1944,7 @@ void VulkanContext::FramePresentation::updateFilter(vk::Extent2D scene, vk::Exte
 	const auto output = outputExtent();
 	if (config::upscalerSelected())
 	{
-		const auto requested = upscaleTarget(output);
+		const auto requested = upscaleTarget(texture, output);
 		const auto status = spatialScaleStatus(texture, requested);
 		filter = {};
 		nearest = !config::LinearInterpolation

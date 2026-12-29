@@ -18,10 +18,14 @@
 */
 #pragma once
 
-// Five-sample cubic reconstruction with bounded sharpening and optional edge smoothing.
+// Phase-shaped linear filtering with optional cubic detail and edge smoothing.
 // The sampler must use linear filtering and clamp to the image edges.
 static const char FastFragmentShaderSource[] = R"(
 layout (set = 0, binding = 0) uniform sampler2D tex;
+// QuadPipeline::FastPath selects the work needed for the whole draw.
+layout (constant_id = 0) const uint fastPath = 0u;
+const uint cubic = 0u;
+const uint singleTap = 1u;
 
 struct Detail {
 	int sharpening;
@@ -45,22 +49,32 @@ void main()
 	vec2 texel = 1.0 / size;
 	vec2 pixel = inUV * size - 0.5;
 	vec2 phase = fract(pixel);
-	vec2 base = (floor(pixel) + 0.5) * texel;
 	float sharpness = pc.detail.sharpness;
 	float edgeAA = pc.detail.edgeAA;
-	// Calibrate the cubic response at the existing 60% default. Increasing
-	// sharpness grows the negative outer weights without moving the inner
-	// interpolation outside the source texel pair.
-	float phaseAmount = min(1.0, sharpness * (1.0 / 0.60));
-	float strength = (0.50 * sharpness + 0.45 * phaseAmount) * (1.0 - 0.65 * edgeAA);
+	// Blend linear phase toward smoothstep. The mapping stays monotonic,
+	// keeps texel centers fixed and cannot overshoot the source colors.
+	vec2 span = phase * (1.0 - phase);
+	vec2 shift = span * (2.0 * phase - 1.0) * min(sharpness, 1.0);
+	if (fastPath == singleTap)
+	{
+		FragColor = vec4(textureLod(tex, inUV + shift * texel, 0.0).rgb, 1.0);
+		return;
+	}
+
+	// Bring in the outer taps continuously above 60%. At 100% and up
+	// the original cubic weights and maximum sharpening are unchanged.
+	vec2 base = (floor(pixel) + 0.5) * texel;
+	float strength = fastPath == cubic
+			? (0.50 * sharpness + 0.45) * smoothstep(0.60, 1.0, sharpness) * (1.0 - 0.65 * edgeAA)
+			: 0.0;
 	// Combine the two positive weights per axis into a single bilinear
 	// sample. Four axial samples supply the negative cubic lobes.
-	vec2 negative = -strength * phase * (1.0 - phase);
+	vec2 negative = -strength * span;
 	vec2 leftWeight = negative * (1.0 - phase);
 	vec2 rightWeight = negative * phase;
 	vec2 middleWeight = 1.0 - negative;
-	vec2 curve = mix(phase, phase * phase * (3.0 - 2.0 * phase), phaseAmount * (1.0 - 0.50 * edgeAA));
-	vec2 middle = base + (curve - leftWeight) / middleWeight * texel;
+	vec2 curve = phase + shift * (1.0 - 0.50 * edgeAA);
+	vec2 middle = base + (fastPath == cubic ? (curve - leftWeight) / middleWeight : curve) * texel;
 
 	vec3 center = textureLod(tex, middle, 0.0).rgb;
 	vec3 left = textureLod(tex, vec2(base.x - texel.x, middle.y), 0.0).rgb;
@@ -69,10 +83,12 @@ void main()
 	vec3 bottom = textureLod(tex, vec2(middle.x, base.y + 2.0 * texel.y), 0.0).rgb;
 	// The small corner products are omitted to keep the filter at five
 	// texture reads. Normalize the remaining weights to preserve flat color.
-	vec3 color = (center * (middleWeight.x * middleWeight.y)
-			+ (left * leftWeight.x + right * rightWeight.x) * middleWeight.y
-			+ (top * leftWeight.y + bottom * rightWeight.y) * middleWeight.x)
-			/ (1.0 - negative.x * negative.y);
+	vec3 color = center;
+	if (fastPath == cubic)
+		color = (center * (middleWeight.x * middleWeight.y)
+				+ (left * leftWeight.x + right * rightWeight.x) * middleWeight.y
+				+ (top * leftWeight.y + bottom * rightWeight.y) * middleWeight.x)
+				/ (1.0 - negative.x * negative.y);
 	// At higher AA settings, soften strong changes along both axes using the
 	// existing axial samples. At zero AA, keep the cubic reconstruction.
 	if (edgeAA > 0.0)
@@ -80,7 +96,10 @@ void main()
 		const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
 		vec2 slope = abs(vec2(dot(right - left, luma), dot(bottom - top, luma)));
 		float diagonal = clamp((min(slope.x, slope.y) - 0.025) * 4.0, 0.0, 1.0);
-		color = mix(color, 0.25 * (left + right + top + bottom), 0.16 * edgeAA * diagonal);
+		// The outer tap set changes at texel boundaries. Fade its AA
+		// contribution to zero there so a pan cannot pop between sets.
+		float coverage = 16.0 * span.x * span.y;
+		color = mix(color, 0.25 * (left + right + top + bottom), 0.16 * edgeAA * diagonal * coverage);
 	}
 	vec3 low = min(center, min(min(left, right), min(top, bottom)));
 	vec3 high = max(center, max(max(left, right), max(top, bottom)));

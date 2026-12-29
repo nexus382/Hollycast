@@ -129,7 +129,10 @@ public:
 	vk::Sampler GetNearestSampler() const { return *nearestSampler; }
 
 private:
-	vk::UniquePipeline CreatePipeline(vk::ShaderModule fragment, vk::PipelineLayout layout);
+	// Values match specialization constant 0 in FastFragmentShaderSource.
+	enum class FastPath : u32 { Cubic, SingleTap, EdgeAA, Count };
+	vk::UniquePipeline CreatePipeline(vk::ShaderModule fragment, bool blend,
+			const vk::SpecializationInfo *specialization = nullptr);
 
 	vk::RenderPass renderPass;
 	int subpass = 0;
@@ -139,7 +142,8 @@ private:
 		vk::UniquePipeline pipeline;
 		bool failed = false;
 	};
-	FilterPipeline filtered, fast, easu, rcas;
+	FilterPipeline filtered, easu, rcas;
+	std::array<FilterPipeline, static_cast<size_t>(FastPath::Count)> fast;
 	vk::UniqueSampler linearSampler;
 	vk::UniqueSampler nearestSampler;
 	vk::UniquePipelineLayout pipelineLayout;
