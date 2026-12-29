@@ -331,7 +331,7 @@ struct StateScreenshot
 class ImguiStateTexture : public ImguiTexture
 {
 public:
-	ImguiStateTexture(int slot = config::SavestateSlot) : slot(slot) {}
+	ImguiStateTexture(int slot = config::SavestateSlot, std::string path = {}) : slot(slot), resolvedPath(std::move(path)) {}
 	ImTextureID getId() override;
 
 	bool exists();
@@ -339,6 +339,7 @@ public:
 
 private:
 	int slot;
+	std::string resolvedPath;
 };
 
 class ImguiVmuTexture : public ImguiTexture

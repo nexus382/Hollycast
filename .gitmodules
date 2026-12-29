@@ -79,3 +79,10 @@
 [submodule "core/deps/opus"]
 	path = core/deps/opus
 	url = https://github.com/xiph/opus.git
+[submodule "core/deps/flac"]
+	path = core/deps/flac
+	url = https://github.com/xiph/flac.git
+[submodule "core/chdwriter_mame/upstream"]
+	path = core/chdwriter_mame/upstream
+	url = https://github.com/OrangeFox86/mame-chd.git
+	shallow = true

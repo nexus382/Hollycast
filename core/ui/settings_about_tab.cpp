@@ -323,17 +323,14 @@ void renderAboutTab()
 			if (isVulkan(config::RendererType))
 			{
 				ImGui::Spacing();
-				if (config::CustomGpuDriver)
+				const auto driver = activeGpuDriverInfo();
+				if (!driver.id.empty())
 				{
-					std::string name, description, vendor, version;
-					if (getCustomGpuDriverInfo(name, description, vendor, version))
-					{
-						ImGui::Text("%s", T("Custom Driver:"));
-						ImGui::Indent();
-						ImGui::Text("%s - %s", name.c_str(), description.c_str());
-						ImGui::Text("%s - %s", vendor.c_str(), version.c_str());
-						ImGui::Unindent();
-					}
+					ImGui::Text("%s", T("Requested custom driver:"));
+					ImGui::Indent();
+					ImGui::Text("%s - %s", driver.name.c_str(), driver.description.c_str());
+					ImGui::Text("%s - %s", driver.vendor.c_str(), driver.version.c_str());
+					ImGui::Unindent();
 				}
 			}
 #endif

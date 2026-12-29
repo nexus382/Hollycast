@@ -21,16 +21,17 @@ Automatic builds are grouped by branch and commit before checking completeness;
 downloads from another branch or commit cannot fill a missing platform. Incomplete
 automatic builds and tagged releases stay hidden until their standalone downloads are
 ready. The Linux ARM64 Libretro core appears on the matching CI build when available.
-Actions artifact packages may add an outer ZIP around the matching build. Additional
-formats remain available on the linked GitHub release.
+The page and rolling release prefer direct APK, AppImage, NRO and APPX downloads.
+For Android and Linux, the catalog keeps the ZIP in `url` for existing updaters
+and provides the standalone file in `direct` when available. Older builds can
+still contain a ZIP around the matching build.
 
 Reference: [Flycast's CI page implementation](https://github.com/flyinghead/flycast-builds/blob/master/builds.js)
 and [its desktop build matrix](https://github.com/flyinghead/flycast/blob/master/.github/workflows/c-cpp.yml).
 
-The publisher copies ZIP artifacts from successful platform workflows into
+The publisher copies artifacts from successful platform workflows into
 automatic prereleases tagged `ci-<branch>-<run-id>`, targeting the exact source
-commit. It never extracts or executes artifacts. Archives retain GitHub's artifact
-ZIP layout, so users must extract them. Published assets are not replaced and do
+commit. It never extracts or executes artifacts. Published assets are not replaced and do
 not expire with the original Actions artifact. Manual releases are not modified
 or displaced as GitHub's latest release.
 
@@ -40,7 +41,7 @@ downloads and the Linux ARM64 Libretro core from the same commit. Newer incomple
 commits, master builds, drafts and unfinished assets cannot displace the current
 complete dev build. Older completions cannot roll it back.
 
-The publisher copies the seven selected CI release archives into a separate draft using
+The publisher copies the seven selected CI release files into a separate draft using
 consistent filenames, verifies their SHA256 digests, and adds `SHA256SUMS.txt`. Existing
 downloads stay available during staging; retries reuse verified draft assets. Once
 all eight assets are verified, the previous rolling release is retained under
@@ -48,8 +49,8 @@ all eight assets are verified, the previous rolling release is retained under
 draft is promoted. A failed promotion attempts to restore the previous release and
 tag; retry the workflow if GitHub is unavailable during recovery. Rolling releases
 and their archives are excluded from the catalog to avoid duplicating CI history.
-Notes include the source commit, build date and changelog. ZIP contents are copied
-without extraction, including any existing outer artifact ZIP. Stable releases
+Notes include the source commit, build date and changelog. Files are copied
+without extraction or repackaging. Stable releases
 keep GitHub's official Latest designation.
 
 ## Build once before merging

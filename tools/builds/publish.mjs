@@ -29,8 +29,15 @@ export function eligibleRun(run, repository) {
     commitSha.test(run.head_sha) && Number.isFinite(Date.parse(run.run_started_at));
 }
 
+// v7 uses the file name for archive:false uploads. A distinct prefix lets
+// older publishers ignore direct downloads and keep their original ZIPs.
+const directPackages = new Set(['direct-Hollycast-android.apk', 'direct-Hollycast-linux-x64.AppImage',
+  'direct-Hollycast-switch.nro', 'direct-Hollycast-uwp-x64.appx']);
+
 export function archiveName(artifact) {
-  return `${artifact.id}-${artifact.name.replace(/[^a-z0-9._-]/gi, '-')}.zip`;
+  const name = artifact.name.replace(/[^a-z0-9._-]/gi, '-');
+  if (directPackages.has(artifact.name)) return `${artifact.id}-${name.slice('direct-'.length)}`;
+  return `${artifact.id}-${name}${/\.zip$/i.test(name) ? '' : '.zip'}`;
 }
 
 export async function publishRun(repository, run, api, upload, releases) {
@@ -43,9 +50,16 @@ async function listArtifacts(base, runId, api) {
   for (let page = 1; ; page++) {
     const result = await api(`${base}/actions/runs/${runId}/artifacts?per_page=100&page=${page}`);
     artifacts.push(...result.artifacts.filter(artifact => !artifact.expired &&
-      Date.parse(artifact.expires_at) > Date.now() && /^(?:hollycast|flycast)[-_.]/i.test(artifact.name)));
-    if (result.artifacts.length < 100) return artifacts;
+      Date.parse(artifact.expires_at) > Date.now() &&
+      (/^(?:hollycast|flycast)[-_.]/i.test(artifact.name) || directPackages.has(artifact.name))));
+    if (result.artifacts.length < 100) break;
   }
+  // Android and Linux clients still use the compatibility ZIPs. Switch and
+  // Xbox use system installers, so only publish their direct packages when available.
+  const names = new Set(artifacts.map(item => item.name));
+  return artifacts.filter(item =>
+    !(item.name === 'Hollycast-switch-standalone' && names.has('direct-Hollycast-switch.nro')) &&
+    !(item.name === 'flycast-uwp-x64' && names.has('direct-Hollycast-uwp-x64.appx')));
 }
 
 async function publishRelease(repository, run, api, upload, releases, artifacts) {
@@ -97,7 +111,7 @@ async function publishRelease(repository, run, api, upload, releases, artifacts)
     `[Source commit](${source}/commit/${run.head_sha})`;
   const body = `<!-- hollycast-ci: ${JSON.stringify(metadata)} -->\n\n${notes}\n\n` +
     `${revision} · [Build details](${source}/actions/runs/${run.id})\n\n` +
-    'Automatic testing build. Downloads are ZIP archives; extract them before use. These builds may be unstable.';
+    'Automatic testing build. Extract ZIP downloads before use. These builds may be unstable.';
   if (!release) {
     release = await api(`${base}/releases`, { method: 'POST', body: {
       tag_name: tag, target_commitish: run.head_sha,
@@ -244,7 +258,7 @@ async function uploadArchive(repository, token, release, source, name, fetchImpl
   if (source.size > 2 * 1024 ** 3) throw new Error(`Artifact exceeds GitHub's release asset limit: ${name}`);
   const directory = await mkdtemp(join(tmpdir(), 'hollycast-publish-'));
   try {
-    const file = join(directory, 'artifact.zip');
+    const file = join(directory, 'artifact');
     const response = await fetchImpl(source.url, {
       headers: { Authorization: `Bearer ${token}`, Accept: source.accept },
       signal: AbortSignal.timeout(10 * 60 * 1000),
@@ -257,7 +271,9 @@ async function uploadArchive(repository, token, release, source, name, fetchImpl
       for await (const chunk of createReadStream(file)) hash.update(chunk);
       if (`sha256:${hash.digest('hex')}` !== source.digest) throw new Error(`Artifact digest mismatch: ${name}`);
     }
-    await uploadFile(repository, token, release, name, await openAsBlob(file), 'application/zip', fetchImpl);
+    const type = name.endsWith('.apk') ? 'application/vnd.android.package-archive'
+      : name.endsWith('.zip') ? 'application/zip' : 'application/octet-stream';
+    await uploadFile(repository, token, release, name, await openAsBlob(file), type, fetchImpl);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

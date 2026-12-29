@@ -22,6 +22,11 @@
 
 #include <limits>
 #include <vector>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 // Keep File's 64-bit offsets intact; long is only 32 bits on Windows.
 #if defined(_WIN32)
@@ -61,6 +66,7 @@ public:
 	virtual size_t write(const void* buffer, size_t size, size_t count) = 0;
 	virtual s64 tell() = 0;
 	virtual int seek(s64 offset, int whence) = 0;
+	virtual int truncate(s64) { return -1; }
 	virtual char* gets(char* str, int count) = 0;
 	virtual s64 size() = 0;
 	virtual int eof() = 0;
@@ -104,6 +110,19 @@ public:
 				return -1;
 #endif
 		return HOSTFS_FSEEK(file, offset, whence);
+	}
+
+	int truncate(s64 offset) override
+	{
+		if (offset < 0 || !flush())
+			return -1;
+#ifdef _WIN32
+		return _chsize_s(_fileno(file), offset) == 0 ? 0 : -1;
+#else
+		if (offset > std::numeric_limits<off_t>::max())
+			return -1;
+		return ::ftruncate(fileno(file), static_cast<off_t>(offset));
+#endif
 	}
 
 	char* gets(char* str, int count) override

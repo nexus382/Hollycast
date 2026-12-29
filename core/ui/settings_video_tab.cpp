@@ -106,10 +106,123 @@
 #include <mutex>
 #include <stdexcept>
 #include <vector>
-#ifdef __ANDROID__
-#if HOST_CPU == CPU_ARM64 && USE_VULKAN
+#if defined(__ANDROID__) && HOST_CPU == CPU_ARM64 && USE_VULKAN && !defined(LIBRETRO)
 #include "rend/vulkan/adreno.h"
-#endif
+#include <android/api-level.h>
+
+static void renderVulkanDriverSettings()
+{
+	using i18n::T;
+	static std::mutex pickerMutex;
+	static std::optional<std::string> pickedZip;
+	static std::optional<std::vector<GpuDriverInfo>> drivers;
+	static std::future<std::string> installing;
+	std::optional<std::string> zip;
+	{
+		std::lock_guard<std::mutex> lock(pickerMutex);
+		zip.swap(pickedZip);
+	}
+
+	try
+	{
+		if (zip)
+			installing = std::async(std::launch::async, installGpuDriver, *zip);
+		if (installing.valid())
+		{
+			if (installing.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+			{
+				ImGui::TextUnformatted(T("Installing Vulkan driver..."));
+				return;
+			}
+			selectGpuDriver(installing.get());
+			drivers.reset();
+		}
+	}
+	catch (const std::exception& e)
+	{
+		gui_error(std::string(T("Could not install the Vulkan driver.")) + "\n" + e.what());
+	}
+
+	if (!drivers)
+		drivers = listGpuDrivers();
+
+	const std::string selected = selectedGpuDriver();
+	const std::string active = activeGpuDriver();
+	const auto labelFor = [](const GpuDriverInfo& driver) {
+		return driver.version.empty() ? driver.name : driver.name + " (" + driver.version + ")";
+	};
+	const auto driverName = [&](const std::string& id) -> std::string {
+		if (id.empty())
+			return T("System driver");
+		const auto it = std::find_if(drivers->begin(), drivers->end(),
+				[&](const GpuDriverInfo& driver) { return driver.id == id; });
+		return it == drivers->end() ? T("Unavailable driver") : labelFor(*it);
+	};
+	const auto chooseDriver = [&](const std::string& id) {
+		if (id == selected)
+			return;
+		try
+		{
+			selectGpuDriver(id);
+		}
+		catch (const std::exception& e)
+		{
+			gui_error(std::string(T("Could not select the Vulkan driver.")) + "\n" + e.what());
+		}
+	};
+
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted(T("Vulkan Driver"));
+	ImGui::SameLine();
+	if (ImGui::BeginCombo("##VulkanDriver", driverName(selected).c_str()))
+	{
+		if (ImGui::Selectable(T("System driver"), selected.empty()))
+			chooseDriver("");
+		for (const GpuDriverInfo& driver : *drivers)
+		{
+			ImGui::PushID(driver.id.c_str());
+			const std::string label = labelFor(driver);
+			if (ImGui::Selectable(label.c_str(), driver.id == selected))
+				chooseDriver(driver.id);
+			ImGui::PopID();
+		}
+		ImGui::EndCombo();
+	}
+
+	for (const GpuDriverInfo& driver : *drivers)
+	{
+		if (driver.id != selected)
+			continue;
+		if (!driver.vendor.empty())
+			ImGui::TextWrapped("%s %s", T("Vendor"), driver.vendor.c_str());
+		if (!driver.version.empty())
+			ImGui::TextWrapped("%s %s", T("Version"), driver.version.c_str());
+		if (!driver.description.empty())
+			ImGui::TextWrapped("%s", driver.description.c_str());
+		break;
+	}
+
+	ImGui::TextWrapped("%s %s", T("Driver requested at startup:"), driverName(active).c_str());
+	if (auto *context = GraphicsContext::Instance(); context && isVulkan(config::RendererType))
+		ImGui::TextWrapped("%s %s (%s)", T("Reported by Vulkan:"), context->getDriverName().c_str(), context->getDriverVersion().c_str());
+	if (active != selected)
+		ImGui::TextWrapped("%s", T("Restart Hollycast to apply a driver change."));
+	ImGui::TextWrapped("%s", T("Driver ZIPs contain native code. Install only from sources you trust."));
+	if (ImGui::Button(T("Install Driver ZIP")))
+	{
+		const auto result = select_storage_popup(false, false, T("Select Vulkan Driver ZIP"),
+				[](bool cancelled, const std::string& path) {
+					if (!cancelled && !path.empty())
+					{
+						std::lock_guard<std::mutex> lock(pickerMutex);
+						pickedZip = path;
+					}
+					return true;
+				}, "*/*");
+		if (result != StoragePopupResult::Supported)
+			gui_error(T("The Android file picker is unavailable."));
+	}
+}
 #endif
 
 extern ImFont *largeFont;
@@ -421,6 +534,11 @@ void renderVideoTab()
 			);
 		}
 	}
+
+#if defined(__ANDROID__) && HOST_CPU == CPU_ARM64 && USE_VULKAN && !defined(LIBRETRO)
+	if (renderApi == 1 && android_get_device_api_level() >= 28 && RenderCollapsingHeader("VulkanDriverSection", ICON_FA_GEAR, T("Vulkan Driver"), ImGuiTreeNodeFlags_DefaultOpen))
+		renderVulkanDriverSettings();
+#endif
 
 	// Transparent Sorting section
 	if (RenderCollapsingHeader("TransparentSortingSection", ICON_FA_WAND_SPARKLES, T("Transparent Sorting"), ImGuiTreeNodeFlags_DefaultOpen))
@@ -1054,12 +1172,12 @@ void renderVideoTab()
 		RenderGeneralToggleSettingRow(
 			"RotateScreen",
 			ICON_FA_ROTATE_RIGHT,
-			T("Rotate Screen 90°"),
+			T("Rotate Screen 90Ã‚Â°"),
 			T("Rotate the entire output for rotated games."),
 			static_cast<bool>(config::Rotate90),
 			[](bool enabled) { config::Rotate90.set(enabled); },
 			T(
-				"Rotate Screen 90°\n"
+				"Rotate Screen 90Ã‚Â°\n"
 				"Rotates the screen 90 degrees counterclockwise.\n"
 				"Useful for games designed for rotated/vertical displays."
 			));

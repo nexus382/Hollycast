@@ -106,6 +106,20 @@ test('the x64 Libretro artifact cannot replace the ARM64 core', async () => {
   assert.deepEqual(f.state.events, []);
 });
 
+test('rolling downloads use the standalone payload and its own digest', async () => {
+  const names = ['Hollycast-android.apk', 'Hollycast-linux-x64.AppImage', 'Hollycast-switch.nro', 'Hollycast-uwp-x64.appx'];
+  const f = fixture(builds(commit, 'dev', [...packages, ...names]));
+  const result = await f.publish();
+  const sums = f.state.uploads.at(-1).asset.text;
+  for (const name of names) {
+    const digest = hash(`${commit}:${name}`);
+    assert.equal(result.assets.find(asset => asset.name === name).digest, digest);
+    assert.ok(sums.includes(`${digest.slice(7)}  ${name}\n`));
+  }
+  assert.equal(result.assets.length, filenames.length);
+  assert.ok(!sums.includes('.apk.zip'));
+});
+
 test('a complete dev commit is staged with stable filenames and checksums before promotion', async () => {
   for (const current of [null, rolling()]) {
     const f = fixture([...builds(), ...builds('c'.repeat(40), 'master')], current);

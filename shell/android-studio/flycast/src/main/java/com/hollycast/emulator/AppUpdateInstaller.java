@@ -207,6 +207,47 @@ final class AppUpdateInstaller {
         }
     }
 
+    static File verifiedApk(File archive, long size, String digest, File work, long deadline) throws IOException, java.security.NoSuchAlgorithmException {
+        if (archive.length() != size) throw new IOException("The downloaded package has the wrong size.");
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new FileInputStream(archive)) {
+            byte[] bytes = new byte[65536];
+            for (int n; (n = in.read(bytes)) != -1;) { checkCancelled(work); sha.update(bytes, 0, n); }
+        }
+        StringBuilder actual = new StringBuilder();
+        for (byte value : sha.digest()) actual.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
+        if (!actual.toString().equals(digest)) throw new IOException("The update failed SHA-256 verification.");
+        if (archive.getName().equals("update.apk")) return archive;
+
+        File apk = null;
+        for (int depth = 0; depth < 3; ++depth) {
+            File nested = null;
+            int matches = 0, entries = 0;
+            try (ZipInputStream zip = new ZipInputStream(new FileInputStream(archive))) {
+                for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
+                    checkCancelled(work);
+                    if (SystemClock.elapsedRealtime() > deadline) throw new IOException("Update extraction timed out.");
+                    if (++entries > 10000) throw new IOException("The update archive has too many files.");
+                    if (entry.isDirectory()) continue;
+                    String name = entry.getName().toLowerCase(java.util.Locale.ROOT);
+                    if (name.endsWith(".apk")) {
+                        if (++matches > 1) throw new IOException("The update contains multiple APKs.");
+                        apk = new File(work, "update.apk");
+                        copy(zip, apk, LIMIT, work, deadline);
+                    } else if (name.endsWith(".zip") && apk == null) {
+                        if (nested != null) throw new IOException("The wrapped update is ambiguous.");
+                        nested = new File(work, "inner-" + depth + ".zip");
+                        copy(zip, nested, LIMIT, work, deadline);
+                    }
+                }
+            }
+            if (apk != null) return apk;
+            if (nested == null) throw new IOException("The update archive does not contain an APK.");
+            archive = nested;
+        }
+        throw new IOException("The nested update format is unsupported.");
+    }
+
     static void install(Activity activity, String url, String digest, String directory, long size) {
         File work = new File(directory);
         final Context context = activity.getApplicationContext();
@@ -243,9 +284,12 @@ final class AppUpdateInstaller {
         }
         new Thread(() -> {
             try {
-                File archive = new File(work, "package.zip");
                 final long deadline = SystemClock.elapsedRealtime() + 5 * 60 * 1000;
                 URL destination = new URL(url);
+                // The catalog URL identifies the asset format. An APK is itself a ZIP,
+                // and the redirected URL need not preserve the original filename.
+                boolean directApk = destination.getPath().toLowerCase(java.util.Locale.ROOT).endsWith(".apk");
+                File archive = new File(work, directApk ? "update.apk" : "package.zip");
                 for (int redirects = 0; ; ++redirects) {
                     checkCancelled(work);
                     if (redirects > 5 || !"https".equals(destination.getProtocol())) throw new IOException("Unsafe update redirect.");
@@ -267,42 +311,7 @@ final class AppUpdateInstaller {
                         break;
                     } finally { connection.disconnect(); }
                 }
-                if (archive.length() != size) throw new IOException("The downloaded package has the wrong size.");
-                MessageDigest sha = MessageDigest.getInstance("SHA-256");
-                try (InputStream in = new FileInputStream(archive)) {
-                    byte[] bytes = new byte[65536];
-                    for (int n; (n = in.read(bytes)) != -1;) { checkCancelled(work); sha.update(bytes, 0, n); }
-                }
-                StringBuilder actual = new StringBuilder();
-                for (byte value : sha.digest()) actual.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
-                if (!actual.toString().equals(digest)) throw new IOException("The update failed SHA-256 verification.");
-                File apk = null;
-                for (int depth = 0; depth < 3; ++depth) {
-                    File nested = null;
-                    int matches = 0, entries = 0;
-                    try (ZipInputStream zip = new ZipInputStream(new FileInputStream(archive))) {
-                        for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
-                            checkCancelled(work);
-                            if (SystemClock.elapsedRealtime() > deadline) throw new IOException("Update extraction timed out.");
-                            if (++entries > 10000) throw new IOException("The update archive has too many files.");
-                            if (entry.isDirectory()) continue;
-                            String name = entry.getName().toLowerCase(java.util.Locale.ROOT);
-                            if (name.endsWith(".apk")) {
-                                if (++matches > 1) throw new IOException("The update contains multiple APKs.");
-                                apk = new File(work, "update.apk");
-                                copy(zip, apk, LIMIT, work, deadline);
-                            } else if (name.endsWith(".zip") && apk == null) {
-                                if (nested != null) throw new IOException("The wrapped update is ambiguous.");
-                                nested = new File(work, "inner-" + depth + ".zip");
-                                copy(zip, nested, LIMIT, work, deadline);
-                            }
-                        }
-                    }
-                    if (apk != null) break;
-                    if (nested == null) throw new IOException("The update archive does not contain an APK.");
-                    archive = nested;
-                }
-                if (apk == null) throw new IOException("The nested update format is unsupported.");
+                File apk = verifiedApk(archive, size, digest, work, deadline);
                 PackageInfo info = context.getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), 0);
                 if (info == null || !context.getPackageName().equals(info.packageName))
                     throw new IOException("The update is for a different Android application.");

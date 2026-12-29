@@ -28,6 +28,22 @@ TEST(LibraryTest, SystemViewsUseScannerHardwareAndExcludeDevicesAndFirmware)
 	EXPECT_EQ(selectGames(games, View::Hikaru, {}), std::vector<size_t>{5});
 }
 
+TEST(LibraryTest, HidingSystemSelectorsCombinesSystemsAndRestoresSelectionWhenShown)
+{
+	const std::vector<Entry> games = {
+		{"a.zip", "A", 0, false, View::Naomi},
+		{"b.chd", "B", 0, false, View::Dreamcast},
+		{"c.zip", "C", 0, false, View::Hikaru},
+	};
+	ViewSelection selection;
+	selection.active(true) = View::Dreamcast;
+	EXPECT_EQ(selectGames(games, selection.active(false), {}), (std::vector<size_t>{0, 1, 2}));
+	selection.active(false) = View::Favourites;
+	EXPECT_EQ(selectGames(games, selection.active(false), {"a.zip", "c.zip"}), (std::vector<size_t>{0, 2}));
+	EXPECT_EQ(selection.active(true), View::Dreamcast);
+	EXPECT_EQ(selection.active(false), View::All);
+}
+
 TEST(LibraryTest, AllPreservesOrderingAndContinuePlayingSortsSavedGames)
 {
 	const std::vector<Entry> entries = {

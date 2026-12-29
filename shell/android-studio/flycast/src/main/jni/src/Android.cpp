@@ -238,7 +238,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_setExter
         paths += pathList[i].to_string();
     }
     setenv("FLYCAST_HOME", paths.c_str(), 1);
-    gui_refresh_files(refreshArtwork == JNI_TRUE);
+    // onCreate supplies storage roots before the first library fetch. A forced
+    // refresh here would bypass the user's cached-library startup preference.
+    if (refreshArtwork == JNI_TRUE || config::LibraryScanOnStartup)
+        gui_refresh_files(refreshArtwork == JNI_TRUE);
 }
 
 static bool stopEmu(bool* wasRunning = nullptr, std::vector<u8>* thumbnail = nullptr)

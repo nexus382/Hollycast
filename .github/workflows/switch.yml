@@ -63,6 +63,17 @@ jobs:
             artifact/bin
             artifact/lib/libretro
 
+      - name: Stage direct NRO
+        if: matrix.config.name == 'standalone'
+        run: cp artifact/bin/Hollycast.nro direct-Hollycast-switch.nro
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.config.name == 'standalone'
+        with:
+          archive: false
+          path: direct-Hollycast-switch.nro
+          if-no-files-found: error
+
       - name: Package app
         run: zip -m artifact/bin/Hollycast.nro.zip artifact/bin/Hollycast.nro
         if: hashFiles('artifact/bin/Hollycast.nro') != ''

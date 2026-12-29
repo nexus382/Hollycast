@@ -6,13 +6,19 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.math.BigInteger;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -45,6 +51,33 @@ public class AppUpdateInstallerTest {
         Files.write(result.toPath(), contents.getBytes(StandardCharsets.UTF_8));
         return result;
     }
+    private static byte[] zip(String name, byte[] contents) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream archive = new ZipOutputStream(bytes)) {
+            archive.putNextEntry(new ZipEntry(name));
+            archive.write(contents);
+        }
+        return bytes.toByteArray();
+    }
+
+    @Test public void verifiesDirectAndWrappedApksBeforeInstallation() throws Exception {
+        byte[] apk = zip("AndroidManifest.xml", new byte[]{1, 2, 3});
+        byte[] wrapped = zip("Hollycast.apk", apk);
+        try (var clock = mockStatic(android.os.SystemClock.class)) {
+            for (byte[] payload : new byte[][]{apk, wrapped, zip("package.zip", wrapped)}) {
+                File work = temporary.newFolder();
+                File file = new File(work, payload == apk ? "update.apk" : "package.zip");
+                Files.write(file.toPath(), payload);
+                String digest = String.format("%064x", new BigInteger(1, MessageDigest.getInstance("SHA-256").digest(payload)));
+                assertThrows(IOException.class, () -> AppUpdateInstaller.verifiedApk(file, payload.length, "bad", work, Long.MAX_VALUE));
+                assertThrows(IOException.class, () -> AppUpdateInstaller.verifiedApk(file, payload.length + 1, digest, work, Long.MAX_VALUE));
+                File result = AppUpdateInstaller.verifiedApk(file, payload.length, digest, work, Long.MAX_VALUE);
+                assertEquals(new File(work, "update.apk"), result);
+                assertArrayEquals(apk, Files.readAllBytes(result.toPath()));
+            }
+        }
+    }
+
     @Before public void prepare() throws Exception {
         assumeTrue(BuildConfig.GITHUB_UPDATES);
         files = temporary.newFolder("files");

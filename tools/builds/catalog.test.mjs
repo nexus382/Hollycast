@@ -138,6 +138,22 @@ test('downloads match Flycast standalone platform variants, one per platform', (
   assert.ok(selected.every(file => !/libretro|msvc|\.aab/i.test(file.name)));
 });
 
+test('direct packages and updater ZIPs are paired regardless of asset order', async () => {
+  const direct = ['Hollycast-android.apk', 'Hollycast-linux-x64.AppImage', 'Hollycast-switch.nro', 'Hollycast-uwp-x64.appx'];
+  for (const names of [[...packages, ...direct], [...direct, ...packages]]) {
+    const release = automaticRelease(123, 'dev', 'a'.repeat(40), names);
+    const { builds } = await buildCatalog('nexus382/Hollycast', async () => [release]);
+    const files = builds[0].files;
+    assert.equal(files.length, 6);
+    for (const file of files.filter(file => ['Android', 'Linux'].includes(file.platform))) {
+      assert.match(file.url, /\.zip$/);
+      assert.ok(file.direct.url.endsWith(file.platform === 'Android' ? '.apk' : '.AppImage'));
+    }
+    assert.match(files.find(file => file.platform === 'Switch').url, /\.nro$/);
+    assert.match(files.find(file => file.platform === 'UWP').url, /-x64\.appx$/);
+  }
+});
+
 test('legacy artifact wrappers retain the matching variant without falling back to MSVC', () => {
   const names = ['1-Hollycast-release.apk.zip', '2-Hollycast-x86_64-w64-mingw32.zip.zip',
     '3-Hollycast-x86_64-pc-linux-gnu.zip', '4-Hollycast-apple-darwin.zip.zip',

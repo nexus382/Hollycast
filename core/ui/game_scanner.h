@@ -73,6 +73,7 @@ class GameScanner
 	std::mutex threadMutex;
 	std::unique_ptr<std::thread> scan_thread;
 	std::atomic<bool> scan_done{false};
+	bool rescanRequested = false;
 	std::atomic<bool> running{false};
 	std::atomic<u64> generation{0};
 	std::unordered_map<std::string, const Game*> arcade_games;
@@ -92,6 +93,8 @@ public:
 	void refresh()
 	{
 		stop();
+		LockGuard _(threadMutex);
+		rescanRequested = true;
 		scan_done = false;
 	}
 

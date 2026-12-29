@@ -353,6 +353,11 @@ void openNetworkSettings()
 	openSettingsTab(GuiSettingsTab::Network);
 }
 
+void openChdSystemSettings()
+{
+	openSettingsTab(GuiSettingsTab::ChdSystem);
+}
+
 void openAdvancedSettings()
 {
 	openSettingsTab(GuiSettingsTab::Advanced);
@@ -628,9 +633,8 @@ void renderToolsMenu()
 {
 	if (ImGui::BeginMenu(T("Tools")))
 	{
-		ImGui::MenuItem(T("CHD Convert"), nullptr, false, false);
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-			ImGui::SetTooltip("%s", T("CHD conversion is not available yet."));
+		if (ImGui::MenuItem(T("CHD Convert")))
+			openChdSystemSettings();
 
 		if (ImGui::MenuItem(T("Assembly Debugger"), nullptr, assembly_debugger::active(), assembly_debugger::available()))
 			gui_open_debugger();

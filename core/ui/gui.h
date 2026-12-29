@@ -58,6 +58,8 @@ bool gui_is_menu_touch_target(float x, float y);
 void gui_set_mouse_button(int button, bool pressed, bool touchscreen, bool harnessInput = false);
 void gui_set_mouse_wheel(float delta);
 void gui_cancel_mouse_input();
+void gui_gamepad_button(u32 button, bool pressed);
+void gui_wait_for_menu_input(std::chrono::steady_clock::time_point deadline);
 void gui_set_insets(int left, int right, int top, int bottom);
 void gui_stop_game(const std::string& message = "", bool allowAutoSave = true);
 void gui_request_exit_to_library();

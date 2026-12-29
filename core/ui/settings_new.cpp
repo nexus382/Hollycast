@@ -593,6 +593,8 @@ static const char* GetTabHelpText(SettingsTab tab)
 #endif
 	case SettingsTab::Advanced:
 		return T("Power-user options, debugging, underclocking, overlays, and developer tools. Highlight or select a setting for deeper explanations.");
+	case SettingsTab::ChdSystem:
+		return T("Convert extracted disc images to CHD or compare compression profiles.");
 	case SettingsTab::About:
 		return T("Project information, links, license details, and credits.");
 	case SettingsTab::Count:
@@ -1259,7 +1261,7 @@ static void manageSinglePath(const char* label, config::Option<std::string, fals
 #ifdef __ANDROID__
 	if (openPopup)
 	{
-		const char *mimeType = extension == ".xml" ? "application/xml" : "*/*";
+		const char *mimeType = extension == "xml" ? "application/xml" : "*/*";
 		const StoragePopupResult storageResult = select_storage_popup(!selectFile, false, popupName, [&pathOption](bool cancelled, const std::string& selection) {
 			if (!cancelled)
 			{
@@ -1616,6 +1618,7 @@ static const SettingsTabInfo kSettingsTabs[] = {
 	{ "RetroAchievements", ICON_FA_TROPHY, "Achievement tracking, sounds, and notifications." },
 #endif
 	{ "Advanced", ICON_FA_SLIDERS, "Power-user and developer options." },
+	{ "CHD Convert", ICON_FA_COMPACT_DISC, "Convert disc images and compare compression profiles." },
 	{ "About", ICON_FA_CIRCLE_INFO, "Version, credits and project information." },
 };
 #ifdef USE_RACHIEVEMENTS
@@ -2241,6 +2244,9 @@ static void renderContentArea()
 #endif
 	case SettingsTab::Advanced:
 		renderAdvancedTab();
+		break;
+	case SettingsTab::ChdSystem:
+		renderChdSystemTab();
 		break;
 	case SettingsTab::About:
 		renderAboutTab();
@@ -3647,6 +3653,29 @@ static void renderSettingsContentTab(SettingsTab tab)
 	// ========================================
 	// Library Section
 	// ========================================
+	RenderGeneralToggleSettingRow(
+		"LibraryShowSystemSelectors",
+		ICON_FA_GAMEPAD,
+		T("Show system selectors"),
+		T("Show a separate filter button for each system in the game library."),
+		config::LibraryShowSystemSelectors.get(),
+		[](bool enabled) { config::LibraryShowSystemSelectors.set(enabled); SaveSettings(); },
+		T("Show system selectors\n"
+			"Leave this off to see ROMs from every system together in All Games. "
+			"Search, Continue Playing and Favourites are always available."));
+	RenderGeneralToggleSettingRow(
+		"LibraryScanOnStartup",
+		ICON_FA_ARROWS_ROTATE,
+		T("Scan for ROMs on startup"),
+		T("Check content folders for new ROMs when Hollycast opens."),
+		config::LibraryScanOnStartup.get(),
+		[](bool enabled) { config::LibraryScanOnStartup.set(enabled); SaveSettings(); },
+		T("Scan for ROMs on startup\n"
+			"Turn this off to open the library from the last completed scan. Use Rescan Content to find new ROMs "
+			"or populate the library if there is no saved scan. Takes effect the next time you open Hollycast."));
+	if (ImGui::Button(T("Rescan Content")))
+		gui_refresh_files();
+
 	if (RenderCollapsingHeader("LibraryThemeSection", ICON_FA_SWATCHBOOK, T("Library Themes"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		// Installed library themes package a palette and a library layout. These controls affect
@@ -5201,7 +5230,10 @@ void renderAdvancedTab()
 			T("Log to File"),
 			T("Save log output to file"),
 			logToFileValue,
-			[](bool enabled) { cfgSaveBool("log", "LogToFile", enabled); },
+			[](bool enabled) {
+				cfgSaveBool("log", "LogToFile", enabled);
+				SaveSettings();
+			},
 			T(
 				"Log to File\n"
 				"Saves log output to a file on disk.\n\n"

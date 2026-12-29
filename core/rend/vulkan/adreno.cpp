@@ -1,5 +1,6 @@
 /*
 	Copyright 2024 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -25,186 +26,249 @@
 #include "json.hpp"
 using namespace nlohmann;
 #include "archive/ZipArchive.h"
-#include "oslib/directory.h"
 #include "oslib/storage.h"
 #include "stdclass.h"
-#include "oslib/i18n.h"
+#include <sys/stat.h>
+#include <cstring>
+#include <tuple>
+#include <algorithm>
+#include <android/api-level.h>
+#include <elf.h>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <set>
 
 std::string getNativeLibraryPath();
 std::string getFilesPath();
 
-const std::string DRIVER_PATH = "/gpu_driver/";
-static void *libvulkanHandle;
+namespace {
+namespace fs = std::filesystem;
+config::Option<std::string, false> driverId("rend.CustomGpuDriverId");
+void *libvulkanHandle;
+std::mutex driverMutex;
+GpuDriverInfo activeDriver;
 
-static json loadDriverMeta()
+fs::path driverRoot()
 {
-	std::string fullPath = getFilesPath() + DRIVER_PATH + "meta.json";
-	FILE *f = nowide::fopen(fullPath.c_str(), "rt");
-	if (f == nullptr) {
-		WARN_LOG(RENDERER, "Can't open %s", fullPath.c_str());
-		return json{};
-	}
-	std::string content(4096, '\0');
-	size_t l = fread(content.data(), 1, content.size(), f);
-	fclose(f);
-	if (l <= 0) {
-		WARN_LOG(RENDERER, "Can't read %s", fullPath.c_str());
-		return json{};
-	}
-	content.resize(l);
-	try {
-		return json::parse(content);
-	} catch (const json::exception& e) {
-		WARN_LOG(COMMON, "Corrupted meta.json file: %s", e.what());
-		return json{};
-	}
+	return fs::path(getFilesPath()) / "gpu_driver";
 }
 
-static std::string getLibraryName()
+bool validName(const std::string& name)
 {
-	json v = loadDriverMeta();
-	std::string name;
-	try {
-		v.at("libraryName").get_to(name);
-	} catch (const json::exception& e) {
+	return !name.empty() && name.front() != '.' && name.size() <= 255
+			&& name.find_first_of("/\\:") == std::string::npos && name.find('\0') == std::string::npos;
+}
+
+struct DriverPackage
+{
+	GpuDriverInfo info;
+	std::string library;
+};
+
+DriverPackage readPackage(const fs::path& dir, const std::string& id)
+{
+	std::error_code ec;
+	if (fs::file_size(dir / "meta.json", ec) > 64 * 1024 || ec)
+		throw FlycastException("Missing or oversized driver meta.json.");
+	std::ifstream metadata(dir / "meta.json");
+	const auto j = json::parse(metadata, nullptr, false);
+	if (!j.is_object())
+		throw FlycastException("Invalid driver meta.json.");
+	DriverPackage package;
+	try
+	{
+		package.info = {id, j.at("name").get<std::string>(), j.value("description", ""),
+				j.value("vendor", ""), j.value("driverVersion", "")};
+		package.library = j.at("libraryName").get<std::string>();
+		if (j.value("minApi", 0) > android_get_device_api_level())
+			throw FlycastException("This driver requires a newer Android version.");
 	}
-	return name;
+	catch (const json::exception&)
+	{
+		throw FlycastException("Invalid driver metadata fields.");
+	}
+	if (package.info.name.empty() || !validName(package.library) || fs::path(package.library).extension() != ".so")
+		throw FlycastException("Invalid driver name or library.");
+	std::ifstream library(dir / package.library, std::ios::binary);
+	Elf64_Ehdr header{};
+	if (!library.read(reinterpret_cast<char *>(&header), sizeof(header))
+			|| std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 || header.e_ident[EI_CLASS] != ELFCLASS64
+			|| header.e_ident[EI_DATA] != ELFDATA2LSB || header.e_machine != EM_AARCH64 || header.e_type != ET_DYN)
+		throw FlycastException("The ZIP must contain an Android ARM64 driver library.");
+	return package;
+}
+
+fs::path driverDirectory(const std::string& id)
+{
+	if (id == "legacy")
+		return driverRoot();
+	if (id.compare(0, 7, "driver-") != 0 || !validName(id))
+		throw FlycastException("Invalid installed driver ID.");
+	return driverRoot() / id;
+}
+} // namespace
+
+std::string selectedGpuDriver()
+{
+	if (driverId.get().empty())
+		return config::CustomGpuDriver ? "legacy" : "";
+	return driverId.get() == "system" ? "" : driverId.get();
+}
+
+void selectGpuDriver(const std::string& id)
+{
+	if (!id.empty())
+		readPackage(driverDirectory(id), id);
+	driverId = id.empty() ? "system" : id;
+}
+
+std::string activeGpuDriver()
+{
+	std::lock_guard<std::mutex> lock(driverMutex);
+	return activeDriver.id;
+}
+
+std::vector<GpuDriverInfo> listGpuDrivers()
+{
+	std::vector<GpuDriverInfo> result;
+	auto add = [&](const std::string& id) {
+		try {
+			result.push_back(readPackage(driverDirectory(id), id).info);
+		} catch (const std::exception& e) {
+			WARN_LOG(RENDERER, "Skipping GPU driver %s: %s", id.c_str(), e.what());
+		}
+	};
+	std::error_code ec;
+	const auto root = driverRoot();
+	if (fs::is_regular_file(root / "meta.json", ec))
+		add("legacy");
+	for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
+	{
+		const auto id = it->path().filename().string();
+		if (id.compare(0, 7, "driver-") == 0 && it->is_directory(ec))
+			add(id);
+	}
+	std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+		return std::tie(a.name, a.version) < std::tie(b.name, b.version);
+	});
+	return result;
 }
 
 PFN_vkGetInstanceProcAddr loadVulkanDriver()
 {
-	// If the user has selected a custom driver, try to load it
-	if (config::CustomGpuDriver)
+	const auto id = selectedGpuDriver();
+	if (!id.empty())
 	{
-		std::string libName = getLibraryName();
-		if (!libName.empty())
+		try
 		{
-			std::string driverPath = getFilesPath() + DRIVER_PATH;
-			std::string tmpLibDir = getFilesPath() + "/tmp/";
-			mkdir(tmpLibDir.c_str(), 0755);
-			//std::string redirectDir = get_writable_data_path("");
-			libvulkanHandle = adrenotools_open_libvulkan(
-					RTLD_NOW | RTLD_LOCAL,
-					ADRENOTOOLS_DRIVER_CUSTOM /* | ADRENOTOOLS_DRIVER_FILE_REDIRECT */,
-					tmpLibDir.c_str(),
-					getNativeLibraryPath().c_str(),
-					driverPath.c_str(),
-					libName.c_str(),
-					nullptr, //redirectDir.c_str(),
-					nullptr);
-			if (libvulkanHandle == nullptr) {
-				char *error = dlerror();
-				WARN_LOG(RENDERER, "Failed to load custom Vulkan driver %s%s: %s", driverPath.c_str(), libName.c_str(), error ? error : "");
+			const auto dir = driverDirectory(id);
+			const auto package = readPackage(dir, id);
+			const auto tmp = getFilesPath() + "/tmp/";
+			mkdir(tmp.c_str(), 0700);
+			libvulkanHandle = adrenotools_open_libvulkan(RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM,
+					tmp.c_str(), getNativeLibraryPath().c_str(), (dir.string() + "/").c_str(),
+					package.library.c_str(), nullptr, nullptr);
+			if (libvulkanHandle)
+			{
+				auto proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(libvulkanHandle, "vkGetInstanceProcAddr"));
+				if (proc)
+				{
+					std::lock_guard<std::mutex> lock(driverMutex);
+					activeDriver = package.info;
+					return proc;
+				}
+				unloadVulkanDriver();
 			}
+			WARN_LOG(RENDERER, "Unable to load custom driver %s. Using system Vulkan.", id.c_str());
 		}
-	}
-	if (libvulkanHandle == nullptr)
-	{
-		libvulkanHandle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-		if (libvulkanHandle == nullptr)
+		catch (const std::exception& e)
 		{
-			char *error = dlerror();
-			WARN_LOG(RENDERER, "Failed to load system Vulkan driver: %s", error ? error : "");
-			return nullptr;
+			WARN_LOG(RENDERER, "Using system Vulkan: %s", e.what());
 		}
 	}
-
+	libvulkanHandle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+	if (!libvulkanHandle)
+	{
+		ERROR_LOG(RENDERER, "Failed to load system Vulkan driver");
+		return nullptr;
+	}
 	return reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(libvulkanHandle, "vkGetInstanceProcAddr"));
 }
 
 void unloadVulkanDriver()
 {
-	if (libvulkanHandle != nullptr) {
+	if (libvulkanHandle)
+	{
 		dlclose(libvulkanHandle);
 		libvulkanHandle = nullptr;
 	}
+	std::lock_guard<std::mutex> lock(driverMutex);
+	activeDriver = {};
 }
 
-bool getCustomGpuDriverInfo(std::string& name, std::string& description, std::string& vendor, std::string& version)
+GpuDriverInfo activeGpuDriverInfo()
 {
-	json j = loadDriverMeta();
-	try {
-		j.at("name").get_to(name);
-	} catch (const json::exception& e) {
-		return false;
-	}
-	try {
-		j.at("description").get_to(description);
-	} catch (const json::exception& e) {
-		description = "";
-	}
-	try {
-		j.at("vendor").get_to(vendor);
-	} catch (const json::exception& e) {
-		vendor = "";
-	}
-	try {
-		j.at("driverVersion").get_to(version);
-	} catch (const json::exception& e) {
-		version = "";
-	}
-
-	return true;
+	std::lock_guard<std::mutex> lock(driverMutex);
+	return activeDriver;
 }
 
-void uploadCustomGpuDriver(const std::string& zipPath)
+std::string installGpuDriver(const std::string& zipPath)
 {
-	hostfs::File *zipf = hostfs::storage().openFile(zipPath, "r");
-	if (zipf == nullptr)
-		throw FlycastException(i18n::Ts("Can't open zip file"));
 	ZipArchive archive;
-	if (!archive.Open(zipf))
-		throw FlycastException(i18n::Ts("Invalid zip file"));
-	std::string fullPath = getFilesPath() + DRIVER_PATH;
-	flycast::mkdir(fullPath.c_str(), 0755);
-	// Clean driver directory
-	DIR *dir = flycast::opendir(fullPath.c_str());
-	if (dir != nullptr)
+	auto *file = hostfs::storage().openFile(zipPath, "rb");
+	if (!file || !archive.Open(file))
+		throw FlycastException("Cannot open driver ZIP.");
+	const auto count = archive.entryCount();
+	if (count <= 0 || count > 64)
+		throw FlycastException("Expected a driver ZIP with 1 to 64 files.");
+
+	const auto root = driverRoot();
+	fs::create_directories(root);
+	// Publish only after the complete ZIP and its ARM64 library have passed validation.
+	auto staging = (root / ".install-XXXXXX").string();
+	if (!mkdtemp(staging.data()))
+		throw FlycastException("Cannot create the driver installation folder.");
+	try
 	{
-		while (true)
+		std::set<std::string> names;
+		size_t remaining = 256 * 1024 * 1024;
+		for (zip_int64_t i = 0; i < count; i++)
 		{
-			dirent *direntry = flycast::readdir(dir);
-			if (direntry == nullptr)
-				break;
-			std::string name = direntry->d_name;
-			if (name == "." || name == "..")
-				continue;
-			name = fullPath + name;
-			unlink(name.c_str());
+			std::unique_ptr<ArchiveFile> entry(archive.OpenFileByIndex(i));
+			if (!entry || !entry->getName() || !validName(entry->getName())
+					|| !names.insert(entry->getName()).second || entry->length() > remaining)
+				throw FlycastException("Expected a flat driver ZIP with unique files under 256 MiB.");
+			std::ofstream output(fs::path(staging) / entry->getName(), std::ios::binary);
+			size_t left = entry->length();
+			remaining -= left;
+			u8 buffer[64 * 1024];
+			while (left)
+			{
+				const auto bytes = entry->Read(buffer, std::min(left, sizeof(buffer)));
+				if (!bytes || bytes > sizeof(buffer) || bytes > left)
+					throw FlycastException("Cannot read driver ZIP.");
+				if (!output.write(reinterpret_cast<const char *>(buffer), bytes))
+					throw FlycastException("Cannot write driver files.");
+				left -= bytes;
+			}
+			output.close();
+			if (!output || entry->Read(buffer, 1) != 0)
+				throw FlycastException("Incomplete or corrupt driver ZIP.");
 		}
+		const auto id = "driver-" + staging.substr(staging.size() - 6);
+		const auto package = readPackage(staging, id);
+		for (const auto& driver : listGpuDrivers())
+			if (driver.name == package.info.name && driver.version == package.info.version && driver.vendor == package.info.vendor)
+				throw FlycastException("This driver version is already installed.");
+		fs::rename(staging, root / id);
+		return id;
 	}
-	// Extract and save files
-	for (size_t i = 0; ; i++)
+	catch (...)
 	{
-		ArchiveFile *afile = archive.OpenFileByIndex(i);
-		if (afile == nullptr)
-			break;
-		FILE *f = fopen((fullPath + afile->getName()).c_str(), "wb");
-		if (f == nullptr) {
-			delete afile;
-			throw FlycastException(i18n::Ts("Can't save files"));
-		}
-		u8 buf[8_KB];
-		while (true)
-		{
-			u32 len = afile->Read(buf, sizeof(buf));
-			if (len < 0)
-			{
-				fclose(f);
-				delete afile;
-				throw FlycastException(i18n::Ts("Can't read zip"));
-			}
-			if (len == 0)
-				break;
-			if (fwrite(buf, 1, len, f) != len)
-			{
-				fclose(f);
-				delete afile;
-				throw FlycastException(i18n::Ts("Can't save files"));
-			}
-		}
-		fclose(f);
-		delete afile;
+		std::error_code ec;
+		fs::remove_all(staging, ec);
+		throw;
 	}
 }
 
