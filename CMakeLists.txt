@@ -722,12 +722,25 @@ find_package(PkgConfig)
 
 if(NOT WITH_SYSTEM_ZLIB)
     option(ZLIB_BUILD_EXAMPLES "Enable Zlib Examples" OFF)
-    add_subdirectory("core/deps/libchdr/deps/zlib-1.3.1" EXCLUDE_FROM_ALL)
+	set(ZLIB_RELATIVE_PATH "core/deps/libchdr/deps/zlib-1.3.1")
+	set(zlib_source "${CMAKE_CURRENT_SOURCE_DIR}/${ZLIB_RELATIVE_PATH}")
+	if(ANDROID)
+		# Gradle configures ABIs in parallel. Give each its own sources so zlib's
+		# CMake script never renames the shared zconf.h in the submodule.
+		set(zlib_private_source "${CMAKE_CURRENT_BINARY_DIR}/zlib-src")
+		file(GLOB zlib_inputs RELATIVE "${zlib_source}"
+			"${zlib_source}/*.c" "${zlib_source}/*.h" "${zlib_source}/*.cmakein" "${zlib_source}/test/*.c")
+		list(REMOVE_ITEM zlib_inputs zconf.h)
+		foreach(input IN ITEMS CMakeLists.txt zlib.map zlib.3 win32/zlib1.rc ${zlib_inputs})
+			configure_file("${zlib_source}/${input}" "${zlib_private_source}/${input}" COPYONLY)
+		endforeach()
+		set(zlib_source "${zlib_private_source}")
+	endif()
+	add_subdirectory("${zlib_source}" "${ZLIB_RELATIVE_PATH}" EXCLUDE_FROM_ALL)
 	set_target_properties(zlibstatic PROPERTIES POSITION_INDEPENDENT_CODE ON)
 	target_link_libraries(${PROJECT_NAME} PRIVATE zlibstatic)
 	# help libzip find the package
-	set(ZLIB_RELATIVE_PATH "core/deps/libchdr/deps/zlib-1.3.1")
-	set(ZLIB_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${ZLIB_RELATIVE_PATH}" "${CMAKE_CURRENT_BINARY_DIR}/${ZLIB_RELATIVE_PATH}")
+	set(ZLIB_INCLUDE_DIR "${zlib_source}" "${CMAKE_CURRENT_BINARY_DIR}/${ZLIB_RELATIVE_PATH}")
 endif()
 
 if(PKG_CONFIG_FOUND AND USE_HOST_LIBCHDR)

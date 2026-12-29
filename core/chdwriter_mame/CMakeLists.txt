@@ -81,6 +81,11 @@ if(NOT TARGET FLAC::FLAC)
 	if(WIN32)
 		# Static libcdio also exports fopen_utf8. Keep FLAC's copy private to FLAC.
 		target_compile_definitions(FLAC PRIVATE fopen_utf8=hollycast_flac_fopen_utf8)
+	elseif(ANDROID AND CMAKE_SIZEOF_VOID_P EQUAL 4 AND CMAKE_SYSTEM_VERSION LESS 24)
+		# The NDK exposes weak API 24 seek declarations that clash with FLAC's
+		# pre-24 fseek/ftell fallback. Only FLAC uses these stdio offsets. The
+		# CHD writer supplies stream callbacks and keeps its own 64-bit offsets.
+		target_compile_definitions(FLAC PRIVATE _FILE_OFFSET_BITS=32)
 	endif()
 endif()
 
