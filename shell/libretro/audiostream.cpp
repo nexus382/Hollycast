@@ -1,5 +1,6 @@
 /*
     This file is part of Flycast.
+    Portions Copyright 2026 The Hollycast Authors
 
     Flycast is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -59,6 +60,13 @@ static bool drop_samples = true;
 
 static int16_t *audio_out_buffer = nullptr;
 
+static void reset_swap_detection()
+{
+	audio_samples_per_frame_avg = 0.0f;
+	vsync_swap_interval_last = 1;
+	vsync_swap_interval_conter = 0;
+}
+
 void retro_audio_init(void)
 {
 	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
@@ -83,9 +91,7 @@ void retro_audio_init(void)
 
 	drop_samples = false;
 
-	audio_samples_per_frame_avg = 0.0f;
-	vsync_swap_interval_last = 1;
-	vsync_swap_interval_conter = 0;
+	reset_swap_detection();
 }
 
 void retro_audio_deinit(void)
@@ -102,15 +108,15 @@ void retro_audio_deinit(void)
 
 	drop_samples = true;
 
-	audio_samples_per_frame_avg = 0.0f;
-	vsync_swap_interval_last = 1;
-	vsync_swap_interval_conter = 0;
+	reset_swap_detection();
 }
 
-void retro_audio_flush_buffer(void)
+void retro_audio_flush_buffer(bool resetTiming)
 {
 	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
 	audio_buffer_idx = 0;
+	if (resetTiming)
+		reset_swap_detection();
 
 	/* We are manually 'resetting' the audio buffer
 	 * -> any 'drop samples' lock can be released */

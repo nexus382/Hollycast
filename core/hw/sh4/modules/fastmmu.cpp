@@ -25,6 +25,7 @@
 
 #ifdef FAST_MMU
 
+#include "emulator.h"
 #include "hw/sh4/sh4_mem.h"
 
 extern TLB_Entry UTLB[64];
@@ -234,6 +235,8 @@ void UTLB_Sync(u32 entry)
 			mmuOn = true;
 			NOTICE_LOG(SH4, "Enabling on-demand Full MMU support");
 			mmu_set_state();
+			// Blocks compiled before this mapping bypass address translation.
+			emu.getSh4Executor()->ResetCache();
 		}
 	}
 }

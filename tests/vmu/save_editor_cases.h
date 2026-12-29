@@ -124,7 +124,7 @@ inline void allocation()
 	check(!inspect(malformed).editable(), "unknown protection flag disables edits");
 	rejects([&] { copyTo(malformed, pos, a); });
 	rejects([&] { copyTo(b, e.offset, malformed); });
-	rejects([&] { erase(malformed, pos); });
+	rejects([&] { vmu_editor::erase(malformed, pos); });
 	rejects([&] { writeDci(prot); });
 	rejects([&] { writePair(prot, "R"); });
 	prot.record[1] = 0x01;
@@ -139,7 +139,7 @@ inline void damaged()
 	put16(&cycle[254 * 512 + 199 * 2], 199);
 	check(!inspect(cycle).editable() && inspect(cycle).entries.size() == 1, "cycle visible, not writable");
 	rejects([&] { extract(cycle, row.offset); });
-	rejects([&] { erase(cycle, row.offset); });
+	rejects([&] { vmu_editor::erase(cycle, row.offset); });
 	auto badDir = good;
 	put16(&badDir[254 * 512 + 253 * 2], 253);
 	check(!inspect(badDir).editable(), "system directory cycle");
