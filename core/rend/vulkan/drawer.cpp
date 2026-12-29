@@ -27,6 +27,7 @@
 #ifndef LIBRETRO
 #include "cfg/final_scaling.h"
 #include "cfg/frame_generation.h"
+#include "framegen_pacing.h"
 #include "fast_hud.h"
 #endif
 
@@ -839,7 +840,8 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 #ifdef HOLLYCAST_HAVE_FG
 		if (frameRendered)
 			geometryMotion.reset(); // The previous image was never presented.
-		protectFrameGenHud = framegen::enabled() && config::FrameGenHud && !stereo && !emulateFramebuffer && !config::Rotate90;
+		protectFrameGenHud = framegen::enabled() && FrameGenPacing::is30Fps(targetMs)
+				&& !stereo && !emulateFramebuffer && !config::Rotate90;
 		if (protectFrameGenHud)
 			GetContext()->GetFrameGenHud().fill(0);
 #endif

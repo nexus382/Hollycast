@@ -14,18 +14,17 @@ public:
 	using Clock = std::chrono::steady_clock;
 	enum class BudgetSample { None, Software, Swappy };
 
-	static bool eligible(double frameTimeMs, bool automatic, int maxFps, double refreshHz, bool vsync)
+	static bool is30Fps(double frameTimeMs)
 	{
-		if (!(frameTimeMs > 0 && frameTimeMs <= 100)
-				|| (maxFps != 60 && maxFps != 90 && maxFps != 120))
-			return false;
-		const double fps = 1000.0 / frameTimeMs;
-		if (automatic && std::abs(fps - 30) > 0.5 && std::abs(fps - 25) > 0.5)
-			return false;
-		// The ceiling never changes the emulated clock or adds extra copies.
-		// Allow fractional NTSC rates and rounded display mode reports.
-		return 2 * fps <= maxFps + 0.5
-				&& (!vsync || (std::isfinite(refreshHz) && 2 * fps <= refreshHz + 0.5));
+		// Include fractional NTSC rates without interpolating other cadences.
+		return frameTimeMs > 0 && std::abs(1000.0 / frameTimeMs - 30.0) <= 0.25;
+	}
+
+	static bool eligible(double frameTimeMs, double refreshHz, bool vsync)
+	{
+		// A synchronized display must fit both pictures, allowing for rounding.
+		return is30Fps(frameTimeMs)
+				&& (!vsync || (std::isfinite(refreshHz) && 2000.0 / frameTimeMs <= refreshHz + 0.5));
 	}
 
 	// Swappy rounds a fractional number of refresh cycles up, which can slow
@@ -40,7 +39,7 @@ public:
 
 	// True means this real image must seed fresh provider history. A missing
 	// real present or a change of cadence also breaks the interpolation pair.
-	bool begin(double frameTimeMs, Clock::time_point now, bool fixed = false)
+	bool begin(double frameTimeMs, Clock::time_point now)
 	{
 		if (!(frameTimeMs > 0 && frameTimeMs <= 100))
 		{
@@ -48,11 +47,10 @@ public:
 			return true;
 		}
 		const auto half = std::chrono::nanoseconds(std::llround(frameTimeMs * 500000.0));
-		const bool restart = state != State::Ready || fixed != fixedPacing
+		const bool restart = state != State::Ready
 				|| std::chrono::abs(half - interval) > interval / 100
 				|| now < lastReal || now - lastReal > half * 3;
 		interval = half;
-		fixedPacing = fixed;
 		late = false;
 		if (restart)
 		{
@@ -80,10 +78,9 @@ public:
 	{
 		if (state != State::Pending)
 			return;
-		// Auto shares a late midpoint's error between the two adjacent gaps.
-		// Preserve the long-term phase in either mode and never catch up by
+		// Share a late midpoint's error between the adjacent gaps without
 		// immediately submitting the real frame after a blocking present.
-		const auto correction = fixedPacing ? Clock::duration::zero() : (now - *midpoint) / 2;
+		const auto correction = (now - *midpoint) / 2;
 		real = std::max(*midpoint + interval + correction, now + interval / 2);
 		state = State::Paired;
 	}
@@ -143,7 +140,6 @@ private:
 
 	enum class State { Empty, Seeding, Ready, Pending, Paired };
 	State state = State::Empty;
-	bool fixedPacing = false;
 	bool previousSwappyPair = false;
 	bool late = false;
 	bool limited = false;

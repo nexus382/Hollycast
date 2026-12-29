@@ -142,81 +142,15 @@ inline const char *outputEdgeHelp()
 }
 
 #ifdef HOLLYCAST_HAVE_FG
-inline Choices<2> frameGenMode()
+inline Choices<3> frameGenPreset()
 {
 	return {
-		T("Choose which game frame rates can use an extra picture."),
-		{ T("Auto"), T("On") },
+		T("Insert one estimated frame between game frames in 30 FPS Dreamcast games. Game speed and input sampling stay the same. Fast motion can leave trails and controls may feel delayed."),
+		{ T("Off"), T("Performance"), T("Quality") },
 		{
-			T("Smooth games running around 30 FPS to about 60 FPS. Leave 60 FPS games alone."),
-			T("Also allow 60 FPS games to reach 120 FPS. Set Target FPS to 120 and use a display that can show the extra frames.")
-		}
-	};
-}
-
-inline Choices<3> frameGenTarget()
-{
-	return {
-		T("Set the output ceiling for frame generation. Each game frame can produce at most one extra frame."),
-		{ T("60 FPS"), T("90 FPS"), T("120 FPS") },
-		{
-			T("Start here for 30 FPS games on a 60 Hz display. Games already running at 60 FPS keep their original frames."),
-			T("Allow doubling up to 90 FPS. A 30 FPS game still tops out at 60 FPS."),
-			T("Allow doubling up to 120 FPS. Choose On for 60 FPS games and use a 120 Hz or faster display.")
-		}
-	};
-}
-
-
-inline Choices<3> frameGenQuality()
-{
-	return {
-		T("Balance detail in generated frames against GPU time."),
-		{ T("Performance"), T("Balanced"), T("Quality") },
-		{
-			T("Reduce GPU work. Try this first if the real frame rate drops when generation starts."),
-			T("Use a middle ground between detail and GPU cost. Start here for 30 FPS games."),
-			T("Spend more GPU time on moving detail. Check that the real frame rate stays steady.")
-		}
-	};
-}
-
-inline const char *frameGenLowPowerHelp()
-{
-	return T("Use larger 28-pixel tiles and a shorter motion search. This saves GPU time but can miss fine moving edges. Turn it off to restore your quality and motion settings.");
-}
-
-inline Choices<3> frameGenMotion()
-{
-	return {
-		T("Choose how to track moving objects between game frames."),
-		{ T("Auto"), T("Standard"), T("Enhanced") },
-		{
-			T("Choose motion estimation based on the generation quality setting."),
-			T("Use a simpler search to reduce GPU work. Fast movement can leave trails."),
-			T("Spend more time tracking motion. Try this if edges break up during fast camera pans.")
-		}
-	};
-}
-
-inline const char *frameGenHudHelp()
-{
-	return T("Keep detected scores, timers and other fixed graphics steady. Turn this off if parts of the scenery appear stuck.");
-}
-
-inline const char *frameGenProtectionHelp()
-{
-	return T("Raise protection to reduce ghosting where motion is uncertain. Lower it for smoother movement if edges look stable.");
-}
-
-inline Choices<2> frameGenPacing()
-{
-	return {
-		T("Control software pacing for generated and real frames. On Android, native Swappy pacing takes precedence when active."),
-		{ T("Automatic"), T("Fixed") },
-		{
-			T("Adjust presentation timing when a frame runs late. Start here if the game frame rate varies."),
-			T("Keep a regular interval between presentations. Try this when the game runs at a steady speed.")
+			T("Show only the frames drawn by the game. Choose this for the lowest input delay."),
+			T("Use a shorter motion search and larger areas to reduce GPU work. Try this if Quality causes uneven motion."),
+			T("Track smaller details and use depth when available. Start here for moving characters and thin edges. This uses more GPU time.")
 		}
 	};
 }
@@ -224,7 +158,7 @@ inline Choices<2> frameGenPacing()
 inline Choices<6> frameGenDebug()
 {
 	return {
-		T("Inspect Portable interpolation during gameplay. Choose Normal to return to regular playback."),
+		T("Inspect generated frames on side B of the live comparison. Choose Normal to see regular playback."),
 		{ T("Normal"), T("Generated frames only"), T("Motion vectors"), T("Motion confidence"),
 		  T("Fallback / held pixels"), T("Interpolation coverage") },
 		{
@@ -234,20 +168,6 @@ inline Choices<6> frameGenDebug()
 			T("Brighter pixels indicate more reliable motion estimates. Dark areas are less certain."),
 			T("Orange marks held pixels. Cyan marks interpolation. Stable areas appear in dim grayscale."),
 			T("Of the pixels that change between game frames, cyan pixels differ from both originals. Orange pixels match an original. Black means unchanged. The percentage estimates the cyan share of changing pixels.")
-		}
-	};
-}
-
-inline Choices<4> frameGenStats()
-{
-	return {
-		T("Show frame rates during gameplay, even with the performance overlay off."),
-		{ T("Off"), T("Real FPS"), T("Generated FPS"), T("Both") },
-		{
-			T("Hide the frame generation counters. A live comparison still shows both rates."),
-			T("Count original game frames presented each second."),
-			T("Count only the extra frames presented each second. Zero means no extra pictures were shown."),
-			T("Show real, generated and total output FPS together. A 30 FPS game can show about 30 real + 30 generated for 60 FPS.")
 		}
 	};
 }
@@ -275,22 +195,8 @@ inline bool locked(const config::Option<int, false>& setting)
 	if (&setting == &config::FinalEdgeAA)
 		return !config::isTransient("config", "rend.FinalEdgeAA");
 #ifdef HOLLYCAST_HAVE_FG
-	if (&setting == &config::FrameGenMode)
-		return !config::isTransient("config", "rend.FrameGenMode");
-	if (&setting == &config::FrameGenTarget)
-		return !config::isTransient("config", "rend.FrameGenTarget");
 	if (&setting == &config::FrameGenQuality)
 		return !config::isTransient("config", "rend.FrameGenQuality");
-	if (&setting == &config::FrameGenMotion)
-		return !config::isTransient("config", "rend.FrameGenMotion");
-	if (&setting == &config::FrameGenProtection)
-		return !config::isTransient("config", "rend.FrameGenProtection");
-	if (&setting == &config::FrameGenPacing)
-		return !config::isTransient("config", "rend.FrameGenPacing");
-	if (&setting == &config::FrameGenDebug)
-		return !config::isTransient("config", "rend.FrameGenDebug");
-	if (&setting == &config::FrameGenStats)
-		return !config::isTransient("config", "rend.FrameGenStats");
 #endif
 	return true;
 }
@@ -314,8 +220,6 @@ inline bool locked(const config::Option<bool, false>& setting)
 		return !config::isTransient("config", "rend.AMDFrameGeneration");
 	if (&setting == &config::FrameGenLowPower)
 		return !config::isTransient("config", "rend.FrameGenLowPower");
-	if (&setting == &config::FrameGenHud)
-		return !config::isTransient("config", "rend.FrameGenHud");
 #endif
 	return true;
 }

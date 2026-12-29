@@ -1208,14 +1208,12 @@ void draw()
 #ifdef HOLLYCAST_HAVE_FG
 	const int preview = framegen::preview();
 	const bool showFrameGen = framegen::enabled() && isVulkan(config::RendererType) && settings.platform.isConsole();
-	const int frameStats = preview >= 0 ? 3 : showFrameGen ? std::clamp(config::FrameGenStats.get(), 0, 3) : 0;
-	const auto diagnostic = showFrameGen ? framegen::debugView() : framegen::DebugView::Normal;
-	const bool showCoverage = diagnostic == framegen::DebugView::Coverage;
-	const bool trackRates = frameStats != 0 || diagnostic != framegen::DebugView::Normal;
-	const auto rates = trackRates ? framegen::stats() : framegen::Stats {};
-	const char *reason = trackRates && preview != 0 && rates.generatedFps <= 0.f ? framegen::status() : nullptr;
-	if (items == 0 && frameStats == 0 && !showCoverage && !reason)
+	const bool frameStats = preview >= 0 || (showFrameGen && (items & (Fps | OutputFps)) != 0);
+	if (items == 0 && !frameStats)
 		return;
+	const bool showCoverage = framegen::debugView() == framegen::DebugView::Coverage;
+	const auto rates = frameStats ? framegen::stats() : framegen::Stats {};
+	const char *reason = frameStats && preview != 0 && rates.generatedFps <= 0.f ? framegen::status() : nullptr;
 	const float coverage = showCoverage ? framegen::coveragePercent.load(std::memory_order_relaxed) : -1.f;
 #else
 	if (items == 0)
@@ -1249,13 +1247,8 @@ void draw()
 			if (preview >= 0)
 				lines.emplace_back(preview == 0 ? i18n::T("A · Real frames") : i18n::T("B · Frame generation"));
 			char text[128];
-			if (frameStats == 1)
-				std::snprintf(text, sizeof(text), i18n::T("%.1f real FPS"), rates.realFps);
-			else if (frameStats == 2)
-				std::snprintf(text, sizeof(text), i18n::T("%.1f generated FPS"), rates.generatedFps);
-			else
-				std::snprintf(text, sizeof(text), i18n::T("%.1f real + %.1f generated | %.1f FPS"),
-						rates.realFps, rates.generatedFps, rates.presentedFps);
+			std::snprintf(text, sizeof(text), i18n::T("%.1f real + %.1f generated | %.1f FPS"),
+					rates.realFps, rates.generatedFps, rates.presentedFps);
 			lines.emplace_back(text);
 		}
 		if (reason && *reason)

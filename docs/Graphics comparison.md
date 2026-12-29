@@ -15,9 +15,9 @@ During offline play, open the pause menu and choose **Compare Graphics**. You ca
 
 ## Compare frame generation live
 
-For a Vulkan Dreamcast game, choose **Compare frame generation live**. A shows real frames and B enables generation. The sides switch every four seconds or when you press **Graphics A/B (Flip)**. Pause to stop. This resumes gameplay with the original video settings and discards unsaved comparison edits.
+For a 30 FPS Vulkan Dreamcast game, choose **Compare frame generation live**. A shows real frames and B uses the last selected frame generation preset (Quality by default). The sides switch every four seconds or when you press **Graphics A/B (Flip)**. Pause to stop. This resumes gameplay with the original video settings and discards unsaved comparison edits.
 
-Use **Frame Generation Diagnostics (B)** before starting to inspect [generated frames, motion and coverage](Frame%20generation.md#inspect-generated-frames). The selection applies only to the live B view. It leaves your saved diagnostics setting and paused profiles unchanged.
+Use **Frame Generation Diagnostics (B)** before starting to inspect [generated frames, motion and coverage](Frame%20generation.md#inspect-generated-frames). The selection applies only to the live B view. It leaves normal gameplay and paused profiles unchanged.
 
 ## Saving settings
 

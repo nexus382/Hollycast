@@ -51,26 +51,59 @@ TEST_F(GraphicsProfileTest, EmptyBankAndNonGraphicsChangesAreIgnored)
 }
 
 #ifdef HOLLYCAST_HAVE_FG
-TEST_F(GraphicsProfileTest, PortableLowPowerPreservesQualityAndMotionSettings)
+TEST_F(GraphicsProfileTest, FrameGenerationPresetsStayIndependentOfScalingProfiles)
 {
-	const bool initial = config::FrameGenLowPower.get();
+	using framegen::Preset;
+	const bool enabled = config::FrameGeneration.get();
+	const bool lowPower = config::FrameGenLowPower.get();
 	const int quality = config::FrameGenQuality.get();
-	const int motion = config::FrameGenMotion.get();
-	config::FrameGenQuality.set(1);
-	config::FrameGenMotion.set(2);
-	config::FrameGenLowPower.set(true);
-	EXPECT_EQ(0, framegen::portableQuality());
-	EXPECT_EQ(1, config::FrameGenQuality.get());
-	EXPECT_EQ(2, config::FrameGenMotion.get());
-	EXPECT_EQ(std::string::npos, Profile::serializeCurrent("Game").find("rend.FrameGenLowPower"));
+
+	framegen::setPreset(Preset::Off);
+	EXPECT_EQ(Preset::Off, framegen::preset());
+	EXPECT_FALSE(framegen::enabled());
+	framegen::setPreset(Preset::Performance);
+	EXPECT_TRUE(framegen::enabled());
+	EXPECT_TRUE(framegen::performance());
+	EXPECT_EQ(Preset::Performance, framegen::preset());
+	EXPECT_EQ(std::string::npos, Profile::serializeCurrent("Game").find("rend.FrameGenQuality"));
 	original.apply();
-	EXPECT_TRUE(config::FrameGenLowPower.get());
-	config::FrameGenLowPower.set(false);
-	EXPECT_EQ(1, framegen::portableQuality());
-	EXPECT_EQ(2, config::FrameGenMotion.get());
+	EXPECT_EQ(Preset::Performance, framegen::preset());
+
+	config::FrameGenQuality.set(1); // Former Balanced setting.
+	EXPECT_EQ(Preset::Quality, framegen::preset());
+	config::FrameGenLowPower.set(true);
+	EXPECT_EQ(Preset::Performance, framegen::preset());
+	framegen::setPreset(Preset::Quality);
+	EXPECT_EQ(Preset::Quality, framegen::preset());
+	EXPECT_FALSE(framegen::performance());
+	EXPECT_FALSE(config::FrameGenLowPower.get());
+
+	config::FrameGeneration.set(enabled);
 	config::FrameGenQuality.set(quality);
-	config::FrameGenMotion.set(motion);
-	config::FrameGenLowPower.set(initial);
+	config::FrameGenLowPower.set(lowPower);
+}
+
+TEST_F(GraphicsProfileTest, DiagnosticsOnlyAffectTheGeneratedSideOfLiveComparison)
+{
+	using framegen::DebugView;
+	const bool enabled = config::FrameGeneration.get();
+	const int preview = framegen::preview();
+	const auto debug = framegen::previewDebug.load();
+	config::FrameGeneration.set(false);
+	framegen::previewDebug = DebugView::Coverage;
+	framegen::previewSide = 0;
+	EXPECT_FALSE(framegen::enabled());
+	EXPECT_EQ(DebugView::Normal, framegen::debugView());
+	framegen::previewSide = 1;
+	EXPECT_TRUE(framegen::enabled());
+	EXPECT_EQ(DebugView::Coverage, framegen::debugView());
+	framegen::previewSide = -1;
+	EXPECT_FALSE(framegen::enabled());
+	EXPECT_EQ(DebugView::Normal, framegen::debugView());
+
+	framegen::previewDebug = debug;
+	framegen::previewSide = preview;
+	config::FrameGeneration.set(enabled);
 }
 #endif
 

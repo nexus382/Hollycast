@@ -12,29 +12,28 @@ using Time = FrameGenPacing::Clock::time_point;
 using BudgetSample = FrameGenPacing::BudgetSample;
 constexpr Time start{};
 
-TEST(FrameGenPacingTest, AutoAcceptsPalAndNtscAtHalfRateOnly)
+TEST(FrameGenPacingTest, OnlyGeneratesForThirtyFpsGames)
 {
-	EXPECT_TRUE(FrameGenPacing::eligible(40, true, 60, 50, true));
-	EXPECT_TRUE(FrameGenPacing::eligible(1001.0 / 30, true, 60, 59.94, true));
-	EXPECT_TRUE(FrameGenPacing::eligible(1000.0 / 30, true, 60, 59.94, true));
-	EXPECT_FALSE(FrameGenPacing::eligible(20, true, 120, 120, true));
-	EXPECT_FALSE(FrameGenPacing::eligible(1000.0 / 60, true, 120, 120, true));
-	EXPECT_FALSE(FrameGenPacing::eligible(1000.0 / 27, true, 60, 60, true));
-	EXPECT_FALSE(FrameGenPacing::eligible(0, false, 60, 60, true));
-	EXPECT_FALSE(FrameGenPacing::eligible(std::numeric_limits<double>::quiet_NaN(), false, 60, 60, true));
+	EXPECT_TRUE(FrameGenPacing::eligible(1000.0 / 30, 60, true));
+	EXPECT_TRUE(FrameGenPacing::eligible(1001.0 / 30, 59.94, true));
+	for (int fps : { 24, 25, 27, 29, 31, 45, 50, 60, 90, 120 })
+	{
+		EXPECT_FALSE(FrameGenPacing::eligible(1000.0 / fps, 240, true));
+		EXPECT_FALSE(FrameGenPacing::eligible(1000.0 / fps, 240, false));
+	}
+	EXPECT_FALSE(FrameGenPacing::eligible(0, 60, false));
+	EXPECT_FALSE(FrameGenPacing::eligible(std::numeric_limits<double>::quiet_NaN(), 60, false));
 }
 
-TEST(FrameGenPacingTest, OneMidpointMustFitBothTheCeilingAndFifo)
+TEST(FrameGenPacingTest, BothFramesMustFitTheSynchronizedDisplay)
 {
-	EXPECT_FALSE(FrameGenPacing::eligible(1000.0 / 45, false, 60, 120, true));
-	EXPECT_TRUE(FrameGenPacing::eligible(1000.0 / 45, false, 90, 90, true));
-	EXPECT_FALSE(FrameGenPacing::eligible(20, false, 90, 120, true));
-	EXPECT_TRUE(FrameGenPacing::eligible(20, false, 120, 100, true));
-	EXPECT_TRUE(FrameGenPacing::eligible(1000.0 / 60, false, 120, 119.88, true));
-	EXPECT_FALSE(FrameGenPacing::eligible(1000.0 / 60, false, 120, 60, true));
-	EXPECT_TRUE(FrameGenPacing::eligible(1000.0 / 60, false, 120, 60, false));
-	EXPECT_FALSE(FrameGenPacing::eligible(1000.0 / 60, false, 90, 60, false));
-	EXPECT_FALSE(FrameGenPacing::eligible(1000.0 / 30, false, 60, 0, true));
+	constexpr double frameMs = 1000.0 / 30;
+	EXPECT_TRUE(FrameGenPacing::eligible(frameMs, 59.94, true));
+	EXPECT_TRUE(FrameGenPacing::eligible(frameMs, 120, true));
+	EXPECT_FALSE(FrameGenPacing::eligible(frameMs, 50, true));
+	EXPECT_FALSE(FrameGenPacing::eligible(frameMs, 0, true));
+	EXPECT_FALSE(FrameGenPacing::eligible(frameMs, std::numeric_limits<double>::infinity(), true));
+	EXPECT_TRUE(FrameGenPacing::eligible(frameMs, 0, false));
 }
 
 TEST(FrameGenPacingTest, SwappyNeedsWholeRefreshCycles)
@@ -68,21 +67,18 @@ TEST(FrameGenPacingTest, SeedsThenProducesExactlyOneMidpointPerRealImage)
 	}
 }
 
-TEST(FrameGenPacingTest, AutoSharesJitterAndFixedMaintainsPhase)
+TEST(FrameGenPacingTest, SharesJitterWithoutLosingPhase)
 {
-	for (bool fixed : { false, true })
-	{
-		FrameGenPacing pacing;
-		ASSERT_TRUE(pacing.begin(40, start, fixed));
-		pacing.presentedReal(start);
-		ASSERT_FALSE(pacing.begin(40, start + 8ms, fixed));
-		EXPECT_EQ(start + 20ms, pacing.midpointDeadline(start + 8ms));
-		pacing.presentedMidpoint(start + 24ms);
-		EXPECT_EQ(start + (fixed ? 40ms : 42ms), pacing.realDeadline());
-		pacing.presentedReal(pacing.realDeadline());
-		ASSERT_FALSE(pacing.begin(40, start + 51ms, fixed));
-		EXPECT_EQ(start + 60ms, pacing.midpointDeadline(start + 51ms));
-	}
+	FrameGenPacing pacing;
+	ASSERT_TRUE(pacing.begin(40, start));
+	pacing.presentedReal(start);
+	ASSERT_FALSE(pacing.begin(40, start + 8ms));
+	EXPECT_EQ(start + 20ms, pacing.midpointDeadline(start + 8ms));
+	pacing.presentedMidpoint(start + 24ms);
+	EXPECT_EQ(start + 42ms, pacing.realDeadline());
+	pacing.presentedReal(pacing.realDeadline());
+	ASSERT_FALSE(pacing.begin(40, start + 51ms));
+	EXPECT_EQ(start + 60ms, pacing.midpointDeadline(start + 51ms));
 }
 
 TEST(FrameGenPacingTest, MissedSlotsPrioritizeTheRealFrameAndRecover)
@@ -187,10 +183,10 @@ TEST(FrameGenPacingTest, DiscontinuitiesInvalidateHistory)
 	pacing.presentedReal(start + 90ms);
 	EXPECT_TRUE(pacing.begin(20, start + 100ms));
 	pacing.presentedReal(start + 100ms);
-	EXPECT_TRUE(pacing.begin(20, start + 110ms, true));
-	EXPECT_TRUE(pacing.begin(20, start + 120ms, true)); // Prior real frame never presented.
+	EXPECT_FALSE(pacing.begin(20, start + 110ms));
+	EXPECT_TRUE(pacing.begin(20, start + 120ms)); // Prior real frame never presented.
 	pacing.presentedReal(start + 120ms);
-	EXPECT_TRUE(pacing.begin(20, start + 100ms, true));
+	EXPECT_TRUE(pacing.begin(20, start + 100ms));
 	pacing.reset();
 	EXPECT_EQ(0u, pacing.outputIntervalNs());
 	EXPECT_FALSE(pacing.midpointDeadline(start));

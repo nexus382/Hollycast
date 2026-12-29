@@ -468,12 +468,11 @@ static const char *frameGenerationHint(bool perPixel)
 static void renderFrameGeneration(bool perPixel)
 {
 	namespace choices = graphics_compare::options;
-	RenderGeneralToggleSettingRow("FrameGeneration", ICON_FA_TIMELINE, T("Enable Frame Generation (Experimental)"),
-			T("Smooth 30 FPS games to about 60 FPS. This can add input lag."),
-			config::FrameGeneration.get(), [](bool enabled) { config::FrameGeneration.set(enabled); },
-			T("Insert one estimated picture between consecutive game frames. Game speed and input sampling stay the same. Fast motion can cause trails and controls may feel delayed.\n\n"
-			  "Start with Auto and 60 FPS for a 30 FPS Dreamcast game. Use Vulkan with Per Triangle or Per Strip sorting. Online play, fast forward and paused comparisons use real frames only."),
-			choices::locked(config::FrameGeneration));
+	filterChoiceRow("FrameGenPreset", "FrameGenPresetPopup", T("30 to 60 FPS (Experimental)"),
+			static_cast<int>(framegen::preset()), choices::frameGenPreset(),
+			[](int index) { framegen::setPreset(static_cast<framegen::Preset>(index)); },
+			choices::locked(config::FrameGeneration) || choices::locked(config::FrameGenQuality)
+					|| choices::locked(config::FrameGenLowPower));
 	if (!config::FrameGeneration)
 		return;
 	if (const char *hint = frameGenerationHint(perPixel))
@@ -483,28 +482,6 @@ static void renderFrameGeneration(bool perPixel)
 		if (const char *status = framegen::status(); status && *status)
 			ImGui::TextWrapped(T("Last frame generation status — %s"), status);
 	}
-
-	filterChoice("FrameGenMode", "FrameGenModePopup", T("Frame Generation Mode"),
-			config::FrameGenMode, choices::frameGenMode());
-	const int target = config::FrameGenTarget.get();
-	filterChoiceRow("FrameGenTarget", "FrameGenTargetPopup", T("Target FPS"),
-			target == 120 ? 2 : target == 90 ? 1 : 0, choices::frameGenTarget(),
-			[](int index) { config::FrameGenTarget.set(60 + 30 * index); }, choices::locked(config::FrameGenTarget));
-	filterChoice("FrameGenQuality", "FrameGenQualityPopup", T("Generation Quality"),
-			config::FrameGenQuality, choices::frameGenQuality());
-	filterSwitch("FrameGenLowPower", T("Low Power"), choices::frameGenLowPowerHelp(), config::FrameGenLowPower);
-	filterChoice("FrameGenMotion", "FrameGenMotionPopup", T("Motion Estimation"),
-			config::FrameGenMotion, choices::frameGenMotion());
-	filterSwitch("FrameGenHud", T("HUD Protection"), choices::frameGenHudHelp(), config::FrameGenHud);
-	filterSlider("FrameGenProtection", "FrameGenProtectionPopup", T("Artifact Protection"),
-			choices::frameGenProtectionHelp(), config::FrameGenProtection, 70);
-	filterChoice("FrameGenPacing", "FrameGenPacingPopup", T("Frame Generation Pacing"),
-			config::FrameGenPacing, choices::frameGenPacing());
-	filterChoice("FrameGenStats", "FrameGenStatsPopup", T("Frame Generation Stats"),
-			config::FrameGenStats, choices::frameGenStats());
-	filterChoiceRow("FrameGenDebug", "FrameGenDebugPopup", T("Frame Generation Diagnostics"),
-			static_cast<int>(framegen::debugView()), choices::frameGenDebug(),
-			[](int index) { config::FrameGenDebug.set(index); }, choices::locked(config::FrameGenDebug));
 }
 #endif
 

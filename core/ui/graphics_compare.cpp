@@ -1465,14 +1465,12 @@ void panelContents(Capture& capture)
 	if (settings.platform.isConsole() && config::RendererType.get() == RenderType::Vulkan)
 	{
 		const auto choices = options::frameGenDebug();
-		ImGui::BeginDisabled(options::locked(config::FrameGenDebug));
 		ImGui::TextUnformatted(T("Frame Generation Diagnostics (B)"));
 		ImGui::SetNextItemWidth(-1.f);
 		graphics_help::combo("##FrameGenDebug", session.frameGenDebug, choices.labels, choices.description, choices.tips);
-		ImGui::EndDisabled();
 		if (ImGui::Button(T("Compare frame generation live")))
 			session.startFrameGenPreview = true;
-		graphics_help::tooltip(T("Resume with the original video settings. Switch between real frames (A) and frame generation (B) every four seconds or press Compare Flip. Diagnostics apply only to B. Pause to stop. Unsaved comparison edits are discarded."));
+		graphics_help::tooltip(T("Compare a 30 FPS game with real frames (A) and the last selected frame generation preset (B). The view switches every four seconds or when you press Compare Flip. Pause to stop. Unsaved comparison edits are discarded."));
 	}
 #endif
 	ImGui::EndDisabled();

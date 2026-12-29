@@ -58,17 +58,12 @@ struct Parameters
 static_assert(offsetof(Parameters, geometry) == 16 && offsetof(Parameters, hasDepth) == 32
 		&& offsetof(Parameters, debugMode) == 44 && sizeof(Parameters) == hudOffset);
 
-Parameters parameters(uint32_t height)
+Parameters parameters()
 {
-	const int quality = framegen::portableQuality();
-	const int motion = config::FrameGenMotion.get();
-	const bool enhanced = motion == 2 || (motion == 0 && (quality == 2 || height >= 720));
-	constexpr int tileSizes[] = { 12, 8, 6 };
-	// A separate grid keeps the lightweight search independent of the saved preset.
-	const bool lowPower = config::FrameGenLowPower.get();
-	const int firstStep = lowPower ? 4 : (enhanced ? 16 : 8);
-	return { lowPower ? 28 : tileSizes[quality], firstStep,
-			std::clamp(config::FrameGenProtection.get(), 0, 100) * 0.01f, config::FrameGenHud.get() ? 1 : 0 };
+	// Both presets protect HUD sprites and use the same artifact threshold.
+	if (framegen::performance())
+		return { 12, 8, 0.70f, 1 };
+	return { 6, 16, 0.70f, 1 };
 }
 
 vk::UniquePipeline makePipeline(VulkanContext& ctx, vk::PipelineLayout layout, const char *source)
@@ -393,7 +388,7 @@ vk::ImageView PortableFrameGen::execute(VulkanContext& ctx, vk::Image image, vk:
 	}
 	try
 	{
-		Parameters params = parameters(size.height);
+		Parameters params = parameters();
 		if (!frames || frames->size != size || frames->tileSize != static_cast<uint32_t>(params.tileSize)
 				|| frames->slots.size() != ctx.GetSwapChainSize())
 		{
@@ -414,7 +409,7 @@ vk::ImageView PortableFrameGen::execute(VulkanContext& ctx, vk::Image image, vk:
 				&& bool(depthAspects & vk::ImageAspectFlagBits::eDepth);
 		const bool reset = invalidated.exchange(false, std::memory_order_relaxed)
 				|| frames->depthValid != bool(params.hasDepth);
-		params.limited = config::FrameGenLowPower || isBudgetLimited();
+		params.limited = isBudgetLimited();
 		params.debugMode = static_cast<uint32_t>(framegen::debugView());
 		if (params.limited)
 			params.firstStep = std::min(params.firstStep, 8);

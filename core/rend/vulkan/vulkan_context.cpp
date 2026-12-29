@@ -235,14 +235,14 @@ struct VulkanContext::FrameGeneration
 		const float frameMs = context.frameGenerationMs;
 		const auto nativeHz = swappyvk::frameGenerationRefreshRate();
 		const bool native = nativeHz > 0;
-		if (!FrameGenPacing::eligible(frameMs, config::FrameGenMode != 1, config::FrameGenTarget.get(),
-				native ? nativeHz : settings.display.refreshRate, context.fifoPresent || native))
-			return bypass("Check the game frame rate, output limit and display refresh rate");
+		if (!FrameGenPacing::eligible(frameMs, native ? nativeHz : settings.display.refreshRate,
+				context.fifoPresent || native))
+			return bypass("Requires a 30 FPS game and a display that can present 60 FPS");
 		if (native && !FrameGenPacing::swappyCompatible(frameMs, nativeHz))
 			return bypass("Display refresh rate cannot pace both frames evenly");
 		lastReason = nullptr;
 		useSwappy = native;
-		if (pacing.begin(frameMs, Clock::now(), config::FrameGenPacing == 1))
+		if (pacing.begin(frameMs, Clock::now()))
 			invalidateHistory();
 		budgetSample = BudgetSample::None;
 		auto view = portable.execute(context, image, context.lastFrameView, context.lastFrameExtent,
@@ -2177,11 +2177,11 @@ extern Renderer *renderer;
 void VulkanContext::SetFrameGenerationTime(float milliseconds)
 {
 	frameGenerationMs = milliseconds;
-	// Auto bypasses 60 Hz scenes. Let those use transient depth, but avoid
+	// Generation skips 60 FPS scenes. Let those use transient depth, but avoid
 	// replacing the attachment every time there is a short cadence change.
 	if (!framegen::enabled())
 		frameGenDepthHold = 0;
-	else if (FrameGenPacing::eligible(milliseconds, config::FrameGenMode != 1, config::FrameGenTarget.get(), 0, false))
+	else if (FrameGenPacing::is30Fps(milliseconds))
 		frameGenDepthHold = 30;
 	else if (frameGenDepthHold)
 		--frameGenDepthHold;
@@ -2189,7 +2189,7 @@ void VulkanContext::SetFrameGenerationTime(float milliseconds)
 
 bool VulkanContext::WantsFrameGenGeometry() const
 {
-	if (!frameGenDepthHold || framegen::portableQuality() == 0 || !frameGeneration->portable.available()
+	if (!frameGenDepthHold || framegen::performance() || !frameGeneration->portable.available()
 			|| frameGeneration->portable.isBudgetLimited() || !frameGeneration->counting)
 		return false;
 	return !FrameGeneration::blockedReason(*this) && !graphics_compare::active()
@@ -2205,7 +2205,7 @@ bool VulkanContext::ShouldPreserveSceneDepth() const
 			&& !FrameGeneration::blockedReason(*this))
 	{
 		// Keep the attachment stable when the adaptive budget changes.
-		return frameGenDepthHold && framegen::portableQuality() > 0 && frameGeneration->portable.available();
+		return frameGenDepthHold && !framegen::performance() && frameGeneration->portable.available();
 	}
 #endif
 	return shaderChain && CanSampleDepth() && !config::EmulateFramebuffer
