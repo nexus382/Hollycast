@@ -1,7 +1,7 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Hollycast
 
-[Meet the people behind Hollycast — contributors, sources, and special thanks.](CREDITS.md)
+[Meet the people behind Hollycast â€” contributors, sources, and special thanks.](CREDITS.md)
 
 ![Hollycast](banner.png)
 
@@ -15,6 +15,7 @@
 **Hollycast is a multi-platform Sega Dreamcast, Naomi, Naomi 2, and Atomiswave emulator.** It follows the upstream [Flycast](https://www.flyca.st) emulation core and adds a modern interface, more front-end features, and controls for power users.
 
 - [Download](#download)
+- [User guides](#user-guides)
 - [What Hollycast adds](#what-hollycast-adds)
 - [Why a fork?](#why-a-fork)
 - [Contributing](#contributing)
@@ -37,29 +38,44 @@ Prebuilt binaries for every platform are on the **[latest release page](https://
 | Nintendo Switch | `Hollycast-<version>-switch.nro` |
 | RetroArch (libretro core) | `windows-libretro-x64.zip`, `linux-libretro-x64.zip`, `linux-libretro-arm64.zip`, `switch-libretro.zip` |
 
-Releases tagged `-dev` are built from the `dev` branch and contain the newest, less-tested changes. Other releases are built from `master`.
+Grab [Master 1.4.7](https://github.com/nexus382/Hollycast/releases/latest) for everyday play or [Dev](https://github.com/nexus382/Hollycast/releases/tag/latest-dev) for the newest changes. You’ll find both on the [downloads page](https://nexus382.github.io/Hollycast/).
+
+## User guides
+
+**On Master and Dev** you can host a private GGPO game, use Vulkan for browser Remote Play, move VMUs and save states between devices, pair your phone and customize RetroAchievements. See [what changed in 1.4.7](https://github.com/nexus382/Hollycast/blob/master/docs/release-notes/1.4.7.md).
+
+**On Dev** try [CHD Convert](docs/CHD%20Convert.md), [VMU Save Manager](docs/VMU-Save-Manager.md), [Frame Step](docs/Frame%20Step.md), [Frame Generation](docs/Frame%20generation.md), [Fast Edge and HUD Enhancement](docs/Graphics%20comparison.md#vulkan-rendering-options), [AMD FSR 1](docs/AMD%20FSR.md) and [Compare Graphics](docs/Graphics%20comparison.md).
+
+- **Start here** — [Setup, updates and performance overlay](docs/Getting%20started.md) · [Library, artwork, DCnet and saves](docs/Library%20and%20saves.md) · [Controls and hotkeys](docs/Controls%20and%20Hotkeys.md)
+- **Play together** — [Choose a network mode](docs/Network%20modes.md) · [GGPO](docs/Playing%20together.md) · [Browser Remote Play](docs/remote-play.md) · [RetroAchievements](docs/RetroAchievements.md) · [Achievement sounds](docs/retroachievements-sounds.md) · [Discord presence](docs/Discord%20presence.md)
+- **Accessories and saves** — [Transfer Saves](docs/Transfer%20Saves.md) · [Phone wheel, rod and VMU](docs/Phone%20Accessories.md) · [Phone VMU mini-games and linking](docs/Phone%20VMU.md) · [DreamLink](docs/DreamLink.md) · [DreamPotato](docs/DreamPotato%20Integrated%20Mode.md) · [Save-state backups](docs/Save-state%20backups.md) · [Rewind](docs/Rewind.md)
+- **Video and performance** — [Picture, speed and audio](docs/Video%20and%20audio.md) · [60 FPS and widescreen cheats](docs/Game%20cheats.md) · [Frame pacing and VRR](docs/Frame%20pacing.md) · [Shaders](docs/Shaders.md) · [Side-by-side 3D](docs/Side-by-Side%203D.md) · [MetalFX](docs/MetalFX.md) · [Native Metal](docs/Native%20Metal%20renderer.md)
+- **Artwork and themes** — [ScreenScraper](docs/screenscraper.md) · [LaunchBox](docs/launchbox-artwork.md) · [TheGamesDB](docs/thegamesdb.md) · [Library themes](docs/Themes.md) · [Custom UI themes](docs/Custom%20UI%20themes.md)
+- **Arcade and tools** — [Hikaru](docs/Hikaru.md) · [Texture replacement](docs/texture-sheet-replacements.md) · [Assembly debugger](docs/assembly-debugger.md)
+
+[Community wiki](https://www.reddit.com/r/Hollycast/wiki/index/) · [Guides and videos](https://www.reddit.com/r/Hollycast/wiki/index/guides/) · [Feature walkthroughs](https://hollycast.org/documents.html?category=features)
 
 ## What Hollycast adds
 
 - **Modern interface.** A redesigned UI with a game library that shows box art and VMU icons.
 - **Continue Playing and favourites.** Continue Playing lists every game with a save state, newest first, and Resume loads that title's newest manual state or autosave. Start Fresh boots without loading a state. Use the star on a game to keep it in Favourites. These choices do not change your automatic save-state settings.
-- **Save-state backups (Dev).** Overwriting a numbered manual slot keeps its previous state in the load menu. See [how to load a backup](docs/Save-state%20backups.md).
-- **Rewind (Dev).** Hold a button to roll gameplay back through recent in-memory snapshots and release to keep playing from there. See [the rewind guide](docs/Rewind.md).
+- **Save-state backups.** Overwriting a numbered manual slot keeps its previous state in the load menu. See [how to load a backup](docs/Save-state%20backups.md).
+- **Rewind.** Hold a button to roll gameplay back through recent in-memory snapshots and release to keep playing from there. See [the rewind guide](docs/Rewind.md).
 - **Frame Step (Dev).** Map **Frame Step** and **Pause** under **Settings > Controls**. Tap Frame Step to advance one emulated frame and stay paused, or hold it for about three frames per second. Press Pause to resume. Frame Step is unavailable during online play, linked cabinet sessions and RetroAchievements Hardcore mode.
-- **Playing together (Dev).** Experimental GGPO supports two-player sessions across Android and desktop. See the [GGPO setup guide](docs/Playing%20together.md).
-- **Discord presence (Dev).** Share the current game and, when signed in to RetroAchievements, supported live activity. See the [Discord presence guide](docs/Discord%20presence.md).
+- **Playing together.** Experimental GGPO supports two-player sessions across Android and desktop. See the [GGPO setup guide](docs/Playing%20together.md).
+- **Discord presence.** Share the current game and, when signed in to RetroAchievements, supported live activity. See the [Discord presence guide](docs/Discord%20presence.md).
 - **Display shaders.** Stack supported effects and adjust them alongside a running game. See the [shader guide](docs/Shaders.md).
-- **Side-by-Side 3D (Dev).** Set up experimental stereoscopic Dreamcast output for a 3D display or headset. See the [Side-by-Side 3D guide](docs/Side-by-Side%203D.md).
+- **Side-by-Side 3D.** Set up experimental stereoscopic Dreamcast output for a 3D display or headset. See the [Side-by-Side 3D guide](docs/Side-by-Side%203D.md).
 - **Game cheats and frame pacing.** See [60 FPS and widescreen game cheats](docs/Game%20cheats.md), [VRR and smooth frame pacing](docs/Frame%20pacing.md), and [MetalFX upscaling](docs/MetalFX.md).
-- **Vulkan graphics.** Try [Fast Edge](docs/Graphics%20comparison.md#vulkan-rendering-options), [AMD FSR 1](docs/AMD%20FSR.md) and [portable frame generation](docs/Frame%20generation.md).
-- **Compare graphics.** [Tune video settings, shaders and texture filtering](docs/Graphics%20comparison.md) with a split view, a full-frame switch or paired magnifiers.
+- **Vulkan graphics (Dev).** Try [Fast Edge](docs/Graphics%20comparison.md#vulkan-rendering-options), [AMD FSR 1](docs/AMD%20FSR.md) and [portable frame generation](docs/Frame%20generation.md).
+- **Compare graphics (Dev).** [Tune video settings, shaders and texture filtering](docs/Graphics%20comparison.md) with a split view, a full-frame switch or paired magnifiers.
 - **Library theme packages.** Install themes with custom palettes and library layouts, including Art Book Next, Iconic and Linear ports. See the [theme author guide](docs/Themes.md).
 - **Ready to play.** Sensible defaults let new players start a game straight away, and the advanced settings are still there for power users.
 - **Performance overlay.** A configurable on-screen display with frame timing plus RAM and texture VRAM usage.
 - **Real hardware and VMU support.** [DreamLink](docs/DreamLink.md) connects Hollycast to DreamConn and DreamPicoPort controllers and to the [DreamPotato](docs/DreamPotato%20Integrated%20Mode.md) VMU emulator.
 - **Remote Play.** Host a game on a supported device and invite browser players on your local network or over the internet. See the [Remote Play guide](docs/remote-play.md).
 - **Phone VMU.** Use **Connect Phone** in the on-screen display settings to mirror the VMU LCD or play standalone VMU mini-games with touch buttons in your phone's browser. See the [phone VMU guide](docs/Phone%20VMU.md).
-- **Editable virtual controller.** The on-screen touch controls can be rearranged and resized on mobile.
+- **Editable virtual controller.** [Move and resize the touch controls](docs/Controls%20and%20Hotkeys.md#move-and-resize-the-touch-controls) separately for Dreamcast and arcade games.
 - **Frequent quality-of-life updates.** Old components are kept up to date, and new features come from requests by people who play every day.
 
 Everything Flycast offers is still included: the full Dreamcast, Naomi, Naomi 2 and Atomiswave core, RetroAchievements, upscaling and widescreen options, and the libretro core.

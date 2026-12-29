@@ -2,6 +2,8 @@
 
 # RetroAchievements sounds
 
+First [enable RetroAchievements and sign in](RetroAchievements.md).
+
 In **Settings → RetroAchievements → Sounds**, turn on **Achievement Sounds** to reveal six individual sound toggles. The master switch and each cue are off by default. Turning off the master switch hides the controls and silences RetroAchievements without resetting your choices.
 
 To replace a cue, copy a WAV with one of these names directly into the folder shown under **Custom achievement sounds folder**. On Windows standalone this is `data/sounds/` beside the executable. On Android, use the path shown in Hollycast for your configured home directory.

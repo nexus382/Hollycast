@@ -1,7 +1,10 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 <!-- Copyright 2026 The Hollycast Authors -->
 # LaunchBox artwork and shared provider adapter
 
-Select **Settings > Library > Artwork Downloads > Artwork Provider > LaunchBox**.
+LaunchBox has no mapping for **Box Texture**. If that choice appears, use ScreenScraper for that artwork.
+
+Select **Settings > Game library > Artwork Downloads > Artwork Provider > LaunchBox**.
 LaunchBox uses the same image choices, download actions, retry control, progress,
 metadata and theme bindings as ScreenScraper and TheGamesDB. The separate PR-era
 Online Artwork Source selector has been folded into this shared provider selector.

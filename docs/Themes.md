@@ -5,7 +5,7 @@ Hollycast theme packages are JSON descriptions of the app palette and game-libra
 
 ## Browse and download themes
 
-Open **Settings → Library → Browse themes**. Each listing shows screenshots,
+Open **Settings → Game library → Library Themes → Download Themes**. Each listing shows screenshots,
 creator, description and version. Search by name or creator, or select **Not
 installed** to find new packages. Choose **Download and install**, then **Use
 theme** when you want to apply it. Downloads run in the background, and existing
@@ -28,7 +28,7 @@ installs and reject unsafe paths, symlinks and mismatched theme IDs.
 Every standalone download includes all eight library themes and their assets inside
 the executable or app. On startup Hollycast restores missing packages to its data
 folder and updates bundled assets when their content version changes. No theme
-installation or reload action is required. Open **Settings > Library > Library
+installation or reload action is required. Open **Settings > Game library > Library
 Themes**, choose **Library Theme**, then **Library Layout**. **App UI Theme** returns
 to the standard library. This packaging is shared by Windows, Linux, macOS,
 Android, iOS and Switch; libretro uses its frontend's library.
@@ -237,7 +237,7 @@ Details and wrapped metadata shrink to fit, down to 10 pixels when the panel per
 
 Themes do not run scripts or load remote resources. Keep a package self-contained and use only package-relative paths for images and fonts. Every presentation extension above is optional; existing manifests keep their previous behavior. [Pocket Dimension](../themes/pocket-dimension/theme.json) demonstrates them together without any package-specific renderer code.
 
-Artwork availability comes from the shared library. LaunchBox, ScreenScraper and TheGamesDB use the same named theme bindings, while keeping their provider caches separate. Matching local ES-DE artwork keeps priority, followed by the selected provider and TheGamesDB fallback; existing images from another provider remain usable. Basic views request covers, hover miximages, title logos and metadata. Selecting a theme queues its additional manifest requirements and shows progress. **Settings > Library > Artwork Downloads > Download All Media for All Themes** prepares the union used by installed layouts. Disc scans use `physical`; front box artwork uses `cover`, 3D boxes use `case`, and back covers and spines use `backcover` and `spine`. These bindings are reusable and opt-in for every theme. LaunchBox supplies ten categories including discs and box artwork; ScreenScraper also supplies `miximage`. ScreenScraper completes first; LaunchBox then fills only missing requested types, followed by TheGamesDB after the LaunchBox pass completes. Earlier artwork and metadata retain priority. See [LaunchBox artwork](launchbox-artwork.md), [TheGamesDB media](thegamesdb.md) and [ScreenScraper setup](screenscraper.md).
+Artwork availability comes from the shared library. LaunchBox, ScreenScraper and TheGamesDB use the same named theme bindings, while keeping their provider caches separate. Matching local ES-DE artwork keeps priority, followed by the selected provider and TheGamesDB fallback; existing images from another provider remain usable. Basic views request covers, hover miximages, title logos and metadata. Selecting a theme queues its additional manifest requirements and shows progress. **Settings > Game library > Artwork Downloads > Download All Media for All Themes** prepares the union used by installed layouts. Disc scans use `physical`; front box artwork uses `cover`, 3D boxes use `case`, and back covers and spines use `backcover` and `spine`. These bindings are reusable and opt-in for every theme. LaunchBox supplies ten categories including discs and box artwork; ScreenScraper also supplies `miximage`. ScreenScraper completes first; LaunchBox then fills only missing requested types, followed by TheGamesDB after the LaunchBox pass completes. Earlier artwork and metadata retain priority. See [LaunchBox artwork](launchbox-artwork.md), [TheGamesDB media](thegamesdb.md) and [ScreenScraper setup](screenscraper.md).
 
 ## Cinematic console layouts
 

@@ -1,10 +1,18 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
 # VMU Save Manager
 
-Open **Tools → VMU Save Manager** from the library, or **Settings → Controls → Memory Cards → Open VMU Save Manager**. A card selected in Settings opens in Card A. You can edit offline images without booting the BIOS.
+Open **Tools â†’ VMU Save Manager** from the library, or **Settings â†’ Controls â†’ Memory Cards â†’ Open VMU Save Manager**. A card selected in Settings opens in Card A. You can edit offline images without booting the BIOS.
+
+## Copy one save
+
+1. Open the card with the save in **Card A** and the card you want to put it on in **Card B**. On a narrow screen, switch between the two tabs.
+2. Select the save on A. Check the name and free blocks on B. If B already has a save with that name, choose another card.
+3. Choose **Copy** and check the destination before you confirm. Leave **Back up on edit** on.
+4. Select the destination card in VMU Settings and load the save from inside the game. Keep the original until you’ve checked it.
 
 ## Choose two cards
 
-Select shared or per-game images from the configured VMU folder. Use **Browse** for another local `.bin` or `.vmu` file. Select **Path** to see the full location. Narrow screens show Card A and Card B as tabs. The same image cannot be selected in both panes.
+Select shared or per-game images from the configured VMU folder. Use **Browse** for another local `.bin` or `.vmu` file. Select **Path** to see the full location. The same image cannot be selected in both panes.
 
 With per-game VMUs enabled, Hollycast creates the A1 card when a game starts. On normal game exit, it removes only a new, untouched card that still matches the blank template in memory and on disk. Any storage write, including an autosave or settings change, keeps the card. Existing cards, shared cards and manually created images are left in place. If the device was reconnected, a state was restored or the file cannot be verified, Hollycast keeps the image.
 

@@ -1,11 +1,11 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Side-by-side 3D
 
-Side-by-Side 3D renders separate left and right views of a Dreamcast game. It is experimental in Dev standalone builds for Windows, Linux, and macOS. You need a 3D display or a viewer such as Virtual Desktop that can combine the two halves. A regular display shows both views side by side.
+Side-by-Side 3D renders separate left and right views of a Dreamcast game. It is experimental in standalone builds for Windows, Linux, and macOS. You need a 3D display or a viewer such as Virtual Desktop that can combine the two halves. A regular display shows both views side by side.
 
 ## Turn it on
 
-1. Install a [current Dev build](https://github.com/nexus382/Hollycast/releases/tag/latest-dev) and start a Dreamcast game.
+1. Install a [current Master build](https://nexus382.github.io/Hollycast/) and start a Dreamcast game.
 2. Open **Settings → Video**. Under **Graphics API**, choose standard Vulkan or OpenGL, or Direct3D 11 on Windows. Use **Per Triangle** or **Per Strip** transparency sorting. Per Pixel uses a different rendering path.
 3. Turn off screen rotation, **Full Framebuffer Emulation**, and display shaders. Clear the active shader selection if a shader is still configured.
 4. Enable **Side-by-Side 3D**, choose an **SBS Layout**, and return to the game.
@@ -29,7 +29,7 @@ On a 3D TV or monitor, show the Hollycast window on that display and turn on its
 
 ## Troubleshooting
 
-- **The option is missing or disabled.** Confirm you are running a Dreamcast game in a supported standalone Dev build. Check the renderer and transparency mode, then turn off rotation and Full Framebuffer Emulation.
+- **The option is missing or disabled.** Confirm you are running a Dreamcast game in a supported standalone build. Check the renderer and transparency mode, then turn off rotation and Full Framebuffer Emulation.
 - **The game is flat or switches back to one view.** Clear display shaders and try a different supported renderer. Some effects and scenes may render differently or fall back to a single view.
 - **The image looks wrong or feels uncomfortable.** Confirm that the viewer matches your SBS layout, lower 3D Strength, then adjust Convergence. Disable Side-by-Side 3D if the problem persists.
 - **The game runs slower.** Hollycast renders a view for each eye. Lower the internal resolution if the game cannot hold speed.

@@ -56,7 +56,7 @@ are not logged or cached.
 
 ## Media choices
 
-Open **Settings → Library → Artwork Downloads → Images to Download** for the
+Open **Settings → Game library → Artwork Downloads → Images to Download** for the
 checkbox popup. Both artwork providers share these controls; the popup lists the selected provider's supported categories. It uses the same themed dialog as the other settings options;
 the settings row shows how many types are selected. Tick several types without
 closing the popup, then choose **Apply** to save or **Cancel** to discard changes.
