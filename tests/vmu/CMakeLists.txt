@@ -42,6 +42,15 @@ target_compile_features(vmu_appearance PRIVATE cxx_std_17)
 target_include_directories(vmu_appearance PRIVATE fixtures ../../core)
 add_test(NAME vmu_appearance COMMAND vmu_appearance)
 
+add_executable(vmu_save_editor
+    save_editor_main.cpp
+    ../../core/ui/vmu_editor/card.cpp
+    ../../core/ui/vmu_editor/formats.cpp
+    ../../core/ui/vmu_editor/transaction.cpp)
+target_compile_features(vmu_save_editor PRIVATE cxx_std_17)
+target_include_directories(vmu_save_editor PRIVATE ../../core)
+add_test(NAME vmu_save_editor COMMAND vmu_save_editor)
+
 set(android_source "${CMAKE_CURRENT_BINARY_DIR}/android_vmu.cpp")
 add_custom_command(OUTPUT "${android_source}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate_android_vmu_test.py" "${android_source}"

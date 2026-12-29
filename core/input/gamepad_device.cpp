@@ -34,6 +34,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <vector>
@@ -57,25 +58,26 @@ u8 kb_shift[MAPLE_PORTS];	// shift keys pressed (bitmask)
 u8 kb_key[MAPLE_PORTS][6];	// normal keys pressed
 
 namespace {
-std::mutex fastForwardMutex;
+std::mutex hotkeyMutex;
 bool fastForwardToggled = false;
 bool fastForwardHoldAllowed = false;
 // An all-ports device can hold the action on more than one mapping port.
 std::unordered_map<const GamepadDevice*, unsigned> fastForwardHolders;
+std::unordered_map<const GamepadDevice*, unsigned> frameStepHolders;
+std::unordered_map<const GamepadDevice*, unsigned> compareHolders;
+unsigned pendingFrameSteps = 0;
+std::chrono::steady_clock::time_point nextFrameStep;
 
 void updateFastForwardMode()
 {
 	settings.input.fastForwardMode = fastForwardToggled || !fastForwardHolders.empty();
 }
 
-std::mutex compareHoldMutex;
-std::unordered_map<const GamepadDevice*, unsigned> compareHolders;
-
 // Each device can map Hold on several ports. A release or disconnect must
 // leave the opposite capture visible while any other binding is still down.
 void updateCompareHold(const GamepadDevice *device, unsigned ports, bool pressed)
 {
-	const std::lock_guard lock(compareHoldMutex);
+	const std::lock_guard lock(hotkeyMutex);
 	if (pressed)
 	{
 		if (!device->is_registered() || !graphics_compare::active())
@@ -137,7 +139,7 @@ void GamepadDevice::setButtonState(int port, DreamcastKey key, bool pressed)
 
 void GamepadDevice::ToggleFastForward()
 {
-	const std::lock_guard lock(fastForwardMutex);
+	const std::lock_guard lock(hotkeyMutex);
 	if (settings.network.online || settings.naomi.multiboard)
 		return;
 	fastForwardToggled = !fastForwardToggled;
@@ -146,7 +148,7 @@ void GamepadDevice::ToggleFastForward()
 
 void GamepadDevice::ResetFastForward()
 {
-	const std::lock_guard lock(fastForwardMutex);
+	const std::lock_guard lock(hotkeyMutex);
 	fastForwardToggled = false;
 	fastForwardHolders.clear();
 	updateFastForwardMode();
@@ -154,14 +156,14 @@ void GamepadDevice::ResetFastForward()
 
 void GamepadDevice::ClearFastForwardHold()
 {
-	const std::lock_guard lock(fastForwardMutex);
+	const std::lock_guard lock(hotkeyMutex);
 	fastForwardHolders.clear();
 	updateFastForwardMode();
 }
 
 void GamepadDevice::SetFastForwardHoldAllowed(bool allowed)
 {
-	const std::lock_guard lock(fastForwardMutex);
+	const std::lock_guard lock(hotkeyMutex);
 	fastForwardHoldAllowed = allowed;
 	if (!allowed)
 	{
@@ -170,16 +172,38 @@ void GamepadDevice::SetFastForwardHoldAllowed(bool allowed)
 	}
 }
 
-void GamepadDevice::releaseFastForwardHold()
+void GamepadDevice::releaseHotkeyHolds()
 {
-	const std::lock_guard lock(fastForwardMutex);
+	const std::lock_guard lock(hotkeyMutex);
+	frameStepHolders.erase(this);
+	if (compareHolders.erase(this) != 0)
+		graphics_compare::setHold(!compareHolders.empty());
 	if (fastForwardHolders.erase(this) != 0)
 		updateFastForwardMode();
 }
 
+void GamepadDevice::ClearFrameStep()
+{
+	const std::lock_guard lock(hotkeyMutex);
+	frameStepHolders.clear();
+	pendingFrameSteps = 0;
+}
+
+bool GamepadDevice::ConsumeFrameStep(std::chrono::steady_clock::time_point now)
+{
+	const std::lock_guard lock(hotkeyMutex);
+	if (pendingFrameSteps != 0)
+		--pendingFrameSteps;
+	else if (frameStepHolders.empty() || now < nextFrameStep)
+		return false;
+	// Start each interval at the actual step. A slow frame must not queue a burst.
+	nextFrameStep = now + std::chrono::microseconds(1'000'000 / 3);
+	return true;
+}
+
 void GamepadDevice::ClearGraphicsCompareHold()
 {
-	const std::lock_guard lock(compareHoldMutex);
+	const std::lock_guard lock(hotkeyMutex);
 	compareHolders.clear();
 	graphics_compare::setHold(false);
 }
@@ -223,24 +247,32 @@ bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
 			if (pressed && !gui_is_open())
 				ToggleFastForward();
 			break;
+		case EMU_BTN_FRAME_STEP:
 		case EMU_BTN_FFORWARD_HOLD:
 		{
-			const std::lock_guard lock(fastForwardMutex);
+			const std::lock_guard lock(hotkeyMutex);
+			const bool frameStep = key == EMU_BTN_FRAME_STEP;
+			auto& holders = frameStep ? frameStepHolders : fastForwardHolders;
 			// Port -1 is valid for hotkeys on a device with no emulated port.
 			const unsigned portBit = 1u << (port + 1);
 			if (pressed)
 			{
-				if (!fastForwardHoldAllowed || settings.network.online || settings.naomi.multiboard)
+				if (!frameStep && (!fastForwardHoldAllowed || settings.network.online || settings.naomi.multiboard))
 					break;
-				fastForwardHolders[this] |= portBit;
+				auto& ports = holders[this];
+				// Count the press once, even if its release arrives before the next poll.
+				if (frameStep && ports == 0)
+					++pendingFrameSteps;
+				ports |= portBit;
 			}
-			else if (auto holder = fastForwardHolders.find(this); holder != fastForwardHolders.end())
+			else if (auto holder = holders.find(this); holder != holders.end())
 			{
 				holder->second &= ~portBit;
 				if (holder->second == 0)
-					fastForwardHolders.erase(holder);
+					holders.erase(holder);
 			}
-			updateFastForwardMode();
+			if (!frameStep)
+				updateFastForwardMode();
 			break;
 		}
 		case EMU_BTN_REWIND:
@@ -741,8 +773,7 @@ std::shared_ptr<InputMapping> GamepadDevice::gameplayMapping()
 void GamepadDevice::releaseMappedInputs()
 {
 	rewind_state::releaseSource(this);
-	releaseFastForwardHold();
-	updateCompareHold(this, ~0u, false);
+	releaseHotkeyHolds();
 	const auto mapping = gamepadPreset ? gamepadPreset : input_mapper;
 	if (!mapping || _maple_port < 0 || _maple_port > MAPLE_PORTS)
 		return;
@@ -1168,8 +1199,7 @@ void GamepadDevice::Unregister(const std::shared_ptr<GamepadDevice>& gamepad)
 		}
 	}
 	rewind_state::releaseSource(gamepad.get());
-	gamepad->releaseFastForwardHold();
-	updateCompareHold(gamepad.get(), ~0u, false);
+	gamepad->releaseHotkeyHolds();
 	// Keep the device alive, and run native callbacks outside the registry lock.
 	if (removed && removed->cabinetForceActive.exchange(false, std::memory_order_relaxed))
 		removed->setForceFeedback(0.f);

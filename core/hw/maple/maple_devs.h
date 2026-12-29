@@ -430,6 +430,9 @@ struct maple_sega_vmu: maple_base
 	bool fullSaveNeeded = false;
 	//! GGPO guest cards keep changes in memory for the lifetime of the device
 	bool memoryOnly = false;
+	// Only the device that exclusively created a new per-game image may retire it.
+	// Never serialize this ownership or reconstruct it from the filename.
+	std::string unusedGameCard;
 
 	MapleDeviceType get_device_type() override;
 	void serialize(Serializer& ser) const override;
@@ -440,7 +443,8 @@ struct maple_sega_vmu: maple_base
 	virtual bool writeMigrationImage(FILE *destination, const u8 *image, size_t size);
 	virtual bool publishMigrationImage(const std::string& temporary, const std::string& destination);
 	virtual FILE *reopenMigrationDestination(const std::string& path);
-	void initializeVmu();
+	bool initializeVmu();
+	void discardUnusedGameCard();
 	void OnSetup() override;
 	~maple_sega_vmu() override;
 	u32 dma(u32 cmd) override;

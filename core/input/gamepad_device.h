@@ -25,6 +25,7 @@
 #include "emulator.h"
 
 #include <atomic>
+#include <chrono>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -55,6 +56,8 @@ public:
 	static void ResetFastForward();
 	static void ClearFastForwardHold();
 	static void SetFastForwardHoldAllowed(bool allowed);
+	static bool ConsumeFrameStep(std::chrono::steady_clock::time_point now);
+	static void ClearFrameStep();
 	static void ClearGraphicsCompareHold();
 
 	void detectInput(bool combo, input_detected_cb input_changed);
@@ -250,7 +253,7 @@ private:
 	void applyGamepadPreset();
 	std::shared_ptr<InputMapping> gameplayMapping();
 	void releaseMappedInputs();
-	void releaseFastForwardHold();
+	void releaseHotkeyHolds();
 	void resetAxisInput(u32 port, DreamcastKey key);
 	std::shared_ptr<InputMapping> gamepadPreset;
 	std::atomic<bool> gamepadPresetRequested{false};

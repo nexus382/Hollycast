@@ -706,6 +706,7 @@ void input_sdl_handle()
 					}
 					rewind_state::releaseRequests();
 					GamepadDevice::ClearFastForwardHold();
+					GamepadDevice::ClearFrameStep();
 #ifndef LIBRETRO
 					GamepadDevice::ClearGraphicsCompareHold();
 #endif

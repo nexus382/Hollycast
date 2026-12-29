@@ -180,7 +180,10 @@ public:
 #ifndef LIBRETRO
 	// Keep the render-thread owner while a loaded guest is temporarily stopped.
 	bool usesSharedRendering() const { return sharedRendering.load(std::memory_order_relaxed); }
+	// Run one paused video frame synchronously on the render thread.
+	void stepFrame();
 #endif
+	bool steppingFrame() const { return state == FrameStep; }
 	/**
 	 * Execute a single instruction.
 	 */
@@ -282,6 +285,7 @@ private:
 		Init,
 		Loaded,
 		Running,
+		FrameStep,
 		Error,
 		Terminated,
 	};

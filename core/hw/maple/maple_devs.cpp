@@ -394,6 +394,7 @@ void maple_sega_vmu::serialize(Serializer& ser) const
 }
 void maple_sega_vmu::deserialize(Deserializer& deser)
 {
+	unusedGameCard.clear();
 	maple_base::deserialize(deser);
 	deser >> flash_data;
 	deser >> lcd_data;
@@ -423,6 +424,7 @@ void maple_sega_vmu::deserialize(Deserializer& deser)
 
 bool maple_sega_vmu::fullSave()
 {
+	unusedGameCard.clear();
 	if (memoryOnly)
 	{
 		fullSaveNeeded = false;
@@ -618,17 +620,19 @@ bool migrateVmuImage(maple_sega_vmu& vmu, const std::string& source,
 
 }
 
-void maple_sega_vmu::initializeVmu()
+bool maple_sega_vmu::initializeVmu()
 {
 	INFO_LOG(MAPLE, "Initialising empty VMU %s...", logical_port);
 
 	verify(buildDefaultVmuImage(flash_data, sizeof(flash_data)));
 
-	fullSave();
+	return fullSave();
 }
 
 void maple_sega_vmu::OnSetup()
 {
+	unusedGameCard.clear();
+	std::string createdGameCard;
 	memset(flash_data, 0, sizeof(flash_data));
 	memset(lcd_data, 0, sizeof(lcd_data));
 	accessed_blocks_valid = true;
@@ -671,33 +675,56 @@ void maple_sega_vmu::OnSetup()
 		}
 		else if (!sourceExists)
 		{
-			file = nowide::fopen(wpath.c_str(), "rb+");
-			if (file == nullptr)
-			{
-				bool destinationExists = true;
-				try {
-					destinationExists = hostfs::storage().exists(wpath);
-				} catch (const hostfs::StorageException&) {
-					// Do not truncate a destination whose state cannot be verified.
-				}
-				if (!destinationExists)
+			// Never initialize an image that appeared after the initial lookup.
+			// Only an exclusive create can establish ownership for this launch.
+			try {
+				if (!hostfs::storage().exists(wpath))
 					file = createExclusiveVmuFile(wpath, true);
+			} catch (const hostfs::StorageException&) {
+				// Keep a destination whose state cannot be verified.
 			}
+#ifndef LIBRETRO
+			if (file != nullptr && hostfs::isPerGameVmu(logical_port)
+					&& !settings.content.path.empty() && isNativeVmuPath(wpath))
+				createdGameCard = wpath;
+#endif
 			if (file == nullptr)
 				ERROR_LOG(MAPLE, "Failed to create VMU save file \"%s\"", wpath.c_str());
 		}
 	}
 
+#ifndef LIBRETRO
+	if (file != nullptr && !hostfs::shareVmuFile(file))
+		createdGameCard.clear();
+#endif
 	u8 sum = 0;
 	for (u32 i = 0; i < sizeof(flash_data); i++)
 		sum |= flash_data[i];
 
 	if ((!sourceExists || sourceRead) && sum == 0)
-		// This means the existing VMU file is completely empty and needs to be recreated
-		initializeVmu();
+	{
+		// A pre-existing zeroed image is initialized too, but never owned by this launch.
+		if (initializeVmu() && !createdGameCard.empty() && std::fflush(file) == 0)
+			unusedGameCard = std::move(createdGameCard);
+	}
 	fullSaveNeeded = false;
 #ifdef HAVE_PHONE_VMU
 	phone_vmu::publishCard(bus_id * 2 + bus_port, flash_data, sizeof(flash_data), file != nullptr && !settings.network.online);
+#endif
+}
+
+void maple_sega_vmu::discardUnusedGameCard()
+{
+#ifndef LIBRETRO
+	if (unusedGameCard.empty() || file == nullptr || memoryOnly || fullSaveNeeded)
+		return;
+	// A free-block count cannot distinguish an untouched card from a personalized
+	// or damaged image. Require the entire original template in memory and on disk.
+	std::vector<u8> blank(sizeof(flash_data));
+	if (buildDefaultVmuImage(blank.data(), blank.size())
+			&& std::memcmp(blank.data(), flash_data, blank.size()) == 0
+			&& hostfs::removeUnusedVmu(file, unusedGameCard, blank.data(), blank.size()))
+		INFO_LOG(MAPLE, "Removed unused per-game VMU \"%s\"", unusedGameCard.c_str());
 #endif
 }
 
@@ -719,6 +746,7 @@ bool maple_sega_vmu::linkStatus()
 	if (phone_vmu::syncCard(bus_id * 2 + bus_port, flash_data, sizeof(flash_data),
 			file != nullptr && !settings.network.online,
 			[this](const std::uint8_t *data, std::size_t size, bool backupNeeded) {
+		unusedGameCard.clear();
 		if (backupNeeded && !phone_vmu::backupCard(std::filesystem::u8path(hostfs::getVmuPath(logical_port, true)),
 				flash_data, sizeof(flash_data), std::time(nullptr)))
 			return false;
@@ -973,6 +1001,7 @@ u32 maple_sega_vmu::dma(u32 cmd)
 					}
 					// Never cross a durable card write when rewinding. Keep saves on the
 					// current timeline, including games which save in several DMA phases.
+					unusedGameCard.clear();
 					rewind_state::invalidateStorageWrite();
 					rptr(&flash_data[write_adr],write_len);
 #ifdef HAVE_PHONE_VMU
