@@ -16,6 +16,7 @@ def between(text, start, end):
 
 capture = between(sdl, 'static bool captureMouse(bool capture)', 'static void emuEventCallback(')
 cursor = between(sdl, 'static bool keepVmuCursorVisible()', 'static void updateFullscreenCursorVisibility(')
+start_pending = between(sdl, 'void sdl_start_pending_game()', 'void input_sdl_handle()')
 transition = between(sdl, 'void input_sdl_handle()', '\tSDL_Event event;')
 keyboard = between(sdl, '\t\t\tcase SDL_KEYDOWN:', '\t\t\tcase SDL_TEXTINPUT:')
 active = between(native, 'bool detachedActive()', 'void publishScreen(')
@@ -39,6 +40,8 @@ prefix = r'''
 #include <string>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <utility>
 #if defined(VMU_TEST_OTHER) || defined(VMU_TEST_SDL)
 #undef _WIN32
 #elif !defined(_WIN32)
@@ -179,8 +182,10 @@ int SDL_PollEvent(SDL_Event* event) {
  *event=eventQueue.front(); eventQueue.pop_front(); return 1;
 }
 u32 openFileEventType() { return 1000; }
+std::optional<std::string> pendingGamePath;
+bool showExitSaveDialog=false;
 std::string openedFile;
-void gui_start_game(const char* path) { openedFile=path; }
+void gui_start_game(const std::string& path) { openedFile=path; }
 void SDL_free(void* pointer) { std::free(pointer); }
 void gui_set_mouse_button(int,bool,bool) {}
 void gui_set_mouse_position(int,int,bool) {}
@@ -208,7 +213,7 @@ public:
  void updateState(RAWMOUSE* state);
 };
 '''
-prefix += raw_input + '#endif\n' + capture + cursor + transition
+prefix += raw_input + '#endif\n' + capture + cursor + start_pending + transition
 prefix += r'''
  if (toggleRequested) {
   SDL_Event event{}; event.key.type=SDL_KEYDOWN; event.key.windowID=1;
@@ -235,7 +240,14 @@ int main() {
  SDL_Event file{}; file.user.type=openFileEventType();
  file.user.data1=std::malloc(9); std::memcpy(file.user.data1,"test.gdi",9);
  eventQueue.push_back(file); input_sdl_handle();
- require(openedFile=="test.gdi","dev file-opening events survive VMU event filtering");
+ require(openedFile.empty() && pendingGamePath=="test.gdi","VMU input polling defers file opens to the UI loop");
+ sdl_start_pending_game();
+ require(openedFile=="test.gdi" && !pendingGamePath,"the UI loop consumes the queued file once");
+ showExitSaveDialog=true;
+ pendingGamePath="blocked.gdi";
+ sdl_start_pending_game();
+ require(openedFile=="test.gdi" && !pendingGamePath,"a quit prompt discards the pending file");
+ showExitSaveDialog=false;
  auto moveMouse=[](int x,int y) {
   SDL_Event event{}; event.motion.type=SDL_MOUSEMOTION; event.motion.x=x; event.motion.y=y;
   eventQueue.push_back(event); input_sdl_handle();

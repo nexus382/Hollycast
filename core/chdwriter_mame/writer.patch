@@ -141,6 +141,24 @@
 +	static std::error_condition parse_cue(std::string_view tocfname, toc &outtoc, track_input_info &outinfo, const std::function<bool()>& cancelled = {});
 --- a/src/lib/util/cdrom.cpp
 +++ b/src/lib/util/cdrom.cpp
+@@ -172 +172 @@
+-		throw nullptr;
++		throw err;
+@@ -188 +188 @@
+-			throw nullptr;
++			throw filerr;
+@@ -194 +194 @@
+-			throw nullptr;
++			throw std::make_error_condition(std::errc::not_enough_memory);
+@@ -285 +285 @@
+-		throw nullptr;
++		throw std::error_condition(chd_file::error::INVALID_DATA);
+@@ -287 +287 @@
+-		throw nullptr;
++		throw std::error_condition(chd_file::error::INVALID_DATA);
+@@ -292 +292 @@
+-		throw nullptr;
++		throw err;
 @@ -2069 +2069 @@
 -		return std::error_condition(errno, std::generic_category());
 +		return std::error_condition(errno ? errno : EIO, std::generic_category());
@@ -277,6 +295,14 @@
 @@ -2752,0 +2754,2 @@
 +			if (tlen % (outtoc.tracks[trknum].datasize + outtoc.tracks[trknum].subsize))
 +				return chd_file::error::INVALID_DATA;
+--- a/src/osd/osdcore.cpp
++++ b/src/osd/osdcore.cpp
+@@ -2,0 +3 @@
++// Portions Copyright 2026 The Hollycast Authors
+@@ -193 +194,2 @@
+-#ifdef _WIN32
++	// UWP has no CommandLineToArgvW. Use the supplied UTF-8 arguments instead.
++#if defined(_WIN32) && !defined(TARGET_UWP)
 --- a/src/osd/modules/file/stdfile.cpp
 +++ b/src/osd/modules/file/stdfile.cpp
 @@ -86 +86 @@
