@@ -33,6 +33,10 @@
 #include "hw/maple/maple_if.h"
 #include "stdclass.h"
 #include "imgui.h"
+#include "audio/audiostream.h"
+#include "network/ggpo.h"
+#include <atomic>
+#include <utility>
 
 namespace lua
 {
@@ -423,56 +427,142 @@ static int uiButton(lua_State *L)
 	return 0;
 }
 
+// VBlank can run on the emulation thread or inside a shared render frame.
+// Both must return before a script can stop, unload or restart the guest.
+static std::atomic<unsigned> pendingTasks{0};
+
+static void runOnUiThread(std::function<void()> func)
+{
+	++pendingTasks;
+	gui_runOnUiThread([func = std::move(func)]() {
+		try {
+			func();
+		} catch (const FlycastException& e) {
+			gui_stop_game(e.what());
+		}
+		--pendingTasks;
+	});
+}
+
+static bool statePending() {
+	return pendingTasks != 0;
+}
+
+static bool canControlGame() {
+	// Check again at execution time. A GGPO menu request would open chat.
+	return EventManager::isGameRunning() && !settings.raHardcoreMode && !settings.network.online
+			&& !settings.naomi.multiboard && !ggpo::active();
+}
+
+static bool pauseGame()
+{
+	if (!canControlGame())
+		return false;
+	if (gui_state == GuiState::Closed)
+		gui_open_settings();
+	if ((gui_state != GuiState::Commands && gui_state != GuiState::Pause) || emu.running())
+		return false;
+	// Android can defer the pause event and audio shutdown until the next render.
+	emu.finishPendingPause();
+	return true;
+}
+
+static void runStopped(const char *name, std::function<void()> func)
+{
+	runOnUiThread([name, func = std::move(func)]() {
+		const bool restart = gui_state == GuiState::Closed;
+		if (!pauseGame()) {
+			WARN_LOG(COMMON, "Lua: %s ignored: the emulator can't be paused", name);
+			return;
+		}
+		func();
+		// A partial restore failure unloads the game without auto-saving.
+		if (restart && gui_state == GuiState::Commands && EventManager::isGameRunning())
+			gui_open_settings();
+	});
+}
+
+// Returns true, or false and the error message
+static int pushResult(lua_State *L, bool success, const std::string& error)
+{
+	lua_pushboolean(L, success);
+	if (success)
+		return 1;
+	lua_pushstring(L, error.c_str());
+	return 2;
+}
+
+static int startAudioCapture(lua_State *L)
+{
+	const char *path = luaL_checkstring(L, 1);
+	std::string error;
+	bool success = StartAudioCapture(path, error);
+	return pushResult(L, success, error);
+}
+
+static int stopAudioCapture(lua_State *L)
+{
+	std::string error;
+	bool success = StopAudioCapture(error);
+	return pushResult(L, success, error);
+}
+
 static void luaRegister(lua_State *L)
 {
 	getGlobalNamespace(L)
 		.beginNamespace ("flycast")
 	  		.beginNamespace("emulator")
-				.addFunction("startGame", gui_start_game)	// FIXME threading!
-				.addFunction("stopGame", std::function<void()>([]() { gui_stop_game(""); }))
-				.addFunction("openGdrom", std::function<void()>([]() {
-					bool restart = false;
-					if (gui_state == GuiState::Closed) {
-						gui_open_settings();
-						restart = true;
-					}
-					emu.openGdrom();
-					if (restart)
-						gui_open_settings();
+				.addFunction("startGame", std::function<void(const std::string&)>([](const std::string& path) {
+					runOnUiThread([path]() { gui_start_game(path); });
 				}))
-				.addFunction("insertGdrom", std::function<void(const std::string&)>([](const std::string& path) {
-					bool restart = false;
-					if (gui_state == GuiState::Closed) {
-						gui_open_settings();
-						restart = true;
-					}
-					emu.insertGdrom(path);
-					if (restart)
-						gui_open_settings();
-				}))
-				.addFunction("pause", std::function<void()>([]() {
-					if (gui_state == GuiState::Closed)
-						gui_open_settings();
-				}))
-				.addFunction("resume", std::function<void()>([]() {
-					if (gui_state == GuiState::Commands)
-						gui_open_settings();
-				}))
-				.addFunction("saveState", std::function<void(int)>([](int index) {
-					// Defer until the guest and renderer have returned from VBlank.
-					gui_runOnUiThread([index] {
-						gui_runOnUiThread(std::chrono::steady_clock::now(),
-								[index] { gui_saveState(index, emu.running()); });
+				.addFunction("stopGame", std::function<void()>([]() {
+					runOnUiThread([]() {
+						if (gui_state == GuiState::Loading)
+							gui_cancel_load();
+						else
+							gui_stop_game();
 					});
 				}))
-				.addFunction("loadState", std::function<void(int)>([](int index) {
-					// Lua callbacks can run synchronously inside a guest VBlank.
-					// Load through the UI thread so partial-restore shutdown never
-					// tries to stop or join the emulation thread from itself.
-					gui_runOnUiThread([index] { gui_loadState(index); });
+				.addFunction("openGdrom", std::function<void()>([]() {
+					runStopped("openGdrom", []() { emu.openGdrom(); });
 				}))
-				.addFunction("exit", dc_exit)
+				.addFunction("insertGdrom", std::function<void(const std::string&)>([](const std::string& path) {
+					runStopped("insertGdrom", [path]() { emu.insertGdrom(path); });
+				}))
+				.addFunction("pause", std::function<void()>([]() {
+					runOnUiThread([]() { pauseGame(); });
+				}))
+				.addFunction("resume", std::function<void()>([]() {
+					runOnUiThread([]() {
+						if (gui_state == GuiState::Commands && canControlGame()) {
+							emu.finishPendingPause();
+							gui_open_settings();
+						}
+					});
+				}))
+				.addFunction("saveState", std::function<void(int)>([](int index) {
+					runStopped("saveState", [index]() { gui_saveState(index, false); });
+				}))
+				.addFunction("loadState", std::function<void(int)>([](int index) {
+					runStopped("loadState", [index]() { gui_loadState(index, {}, false); });
+				}))
+				.addFunction("statePending", statePending)
+				.addFunction("exit", std::function<void()>([]() {
+					runOnUiThread([]() {
+						if (gui_state == GuiState::Loading)
+							gui_cancel_load();
+						dc_exit();
+					});
+				}))
 				.addFunction("displayNotification", os_notify)
+				.addFunction("screenshot", std::function<void(const std::string&)>([](const std::string& path) {
+					runOnUiThread([path]() {
+						if (!gui_saveScreenshot(path))
+							WARN_LOG(COMMON, "Lua: screenshot %s failed", path.c_str());
+					});
+				}))
+				.addFunction("startAudioCapture", startAudioCapture)
+				.addFunction("stopAudioCapture", stopAudioCapture)
 			.endNamespace()
 
 	  		.beginNamespace("config")
@@ -670,6 +760,9 @@ void term()
     EventManager::unlisten(Event::Network, emuEventCallback);
 	lua_close(L);
 	L = nullptr;
+	// An initialization script may have opened a capture before any game loaded.
+	std::string error;
+	StopAudioCapture(error);
 }
 
 }

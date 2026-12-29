@@ -24,6 +24,7 @@
 #include <sys/time.h>
 #endif
 #include <mutex>
+#include "av_timing.h"
 #include "libretro_helpers.h"
 
 #ifdef __SWITCH__
@@ -61,7 +62,6 @@
 #include "hw/naomi/systemsp.h"
 #include "hw/pvr/elan.h"
 #include "hw/maple/maple_if.h"
-#include "hw/pvr/pvr_regs.h"
 #include "hw/pvr/Renderer_if.h"
 #include "hw/naomi/naomi_cart.h"
 #include "hw/naomi/card_reader.h"
@@ -182,15 +182,12 @@ unsigned per_content_vmus = 0;
 static bool first_run = true;
 static bool rotate_screen;
 static bool rotate_game;
-static bool is_pal;
 static int framebufferWidth;
 static int framebufferHeight;
 static int maxFramebufferWidth;
 static int maxFramebufferHeight;
 static float framebufferAspectRatio = 4.f / 3.f;
-static double fps_current;
-static double fps_spg;
-static PendingFps pending_fps_spg;
+static libretro::AvTimingState avTiming;
 
 float libretro_expected_audio_samples_per_run;
 unsigned libretro_vsync_swap_interval = 1;
@@ -240,8 +237,6 @@ static bool disc_tray_open = false;
 static void retro_keyboard_event(bool down, unsigned keycode, uint32_t character, uint16_t key_modifiers);
 static bool set_variable_visibility(void);
 
-static bool double_is_equal(double a, double b) { return fabs(a - b) < 1e-5; }
-
 /* LED interface */
 extern GD_StatusT get_gd_status(void);
 static retro_set_led_state_t led_state_cb = NULL;
@@ -271,6 +266,24 @@ static void retro_led_interface(void)
 unsigned coin_inserted = 0;
 unsigned coin_limit    = 0;
 static bool select_pressed[4] = {false};
+
+static void reset_av_state()
+{
+	first_run = true;
+	rotate_screen = false;
+	rotate_game = false;
+	framebufferWidth = 0;
+	framebufferHeight = 0;
+	maxFramebufferWidth = 0;
+	maxFramebufferHeight = 0;
+	framebufferAspectRatio = 4.f / 3.f;
+	avTiming.reset();
+	// Audio swap detection divides by this even if the frontend has yet to query AV info.
+	libretro_expected_audio_samples_per_run = audio::OutputSampleRate / avTiming.acceptedBaseFps();
+	libretro_vsync_swap_interval = 1;
+	coin_inserted = 0;
+	memset(select_pressed, 0, sizeof(select_pressed));
+}
 
 void retro_set_video_refresh(retro_video_refresh_t cb)
 {
@@ -368,7 +381,7 @@ void retro_set_environment(retro_environment_t cb)
 // Now comes the interesting stuff
 void retro_init()
 {
-	first_run = true;
+	reset_av_state();
 	memset(device_type, -1, sizeof(device_type));
 	
 	static bool emuInited;
@@ -431,13 +444,13 @@ void retro_init()
 void retro_deinit()
 {
 	INFO_LOG(COMMON, "retro_deinit");
-	first_run = true;
 	memset(device_type, -1, sizeof(device_type));
 
 	//When auto-save states are enabled this is needed to prevent the core from shutting down before
 	//any save state actions are still running - which results in partial saves
 	{
 		std::lock_guard<std::mutex> lock(mtx_serialization);
+		reset_av_state();
 	}
 	os_UninstallFaultHandler();
 	
@@ -460,7 +473,6 @@ void retro_deinit()
 #endif
 	vmuScreenSettingsShown = true;
 	lightgunSettingsShown = true;
-	libretro_vsync_swap_interval = 1;
 	libretro_detect_vsync_swap_interval = false;
 	LogManager::Shutdown();
 
@@ -751,33 +763,25 @@ static void setGameGeometry(retro_game_geometry& geometry)
 
 bool setAVInfo(retro_system_av_info& avinfo)
 {
-	double fps = (fps_spg) ? fps_spg : SPG_CONTROL.isPAL() ? 50.0 : 59.945300;
+	double baseFps;
+	const bool changed = avTiming.applyTiming(libretro_vsync_swap_interval, avinfo.timing.fps, baseFps);
 
 	setGameGeometry(avinfo.geometry);
 	avinfo.timing.sample_rate = audio::OutputSampleRate;
-	avinfo.timing.fps = fps / (double)libretro_vsync_swap_interval;
-
-	libretro_expected_audio_samples_per_run = audio::OutputSampleRate / fps;
-
-	// Avoid video reinit with same timings
-	if (double_is_equal(avinfo.timing.fps, fps_current))
-		return false;
-
-	fps_current = avinfo.timing.fps;
-	return true;
+	libretro_expected_audio_samples_per_run = audio::OutputSampleRate / baseFps;
+	return changed;
 }
 
-void retro_setfps(double fps)
+void retro_setfps(double fps, bool isPal)
 {
-	if (fps > 0 && fps < 100)
-		pending_fps_spg.publish(fps);
+	avTiming.setSpgTiming(fps, isPal);
 }
 
 static bool retro_refresh_av_info()
 {
 	retro_system_av_info avinfo;
 
-	if (first_run || game_data.empty())
+	if (first_run)
 		return false;
 
 	if (setAVInfo(avinfo))
@@ -1320,14 +1324,6 @@ void retro_run()
 	if (first_run)
 		emu.start();
 
-	// SPG timing is calculated on the emulation thread. Consume it here so
-	// fps_spg and frontend environment callbacks remain frontend-thread-only.
-	updatePendingFps(pending_fps_spg, fps_spg, [](double) {
-		retro_system_av_info avinfo;
-		if (setAVInfo(avinfo))
-			environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &avinfo);
-	});
-
 	poll_cb();
 	os_UpdateInputState();
 	bool fastforward = false;
@@ -1363,16 +1359,9 @@ void retro_run()
 	if (led_state_cb)
 		retro_led_interface();
 
-	// Unless VGA cable is selected, We need to update
-	// the refresh rate for PAL games with a 60Hz mode
-	bool pal_check = SPG_CONTROL.isPAL();
-	if (is_pal != pal_check)
-	{
-		retro_system_av_info avinfo;
-		is_pal = pal_check;
-		setAVInfo(avinfo);
-		environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &avinfo);
-	}
+	// Confirm the emulation thread's timing on rendered frames before notifying the frontend.
+	if (avTiming.shouldRefreshOnFrame(libretro_vsync_swap_interval, first_run, is_dupe))
+		retro_refresh_av_info();
 
 	video_cb(is_dupe ? 0 : RETRO_HW_FRAME_BUFFER_VALID, framebufferWidth, framebufferHeight, 0);
 
@@ -1405,9 +1394,9 @@ void retro_reset()
 	std::lock_guard<std::mutex> lock(mtx_serialization);
 
 	emu.unloadGame();
-	// unloadGame stops the emulation thread, but dc_reset may have queued one
-	// last timing update while shutting down the previous game.
-	resetPendingFps(pending_fps_spg, fps_spg);
+	// Drop observations from teardown before the new guest can program the SPG.
+	avTiming.resetForSoftReset();
+	libretro_vsync_swap_interval = 1;
 
 	config::ScreenStretching = 100;
 	loadGame();
@@ -1421,6 +1410,7 @@ void retro_reset()
 	blankVmus();
 	retro_audio_flush_buffer();
 	coin_inserted = 0;
+	memset(select_pressed, 0, sizeof(select_pressed));
 
 	first_run = true;
 }
@@ -1718,8 +1708,8 @@ static const char *get_button_name(unsigned device, unsigned id, const char *def
 	uint32_t mask = map_gamepad_button(device, id);
 	if (mask == 0)
 		return NULL;
-	for (int i = 0; NaomiGameInputs->buttons[i].source != 0; i++)
-		if (NaomiGameInputs->buttons[i].source == mask)
+	for (size_t i = 0; i < std::size(NaomiGameInputs->buttons) && NaomiGameInputs->buttons[i].source != 0; i++)
+		if (NaomiGameInputs->buttons[i].source == mask && NaomiGameInputs->buttons[i].target != 0xffffffff)
 		{
 			if (NaomiGameInputs->buttons[i].name[0] != '\0')
 				return NaomiGameInputs->buttons[i].name;
@@ -2263,6 +2253,7 @@ static bool set_dx11_hw_render()
 // Loading/unloading games
 bool retro_load_game(const struct retro_game_info *game)
 {
+	reset_av_state();
 #if defined(IOS)
 	bool can_jit;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &can_jit) && !can_jit) {
@@ -2496,9 +2487,7 @@ void retro_unload_game()
 {
 	INFO_LOG(COMMON, "Hollycast unloading game");
 	emu.unloadGame();
-	// Clear timing only after the producer has stopped; unload/reset may
-	// calculate SPG timing as part of device teardown.
-	resetPendingFps(pending_fps_spg, fps_spg);
+	reset_av_state();
 	dreampotato::term();
 	game_data.clear();
 	disk_paths.clear();

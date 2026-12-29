@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 
 #include <algorithm>
@@ -580,4 +581,41 @@ TEST_F(InputMappingConfigFileTest, clear_makes_dirty)
     mapping->clear_axis(0, DC_AXIS_UP);
     EXPECT_EQ(InputMapping::InputDef::INVALID_CODE, mapping->get_axis_code(0, DC_AXIS_UP).first);
     EXPECT_TRUE(mapping->is_dirty());
+}
+
+TEST_F(InputMappingConfigFileTest, extra_buttons_roundtrip_all_ports)
+{
+    InputMapping mapping;
+    mapping.name = "extra arcade buttons";
+    constexpr DreamcastKey keys[] = { DC_BTN_9, DC_BTN_10, DC_BTN_11, DC_BTN_12, DC_BTN_13, DC_BTN_14 };
+    for (u32 port = 0; port < InputMapping::NUM_PORTS; ++port)
+    {
+        for (u32 i = 0; i < std::size(keys); ++i)
+            mapping.set_button(port, keys[i], 100 * port + 9 + i);
+        mapping.set_axis(port, DC_BTN_12, 5 + port, port % 2 == 0);
+        mapping.set_button(port, DC_BTN_INSERT_CARD, 201);
+    }
+    // Use a combo for a name ending in a port digit on both the default and a secondary port.
+    const InputMapping::ButtonCombo combo{
+        InputMapping::InputSet{ InputMapping::InputDef{40}, InputMapping::InputDef{41} }, false
+    };
+    mapping.set_button(0, DC_BTN_13, combo);
+    mapping.set_button(3, DC_BTN_13, combo);
+    ASSERT_TRUE(mapping.save(fileName));
+
+    InputMapping::ClearMappings();
+    const auto loaded = InputMapping::LoadMapping(fileName);
+    ASSERT_NE(loaded, nullptr);
+    for (u32 port = 0; port < InputMapping::NUM_PORTS; ++port)
+    {
+        for (u32 i = 0; i < std::size(keys); ++i)
+        {
+            if (keys[i] == DC_BTN_13 && (port == 0 || port == 3))
+                EXPECT_EQ(loaded->get_button_combo(port, keys[i]), combo);
+            else
+                EXPECT_EQ(loaded->get_button_code(port, keys[i]), 100 * port + 9 + i);
+        }
+        EXPECT_EQ(loaded->get_axis_code(port, DC_BTN_12), std::make_pair(5 + port, port % 2 == 0));
+        EXPECT_EQ(loaded->get_button_code(port, DC_BTN_INSERT_CARD), 201u);
+    }
 }

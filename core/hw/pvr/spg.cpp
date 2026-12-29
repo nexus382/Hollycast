@@ -50,10 +50,17 @@ static u32 lightgun_hpos;
 static bool maple_int_pending;
 
 #ifdef LIBRETRO
-extern void retro_setfps(double fps);
+extern void retro_setfps(double fps, bool isPal);
 #endif
 
-void CalculateSync()
+double spg_getRefreshRate()
+{
+	if (Line_Cycles == 0 || pvr_numscanlines == 0)
+		return 0.0;
+	return SH4_MAIN_CLOCK / (static_cast<double>(Line_Cycles) * pvr_numscanlines);
+}
+
+static void updateScanlineTiming()
 {
 	u32 pixel_clock = PIXEL_CLOCK / (FB_R_CTRL.vclk_div ? 1 : 2);
 
@@ -70,9 +77,13 @@ void CalculateSync()
 	clc_pvr_scanline = 0;
 
 	sh4_sched_request(vblank_schid, Line_Cycles);
+}
 
+void CalculateSync()
+{
+	updateScanlineTiming();
 #ifdef LIBRETRO
-	retro_setfps((double)SH4_MAIN_CLOCK / ((double)Line_Cycles * (double)pvr_numscanlines));
+	retro_setfps(spg_getRefreshRate(), SPG_CONTROL.isPAL());
 #endif
 }
 
@@ -300,7 +311,11 @@ void spg_Term()
 
 void spg_Reset(bool hard)
 {
-	CalculateSync();
+	updateScanlineTiming();
+#ifdef LIBRETRO
+	// The power-on registers are placeholders until the guest programs its video mode.
+	retro_setfps(0.0, SPG_CONTROL.isPAL());
+#endif
 
 	SH4FastEnough = false;
 	sh4ExecutionRate.store(0.f, std::memory_order_relaxed);
@@ -370,4 +385,7 @@ void spg_Deserialize(Deserializer& deser)
 		sh4_sched_deserialize(deser, vblank_schid);
 		sh4_sched_deserialize(deser, render_end_schid);
 	}
+#ifdef LIBRETRO
+	retro_setfps(spg_getRefreshRate(), SPG_CONTROL.isPAL());
+#endif
 }

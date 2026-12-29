@@ -139,6 +139,7 @@ bool mainui_rend_frame()
 	SettingsNew::processShaderLoading();
 	os_DoEvents();
 	os_UpdateInputState();
+	gui_processUiTasks();
 #ifdef USE_SDL
 	// Processing a quit event must not let a pending load race shutdown.
 	if (mainui_enabled)
