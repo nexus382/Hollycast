@@ -21,6 +21,8 @@
 */
 #include "vulkan.h"
 #include "shaders.h"
+#include "fast_scaling_shader.h"
+#include "fsr_shaders.h"
 #include "compiler.h"
 #include "utils.h"
 
@@ -587,8 +589,83 @@ vec4 filteredTextureSample(TextureSampleState state, sampler2D sourceTex, vec3 c
 )";
 
 static const char FragmentShaderMain[] = R"(
+#if pp_EdgeSampling == 3
+// Integrate the sprite's texels at four subpixel positions. Decode palette
+// indices before averaging and weight RGB by opacity so transparent atlas
+// colors cannot darken the glyph. The guest still blends straight alpha.
+vec4 sampleEdgeMaterial()
+{
+	vec2 size = vec2(textureSize(tex, 0));
+#if DIV_POS_Z == 1
+	vec2 pos = vtx_uv.xy * size;
+#else
+	vec2 pos = vtx_uv.xy / vtx_uv.z * size;
+#endif
+	vec2 dx = dFdx(pos);
+	vec2 dy = dFdy(pos);
+	const vec2 taps[4] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375),
+			vec2(0.375, 0.125), vec2(-0.125, 0.375));
+	vec4 sum = vec4(0.0);
+	for (int i = 0; i < 4; ++i)
+	{
+		vec2 p = floor(pos + taps[i].x * dx + taps[i].y * dy);
+		vec4 c = textureLod(tex, (p + 0.5) / size, 0.0);
+#if pp_Palette != 0
+		c = getPaletteEntry(c.r);
+#endif
+		sum += vec4(c.rgb * c.a, c.a);
+	}
+	return vec4(sum.rgb / max(sum.a, 0.000001), sum.a * 0.25);
+}
+#elif pp_EdgeSampling != 0
+// Keep gradients out of divergent flow. Only pixels near a triangle boundary
+// or a high-contrast texel transition pay for the rotated subpixel grid.
+vec4 sampleEdgeMaterial()
+{
+#if DIV_POS_Z == 1
+	vec2 uv = vtx_uv.xy;
+#else
+	vec2 uv = vtx_uv.xy / vtx_uv.z;
+#endif
+	vec2 dx = dFdx(uv);
+	vec2 dy = dFdy(uv);
+	vec4 center = texture(tex, uv);
+	float luma = dot(center.rgb, vec3(0.25, 0.5, 0.25));
+	bool edge = fwidth(luma) > 0.125;
+#if pp_EdgeSampling == 2
+	vec3 bary = gl_BaryCoordNoPerspEXT;
+	vec3 bx = dFdx(bary);
+	vec3 by = dFdy(bary);
+	edge = edge || any(lessThan(bary, (abs(bx) + abs(by)) * 0.5));
+#endif
+	if (!edge)
+		return center;
+
+	const vec2 taps[4] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375),
+			vec2(0.375, 0.125), vec2(-0.125, 0.375));
+	vec3 sum = center.rgb;
+	float count = 1.0;
+	for (int i = 0; i < 4; ++i)
+	{
+		vec2 p = taps[i];
+#if pp_EdgeSampling == 2
+		// Adjacent triangles can use unrelated textures. Never continue
+		// this material outside its own projected triangle.
+		if (any(lessThan(bary + p.x * bx + p.y * by, vec3(0.0))))
+			continue;
+#endif
+		sum += textureGrad(tex, uv + p.x * dx + p.y * dy, dx, dy).rgb;
+		count += 1.0;
+	}
+	return vec4(sum / count, center.a);
+}
+#endif
+
 void main()
 {
+#if pp_EdgeSampling != 0
+	vec4 edgeMaterial = sampleEdgeMaterial();
+#endif
 	// Clip inside the box
 	#if pp_ClipInside == 1
 		if (gl_FragCoord.x >= pushConstants.clipTest.x && gl_FragCoord.x <= pushConstants.clipTest.z
@@ -615,7 +692,9 @@ void main()
 	#endif
 	#if pp_Texture == 1
 	{
-		#if pp_SampleTextureFilter != 0
+		#if pp_EdgeSampling != 0
+			vec4 texcol = edgeMaterial;
+		#elif pp_SampleTextureFilter != 0
 			TextureSampleState sampleState;
 			sampleState.palette = pp_Palette != 0;
 			sampleState.ignoreAlpha = pp_IgnoreTexA != 0;
@@ -820,6 +899,205 @@ void main()
 #else
 	FragColor = pushConstants.color * texture(tex, uv);
 #endif
+}
+)";
+
+static const char QuadDetailSource[] = R"(
+struct Detail {
+	int sharpening;
+	float sharpness;
+	float edgeAA;
+};
+
+float luma(vec3 rgb)
+{
+	return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+bool detailEnabled(Detail d)
+{
+	return d.sharpness > 0.0 || d.edgeAA > 0.0;
+}
+
+// Require a continuing diagonal, not just a bright corner. The two normal
+// taps must straddle the step (rejecting thin strokes), and at least one
+// tangent must stay on this side (rejecting square corners and glyph tips).
+// These comparisons use relative contrast in the texture's own color space.
+float diagonalSupport(sampler2D sourceTex, vec2 uv, vec2 normal, float side)
+{
+	vec2 tangent = vec2(normal.x, -normal.y);
+	float light = luma(textureLod(sourceTex, uv + normal, 0.0).rgb);
+	float dark = luma(textureLod(sourceTex, uv - normal, 0.0).rgb);
+	float span = light - dark;
+	float same = side > 0.0 ? dark : light;
+	float a = abs(luma(textureLod(sourceTex, uv + tangent, 0.0).rgb) - same);
+	float b = abs(luma(textureLod(sourceTex, uv - tangent, 0.0).rgb) - same);
+	float invSpan = 1.0 / max(span, 0.001);
+	return smoothstep(0.003, 0.035, span)
+			* (1.0 - smoothstep(0.20, 0.70, min(a, b) * invSpan))
+			* (1.0 - 0.45 * smoothstep(0.25, 0.85, max(a, b) * invSpan));
+}
+
+vec3 resolveDetail(Detail d, sampler2D sourceTex, vec2 uv, vec2 stepUV,
+		vec3 center, vec3 left, vec3 right, vec3 up, vec3 down)
+{
+	vec2 slope = vec2(luma(right - left), luma(down - up));
+	vec2 gradient = abs(slope);
+	float strongest = max(gradient.x, gradient.y);
+	if (d.edgeAA > 0.0 && min(gradient.x, gradient.y) > 0.035) {
+		vec2 bend = vec2(luma(left + right - 2.0 * center), luma(up + down - 2.0 * center));
+		float stepWeight = smoothstep(0.035, 0.18, min(gradient.x, gradient.y))
+				* smoothstep(0.05, 0.50, bend.x * bend.y / (strongest * strongest));
+		if (stepWeight > 0.0) {
+			float support = diagonalSupport(sourceTex, uv, sign(slope) * stepUV, bend.x);
+			if (support > 0.0) {
+				// Resolve toward the opposite side, weighted by the normal.
+				// Never apply an opposing unsharp mask to a resolved silhouette.
+				vec3 x = slope.x * bend.x > 0.0 ? right : left;
+				vec3 y = slope.y * bend.y > 0.0 ? down : up;
+				vec3 target = mix(x, y, gradient.y / (gradient.x + gradient.y));
+				return mix(center, target, 0.28 * d.edgeAA * stepWeight * support);
+			}
+		}
+	}
+	if (d.sharpness <= 0.0)
+		return center;
+
+	vec3 low = min(center, min(min(left, right), min(up, down)));
+	vec3 high = max(center, max(max(left, right), max(up, down)));
+	float contrast = luma(high - low);
+	// Limit gain in noise, at hard silhouettes and near the channel bounds.
+	float gain = 1.5 * d.sharpness * smoothstep(0.003, 0.025, contrast)
+			* (1.0 - smoothstep(0.20, 0.80, strongest));
+	vec2 axis = vec2(0.5);
+	if (d.sharpening >= 2) {
+		axis = (gradient.yx + 0.04) / (gradient.x + gradient.y + 0.08);
+		if (d.sharpening == 3) {
+			gain *= smoothstep(0.006, 0.04, strongest);
+		}
+	}
+	vec3 mean = 0.5 * (axis.x * (left + right) + axis.y * (up + down));
+	vec3 limit = 0.5 * min(center - low, high - center);
+	return center + clamp(gain * (center - mean), -limit, limit);
+}
+)";
+
+
+static const char FinalFragmentShaderSource[] = R"(
+layout (set = 0, binding = 0) uniform sampler2D tex;
+layout (push_constant) uniform pushBlock
+{
+	int scaling;
+	int antiRinging;
+	Detail detail;
+	vec2 footprint;
+} pc;
+layout (location = 0) in vec2 inUV;
+layout (location = 0) out vec4 FragColor;
+
+// Four taps per axis. Widen the kernel on a minified axis and normalize
+// the truncated window so that constant colors survive any aspect ratio.
+vec4 weights(float t, float footprint)
+{
+	vec4 d = abs(vec4(-1.0, 0.0, 1.0, 2.0) - t) / max(1.0, footprint);
+	vec4 w;
+	if (pc.scaling == 1) {
+		// Catmull-Rom bicubic.
+		w = mix(2.0 + d * (-4.0 + d * (2.5 - 0.5 * d)),
+				1.0 + d * d * (1.5 * d - 2.5), lessThan(d, vec4(1.0)));
+	} else if (footprint <= 1.0001) {
+		// For Lanczos-2 the four sinc numerators share a sin(pi*t) factor.
+		// Cancel it before normalization and handle exact texel centers.
+		if (t < 0.00001)
+			return vec4(0.0, 1.0, 0.0, 0.0);
+		if (t > 0.99999)
+			return vec4(0.0, 0.0, 1.0, 0.0);
+		float s = sin(1.570796327 * t);
+		float c = cos(1.570796327 * t);
+		w = vec4(-c, s, c, -s) / (d * d);
+	} else {
+		vec4 x = max(d * 3.141592654, vec4(0.00001));
+		w = sin(x) * sin(0.5 * x) / (x * x);
+	}
+	return w / dot(w, vec4(1.0));
+}
+
+vec3 resample(out vec3 low, out vec3 high)
+{
+	ivec2 size = textureSize(tex, 0);
+	vec2 pos = inUV * vec2(size) - 0.5;
+	vec4 wx = weights(fract(pos.x), pc.footprint.x);
+	vec4 wy = weights(fract(pos.y), pc.footprint.y);
+	ivec2 origin = ivec2(floor(pos)) - 1;
+	vec3 result = vec3(0.0);
+	low = vec3(1.0);
+	high = vec3(0.0);
+	if (all(lessThanEqual(pc.footprint, vec2(1.0)))) {
+		// During enlargement the inner weights are nonnegative. A linear
+		// fetch between those texels evaluates their weighted sum. Keep
+		// both negative lobes separate for Bicubic and Lanczos.
+		vec3 ax = vec3(wx.x, wx.y + wx.z, wx.w);
+		vec3 ay = vec3(wy.x, wy.y + wy.z, wy.w);
+		vec3 u = (float(origin.x) + vec3(0.5, 1.5 + wx.z / ax.y, 3.5)) / float(size.x);
+		vec3 v = (float(origin.y) + vec3(0.5, 1.5 + wy.z / ay.y, 3.5)) / float(size.y);
+		for (int y = 0; y < 3; ++y) {
+			vec3 row = vec3(0.0);
+			for (int x = 0; x < 3; ++x)
+				row += ax[x] * textureLod(tex, vec2(u[x], v[y]), 0.0).rgb;
+			result += ay[y] * row;
+		}
+		if (pc.antiRinging != 0) {
+			// Keep the exact four-texel bounds even at clamped borders.
+			for (int y = 1; y <= 2; ++y) for (int x = 1; x <= 2; ++x) {
+				ivec2 tap = clamp(origin + ivec2(x, y), ivec2(0), size - 1);
+				vec3 value = texelFetch(tex, tap, 0).rgb;
+				low = min(low, value);
+				high = max(high, value);
+			}
+		}
+		return result;
+	}
+	for (int y = 0; y < 4; ++y) {
+		vec3 row = vec3(0.0);
+		for (int x = 0; x < 4; ++x) {
+			ivec2 tap = clamp(origin + ivec2(x, y), ivec2(0), size - 1);
+			vec3 value = texelFetch(tex, tap, 0).rgb;
+			row += wx[x] * value;
+			// Use the four enclosing texels plus any positive outer taps
+			// when minifying. Negative lobes must not widen the clamp.
+			if (pc.antiRinging != 0 && ((x >= 1 && x <= 2) || wx[x] > 0.0)
+					&& ((y >= 1 && y <= 2) || wy[y] > 0.0)) {
+				low = min(low, value);
+				high = max(high, value);
+			}
+		}
+		result += wy[y] * row;
+	}
+	return result;
+}
+
+void main()
+{
+	vec3 low, high;
+	vec3 rgb;
+	if (pc.scaling != 0) {
+		rgb = resample(low, high);
+		if (pc.antiRinging != 0)
+			rgb = clamp(rgb, low, high);
+	} else
+		rgb = textureLod(tex, inUV, 0.0).rgb;
+	if (detailEnabled(pc.detail)) {
+		// Keep offsets symmetric for point sampling when minifying.
+		vec2 radius = pc.detail.edgeAA > 0.0
+				? clamp(round(pc.footprint), 1.0, 2.0) : vec2(1.0);
+		vec2 stepUV = radius / vec2(textureSize(tex, 0));
+		vec2 dx = vec2(stepUV.x, 0.0);
+		vec2 dy = vec2(0.0, stepUV.y);
+		rgb = resolveDetail(pc.detail, tex, inUV, stepUV, rgb,
+				textureLod(tex, inUV - dx, 0.0).rgb, textureLod(tex, inUV + dx, 0.0).rgb,
+				textureLod(tex, inUV - dy, 0.0).rgb, textureLod(tex, inUV + dy, 0.0).rgb);
+	}
+	FragColor = vec4(rgb, 1.0);
 }
 )";
 
@@ -1177,7 +1455,10 @@ vk::UniqueShaderModule ShaderManager::compileShader(const VertexShaderParams& pa
 vk::UniqueShaderModule ShaderManager::compileShader(const FragmentShaderParams& params)
 {
 	VulkanSource src;
+	if (params.edgeSampling == EdgeSampling::Triangle)
+		src.setHeader("#version 450\n#extension GL_EXT_fragment_shader_barycentric : require");
 	src.addConstant("cp_AlphaTest", (int)params.alphaTest)
+		.addConstant("pp_EdgeSampling", (int)params.edgeSampling)
 		.addConstant("pp_ClipInside", (int)params.insideClipTest)
 		.addConstant("pp_UseAlpha", (int)params.useAlpha)
 		.addConstant("pp_Texture", (int)params.texture)
@@ -1199,6 +1480,18 @@ vk::UniqueShaderModule ShaderManager::compileShader(const FragmentShaderParams& 
 		.addSource(FragmentShaderTop)
 		.addSource(FragmentShaderCommon)
 		.addSource(FragmentShaderMain);
+	if (params.edgeSampling == EdgeSampling::Triangle || params.edgeSampling == EdgeSampling::Hud)
+	{
+		vk::UniqueShaderModule shader;
+		std::string error;
+		if (ShaderCompiler::TryCompile(vk::ShaderStageFlagBits::eFragment, src.generate(), shader, error))
+			return shader;
+		const bool hud = params.edgeSampling == EdgeSampling::Hud;
+		WARN_LOG(RENDERER, "Vulkan %s sampling unavailable: %s", hud ? "HUD" : "triangle edge", error.c_str());
+		auto fallback = params;
+		fallback.edgeSampling = hud ? EdgeSampling::Off : EdgeSampling::Texture;
+		return compileShader(fallback);
+	}
 	return ShaderCompiler::Compile(vk::ShaderStageFlagBits::eFragment, src.generate());
 }
 
@@ -1231,4 +1524,29 @@ vk::UniqueShaderModule ShaderManager::compileQuadFragmentShader(bool ignoreTexAl
 	src.addConstant("IGNORE_TEX_ALPHA", (int)ignoreTexAlpha)
 			.addSource(QuadFragmentShaderSource);
 	return ShaderCompiler::Compile(vk::ShaderStageFlagBits::eFragment,src.generate());
+}
+
+vk::ShaderModule ShaderManager::GetFinalFragmentShader()
+{
+	if (!finalFragmentShader)
+		finalFragmentShader = ShaderCompiler::CompileOptional(vk::ShaderStageFlagBits::eFragment,
+				VulkanSource().addSource(QuadDetailSource).addSource(FinalFragmentShaderSource).generate());
+	return finalFragmentShader.get();
+}
+
+vk::ShaderModule ShaderManager::GetFastFragmentShader()
+{
+	if (!fastFragmentShader)
+		fastFragmentShader = ShaderCompiler::CompileOptional(vk::ShaderStageFlagBits::eFragment,
+				VulkanSource().addSource(FastFragmentShaderSource).generate());
+	return fastFragmentShader.get();
+}
+
+vk::ShaderModule ShaderManager::GetFSRFragmentShader(bool rcas)
+{
+	auto& shader = rcas ? rcasFragmentShader : easuFragmentShader;
+	if (!shader)
+		shader = ShaderCompiler::CompileOptional(vk::ShaderStageFlagBits::eFragment,
+				VulkanSource().addSource(rcas ? FsrRcasFragmentShaderSource : FsrEasuFragmentShaderSource).generate());
+	return shader.get();
 }

@@ -89,6 +89,11 @@ private:
 };
 
 void getPvrFramebufferSize(const rend_context& rendCtx, int& width, int& height);
+// Zero means the saved resolution is the input and the game viewport is the output.
+int getAutomaticUpscaleHeight(int target = config::RenderResolution.get());
+glm::ivec2 getUpscaleSize(int height);
+glm::ivec2 getUpscaleTargetSize();
+int getInternalRenderHeight();
 void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& height);
 float getOutputFramebufferAspectRatio(float displayAspect = 0.f);
 float getWidescreenHorizontalScale(float displayAspect = 0.f);

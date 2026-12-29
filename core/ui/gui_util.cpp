@@ -18,6 +18,7 @@
     along with reicast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "gui_util.h"
+#include "graphics_help.h"
 #include "imgread/disc_image.h"
 #include "theme_artwork.h"
 #include "types.h"
@@ -2513,7 +2514,7 @@ void SettingIcon(const char* icon, const ImVec2& size)
 		iconSize = ImVec2(settings.display.uiScale * 16, settings.display.uiScale * 16);
 
 	const ImVec2 iconPos = ImGui::GetCursorScreenPos();
-	ImFont* font = settingsIconFont;
+	ImFont* font = settingsIconFont != nullptr ? settingsIconFont : ImGui::GetFont();
 
 	// FontAwesome glyphs do not always fit their box at every UI scale, so measure
 	// and shrink only when needed before drawing the icon centered in the row slot.
@@ -2953,6 +2954,8 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
                         continue;
                     ImGui::PushID(i);
                     ImGui::CheckboxFlags(cfg.options[i], &pendingSelection, 1 << storageIdx);
+                    if (cfg.optionHelp && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        graphics_help::tooltip(cfg.optionHelp(storageIdx));
                     if (i == 0)
                         ImGui::SetItemDefaultFocus();
                     ImGui::PopID();
@@ -2998,6 +3001,8 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
                     highlightedStorageIdx = storageIdx;
                     highlightedOptionText = cfg.options[i];
                 }
+                if (cfg.optionHelp && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    graphics_help::tooltip(cfg.optionHelp(storageIdx));
             }
             if (cfg.multiSelect)
                 ImGui::EndChild();
@@ -3017,11 +3022,13 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
                     ImGui::CloseCurrentPopup();
                 }
             }
+            graphics_help::tooltip(T("Keep the checked options and close this list."));
             ImGui::SameLine();
             if (ImGui::Button(T("Cancel"))) {
                 editingPopup = 0;
                 ImGui::CloseCurrentPopup();
             }
+            graphics_help::tooltip(T("Discard the changes made in this list."));
         }
 
         ImGui::EndPopup();
@@ -3407,6 +3414,7 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
         }
 
         ImGui::PopStyleVar(3); // Pop FrameRounding, FrameBorderSize, GrabRounding
+        graphics_help::tooltip(cfg.tooltip ? cfg.tooltip : cfg.description);
 
         ImGui::Spacing();
 
@@ -3429,6 +3437,7 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
                 ImGui::SetKeyboardFocusHere();
 
             const bool applyPressed = ImGui::Button(cfg.applyButtonText);
+            graphics_help::tooltip(T("Use this value and close the adjustment."));
             ImGui::SameLine();
             if (ImGui::Button(T("Cancel"))) {
                 valueChanged = cancel() || valueChanged;
@@ -3442,6 +3451,7 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
                 ImGui::CloseCurrentPopup();
                 editingPopup = 0;
             }
+            graphics_help::tooltip(T("Restore the value from before you opened this adjustment."));
         }
 
         ImGui::EndPopup();

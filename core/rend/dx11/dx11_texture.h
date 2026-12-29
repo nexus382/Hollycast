@@ -19,6 +19,7 @@
 */
 #pragma once
 #include "rend/TexCache.h"
+#include <algorithm>
 #include <d3d11.h>
 #include <unordered_map>
 #include "windows/comptr.h"
@@ -79,7 +80,9 @@ public:
 	ComPtr<ID3D11SamplerState> getSampler(bool linear, bool clampU = true, bool clampV = true, bool flipU = false, bool flipV = false, bool punchThrough = false, bool baseLevel = false)
 	{
 		// Keep reconstruction separate from legacy point samplers, which still use mipmaps.
-		int hash = (int)clampU | ((int)clampV << 1) | ((int)flipU << 2) | ((int)flipV << 3) | ((int)linear << 4) | ((int)punchThrough << 5) | ((int)baseLevel << 6);
+		const int anisotropy = linear && !punchThrough ? std::clamp(config::AnisotropicFiltering.get(), 1, 16) : 1;
+		const int hash = (int)clampU | ((int)clampV << 1) | ((int)flipU << 2) | ((int)flipV << 3)
+				| ((int)linear << 4) | ((int)punchThrough << 5) | ((int)baseLevel << 6) | ((anisotropy - 1) << 7);
 		auto& sampler = samplers[hash];
 		if (!sampler)
 		{
@@ -89,7 +92,7 @@ public:
 			{
 				if (punchThrough)
 					desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-				else if (config::AnisotropicFiltering > 1)
+				else if (anisotropy > 1)
 					desc.Filter = D3D11_FILTER_ANISOTROPIC;
 				else
 					desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -101,7 +104,7 @@ public:
 			desc.AddressV = clampV ?  D3D11_TEXTURE_ADDRESS_CLAMP : flipV ? D3D11_TEXTURE_ADDRESS_MIRROR : D3D11_TEXTURE_ADDRESS_WRAP;
 			desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
 			desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-			desc.MaxAnisotropy = config::AnisotropicFiltering;
+			desc.MaxAnisotropy = anisotropy;
 			desc.MaxLOD = baseLevel ? 0.0f : D3D11_FLOAT32_MAX;
 			desc.MipLODBias = -1.5f;
 			createSampler(&desc, &sampler.get());

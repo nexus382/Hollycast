@@ -24,6 +24,35 @@
 
 namespace process_memory {
 
+std::uint64_t availableBytes()
+{
+#if defined(_WIN32)
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	if (GlobalMemoryStatusEx(&status))
+		return status.ullAvailPhys;
+#elif defined(__APPLE__)
+	vm_statistics64_data_t stats {};
+	mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+	const auto host = mach_host_self();
+	const auto result = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count);
+	mach_port_deallocate(mach_task_self(), host);
+	if (result == KERN_SUCCESS)
+		return (std::uint64_t(stats.free_count) + stats.inactive_count) * vm_page_size;
+#elif defined(__linux__) || defined(__ANDROID__)
+	std::ifstream info("/proc/meminfo");
+	std::string key;
+	std::uint64_t kib;
+	while (info >> key >> kib)
+	{
+		if (key == "MemAvailable:")
+			return kib * 1024;
+		info.ignore(256, '\n');
+	}
+#endif
+	return 0;
+}
+
 Stats queryCurrentProcess()
 {
 #if defined(_WIN32)

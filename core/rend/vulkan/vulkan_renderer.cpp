@@ -25,7 +25,15 @@
 #include "hw/pvr/ta.h"
 #include "rend/transform_matrix.h"
 #ifndef LIBRETRO
+#include "cfg/final_scaling.h"
+#ifdef __ANDROID__
+#include "android_power.h"
+#endif
 #include "ui/performance_overlay.h"
+#include "ui/graphics_compare.h"
+#include "ui/settings_new.h"
+#include "rend/postprocess/shader_chain.h"
+#include "cfg/frame_generation.h"
 #endif
 
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_REMOTE_PLAY) && defined(HOLLYCAST_HAVE_WEBRTC) && !defined(LIBRETRO)
@@ -380,7 +388,57 @@ public:
 				screenDrawer->EndRenderPass();
 			}
 			if (!ctx->rend.isRTT)
-				updateScreenDrawer(vk::Extent2D(ctx->rend.framebufferWidth, ctx->rend.framebufferHeight));
+			{
+				unscaledExtent = vk::Extent2D(ctx->rend.framebufferWidth, ctx->rend.framebufferHeight);
+				auto extent = unscaledExtent;
+#ifndef LIBRETRO
+				bool adaptiveEnabled = config::AdaptiveResolution && !config::EmulateFramebuffer
+						&& !config::StereoSbs && !config::Rotate90 && !config::SelectiveSupersampling
+						&& !config::IntegerScale && !graphics_compare::active()
+						&& !graphics_compare::ownsConfig() && !graphics_compare::needsImage()
+						&& !postprocess::hasConfiguredShaderSelection() && !SettingsNew::shaderLiveTuneActive();
+#ifdef HOLLYCAST_HAVE_FG
+				// Compare the same internal resolution on both sides of the live test.
+				adaptiveEnabled = adaptiveEnabled && !config::FrameGeneration && framegen::preview() < 0;
+#endif
+				const float targetMs = adaptiveEnabled
+						? adaptive_resolution::sceneBudgetMs(ctx->rend.palVideoMode, ctx->rend.swapInterval,
+								config::fastSelected(), config::MixedResolution && !config::RenderToTextureBuffer)
+						: 0.f;
+				adaptiveEnabled = GetContext()->ConfigureAdaptiveResolution(adaptiveEnabled, targetMs,
+						config::AdaptiveMinPercent.get());
+				if (adaptiveEnabled)
+				{
+#ifdef __ANDROID__
+					GetContext()->SetAdaptivePressure(adaptive_resolution::androidAdaptivePressure());
+#endif
+					const int percent = GetContext()->AdaptiveResolutionPercent();
+					extent.width = std::max(1u, static_cast<u32>((static_cast<u64>(extent.width) * percent + 50) / 100));
+					extent.height = std::max(1u, static_cast<u32>((static_cast<u64>(extent.height) * percent + 50) / 100));
+				}
+				if (performance_overlay::isResolutionRequested()
+						&& (ctx->rend.framebufferWidth != extent.width || ctx->rend.framebufferHeight != extent.height))
+				{
+					int rawWidth, rawHeight;
+					getPvrFramebufferSize(ctx->rend, rawWidth, rawHeight);
+					performance_overlay::recordRenderedResolution(rawWidth, rawHeight, extent.width, extent.height);
+				}
+				ctx->rend.framebufferWidth = extent.width;
+				ctx->rend.framebufferHeight = extent.height;
+#endif
+				updateScreenDrawer(extent);
+#ifndef LIBRETRO
+				const bool reduced = adaptiveEnabled && viewport != unscaledExtent;
+				if (reduced && (!adaptiveResolutionReduced || viewport != lastAdaptiveExtent))
+					NOTICE_LOG(RENDERER, "Adaptive Vulkan resolution: %ux%u at %d%% of %ux%u",
+							viewport.width, viewport.height, GetContext()->AdaptiveResolutionPercent(),
+							unscaledExtent.width, unscaledExtent.height);
+				else if (!reduced && adaptiveResolutionReduced)
+					NOTICE_LOG(RENDERER, "Adaptive Vulkan resolution restored: %ux%u", viewport.width, viewport.height);
+				adaptiveResolutionReduced = reduced;
+				lastAdaptiveExtent = viewport;
+#endif
+			}
 			BaseVulkanRenderer::Process(ctx);
 		} catch (const vk::OutOfDeviceMemoryError& e) {
 			ERROR_LOG(RENDERER, "Vulkan out of device memory: %s", e.what());
@@ -419,7 +477,7 @@ public:
 		try {
 			if (config::EmulateFramebuffer || framebufferRendered)
 				return presentFramebuffer();
-			if (!screenDrawer->PresentFrame())
+			if (!screenDrawer->PresentFrame(unscaledExtent))
 				return false;
 			if (previousScreenDrawer)
 				texCommandPool.addToFlight(new Deleter(std::move(previousScreenDrawer)));
@@ -513,8 +571,13 @@ private:
 	std::unique_ptr<ScreenDrawer> screenDrawer = std::make_unique<ScreenDrawer>();
 	std::unique_ptr<ScreenDrawer> previousScreenDrawer;
 	TextureDrawer textureDrawer;
+	vk::Extent2D unscaledExtent;
 	bool stereo = false;
 	bool emulateFramebuffer = false;
+#ifndef LIBRETRO
+	bool adaptiveResolutionReduced = false;
+	vk::Extent2D lastAdaptiveExtent;
+#endif
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	bool stereoAllocationFailed = false;
 	vk::Extent2D stereoDisplayExtent;

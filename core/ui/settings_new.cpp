@@ -18,6 +18,8 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "settings_new.h"
+#include "graphics_compare.h"
+#include "graphics_help.h"
 #include "settings_new_internal.h"
 #include "shader_preview_layout.h"
 #include "gui_menu.h"
@@ -715,6 +717,7 @@ void ShowFooterHelpMarker(const char* desc)
 	ImGui::TextDisabled("%s", Tnop("(?)"));
 	if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
 		SetSettingsFooterText(desc);
+	graphics_help::tooltip(desc);
 }
 
 static ImU32 FooterTextWeightColor(const ImVec4& color, float alphaScale)
@@ -932,6 +935,7 @@ bool BeginTwoLineSettingRow(const char* rowId, const char* description, const ch
 	g_twoLineRowEndScreenY = ImGui::GetItemRectMax().y;
 	if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
 		SetSettingsFooterText(tooltip != nullptr ? tooltip : description);
+	graphics_help::tooltip(tooltip != nullptr ? tooltip : description);
 
 	if (g_twoLineRowSeparatorsEnabled)
 	{
@@ -992,6 +996,14 @@ bool RenderGeneralPopupSettingRow(const char* id, const char* description,
 		if ((popupCfg.options.title == nullptr || popupCfg.options.title[0] == '\0')
 			&& popupCfg.options.label != nullptr && popupCfg.options.label[0] != '\0')
 			popupCfg.options.title = popupCfg.options.label;
+		if (popupCfg.options.optionHelp && !popupCfg.options.onOptionHighlight)
+		{
+			popupCfg.options.onOptionHighlight = [help = popupCfg.options.optionHelp](int index, const char*) {
+				SetSettingsFooterText(help(index));
+			};
+		}
+		if (!popupCfg.options.optionHelp && rowTooltip)
+			popupCfg.options.optionHelp = [rowTooltip](int) { return rowTooltip; };
 		if (popupCfg.options.onOptionHighlight == nullptr)
 		{
 			popupCfg.options.onOptionHighlight =
@@ -1027,6 +1039,8 @@ bool RenderGeneralPopupSettingRow(const char* id, const char* description,
 	else if (popupCfg.type == SettingsUI::PopupType::Slider)
 	{
 		popupCfg.slider.preferTextEntry = false;
+		if (!popupCfg.slider.tooltip)
+			popupCfg.slider.tooltip = rowTooltip;
 	}
 
 	const bool rowActivated = BeginTwoLineSettingRow("##row", description, rowTooltip, disabled);
@@ -1489,12 +1503,39 @@ void renderTextureFilterLiveTuneOverlay()
 	{
 		if (ImGui::Button(T("Back to Video Settings")))
 			returnToSettings = true;
-		ImGui::SameLine();
-		ImGui::TextDisabled("%s", T("live game preview"));
+		graphics_help::tooltip(T("Close live tuning and return to Video settings with your current filter."));
+		if (graphics_compare::available())
+		{
+			ImGui::SameLine();
+			if (ImGui::Button(T("Compare A/B")))
+				graphics_compare::open(graphics_compare::Panel::Filtering);
+			graphics_help::tooltip(T("Capture the next game frame and pause to compare texture filters on the same scene."));
+		}
 		ImGui::Separator();
 		ImGui::TextWrapped("%s", T("Try the filter and its texture-size limit while the game continues behind this panel."));
 		ImGui::Spacing();
 
+		renderTextureFilterControls();
+	}
+	ImGui::End();
+
+	if (returnToSettings)
+	{
+		stopTextureFilterLiveTune();
+		gui_open_texture_filter_settings();
+	}
+	else if (!open)
+		stopTextureFilterLiveTune();
+}
+
+void renderTextureFilterControls()
+{
+	const float width = ImGui::GetContentRegionAvail().x;
+	const float labels = std::max(ImGui::CalcTextSize(T("Sample Texture Filter")).x,
+			ImGui::CalcTextSize(T("Filter Resolution Limit")).x) + ImGui::GetStyle().ItemInnerSpacing.x;
+	const bool stacked = width - labels < uiScaled(180.f);
+	ImGui::PushItemWidth(stacked ? width : width - labels);
+	{
 		const auto filterLabels = getSampleTextureFilterLabels();
 		if (config::SampleTextureFilter.get() == 14)
 		{
@@ -1502,8 +1543,15 @@ void renderTextureFilterLiveTuneOverlay()
 			SaveSettings();
 		}
 		int filterSelection = getSampleTextureFilterOptionIndex(config::SampleTextureFilter.get());
-		if (ImGui::BeginCombo(T("Sample Texture Filter"), filterLabels[filterSelection]))
+		const char *filterHelp = T("Choose how individual textures are enlarged. Smoother filters can reduce blockiness but may soften pixel art and use more GPU time.");
+		if (stacked)
 		{
+			ImGui::TextUnformatted(T("Sample Texture Filter"));
+			graphics_help::tooltip(filterHelp);
+		}
+		if (ImGui::BeginCombo(stacked ? "##filter" : T("Sample Texture Filter"), filterLabels[filterSelection]))
+		{
+			const auto help = getSampleTextureFilterHelp();
 #if defined(__ANDROID__)
 			// Combo popups need the same drag-scroll opt-in as Settings lists,
 			// before their selectable rows can hand a finger swipe to the popup.
@@ -1519,6 +1567,7 @@ void renderTextureFilterLiveTuneOverlay()
 				}
 				if (selected)
 					ImGui::SetItemDefaultFocus();
+				graphics_help::tooltip(help[index]);
 			}
 #if defined(__ANDROID__)
 			scrollWhenDraggingOnVoid();
@@ -1526,6 +1575,8 @@ void renderTextureFilterLiveTuneOverlay()
 #endif
 			ImGui::EndCombo();
 		}
+		else
+			graphics_help::tooltip(filterHelp);
 
 		int sizeSelection = 0;
 		for (size_t index = 0; index < maxFilteredTextureSizeValues.size(); ++index)
@@ -1535,8 +1586,15 @@ void renderTextureFilterLiveTuneOverlay()
 				break;
 			}
 		const auto sizeLabels = getMaxFilteredTextureSizeLabels();
-		if (ImGui::BeginCombo(T("Filter Resolution Limit"), sizeLabels[sizeSelection]))
+		const char *limitHelp = T("Filter textures up to the selected width. Lower the limit to save GPU work or leave larger artwork untouched.");
+		if (stacked)
 		{
+			ImGui::TextUnformatted(T("Filter Resolution Limit"));
+			graphics_help::tooltip(limitHelp);
+		}
+		if (ImGui::BeginCombo(stacked ? "##limit" : T("Filter Resolution Limit"), sizeLabels[sizeSelection]))
+		{
+			const auto help = getMaxFilteredTextureSizeHelp();
 #if defined(__ANDROID__)
 			ImGui::GetCurrentWindow()->Flags |= ImGuiWindowFlags_DragScrolling;
 #endif
@@ -1550,6 +1608,7 @@ void renderTextureFilterLiveTuneOverlay()
 				}
 				if (selected)
 					ImGui::SetItemDefaultFocus();
+				graphics_help::tooltip(help[index]);
 			}
 #if defined(__ANDROID__)
 			scrollWhenDraggingOnVoid();
@@ -1557,19 +1616,11 @@ void renderTextureFilterLiveTuneOverlay()
 #endif
 			ImGui::EndCombo();
 		}
-		ImGui::TextDisabled("%s", T("Filter resolution limit uses the texture width bucket. Larger textures are left on the normal sampler path."));
+		else
+			graphics_help::tooltip(limitHelp);
+		ImGui::TextWrapped("%s", T("Filter resolution limit uses the texture width bucket. Larger textures are left on the normal sampler path."));
 	}
-	ImGui::End();
-
-	if (returnToSettings)
-	{
-		stopTextureFilterLiveTune();
-		gui_open_texture_filter_settings();
-	}
-	else if (!open)
-	{
-		stopTextureFilterLiveTune();
-	}
+	ImGui::PopItemWidth();
 }
 
 // Reset state when entering settings screen

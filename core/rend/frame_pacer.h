@@ -11,6 +11,22 @@ class FramePacer
 public:
 	using Clock = std::chrono::steady_clock;
 
+	// Use the guest field period for the clock, not the noisy time between renders.
+	// A stale swap interval can survive a transition to a slower scene.
+	static float stableFrameTimeMs(std::uint32_t fieldCycles, int swapInterval,
+			float averageRenderCycles, std::uint32_t clockRate)
+	{
+		if (!fieldCycles || swapInterval <= 0 || !clockRate)
+			return 0.f;
+		const double frameCycles = double(fieldCycles) * swapInterval;
+		if (!(averageRenderCycles >= frameCycles * 0.95 && averageRenderCycles <= frameCycles * 1.05))
+			return 0.f;
+		return static_cast<float>(1000.0 * frameCycles / clockRate);
+	}
+
+	// Both ordinary and interpolated frames use the same platform timer.
+	static void waitUntil(Clock::time_point deadline);
+
 	// Advance from the previous target so small wake-up errors do not build up.
 	// Preserve the cadence through small misses and cap the hold to one guest field.
 	Clock::time_point schedule(Clock::time_point now, std::uint64_t cycles,

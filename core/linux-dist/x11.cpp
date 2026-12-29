@@ -221,6 +221,9 @@ void input_x11_handle()
 				rewind_state::releaseRequests();
 				GamepadDevice::ClearFastForwardHold();
 				GamepadDevice::ClearFrameStep();
+#ifndef LIBRETRO
+				GamepadDevice::ClearGraphicsCompareHold();
+#endif
 				break;
 
 			case ButtonPress:

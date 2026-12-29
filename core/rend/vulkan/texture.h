@@ -143,7 +143,10 @@ public:
 	vk::Sampler GetSampler(TSP tsp, bool punchThrough = false, bool baseLevel = false)
 	{
 		// Keep reconstruction separate from legacy point samplers, which still use mipmaps.
-		const u32 samplerHash = (tsp.full & TSP_Mask) | (punchThrough ? 1u : 0u) | (baseLevel ? 2u : 0u);	// MipMapD, FilterMode, ClampU, ClampV, FlipU, FlipV
+		const u32 anisotropy = tsp.FilterMode != 0 && !punchThrough
+				? std::clamp(config::AnisotropicFiltering.get(), 1, 16) : 1;
+		const u32 samplerHash = (tsp.full & TSP_Mask) | (punchThrough ? 1u : 0u) | (baseLevel ? 2u : 0u)
+				| ((anisotropy - 1) << 2);
 		const auto& it = samplers.find(samplerHash);
 		if (it != samplers.end())
 			return it->second.get();
@@ -158,10 +161,10 @@ public:
 		// BestPractices-Arm-vkCreateSampler-different-wrapping-modes
 		const vk::SamplerAddressMode wRepeat = vRepeat;
 
-		const bool anisotropicFiltering = config::AnisotropicFiltering > 1 && VulkanContext::Instance()->SupportsSamplerAnisotropy()
-				&& filter == vk::Filter::eLinear && !punchThrough;
+		const bool anisotropicFiltering = anisotropy > 1 && VulkanContext::Instance()->SupportsSamplerAnisotropy();
 #ifndef __APPLE__
-		const float mipLodBias = D_Adjust_LoD_Bias[tsp.MipMapD] - 1.f;
+		const float maxBias = VulkanContext::Instance()->GetMaxSamplerLodBias();
+		const float mipLodBias = std::clamp(D_Adjust_LoD_Bias[tsp.MipMapD] - 1.f, -maxBias, maxBias);
 #else
 		// not supported by metal
 		const float mipLodBias = 0;
@@ -171,7 +174,7 @@ public:
 					std::make_pair(samplerHash, VulkanContext::Instance()->GetDevice().createSamplerUnique(
 						vk::SamplerCreateInfo(vk::SamplerCreateFlags(), filter, filter,
 							mipmapMode, uRepeat, vRepeat, wRepeat, mipLodBias,
-							anisotropicFiltering, std::min((float)config::AnisotropicFiltering, VulkanContext::Instance()->GetMaxSamplerAnisotropy()),
+							anisotropicFiltering, std::min(float(anisotropy), VulkanContext::Instance()->GetMaxSamplerAnisotropy()),
 							false, vk::CompareOp::eNever,
 							0.0f, baseLevel ? 0.0f : vk::LodClampNone, vk::BorderColor::eFloatOpaqueBlack)))).first->second.get();
 	}

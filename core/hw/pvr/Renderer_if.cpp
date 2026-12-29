@@ -6,6 +6,7 @@
 #include "rend/CustomTexture.h"
 #include "rend/texconv.h"
 #include "rend/transform_matrix.h"
+#include "rend/frame_pacer.h"
 #include "pvr_mem.h"
 #include "cfg/option.h"
 #include "emulator.h"
@@ -18,6 +19,7 @@
 #include "network/ggpo.h"
 #ifndef LIBRETRO
 #include "ui/performance_overlay.h"
+#include "ui/graphics_compare.h"
 #endif
 
 #include <cstdint>
@@ -267,6 +269,10 @@ private:
 		}
 		#endif
 		bool renderToScreen = !taContext->rend.isRTT && !config::EmulateFramebuffer;
+#ifndef LIBRETRO
+		if (renderToScreen)
+			graphics_compare::record(*taContext);
+#endif
 #ifdef LIBRETRO
 		if (renderToScreen)
 			retro_resize_renderer(taContext->rend.framebufferWidth, taContext->rend.framebufferHeight,
@@ -355,6 +361,7 @@ private:
 			presented = true;
 #ifndef LIBRETRO
 			presentedTiming = msg.timing;
+			graphics_compare::presented(msg.timing.cycles, msg.timing.fieldCycles);
 #endif
 			if (!config::ThreadedRendering && !config::VblankPacing && !ggpo::active() && !emu.steppingFrame())
 				emu.getSh4Executor()->Stop();
@@ -468,6 +475,10 @@ public:
 
 	int swapInterval() const {
 		return currentInterval;
+	}
+
+	float averageRenderCycles() const {
+		return avgRenderInterval;
 	}
 
 	void reset()
@@ -743,6 +754,11 @@ void rend_start_render()
 			ctx->rend.swapInterval = swapIntervalDetector.swapInterval();
 		else
 			ctx->rend.swapInterval = 1;
+#if defined(USE_VULKAN) && !defined(LIBRETRO)
+		// Snapshot guest timing before the render thread consumes this scene.
+		ctx->rend.frameGenIntervalMs = FramePacer::stableFrameTimeMs(spg_getFrameCycles(),
+				ctx->rend.swapInterval, swapIntervalDetector.averageRenderCycles(), SH4_MAIN_CLOCK);
+#endif
 	}
 
 	if (SetRender(ctx))

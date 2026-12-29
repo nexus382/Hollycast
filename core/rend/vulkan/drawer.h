@@ -27,6 +27,9 @@
 #include "pipeline.h"
 #include "shaders.h"
 #include "texture.h"
+#ifdef HOLLYCAST_HAVE_FG
+#include "geometry_motion.h"
+#endif
 
 #include <array>
 #include <memory>
@@ -280,6 +283,10 @@ protected:
 	std::vector<std::unique_ptr<FramebufferAttachment>> colorAttachments;
 	std::unique_ptr<FramebufferAttachment> depthAttachment;
 	bool preserveSceneDepth = false;
+#ifndef LIBRETRO
+	bool fastHud = false;
+	bool protectFrameGenHud = false;
+#endif
 	vk::Extent2D viewport;
 	vk::ImageView secAccumView {};
 
@@ -328,7 +335,7 @@ public:
 	void RetainColorFrom(const ScreenDrawer& source);
 
 	void EndRenderPass() override;
-	bool PresentFrame();
+	bool PresentFrame(vk::Extent2D unscaledExtent);
 
 protected:
 	vk::CommandBuffer BeginRenderPass() override;
@@ -338,6 +345,9 @@ private:
 	void allocateAttachments();
 	void createAttachments(vk::CommandBuffer cmdBuffer);
 
+#ifdef HOLLYCAST_HAVE_FG
+	framegen::GeometryMotion geometryMotion;
+#endif
 	bool stereo = false;
 	bool frameRendered = false;
 	bool hasColor = false;
@@ -449,4 +459,3 @@ public:
 private:
 	vk::Image renderImage;
 };
-

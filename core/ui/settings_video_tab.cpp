@@ -18,6 +18,10 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "settings_new.h"
+#include "graphics_compare.h"
+#include "graphics_help.h"
+#include "graphics_profile.h"
+#include "graphics_controls.h"
 #include "settings_new_internal.h"
 #include "shader_preview_layout.h"
 #include "rend/stereo_sbs.h"
@@ -38,6 +42,7 @@
 #include "imgui_stdlib.h"
 #include "audio/audiostream.h"
 #include "cfg/cfg.h"
+#include "cfg/frame_generation.h"
 #include "cfg/option.h"
 #include "video_preset.h"
 #include "network/ice.h"
@@ -172,22 +177,30 @@ static void renderVulkanDriverSettings()
 	};
 
 	ImGui::AlignTextToFramePadding();
+	const char *driverHelp = T("Choose the Vulkan driver Hollycast loads on the next start. This only changes the driver for Hollycast.");
 	ImGui::TextUnformatted(T("Vulkan Driver"));
+	graphics_help::tooltip(driverHelp);
 	ImGui::SameLine();
 	if (ImGui::BeginCombo("##VulkanDriver", driverName(selected).c_str()))
 	{
 		if (ImGui::Selectable(T("System driver"), selected.empty()))
 			chooseDriver("");
+		graphics_help::tooltip(T("Use the Vulkan driver that came with Android. Switch back here if a custom driver causes crashes or visual glitches."));
 		for (const GpuDriverInfo& driver : *drivers)
 		{
 			ImGui::PushID(driver.id.c_str());
 			const std::string label = labelFor(driver);
 			if (ImGui::Selectable(label.c_str(), driver.id == selected))
 				chooseDriver(driver.id);
+			graphics_help::tooltip(driver.description.empty()
+					? T("Use this installed Vulkan driver after restarting Hollycast. Check that it supports your GPU.")
+					: driver.description.c_str());
 			ImGui::PopID();
 		}
 		ImGui::EndCombo();
 	}
+	else
+		graphics_help::tooltip(driverHelp);
 
 	for (const GpuDriverInfo& driver : *drivers)
 	{
@@ -222,6 +235,7 @@ static void renderVulkanDriverSettings()
 		if (result != StoragePopupResult::Supported)
 			gui_error(T("The Android file picker is unavailable."));
 	}
+	graphics_help::tooltip(T("Install and select a Vulkan driver from a ZIP file. Only use trusted packages because the driver runs native code."));
 }
 #endif
 
@@ -243,15 +257,324 @@ namespace SettingsNew {
 
 
 
+static void filterSlider(const char *id, const char *popup, const char *label, const char *description,
+		config::Option<int, false>& value, int defaultValue, int minimum = 0, int maximum = 100,
+		const char *summary = nullptr)
+{
+	SettingsUI::PopupConfig row {};
+	row.type = SettingsUI::PopupType::Slider;
+	row.slider.label = label;
+	row.slider.icon = ICON_FA_WAND_MAGIC;
+	row.slider.popupID = popup;
+	row.slider.description = description;
+	row.slider.currentValue = &value.get();
+	row.slider.minValue = minimum;
+	row.slider.maxValue = maximum;
+	row.slider.defaultValue = defaultValue;
+	row.slider.valueWidth = 220.f;
+	row.slider.sliderWidth = 320.f;
+	RenderGeneralPopupSettingRow(id, summary ? summary : description, row, description, graphics_compare::options::locked(value));
+}
+
+template<size_t N, typename Apply>
+static void filterChoiceRow(const char *id, const char *popup, const char *label, int value,
+		const graphics_compare::options::Choices<N>& choices, Apply apply, bool locked, const char *summary = nullptr)
+{
+	SettingsUI::PopupConfig row {};
+	row.type = SettingsUI::PopupType::Options;
+	row.options.label = label;
+	row.options.icon = ICON_FA_DISPLAY;
+	row.options.popupID = popup;
+	row.options.options = choices.labels;
+	row.options.optionHelp = [&choices](int index) { return choices.tips[index]; };
+	row.options.optionCount = static_cast<int>(N);
+	int selected = std::clamp(value, 0, static_cast<int>(N) - 1);
+	row.options.currentValue = &selected;
+	row.options.valueWidth = 220.f;
+	row.options.onChange = [apply](int index) {
+		apply(index);
+		return true;
+	};
+	RenderGeneralPopupSettingRow(id, summary ? summary : choices.description, row, choices.description, locked);
+}
+
+template<size_t N>
+static void filterChoice(const char *id, const char *popup, const char *label,
+		config::Option<int, false>& value, const graphics_compare::options::Choices<N>& choices)
+{
+	filterChoiceRow(id, popup, label, value.get(), choices, [&value](int index) { value.set(index); },
+			graphics_compare::options::locked(value));
+}
+
+static void filterSwitch(const char *id, const char *label, const char *description,
+		config::Option<bool, false>& value, const char *summary = nullptr)
+{
+	RenderGeneralToggleSettingRow(id, ICON_FA_WAND_MAGIC, label, summary ? summary : description, value.get(),
+			[&value](bool enabled) { value.set(enabled); }, description, graphics_compare::options::locked(value));
+}
+
+static void renderInternalResolution()
+{
+	constexpr std::array<float, 20> scalings {
+		0.5f, 0.75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f, 2.75f,
+		3.f, 3.5f, 4.f, 4.5f, 5.f, 5.5f, 6.f, 7.f, 8.f, 9.f
+	};
+	const std::array<const char*, 20> scalingNames {
+		T("Half"), "x0.75", T("Native"), "x1.25", "x1.5", "x1.75", "x2", "x2.25", "x2.5", "x2.75",
+		"x3", "x3.5", "x4", "x4.5", "x5", "x5.5", "x6", "x7", "x8", "x9"
+	};
+
+	std::array<int, scalings.size()> verticalRes {};
+	std::array<std::string, scalings.size()> resolutionLabels {};
+	std::array<const char*, scalings.size()> resolutionLabelPtrs {};
+	int internalResSelection = -1;
+	const int configuredRenderResolution = config::RenderResolution.get();
+	const bool automatic = getAutomaticUpscaleHeight() != 0;
+	// Read both toggles every frame so labels also preview widescreen cheats before a game is loaded.
+	float widthScale = 1.f;
+	if (!automatic && !settings.platform.isHikaru() && (config::Widescreen || config::WidescreenGameHacks)
+			&& !config::Rotate90 && !config::EmulateFramebuffer)
+	{
+		widthScale = config::Widescreen && config::SuperWidescreen
+				&& settings.display.width > 0 && settings.display.height > 0
+			? static_cast<float>(settings.display.width) / settings.display.height / 4.f * 3.f
+			: 4.f / 3.f;
+	}
+
+	for (size_t i = 0; i < scalings.size(); i++)
+	{
+		verticalRes[i] = static_cast<int>(scalings[i] * 480.0f);
+		// Keep the renderer's even-pixel width rounding for the selected aspect ratio.
+		const int horizontalRes = automatic ? getUpscaleSize(verticalRes[i]).x
+				: static_cast<int>(std::round(scalings[i] * 640.f * widthScale / 2.f) * 2.f);
+
+		if (verticalRes[i] == configuredRenderResolution)
+			internalResSelection = static_cast<int>(i);
+
+		resolutionLabels[i] = std::to_string(horizontalRes) + "x" + std::to_string(verticalRes[i]) + " (" + scalingNames[i] + ")";
+		resolutionLabelPtrs[i] = resolutionLabels[i].c_str();
+	}
+
+	SettingsUI::PopupConfig internalResCfg {};
+	internalResCfg.type = SettingsUI::PopupType::Options;
+	internalResCfg.options.label = automatic ? T("Target Resolution") : T("Internal Resolution");
+	internalResCfg.options.icon = ICON_FA_DISPLAY;
+	internalResCfg.options.popupID = Tnop("InternalResPopup");
+	internalResCfg.options.options = resolutionLabelPtrs.data();
+	internalResCfg.options.optionCount = static_cast<int>(resolutionLabelPtrs.size());
+	internalResCfg.options.currentValue = &internalResSelection;
+	// Older and hand-edited configurations can contain resolutions outside
+	// the preset list. Show the stored vertical target instead of falsely
+	// presenting the first (Half) preset, and preserve it until a preset is
+	// explicitly selected.
+	const std::string customResolutionLabel = std::to_string(configuredRenderResolution)
+		+ "p (" + T("Custom") + ")";
+	internalResCfg.options.valueToString = [&, customResolutionLabel](int selectedIndex) {
+		if (selectedIndex >= 0 && selectedIndex < static_cast<int>(resolutionLabelPtrs.size()))
+			return resolutionLabelPtrs[selectedIndex];
+		return customResolutionLabel.c_str();
+	};
+	internalResCfg.options.valueWidth = 220.0f;
+	internalResCfg.options.onChange = [&](int selectedIndex) {
+		if (selectedIndex < 0 || selectedIndex >= static_cast<int>(verticalRes.size()))
+			return false;
+		// RenderResolution is the vertical target size; the renderer derives
+		// its scale from this value relative to the native 480-line output.
+		graphics_compare::options::selectResolution(verticalRes[selectedIndex]);
+		return true;
+	};
+
+	std::string choiceText;
+	internalResCfg.options.optionHelp = [&](int index) {
+		choiceText = graphics_compare::options::resolutionTip(verticalRes[index]);
+		return choiceText.c_str();
+	};
+	RenderGeneralPopupSettingRow(
+		Tnop("InternalResolutionSetting"),
+		automatic ? T("Choose the image size after upscaling.") : T("Choose the resolution the game renders."),
+		internalResCfg, graphics_compare::options::resolutionHelp(), graphics_compare::options::resolutionLocked()
+	);
+}
+
+static void renderIntegerScaling()
+{
+	RenderGeneralToggleSettingRow(
+		"IntegerScaling",
+		ICON_FA_COMPRESS,
+		T("Integer Scaling"),
+		T("Pixel-perfect scaling using whole-number multiples."),
+		static_cast<bool>(config::IntegerScale),
+		[](bool enabled) { config::IntegerScale.set(enabled); },
+		T(
+			"Integer Scaling\n"
+			"Scales the output by the maximum whole-number multiple allowed by your display (1x, 2x, 3x, ...).\n"
+			"Best for pixel-art/2D content because it avoids uneven scaling artifacts.\n\n"
+			"Tip: for the crispest result, pair Integer Scaling with nearest-neighbor (disable Linear Interpolation)."
+		));
+}
+
+static void renderUpscaling()
+{
+	namespace choices = graphics_compare::options;
+	filterChoiceRow("UpscalingMethod", "UpscalingMethodPopup", T("Upscaling Method"),
+			choices::upscaleMethodIndex(), choices::upscaleMethod(), choices::selectUpscaleMethod,
+			choices::locked(config::FinalScaling), T("Render fewer pixels and enlarge the image."));
+	renderInternalResolution();
+	if (!config::upscalerSelected())
+		return;
+
+	const auto summary = choices::upscaleSummary();
+	filterChoiceRow("UpscalingQuality", "UpscalingQualityPopup", T("Upscaling Quality"),
+			choices::qualityIndex(), choices::upscaleQuality(), choices::selectQuality, choices::qualityLocked(),
+			summary.c_str());
+	choices::drawUpscaleStatus(game_started && !graphics_compare::ownsConfig());
+	if (config::fsrSelected())
+		filterSlider("FSRSharpness", "FSRSharpnessPopup", T("FSR Sharpness"),
+				choices::fsrSharpnessHelp(), config::FSRSharpness, config::defaultFSRSharpness, 0, 100,
+				T("Restore detail after upscaling. Set to zero for scaling alone."));
+	else
+	{
+		filterSlider("FastSharpness", "FastSharpnessPopup", T("Fast Edge Sharpness"),
+				choices::fastSharpnessHelp(), config::FastSharpness, config::defaultFastSharpness,
+				0, config::maxFastSharpness, T("Increase texture contrast. Lower it if fine edges shimmer."));
+		filterSwitch("FastHud", T("HUD Enhancement"), choices::fastHudHelp(), config::FastHud,
+				T("Smooth small text and counters before upscaling."));
+	}
+}
+
+static void renderScalingFilters(bool vulkan)
+{
+	namespace choices = graphics_compare::options;
+	renderIntegerScaling();
+	RenderGeneralToggleSettingRow(
+		"LinearInterpolation",
+		ICON_FA_WAND_MAGIC,
+		T("Linear Interpolation"),
+		T("Smoother scaling (linear) vs. sharper pixels (nearest-neighbor)."),
+		static_cast<bool>(config::LinearInterpolation),
+		[](bool enabled) { config::LinearInterpolation.set(enabled); },
+		choices::linearHelp());
+
+	if (vulkan)
+	{
+		if (!config::upscalerSelected())
+		{
+			filterChoice("FinalScaling", "FinalScalingPopup", T("Resize Filter"), config::FinalScaling, choices::scaling());
+			filterSwitch("FinalAntiRinging", T("Anti-ringing"), choices::antiRingingHelp(), config::FinalAntiRinging);
+			filterChoice("FinalSharpening", "FinalSharpeningPopup", T("Sharpening Method"),
+					config::FinalSharpening, choices::sharpen());
+			if (config::FinalSharpening != 0)
+				filterSlider("FinalSharpness", "FinalSharpnessPopup", T("Output Sharpness"),
+						choices::outputSharpnessHelp(), config::FinalSharpness, 0);
+		}
+		if (!config::fsrSelected())
+			filterSlider("FinalEdgeAA", "FinalEdgeAAPopup", T("Output Edge AA"),
+					choices::outputEdgeHelp(), config::FinalEdgeAA, 0);
+		if (!config::EmulateFramebuffer && !isPerPixel(config::RendererType))
+		{
+			filterSwitch("SelectiveSupersampling", T("Selective texture supersampling"),
+					choices::selectiveSupersamplingHelp(), config::SelectiveSupersampling);
+			filterSwitch("MixedResolution", T("Mixed Resolution"), choices::mixedResolutionHelp(), config::MixedResolution);
+		}
+		else
+			ImGui::TextWrapped("%s", T("Selective texture supersampling and Mixed Resolution need Per Triangle or Per Strip sorting with full framebuffer emulation off."));
+		if (!graphics_compare::ownsConfig())
+		{
+			filterSwitch("AdaptiveResolution", T("Adaptive Resolution"),
+					choices::adaptiveResolutionHelp(), config::AdaptiveResolution);
+			if (config::AdaptiveResolution)
+				filterSlider("AdaptiveMinPercent", "AdaptiveMinPercentPopup", T("Minimum Internal Resolution"),
+						choices::adaptiveMinHelp(), config::AdaptiveMinPercent, 67, 50, 100);
+		}
+	}
+}
+
+#ifdef HOLLYCAST_HAVE_FG
+static const char *frameGenerationHint(bool perPixel)
+{
+	if (perPixel)
+		return T("Choose Per Triangle or Per Strip under Transparent Sorting to use frame generation.");
+	if (config::EmulateFramebuffer || config::Rotate90 || config::StereoSbs)
+		return T("Turn off full framebuffer emulation, rotation and side-by-side 3D to use frame generation.");
+	if (postprocess::hasConfiguredShaderSelection())
+		return T("Clear the display shader stack to use frame generation.");
+	if (settings.network.online || ggpo::active())
+		return T("Frame generation is paused during online play.");
+	return nullptr;
+}
+
+static void renderFrameGeneration(bool perPixel)
+{
+	namespace choices = graphics_compare::options;
+	filterChoiceRow("FrameGenPreset", "FrameGenPresetPopup", T("30 to 60 FPS (Experimental)"),
+			static_cast<int>(framegen::preset()), choices::frameGenPreset(),
+			[](int index) { framegen::setPreset(static_cast<framegen::Preset>(index)); },
+			choices::locked(config::FrameGeneration) || choices::locked(config::FrameGenQuality)
+					|| choices::locked(config::FrameGenLowPower),
+			T("Add an intermediate frame in 30 FPS Dreamcast games. Input stays at game speed."));
+	if (!config::FrameGeneration)
+		return;
+	if (const char *hint = frameGenerationHint(perPixel))
+		ImGui::TextWrapped("%s", hint);
+	else if (game_started)
+	{
+		if (const char *status = framegen::status(); status && *status)
+			ImGui::TextWrapped(T("Last status — %s"), status);
+	}
+}
+#endif
+
+std::array<const char*, 19> getSampleTextureFilterHelp()
+{
+	// Follow the displayed order in getSampleTextureFilterLabels(), independent of saved filter IDs.
+	return {
+		T("Use the regular texture sampler. The game and Sampler Override control how textures look."),
+		T("Keep individual pixels sharp on textures within the size limit. Diagonal edges can look blocky."),
+		T("Blend neighboring pixels for smoother textures. Thin lines and small text may look softer."),
+		T("Smooth the colors inside sprites while keeping their transparent outlines crisp. Try this if colors bleed around the edges."),
+		T("Smooth fine curves and diagonals while retaining detail. High-contrast edges may show faint halos."),
+		T("Use Jinc2 inside sprites and keep transparent edges sharp to reduce bleeding between images on a texture sheet."),
+		T("Rebuild pixel-art edges with solid colors and hard outlines. Works best on sprites and simple shapes."),
+		T("Blend MMPX with the original artwork for a softer result that keeps more of the original pixel pattern."),
+		T("Apply stronger MMPX edge rules to smooth jagged sprite outlines. Small details can change shape."),
+		T("Limit Jinc2 halos around high-contrast edges. Try it for signs, logos and HUD text."),
+		T("Sharpen fine texture details while limiting bright and dark fringes around edges."),
+		T("Add a small amount of sharpening to Jinc2 while reducing halos. Try this if text looks too harsh with Sharp."),
+		T("Apply the strongest Jinc2 sharpening while limiting halos. Lower the sharpness if fine patterns shimmer."),
+		T("Keep fine lines crisp and limit halos with a narrower filter than Lanczos3. Uses fewer texture samples."),
+		T("Sample a wider area than Lanczos2 to preserve fine detail and limit halos. Costs more GPU time."),
+		T("Blend fine details gently to smooth painted or photographic textures without emphasizing edges."),
+		T("Keep more edge detail than Robidoux. Try it on detailed scenery or replacement textures."),
+		T("Sharpen texture edges with bicubic filtering. Thin lines stand out, but some edges may show halos."),
+		T("Soften hard transitions with fewer halos than Catmull-Rom. Useful for menus and sprite sheets.")
+	};
+}
+
+std::array<const char*, 8> getMaxFilteredTextureSizeHelp()
+{
+	return {
+		T("Filter only the narrowest textures, up to 8 pixels wide. This includes tall strips such as 8x32."),
+		T("Filter textures up to 16 pixels wide, including 16x8 tiles. Wider textures keep their regular sampling."),
+		T("Filter textures up to 32 pixels wide. Try this for small tiles while leaving larger artwork alone."),
+		T("Filter textures up to 64 pixels wide. A 64x128 texture qualifies because only the width counts."),
+		T("Filter textures up to 128 pixels wide. Leave larger sheets and background textures unchanged."),
+		T("Filter textures up to 256 pixels wide. Use this to include medium-sized artwork while limiting GPU work."),
+		T("Filter textures up to 512 pixels wide, including larger sprite sheets. Wider replacements keep their regular sampling."),
+		T("Remove the width limit, including for replacement textures larger than 1024 pixels. This can increase GPU work.")
+	};
+}
+
 void renderVideoTab()
 {
 	ScopedTwoLineRowStyle videoRowStyle(12.0f, true, 0.5f);
+	const bool comparing = graphics_compare::ownsConfig();
 
 
 	// ============================================================
 	// PRESET SELECTOR
 	// ============================================================
-	if (RenderCollapsingHeader("QualityPresetsSection", ICON_FA_BOOKMARK, T("Quality Presets"), ImGuiTreeNodeFlags_DefaultOpen))
+	// Presets also change the SH4 clock and VMU layout, which a graphics profile cannot restore.
+	if (!comparing && RenderCollapsingHeader("QualityPresetsSection", ICON_FA_BOOKMARK, T("Quality Presets"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		static int currentPresetIndex = 0;
 		static bool presetJustApplied = false;
@@ -269,70 +592,59 @@ void renderVideoTab()
 			T("God Mode (Max Quality)"),
 			T("Custom")
 		};
+		const char* presetHelp[] = {
+			T("Render at 240p with maximum automatic frame skipping. Per-strip sorting reduces work but can draw transparent effects in the wrong order. This preset also docks the VMUs."),
+			T("Render at native 480p with normal automatic frame skipping. A lower 190 MHz SH4 clock reduces CPU load but can affect game speed."),
+			T("Start at 720p with 16x anisotropic filtering and no frame skipping. A 215 MHz SH4 clock gives games a modest boost."),
+			T("Render at 1200p with VSync and a 220 MHz SH4 clock. Copying rendered textures can restore missing effects at an extra cost."),
+			T("Render at 1920p with 16x anisotropic filtering and a 250 MHz SH4 clock. This puts the most demand on the CPU and GPU."),
+			T("Keep your current settings. Custom appears automatically when your choices differ from every preset.")
+		};
+		static_assert(IM_ARRAYSIZE(presetHelp) == IM_ARRAYSIZE(presetLabels));
+		static_assert(IM_ARRAYSIZE(presetLabels) == static_cast<int>(VideoPresetLevel::Custom) + 1);
 
 		// Preset dropdown (custom so we can drive footer text per option)
 		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-		const char* currentLabel = (currentPresetIndex >= 0 && currentPresetIndex < 6)
+		const char* currentLabel = (currentPresetIndex >= 0 && currentPresetIndex < IM_ARRAYSIZE(presetLabels))
 			? presetLabels[currentPresetIndex]
 			: T("Custom");
 		if (ImGui::BeginCombo("##VideoPreset", currentLabel))
 		{
-			for (int i = 0; i < 6; ++i)
+			for (int i = 0; i < IM_ARRAYSIZE(presetLabels); ++i)
 			{
+				const VideoPreset* preset = getPresetByLevel(static_cast<VideoPresetLevel>(i));
 				const bool isSelected = (currentPresetIndex == i);
 				if (ImGui::Selectable(presetLabels[i], isSelected))
 				{
 					currentPresetIndex = i;
-					if (currentPresetIndex < 5)
+					if (preset)
 					{
-						const VideoPreset* preset = getPresetByLevel(
-							static_cast<VideoPresetLevel>(currentPresetIndex)
-						);
-						if (preset)
-						{
-							applyVideoPreset(*preset);
-							presetJustApplied = true;
-						}
+						applyVideoPreset(*preset);
+						presetJustApplied = true;
 					}
 				}
 				if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
-				{
-					if (i < 5)
-					{
-						const VideoPreset* preset = getPresetByLevel(
-							static_cast<VideoPresetLevel>(i)
-						);
-						if (preset && preset->description)
-							SetSettingsFooterText(preset->description);
-					}
-					else
-					{
-						SetSettingsFooterText(T("Custom\nSettings have been manually modified from the last preset."));
-					}
-				}
+					SetSettingsFooterText(preset && preset->description ? preset->description : presetHelp[i]);
 				if (isSelected)
 					ImGui::SetItemDefaultFocus();
+				graphics_help::tooltip(presetHelp[i]);
 			}
 			ImGui::EndCombo();
 		}
-
-		// Show preset guidance and the selected preset description in the footer bar
-		if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
+		else
 		{
-			std::string help =
-				T(
-					"Quality Presets\n"
-					"If you are having issues, try our presets. Unless you are on a very low-end device, starting at the Medium preset should be safe. "
-					"Adjust the resolution for the fastest performance adjustment from within a preset, then tweak the preset as you like for your perfect experience. "
-					"Turn on the FPS Counter setting to ensure you get a stable 30/60 FPS during gameplay while finding the best settings for your device. "
-					"Note: Fog and Shadows are enabled on all preset tiers."
-				);
-			SetSettingsFooterText(help.c_str());
+			const char* help = T("Apply several graphics settings and the emulated SH4 clock together. Start with Medium and lower Internal Resolution if the game runs slowly.");
+			if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
+				SetSettingsFooterText(help);
+			graphics_help::tooltip(help);
 		}
 
 		ImGui::Separator();
 		presetJustApplied = false;
 	}
+
+	if (!comparing)
+		graphics_compare::profileControls();
 
 	// Graphics API Selection section
 	int renderApi;
@@ -460,52 +772,23 @@ void renderVideoTab()
 			apiCfg.options.optionCount = apiOptionCount;
 			apiCfg.options.currentValue = &currentApiIndex;
 			apiCfg.options.valueWidth = 220.0f;
-			apiCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-				if (selectedIndex < 0 || selectedIndex >= apiOptionCount)
-					return;
-				switch (apiValues[selectedIndex])
+			apiCfg.options.optionHelp = [&](int index) -> const char* {
+				if (index < 0 || index >= apiOptionCount)
+					return nullptr;
+				switch (apiValues[index])
 				{
 				case 0:
-					SetSettingsFooterText(
-						T(
-							"OpenGL\n"
-							"This is the API that will randomly work best depending on the game and hardware, sometimes for no obvious reason.\n"
-							"Always worth a try on any hardware if a game likes it."
-						)
-					);
-					break;
+					return T("Use the OpenGL driver to draw the game. Try it if another renderer shows missing textures or crashes.");
 				case 1:
-					SetSettingsFooterText(
-						T(
-							"Vulkan\n"
-							"Tends to work best with NVIDIA GPUs, but remember this is just a recommendation, not a fact.\n"
-							"Per-game and per-hardware mileage may vary."
-						)
-					);
-					break;
-				case 3:
-					SetSettingsFooterText(
-						T(
-							"DirectX 11\n"
-							"Tends to give higher frame rates on AMD devices.\n"
-							"Older and integrated graphics can benefit from this option as well."
-						)
-					);
-					break;
-				case 4:
-					SetSettingsFooterText(T("Native Metal rendering for macOS. Experimental; per-pixel sorting is available on supported devices."));
-					break;
+					return T("Use Vulkan for Fast Edge, AMD FSR 1 and 30 to 60 FPS frame generation.");
 				case 2:
-					SetSettingsFooterText(
-						T(
-							"DirectX 9\n"
-							"Like DirectX 11, this tends to be best on AMD hardware.\n"
-							"Lower-end and older devices often work even better with DX9, but again, this is just a thought, not a hard rule."
-						)
-					);
-					break;
+					return T("Use the legacy Windows renderer for older graphics hardware. Per-pixel sorting and sample texture filters are unavailable.");
+				case 3:
+					return T("Use DirectX 11 on Windows for modern texture filters and per-pixel sorting on supported GPUs. Try it if Vulkan stutters.");
+				case 4:
+					return T("Use the experimental native macOS renderer. Supported Macs can use MetalFX upscaling and per-pixel sorting.");
 				default:
-					break;
+					return nullptr;
 				}
 			};
 			apiCfg.options.onChange = [&](int selectedIndex) {
@@ -523,20 +806,15 @@ void renderVideoTab()
 
 			RenderGeneralPopupSettingRow(
 				Tnop("GraphicsApiSetting"),
-				T(
-					"Graphics API\n"
-					"One of the most important settings when you're not getting a good experience.\n"
-					"You will find that, per game and hardware, you can get different performance depending on the API selected.\n"
-					"The best way to figure it out: if you are having FPS issues or glitchy gameplay, change this per your hardware recommendations and see what gives you the smoothest frame rate.\n"
-					"(Enable the FPS Counter and test in actual gameplay.)"
-				),
+				T("Choose how Hollycast draws the game. If you see glitches or slowdowns, compare renderers in the same scene with the FPS counter on."),
 				apiCfg
 			);
 		}
 	}
 
 #if defined(__ANDROID__) && HOST_CPU == CPU_ARM64 && USE_VULKAN && !defined(LIBRETRO)
-	if (renderApi == 1 && android_get_device_api_level() >= 28 && RenderCollapsingHeader("VulkanDriverSection", ICON_FA_GEAR, T("Vulkan Driver"), ImGuiTreeNodeFlags_DefaultOpen))
+	if (!comparing && renderApi == 1 && android_get_device_api_level() >= 28
+			&& RenderCollapsingHeader("VulkanDriverSection", ICON_FA_GEAR, T("Vulkan Driver"), ImGuiTreeNodeFlags_DefaultOpen))
 		renderVulkanDriverSettings();
 #endif
 
@@ -586,42 +864,19 @@ void renderVideoTab()
 			sortingCfg.options.optionCount = sortingOptionCount;
 			sortingCfg.options.currentValue = &sortingSelection;
 			sortingCfg.options.valueWidth = 220.0f;
-			sortingCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-				if (selectedIndex < 0 || selectedIndex >= sortingOptionCount)
-					return;
-				switch (sortingValues[selectedIndex])
+			sortingCfg.options.optionHelp = [&](int index) -> const char* {
+				if (index < 0 || index >= sortingOptionCount)
+					return nullptr;
+				switch (sortingValues[index])
 				{
 				case 2:
-					SetSettingsFooterText(
-						/* xgettext:no-c-format */ T(
-							"Per Pixel\n"
-							"Highest performance requirements. This matches the Dreamcast's sorting quality, but only about 15% of games need it and show a meaningful difference versus the middle sorting option.\n"
-							"Use only when needed (or if you have the resource overhead). It can almost double resource requirements.\n"
-							"If you need full speed at a target resolution, you may have to lower resolution when using Per Pixel sorting."
-						)
-					);
-					break;
+					return T("Sort transparent layers separately at every pixel. This fixes many overlap errors but can use much more GPU time and memory at high resolutions.");
 				case 0:
-					SetSettingsFooterText(
-						/* xgettext:no-c-format */ T(
-							"Per Triangle\n"
-							"Good enough for about 85% of games to play with no or only very brief flashes of incorrect sorting.\n"
-							"For most mid-range devices trying to reach 4K resolutions, you will likely spend your time here unless you must use Per Pixel.\n"
-							"This is the recommended option for most people, most of the time."
-						)
-					);
-					break;
+					return T("Sort each triangle separately. A good starting point for most games, though intersecting effects can appear in the wrong order.");
 				case 1:
-					SetSettingsFooterText(
-						T(
-							"Per Strip\n"
-							"Introduces more graphics glitching than Per Triangle, but can sometimes reduce resource requirements further.\n"
-							"Not recommended unless you have to use it. Performance gains range from none to minimal, and may not be worth the quality tradeoff."
-						)
-					);
-					break;
+					return T("Sort groups of connected triangles together. This can reduce work on slower devices but may draw large parts of a transparent object out of order.");
 				default:
-					break;
+					return nullptr;
 				}
 			};
 			sortingCfg.options.onChange = [&](int selectedIndex) {
@@ -657,103 +912,19 @@ void renderVideoTab()
 
 			RenderGeneralPopupSettingRow(
 				Tnop("TransparentSortingSetting"),
-				/* xgettext:no-c-format */ T(
-					"Sorting Option\n"
-					"This controls how we sort transparent layers in games.\n"
-					"A handful of games will not render certain images correctly at all (example: Shenmue journal), or might have layering issues (example: the white of Sonic's eyes in Sonic Adventure), and a handful of others can show clipping or incorrect texture layering in some spots.\n\n"
-					"There are three options with very different resource usage. While the highest setting matches Dreamcast sorting quality, it is only needed in about 15% of games and carries a large speed penalty.\n"
-					"The middle tier allows just about all games to be played with a small amount of slight issues, but uses about half the resources of the top tier.\n"
-					"It is \"good enough\" almost all the time."
-				),
+				has_per_pixel
+					? T("Choose the order for drawing overlapping transparent surfaces. Start with Per Triangle and try Per Pixel if glass, smoke or shadows cover the wrong objects.")
+					: T("Choose the order for drawing overlapping transparent surfaces. Per Triangle usually gives more accurate results. Per Pixel is unavailable on this renderer."),
 				sortingCfg);
 		}
 	}
 
-	// Rendering Options section
-	if (RenderCollapsingHeader("RenderingOptionsSection", ICON_FA_SLIDERS, T("Rendering Options"), ImGuiTreeNodeFlags_DefaultOpen))
+	if (RenderCollapsingHeader("ResolutionSection", ICON_FA_DISPLAY, T("Resolution and Upscaling"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
-		// Internal Resolution
-		{
-			constexpr std::array<float, 20> scalings {
-				0.5f, 0.75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f, 2.75f,
-				3.f, 3.5f, 4.f, 4.5f, 5.f, 5.5f, 6.f, 7.f, 8.f, 9.f
-			};
-			const std::array<const char*, 20> scalingNames {
-				T("Half"), "x0.75", T("Native"), "x1.25", "x1.5", "x1.75", "x2", "x2.25", "x2.5", "x2.75",
-				"x3", "x3.5", "x4", "x4.5", "x5", "x5.5", "x6", "x7", "x8", "x9"
-			};
-
-			std::array<int, scalings.size()> verticalRes {};
-			std::array<std::string, scalings.size()> resolutionLabels {};
-			std::array<const char*, scalings.size()> resolutionLabelPtrs {};
-			int internalResSelection = -1;
-			const int configuredRenderResolution = config::RenderResolution.get();
-			// Read both toggles every frame so labels also preview widescreen cheats before a game is loaded.
-			float widthScale = 1.f;
-			if (!settings.platform.isHikaru() && (config::Widescreen || config::WidescreenGameHacks)
-					&& !config::Rotate90 && !config::EmulateFramebuffer)
-			{
-				widthScale = config::Widescreen && config::SuperWidescreen
-						&& settings.display.width > 0 && settings.display.height > 0
-					? static_cast<float>(settings.display.width) / settings.display.height / 4.f * 3.f
-					: 4.f / 3.f;
-			}
-
-			for (size_t i = 0; i < scalings.size(); i++)
-			{
-				verticalRes[i] = static_cast<int>(scalings[i] * 480.0f);
-				// Keep the renderer's even-pixel width rounding for the selected aspect ratio.
-				const int horizontalRes = static_cast<int>(std::round(scalings[i] * 640.f * widthScale / 2.f) * 2.f);
-
-				if (verticalRes[i] == configuredRenderResolution)
-					internalResSelection = static_cast<int>(i);
-
-				resolutionLabels[i] = std::to_string(horizontalRes) + "x" + std::to_string(verticalRes[i]) + " (" + scalingNames[i] + ")";
-				resolutionLabelPtrs[i] = resolutionLabels[i].c_str();
-			}
-
-			SettingsUI::PopupConfig internalResCfg {};
-			internalResCfg.type = SettingsUI::PopupType::Options;
-			internalResCfg.options.label = T("Internal Resolution");
-			internalResCfg.options.icon = ICON_FA_DISPLAY;
-			internalResCfg.options.popupID = Tnop("InternalResPopup");
-			internalResCfg.options.options = resolutionLabelPtrs.data();
-			internalResCfg.options.optionCount = static_cast<int>(resolutionLabelPtrs.size());
-			internalResCfg.options.currentValue = &internalResSelection;
-			// Older and hand-edited configurations can contain resolutions outside
-			// the preset list. Show the stored vertical target instead of falsely
-			// presenting the first (Half) preset, and preserve it until a preset is
-			// explicitly selected.
-			const std::string customResolutionLabel = std::to_string(configuredRenderResolution)
-				+ "p (" + T("Custom") + ")";
-			internalResCfg.options.valueToString = [&, customResolutionLabel](int selectedIndex) {
-				if (selectedIndex >= 0 && selectedIndex < static_cast<int>(resolutionLabelPtrs.size()))
-					return resolutionLabelPtrs[selectedIndex];
-				return customResolutionLabel.c_str();
-			};
-			internalResCfg.options.valueWidth = 220.0f;
-			internalResCfg.options.onChange = [&](int selectedIndex) {
-				if (selectedIndex < 0 || selectedIndex >= static_cast<int>(verticalRes.size()))
-					return false;
-				// RenderResolution is the vertical target size; the renderer derives
-				// its scale from this value relative to the native 480-line output.
-				config::RenderResolution.set(verticalRes[selectedIndex]);
-				return true;
-			};
-
-			RenderGeneralPopupSettingRow(
-				Tnop("InternalResolutionSetting"),
-				T("Internal render resolution (the biggest performance lever)."),
-				internalResCfg,
-				T(
-					"Internal Resolution\n"
-					"This is the single biggest graphics performance setting.\n"
-					"Resolution labels update with the widescreen settings. With Widescreen Game Cheats alone, labels preview the stretched 16:9 output for supported games.\n\n"
-					"Lower values reduce GPU load (faster). Higher values improve clarity, reduce shimmer/aliasing, and act as a form of supersampling.\n\n"
-					"If you are not holding a stable 30/60 FPS, reduce Internal Resolution first before turning off visual features."
-				)
-			);
-		}
+		if (renderApi == 1)
+			renderUpscaling();
+		else
+			renderInternalResolution();
 
 #ifdef USE_METAL
 		if (renderApi == 4)
@@ -790,34 +961,29 @@ void renderVideoTab()
 		}
 #endif
 
-		RenderGeneralToggleSettingRow(
-			"IntegerScaling",
-			ICON_FA_COMPRESS,
-			T("Integer Scaling"),
-			T("Pixel-perfect scaling using whole-number multiples."),
-			static_cast<bool>(config::IntegerScale),
-			[](bool enabled) { config::IntegerScale.set(enabled); },
-			T(
-				"Integer Scaling\n"
-				"Scales the output by the maximum whole-number multiple allowed by your display (1x, 2x, 3x, ...).\n"
-				"Best for pixel-art/2D content because it avoids uneven scaling artifacts.\n\n"
-				"Tip: for the crispest result, pair Integer Scaling with nearest-neighbor (disable Linear Interpolation)."
-			));
+		if (renderApi != 1)
+			renderScalingFilters(false);
+	}
 
-		RenderGeneralToggleSettingRow(
-			"LinearInterpolation",
-			ICON_FA_WAND_MAGIC,
-			T("Linear Interpolation"),
-			T("Smoother scaling (linear) vs. sharper pixels (nearest-neighbor)."),
-			static_cast<bool>(config::LinearInterpolation),
-			[](bool enabled) { config::LinearInterpolation.set(enabled); },
-			T(
-				"Linear Interpolation\n"
-				"Enabled: smoother scaling (can look blurrier).\n"
-				"Disabled: nearest-neighbor scaling (sharper, more pixelated).\n\n"
-				"If you enable Integer Scaling, many users prefer disabling Linear Interpolation for a pixel-perfect look."
-			));
+#ifdef HOLLYCAST_HAVE_FG
+	if (!comparing && (!game_started || settings.platform.isConsole())
+			&& RenderCollapsingHeader("FrameGenerationSection", ICON_FA_TIMELINE, T("Frame Generation"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		if (renderApi == 1)
+			renderFrameGeneration(perPixel);
+		else
+			ImGui::TextWrapped("%s", T("Select Vulkan under Graphics API to use frame generation with Dreamcast games."));
+	}
+#endif
 
+	if (renderApi == 1 && RenderCollapsingHeader("AdvancedScalingSection", ICON_FA_SLIDERS, T("Advanced Scaling")))
+		renderScalingFilters(true);
+
+#ifdef TARGET_IPHONE
+	if (!hikaruPlatform)
+#endif
+	if (RenderCollapsingHeader("FrameTimingSection", ICON_FA_TIMELINE, T("Frame Pacing and Sync")))
+	{
 #ifdef __ANDROID__
 		RenderGeneralToggleSettingRow(
 			"FramePacing",
@@ -900,7 +1066,10 @@ void renderVideoTab()
 
 		ImGui::Unindent();
 #endif
+	}
 
+	if (RenderCollapsingHeader("RenderingOptionsSection", ICON_FA_SLIDERS, T("Rendering Options")))
+	{
 		RenderGeneralToggleSettingRow(
 			"Framebuffer",
 			ICON_FA_FILE,
@@ -927,7 +1096,7 @@ void renderVideoTab()
 				T("Show two eye views for side-by-side 3D."),
 				static_cast<bool>(config::StereoSbs),
 				[](bool enabled) { config::StereoSbs.set(enabled); },
-				T("Requires standard Vulkan, Direct3D 11, or OpenGL with per-pixel sorting, rotation, full framebuffer emulation, and display shaders off.")
+				T("Render one view for each eye on a compatible 3D display. Use Vulkan, DirectX 11 or OpenGL. Turn off per-pixel sorting, screen rotation, full framebuffer emulation and display shaders.")
 			);
 			ImGui::EndDisabled();
 
@@ -936,16 +1105,19 @@ void renderVideoTab()
 				ImGui::BeginDisabled(!available || config::StereoFullSbs.isReadOnly()
 						|| config::StereoNativeFullSbs.isReadOnly());
 				const char *layouts[] = { T("Half SBS"), T("Full SBS") };
+				const char *layoutHelp[] = {
+					T("Compress each eye horizontally. Choose this if your display stretches each half back to its normal width."),
+					T("Keep each eye's original proportions within its half of the screen. Black bars may appear above and below the image.")
+				};
 				int layout = static_cast<int>(stereo_sbs::layout());
 				ImGui::SetNextItemWidth(uiScaled(240.f));
-				if (ImGui::Combo(T("SBS Layout"), &layout, layouts, IM_ARRAYSIZE(layouts)))
+				if (graphics_help::combo(T("SBS Layout"), layout, layouts,
+						T("Match the side-by-side format your 3D display expects. Switch layouts if the picture looks too narrow or too wide."), layoutHelp))
 				{
 					config::StereoFullSbs.set(static_cast<stereo_sbs::Layout>(layout) == stereo_sbs::Layout::Full);
 					config::StereoNativeFullSbs.set(false);
 				}
 				ImGui::EndDisabled();
-				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-					ImGui::SetTooltip("%s", T("Half SBS compresses each eye horizontally. Full SBS preserves the image proportions and fits each eye into its half of the output."));
 
 				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly());
 				// 100% matches the prototype's original separation.
@@ -956,14 +1128,14 @@ void renderVideoTab()
 						ImGuiSliderFlags_AlwaysClamp)))
 					config::StereoSeparation.set(strength * separationPerPercent);
 				ImGui::EndDisabled();
+				graphics_help::tooltip(T("Increase the distance between the two eye views for stronger depth. Lower it if you see double. At zero both eyes see the same scene."));
 
 				ImGui::BeginDisabled(!available || config::StereoConvergence.isReadOnly());
 				ImGui::SetNextItemWidth(uiScaled(240.f));
 				allowSettingsTouchDrag(ImGui::SliderFloat(T("Convergence"), &config::StereoConvergence.get(), 0.f, 1.f, "%.4f",
 						ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp));
 				ImGui::EndDisabled();
-				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-					ImGui::SetTooltip("%s", T("Higher values bring the screen plane closer. Objects at that depth line up in both eyes."));
+				graphics_help::tooltip(T("Set which objects line up in both eyes and appear at screen depth. Higher values bring that point closer to you."));
 
 				RenderGeneralToggleSettingRow(
 					"StereoNearCutoffEnabled",
@@ -972,7 +1144,7 @@ void renderVideoTab()
 					T("If the HUD pops out too much, use this setting to make it sit flat on the screen."),
 					static_cast<bool>(config::StereoNearCutoffEnabled),
 					[](bool enabled) { config::StereoNearCutoffEnabled.set(enabled); },
-					nullptr,
+					T("Remove 3D depth from the closest objects. Adjust Cutoff Depth until the HUD sits flat while nearby scenery keeps its depth."),
 					!available || config::StereoNearCutoffEnabled.isReadOnly());
 
 				if (config::StereoNearCutoffEnabled)
@@ -985,8 +1157,7 @@ void renderVideoTab()
 							ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)))
 						config::StereoNearCutoff.set(cutoff);
 					ImGui::EndDisabled();
-					if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-						ImGui::SetTooltip("%s", T("Lower values flatten more of the scene, including nearby gameplay objects."));
+					graphics_help::tooltip(T("Lower the cutoff to flatten more of the scene. Raise it if nearby objects lose their depth along with the HUD."));
 				}
 
 				RenderGeneralToggleSettingRow(
@@ -996,7 +1167,7 @@ void renderVideoTab()
 					T("Reverse the left and right eye views."),
 					static_cast<bool>(config::StereoSwapEyes),
 					[](bool enabled) { config::StereoSwapEyes.set(enabled); },
-					nullptr,
+					T("Exchange the left and right views if nearby objects appear far away and the background pops forward."),
 					!available || config::StereoSwapEyes.isReadOnly());
 
 				ImGui::BeginDisabled(!available || config::StereoSeparation.isReadOnly()
@@ -1011,6 +1182,7 @@ void renderVideoTab()
 					config::StereoNearCutoff.set(config::DefaultStereoNearCutoff);
 				}
 				ImGui::EndDisabled();
+				graphics_help::tooltip(T("Restore the default strength, convergence, eye order and cutoff settings. Keep the current SBS layout and 3D mode."));
 			}
 		}
 #endif
@@ -1051,6 +1223,19 @@ void renderVideoTab()
 		texturePreloadCfg.options.optionCount = static_cast<int>(texturePreloadingOptions.size());
 		texturePreloadCfg.options.currentValue = &configuredMode;
 		texturePreloadCfg.options.valueWidth = 220.0f;
+		texturePreloadCfg.options.optionHelp = [](int index) -> const char* {
+			switch (static_cast<config::CustomTexturePreloadMode>(index))
+			{
+			case config::CustomTexturePreloadMode::Off:
+				return T("Load replacement textures as the game needs them. This saves memory at startup but can cause a pause when new artwork appears.");
+			case config::CustomTexturePreloadMode::SystemMemory:
+				return T("Load the texture pack into system RAM at startup. This reduces disk reads during play, but the GPU still needs to receive each texture.");
+			case config::CustomTexturePreloadMode::VideoMemory:
+				return T("Upload replacement textures to the GPU ahead of time. This can reduce stutter but uses more video memory and may delay startup.");
+			default:
+				return nullptr;
+			}
+		};
 		texturePreloadCfg.options.onChange = [&](int selectedType) {
 			if (selectedType < 0 || selectedType >= texturePreloadingOptions.size())
 				return false;
@@ -1136,7 +1321,7 @@ void renderVideoTab()
 			T("Stretch the screen to fill the entire screen or window."),
 			static_cast<bool>(config::StretchToFill),
 			[](bool enabled) { config::StretchToFill.set(enabled); },
-			T("Stretch the screen to fill the entire screen or window."),
+			T("Remove black bars by stretching the picture to the window edges. Objects can look wider or taller. Turn off Super Widescreen to use this option."),
 			config::SuperWidescreen);
 
 		{
@@ -1207,17 +1392,20 @@ void renderVideoTab()
 		pixelBufferCfg.options.optionCount = static_cast<int>(bufSizesText.size());
 		pixelBufferCfg.options.currentValue = &pixelBufferSelection;
 		pixelBufferCfg.options.valueWidth = 220.0f;
-		pixelBufferCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(bufSizes.size()))
-				return;
-			SetSettingsFooterText(
-				(selectedIndex == 0)
-					? T("Pixel Buffer Size\n512 MB is the smallest budget and is the fastest place to start. Use this if you want to minimize VRAM/RAM usage, but increase it if you see missing or incorrect transparency in heavier scenes.")
-					: (selectedIndex == 1)
-						? T("Pixel Buffer Size\n1 GB is a good middle ground if 512 MB is not enough. It gives Per-Pixel sorting more room for complex scenes without jumping straight to the larger memory costs.")
-						: (selectedIndex == 2)
-							? T("Pixel Buffer Size\n2 GB is useful for heavier scenes, higher internal resolutions, or games with lots of overlapping transparent effects. Use this if you still see transparency issues at 1 GB.")
-							: T("Pixel Buffer Size\n4 GB is the largest buffer and is mainly for very demanding setups. It gives the most headroom for Per-Pixel sorting, but uses the most memory and is usually unnecessary unless you are pushing quality hard."));
+		pixelBufferCfg.options.optionHelp = [](int index) -> const char* {
+			switch (index)
+			{
+			case 0:
+				return T("Start at 512 MB to keep memory use low. Increase the budget if transparent objects disappear in busy scenes.");
+			case 1:
+				return T("Allow 1 GB for overlapping transparent effects. Try this if 512 MB leaves gaps in glass, smoke or shadows.");
+			case 2:
+				return T("Allow 2 GB for higher resolutions or scenes with many transparent layers. Try this if effects are still missing at 1 GB.");
+			case 3:
+				return T("Reserve up to 4 GB for the most demanding scenes. Use this only if smaller budgets lose effects and your GPU has enough free memory.");
+			default:
+				return nullptr;
+			}
 		};
 		pixelBufferCfg.options.onChange = [&](int selectedIndex) {
 			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(bufSizes.size()))
@@ -1309,6 +1497,19 @@ void renderVideoTab()
 			autoSkipCfg.options.optionCount = static_cast<int>(autoSkipLabels.size());
 			autoSkipCfg.options.currentValue = &autoSkipSelection;
 			autoSkipCfg.options.valueWidth = 220.0f;
+			autoSkipCfg.options.optionHelp = [](int index) -> const char* {
+				switch (index)
+				{
+				case 0:
+					return T("Wait for the renderer to finish each frame. This keeps motion smooth when the game runs at full speed. Fixed frame skipping still applies.");
+				case 1:
+					return T("Skip a frame only when the renderer is busy and the emulated CPU is also falling behind. Try this for occasional slowdowns.");
+				case 2:
+					return T("Skip whenever the renderer is still busy, even if the emulated CPU keeps up. This favors game speed but can make motion look choppy.");
+				default:
+					return nullptr;
+				}
+			};
 			autoSkipCfg.options.onChange = [&](int selectedIndex) {
 				if (selectedIndex < 0 || selectedIndex >= static_cast<int>(autoSkipLabels.size()))
 					return false;
@@ -1320,14 +1521,7 @@ void renderVideoTab()
 				Tnop("AutoFrameSkippingSetting"),
 				T("Auto-skip frames to maintain full-speed gameplay."),
 				autoSkipCfg,
-				T(
-					"Automatic Frame Skipping\n"
-					"Skips rendering frames when the emulator cannot keep up, to help maintain full-speed gameplay.\n\n"
-					"Disabled: never auto-skip.\n"
-					"Normal: skip when CPU and GPU are both slow.\n"
-					"Maximum: skip when the GPU is slow.\n\n"
-					"For best image quality, prefer lowering Internal Resolution before relying on heavy frame skipping."
-				)
+				T("Skip drawing frames when the renderer falls behind to help keep gameplay at full speed. Try lowering Internal Resolution first if you want smoother motion.")
 			);
 		}
 
@@ -1483,6 +1677,23 @@ void renderVideoTab()
 			anisoCfg.options.optionCount = static_cast<int>(anisoLabels.size());
 			anisoCfg.options.currentValue = &anisoSelection;
 			anisoCfg.options.valueWidth = 220.0f;
+			anisoCfg.options.optionHelp = [](int index) -> const char* {
+				switch (index)
+				{
+				case 0:
+					return T("Skip the extra filtering. This saves GPU work, but roads and floors can look blurry as they recede.");
+				case 1:
+					return T("Use 2x filtering for a small improvement on angled surfaces with little extra GPU work.");
+				case 2:
+					return T("Use 4x filtering to keep road markings and floor patterns clearer at moderate distances.");
+				case 3:
+					return T("Use 8x filtering for sharper details at steep viewing angles. Try this if 16x slows the game down.");
+				case 4:
+					return T("Use 16x filtering for the clearest distant surfaces when viewed nearly edge-on. This asks the most of the GPU.");
+				default:
+					return nullptr;
+				}
+			};
 			anisoCfg.options.onChange = [&](int selectedIndex) {
 				if (selectedIndex < 0 || selectedIndex >= static_cast<int>(anisoValues.size()))
 					return false;
@@ -1521,6 +1732,19 @@ void renderVideoTab()
 		textureFilterCfg.options.optionCount = static_cast<int>(textureFilterLabels.size());
 		textureFilterCfg.options.currentValue = &textureFilteringSelection;
 		textureFilterCfg.options.valueWidth = 220.0f;
+		textureFilterCfg.options.optionHelp = [](int index) -> const char* {
+			switch (index)
+			{
+			case 0:
+				return T("Let the game choose sharp or smooth sampling for each texture. Keep this when using Sample Texture Filter.");
+			case 1:
+				return T("Use the closest texture pixel without blending. Pixel art stays crisp, but 3D surfaces can look blocky in motion.");
+			case 2:
+				return T("Blend neighboring texture pixels. This smooths 3D surfaces but can soften text and pixel art.");
+			default:
+				return nullptr;
+			}
+		};
 		textureFilterCfg.options.onChange = [&](int selectedIndex) {
 			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(textureFilterLabels.size()))
 				return false;
@@ -1530,97 +1754,12 @@ void renderVideoTab()
 
 		RenderGeneralPopupSettingRow(
 			Tnop("TextureFilteringSetting"),
-			T("Override the sampler mode used when textures are sampled."),
+			T("Choose how the regular texture sampler handles neighboring pixels."),
 			textureFilterCfg,
-			T(
-				"Texture Sampling Override\n"
-				"Default: uses game behavior.\n"
-				"Force Nearest-Neighbor: crisp/pixelated look.\n"
-				"Force Linear: smoother/blurrier look.\n\n"
-				"For 2D/pixel-art, many users prefer Nearest-Neighbor. For 3D, Linear can look nicer."
-			));
+			T("Override the game's texture sampling for a sharper or smoother image. To apply a filter only to smaller textures, choose Default and set Sample Texture Filter."));
 
 		const auto sampleTextureFilterLabels = getSampleTextureFilterLabels();
-		const std::array<const char*, 20> sampleTextureFilterDescriptions {
-			T(
-				"Sample Texture Filter: Disabled\n"
-				"Uses HollyCast's legacy texture sampling behavior."
-			),
-			T(
-				"Sample Texture Filter: Bilinear\n"
-				"Smooths texture samples with alpha-weighted bilinear interpolation. Good simple baseline."
-			),
-			T(
-				"Sample Texture Filter: Bilinear / No Edge Blending\n"
-				"Smooth bilinear filtering with harder alpha edges to reduce transparent-edge bleeding."
-			),
-			T(
-				"Sample Texture Filter: Jinc2\n"
-				"Windowed Jinc-style reconstruction. Premium smooth option, but sharp edges can show mild ringing."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 / No Edge Blending\n"
-				"Jinc2 reconstruction with harder alpha edges for sprites, UI, and texture-sheet borders."
-			),
-			T(
-				"Sample Texture Filter: MMPX\n"
-				"Pixel-art style reconstruction that preserves hard shapes. Best for 2D artwork, not natural textures."
-			),
-			T(
-				"Sample Texture Filter: MMPX Enhanced\n"
-				"Softer MMPX variant that blends reconstructed pixels back toward the source."
-			),
-			T(
-				"Sample Texture Filter: MMPX Advanced\n"
-				"More aggressive MMPX edge rules. Useful for pixel-art tests, but can be stylized."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 Anti-Ring\n"
-				"Jinc2-style reconstruction with halo clamping. Better for signs, logos, HUD art, decals, and alpha edges."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 Sharp Anti-Ring\n"
-				"Sharper Jinc2-style reconstruction with anti-ringing. Advanced option for crisp Dreamcast-era texture sheets."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 Mild Anti-Ring\n"
-				"Jinc2 reconstruction with mild sharpening and an anti-ringing clamp."
-			),
-			T(
-				"Sample Texture Filter: Jinc2 Extra Sharp Anti-Ring\n"
-				"Jinc2 reconstruction with stronger sharpening and an anti-ringing clamp."
-			),
-			T(
-				"Sample Texture Filter: Lanczos2 Anti-Ring\n"
-				"Sharp sinc/Lanczos reconstruction with a smaller radius and halo clamp. Strong everyday texture option."
-			),
-			T(
-				"Sample Texture Filter: Lanczos3 Anti-Ring\n"
-				"Sharper larger-radius Lanczos reconstruction with halo clamp. High quality, but more likely to emphasize edges."
-			),
-			"", // Retired ID 14; keep persisted filter IDs stable.
-			T(
-				"Sample Texture Filter: Robidoux\n"
-				"Balanced cubic reconstruction. Good compromise for painted or photographic Dreamcast-era textures."
-			),
-			T(
-				"Sample Texture Filter: Robidoux Sharp\n"
-				"Sharper Robidoux-style cubic filter. A good candidate for texture packs and detailed environment art."
-			),
-			T(
-				"Sample Texture Filter: Bicubic Catmull-Rom\n"
-				"Classic sharper bicubic reconstruction. Crisp, familiar, and cheaper than the heavier premium filters."
-			),
-			T(
-				"Sample Texture Filter: Bicubic Mitchell\n"
-				"Softer Mitchell-Netravali bicubic reconstruction. Smooth low-ringing option for UI and texture sheets."
-			),
-			T(
-				"Sample Texture Filter: Nearest-Neighbor\n"
-				"Uses the sample-filter path with nearest-neighbor sampling only. This affects eligible textures up to the "
-				"selected size limit and leaves the global Sampler Override set to Default."
-			)
-		};
+		const auto sampleTextureFilterDescriptions = getSampleTextureFilterHelp();
 		if (config::SampleTextureFilter.get() == 14)
 			config::SampleTextureFilter.set(0);
 		int sampleTextureFilterSelection = getSampleTextureFilterOptionIndex(config::SampleTextureFilter.get());
@@ -1634,10 +1773,10 @@ void renderVideoTab()
 		sampleTextureFilterCfg.options.optionCount = static_cast<int>(sampleTextureFilterLabels.size());
 		sampleTextureFilterCfg.options.currentValue = &sampleTextureFilterSelection;
 		sampleTextureFilterCfg.options.valueWidth = 270.0f;
-		sampleTextureFilterCfg.options.description = sampleTextureFilterDescriptions[sampleTextureFilterValues[sampleTextureFilterSelection]];
-		sampleTextureFilterCfg.options.onOptionHighlight = [&](int selectedIndex, const char*) {
-			if (selectedIndex >= 0 && selectedIndex < static_cast<int>(sampleTextureFilterValues.size()))
-				SetSettingsFooterText(sampleTextureFilterDescriptions[sampleTextureFilterValues[selectedIndex]]);
+		sampleTextureFilterCfg.options.description = sampleTextureFilterDescriptions[sampleTextureFilterSelection];
+		sampleTextureFilterCfg.options.optionHelp = [&](int index) {
+			return index >= 0 && index < static_cast<int>(sampleTextureFilterDescriptions.size())
+					? sampleTextureFilterDescriptions[index] : nullptr;
 		};
 		sampleTextureFilterCfg.options.onChange = [&](int selectedIndex) {
 			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(sampleTextureFilterLabels.size()))
@@ -1649,13 +1788,14 @@ void renderVideoTab()
 		const bool sampleTextureFilterSupported = config::RendererType != RenderType::DirectX9;
 		RenderGeneralPopupSettingRow(
 			Tnop("SampleTextureFilterSetting"),
-			T("Choose the sample-time texture filtering algorithm."),
+			T("Choose how to smooth or sharpen textures within the size limit."),
 			sampleTextureFilterCfg,
 			sampleTextureFilterSupported
-				? sampleTextureFilterDescriptions[sampleTextureFilterValues[sampleTextureFilterSelection]]
+				? sampleTextureFilterCfg.options.description
 				: T("Sample-time filtering is not available on DirectX 9."),
 			!sampleTextureFilterSupported);
 		const auto maxFilteredTextureSizeLabels = getMaxFilteredTextureSizeLabels();
+		const auto maxFilteredTextureSizeHelp = getMaxFilteredTextureSizeHelp();
 		int maxFilteredTextureSizeSelection = 5;
 		for (size_t i = 0; i < maxFilteredTextureSizeValues.size(); i++)
 		{
@@ -1675,6 +1815,10 @@ void renderVideoTab()
 		maxFilteredTextureSizeCfg.options.optionCount = static_cast<int>(maxFilteredTextureSizeLabels.size());
 		maxFilteredTextureSizeCfg.options.currentValue = &maxFilteredTextureSizeSelection;
 		maxFilteredTextureSizeCfg.options.valueWidth = 170.0f;
+		maxFilteredTextureSizeCfg.options.optionHelp = [&](int index) {
+			return index >= 0 && index < static_cast<int>(maxFilteredTextureSizeHelp.size())
+					? maxFilteredTextureSizeHelp[index] : nullptr;
+		};
 		maxFilteredTextureSizeCfg.options.onChange = [&](int selectedIndex) {
 			if (selectedIndex < 0 || selectedIndex >= static_cast<int>(maxFilteredTextureSizeValues.size()))
 				return false;
@@ -1695,7 +1839,7 @@ void renderVideoTab()
 				"Live preview updates sample-time filtering immediately. Already-uploaded texture-upscale results may require a cache refresh or game restart."
 			));
 		ImGui::Spacing();
-		const bool canLiveTune = game_started && !ggpo::active() && (!emu.running() || achievements::canPause());
+		const bool canLiveTune = !comparing && game_started && !ggpo::active() && (!emu.running() || achievements::canPause());
 		if (!canLiveTune)
 			ImGui::BeginDisabled();
 		const char* liveTuneLabel = T("Texture Filtering Live Tune");
@@ -1712,26 +1856,38 @@ void renderVideoTab()
 		}
 		if (!canLiveTune)
 			ImGui::EndDisabled();
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-			ImGui::SetTooltip("%s", !game_started ? T("Start a game to tune texture filtering over its current frame.")
-					: T("The current game must be pausable for live texture filtering."));
+		graphics_help::tooltip(canLiveTune ? T("Try different texture filters and size limits while the game runs behind the controls.")
+				: comparing ? T("Close Compare A/B to tune texture filtering during gameplay.")
+				: !game_started ? T("Start a game to preview texture filtering during gameplay.")
+				: ggpo::active() ? T("Live tuning is unavailable during rollback netplay.")
+				: T("The current game must be pausable for live texture filtering."));
+		if (canLiveTune && graphics_compare::available())
+		{
+			if (ImGui::Button(T("Compare A/B")))
+			{
+				applyPendingSettings();
+				graphics_compare::open(graphics_compare::Panel::Filtering);
+			}
+			graphics_help::tooltip(T("Compare up to three sets of texture filters and size limits on the same game scene."));
+		}
 
 	}
 
 #ifdef VIDEO_ROUTING
 	// Video Routing section (platform-specific)
 #ifdef __APPLE__
-	if (RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing (Syphon)"), ImGuiTreeNodeFlags_DefaultOpen))
+	const char *routingTitle = T("Video Routing (Syphon)");
 #elif defined(_WIN32)
-	if (((renderApi == 0) || (renderApi == 3))
-		? RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing (Spout)"), ImGuiTreeNodeFlags_DefaultOpen)
-		: RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing (Only available with OpenGL or DirectX 11)"), ImGuiTreeNodeFlags_DefaultOpen))
+	const bool routingSupported = renderApi == 0 || renderApi == 3;
+	const char *routingTitle = routingSupported ? T("Video Routing (Spout)")
+			: T("Video Routing (Only available with OpenGL or DirectX 11)");
 #else
-	if (RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, T("Video Routing"), ImGuiTreeNodeFlags_DefaultOpen))
+	const char *routingTitle = T("Video Routing");
 #endif
+	if (!comparing && RenderCollapsingHeader("VideoRoutingSection", ICON_FA_SHARE_NODES, routingTitle, ImGuiTreeNodeFlags_DefaultOpen))
 	{
 #ifdef _WIN32
-		DisabledScope routingScope(!((renderApi == 0) || (renderApi == 3)));
+		DisabledScope routingScope(!routingSupported);
 #endif
 
 		// Send Video to Another Program
@@ -1849,6 +2005,7 @@ void renderVideoTab()
 		}
 	}
 #endif
+
 
 	// Changing Hikaru sorting must not overwrite Dreamcast/Naomi's OIT choice.
 	// The API remains a shared preference; the sorting modes are independent.

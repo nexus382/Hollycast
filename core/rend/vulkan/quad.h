@@ -33,7 +33,25 @@ struct QuadVertex
 	float u, v;
 };
 
+struct QuadDetail
+{
+	int sharpening = 0;
+	float sharpness = 0.f;
+	float edgeAA = 0.f;
+};
+
+struct QuadFilter
+{
+	int scaling = 0;
+	int antiRinging = 0;
+	QuadDetail detail;
+	alignas(8) std::array<float, 2> footprint { 1.f, 1.f };
+
+	bool enabled() const { return scaling != 0 || detail.sharpness > 0.f || detail.edgeAA > 0.f; }
+};
+
 vk::PipelineVertexInputStateCreateInfo GetQuadInputStateCreateInfo(bool uv);
+
 
 class QuadBuffer
 {
@@ -52,7 +70,7 @@ public:
 		commandBuffer.draw(4, 1, 0, 0);
 	}
 
-	void Update(QuadVertex vertices[4] = nullptr)
+	void Update(const QuadVertex vertices[4] = nullptr)
 	{
 		if (vertices == nullptr)
 		{
@@ -81,7 +99,7 @@ public:
 private:
 	std::unique_ptr<BufferData> buffer;
 
-	size_t hashQuadVertexData(QuadVertex vertices[4]) const;
+	size_t hashQuadVertexData(const QuadVertex vertices[4]) const;
 	size_t lastUploadHash = 0;
 };
 
@@ -94,29 +112,34 @@ public:
 	void Init(const QuadPipeline& other) { Init(other.shaderManager, other.renderPass, other.subpass); }
 	void Term() {
 		pipeline.reset();
+		filtered = {};
+		fast = {};
+		easu = {};
+		rcas = {};
 		linearSampler.reset();
 		nearestSampler.reset();
 		pipelineLayout.reset();
 		descSetLayout.reset();
 	}
-	void BindPipeline(vk::CommandBuffer commandBuffer) { commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, GetPipeline()); }
+	// False means the optional variant failed and the ordinary quad is bound.
+	bool BindPipeline(vk::CommandBuffer commandBuffer, const QuadFilter& filter = {});
 	vk::DescriptorSetLayout GetDescSetLayout() const { return *descSetLayout; }
 	vk::PipelineLayout GetPipelineLayout() const { return *pipelineLayout; }
 	vk::Sampler GetLinearSampler() const { return *linearSampler; }
 	vk::Sampler GetNearestSampler() const { return *nearestSampler; }
 
 private:
-	vk::Pipeline GetPipeline()
-	{
-		if (!pipeline)
-			CreatePipeline();
-		return *pipeline;
-	}
-	void CreatePipeline();
+	vk::UniquePipeline CreatePipeline(vk::ShaderModule fragment, vk::PipelineLayout layout);
 
 	vk::RenderPass renderPass;
 	int subpass = 0;
 	vk::UniquePipeline pipeline;
+	struct FilterPipeline
+	{
+		vk::UniquePipeline pipeline;
+		bool failed = false;
+	};
+	FilterPipeline filtered, fast, easu, rcas;
 	vk::UniqueSampler linearSampler;
 	vk::UniqueSampler nearestSampler;
 	vk::UniquePipelineLayout pipelineLayout;
@@ -136,10 +159,12 @@ public:
 	QuadDrawer& operator=(const QuadDrawer &) = delete;
 
 	static constexpr std::array<float, 2> UnclampedU{ 1.f, 0.f };
+	static constexpr QuadFilter Unfiltered {};
 	void Init(QuadPipeline *pipeline, bool perImageVertices = false);
 	void PrepareFrame(unsigned imageIndex);
-	void Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4] = nullptr,
-			bool nearestFilter = false, const float *color = nullptr, std::array<float, 2> uClamp = UnclampedU);
+	void Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, const QuadVertex vertices[4] = nullptr,
+			bool nearestFilter = false, const float *color = nullptr, std::array<float, 2> uClamp = UnclampedU,
+			const QuadFilter& filter = Unfiltered);
 private:
 	QuadPipeline *pipeline = nullptr;
 	bool perImageVertices = false;

@@ -58,6 +58,7 @@ public:
 	static void SetFastForwardHoldAllowed(bool allowed);
 	static bool ConsumeFrameStep(std::chrono::steady_clock::time_point now);
 	static void ClearFrameStep();
+	static void ClearGraphicsCompareHold();
 
 	void detectInput(bool combo, input_detected_cb input_changed);
 	void cancel_detect_input() {

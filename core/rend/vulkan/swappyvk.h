@@ -1,5 +1,6 @@
 /*
 	Copyright 2026 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -26,7 +27,8 @@ namespace swappyvk
 void setQueueFamilyIndex(bool googleTimingSupported, vk::Device device, vk::Queue queue, u32 queueFamilyIndex);
 void init(vk::PhysicalDevice phyDevice, vk::Device device, vk::SwapchainKHR swapchain);
 void setSwapInterval(int i);
-vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo);
+double frameGenerationRefreshRate();
+vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo, u64 outputIntervalNs = 0);
 void detachSwapchain();
 void detachDevice();
 
@@ -35,8 +37,9 @@ void detachDevice();
 static inline void setQueueFamilyIndex(bool googleTimingSupported, vk::Device device, vk::Queue queue, u32 queueFamilyIndex) {}
 static inline void init(vk::PhysicalDevice phyDevice, vk::Device device, vk::SwapchainKHR swapchain) {}
 static inline void setSwapInterval(int i) {}
+static inline double frameGenerationRefreshRate() { return 0; }
 
-static inline vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo) {
+static inline vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo, u64 = 0) {
 	return queue.presentKHR(presentInfo);
 }
 

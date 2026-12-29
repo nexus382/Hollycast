@@ -5,6 +5,8 @@
 #include "ui/gui_font.h"
 #include "ui/boxart/screenscraper.h"
 #include "ui/settings_new.h"
+#include "ui/settings_new_internal.h"
+#include "ui/graphics_help.h"
 #include "ui/theme.h"
 #include "ui/exit_save_prompt.h"
 #include <array>
@@ -84,6 +86,14 @@ protected:
 	{
 		return GImGui->OpenPopupStack.empty() ? nullptr : GImGui->OpenPopupStack.back().Window;
 	}
+	bool tooltipVisible() const
+	{
+		for (const auto *window : GImGui->Windows)
+			if (window->Active && !window->Hidden && (window->Flags & ImGuiWindowFlags_Tooltip)
+					&& !window->DrawList->VtxBuffer.empty())
+				return true;
+		return false;
+	}
 	ImGuiWindow *choices()
 	{
 		ImGuiWindow *owner = popup();
@@ -131,6 +141,16 @@ protected:
 	int value = 1;
 	int changes = 0;
 };
+
+TEST_F(SettingsPopupTest, OptionsRemainUsableWithoutTheSettingsIconFont)
+{
+	settingsIconFont = nullptr;
+	frame(true);
+	frame();
+	EXPECT_NE(popup(), nullptr);
+	EXPECT_EQ(1, value);
+	EXPECT_EQ(0, changes);
+}
 
 TEST_F(SettingsPopupTest, ExitSavePromptKeepsCancelVisibleAndReachableInNarrowWindows)
 {
@@ -329,6 +349,83 @@ TEST_F(SettingsPopupTest, LiveSliderCancelRestoresPreviewOnGamepadBackAndEscape)
 		frame();
 	}
 	EXPECT_EQ(cancels, 2);
+}
+
+TEST_F(SettingsPopupTest, DisabledSettingsRowShowsHelpOnHover)
+{
+	ImVec2 center;
+	const auto draw = [&] {
+		ImGui::NewFrame();
+		ImGui::SetNextWindowPos(ImVec2(0, 0));
+		ImGui::SetNextWindowSize(ImVec2(480, 220));
+		ImGui::Begin("Settings help");
+		EXPECT_FALSE(SettingsNew::BeginTwoLineSettingRow("##disabled", "Sharpness", "Disabled at 0% strength.", true));
+		center = GImGui->LastItemData.Rect.GetCenter();
+		SettingsNew::EndTwoLineSettingRow();
+		ImGui::End();
+		ImGui::Render();
+	};
+	draw();
+	EXPECT_FALSE(tooltipVisible());
+	ImGui::GetIO().AddMousePosEvent(center.x, center.y);
+	for (int i = 0; i < 40; ++i)
+		draw();
+	EXPECT_TRUE(tooltipVisible());
+}
+
+TEST_F(SettingsPopupTest, HoveringMappedChoiceShowsHelpWithoutChangingValue)
+{
+	int explained = -1;
+	cfg.options.multiSelect = false;
+	cfg.options.optionCount = 2;
+	cfg.options.storageIndexMap = [](int row) { return row == 0 ? 1 : 6; };
+	cfg.options.optionHelp = [&](int index) {
+		explained = index;
+		return index == 6 ? "Second choice" : "First choice";
+	};
+	frame(true);
+	frame();
+	ASSERT_NE(popup(), nullptr);
+	ImGui::GetIO().AddMousePosEvent(popup()->InnerRect.GetCenter().x, popup()->DC.CursorMaxPos.y - 6.f);
+	for (int i = 0; i < 40; ++i)
+		frame();
+	EXPECT_TRUE(tooltipVisible());
+	EXPECT_EQ(explained, 6);
+	EXPECT_EQ(value, 1);
+	EXPECT_EQ(changes, 0);
+}
+
+TEST_F(SettingsPopupTest, QuickComboShowsHelpForControlAndChoices)
+{
+	const char *names[] = { "Original", "Enhanced" };
+	const char *tips[] = { "Keep the original.", "Enhance the picture." };
+	ImGuiID comboId = 0;
+	ImVec2 center;
+	const auto draw = [&] {
+		ImGui::NewFrame();
+		ImGui::SetNextWindowPos(ImVec2(0, 0));
+		ImGui::SetNextWindowSize(ImVec2(460, 180));
+		ImGui::Begin("Quick settings");
+		comboId = ImGui::GetID("Detail");
+		EXPECT_FALSE(graphics_help::combo("Detail", value, names, "Choose detail.", tips));
+		center = GImGui->LastItemData.Rect.GetCenter();
+		ImGui::End();
+		ImGui::Render();
+	};
+	draw();
+	ImGui::GetIO().AddMousePosEvent(center.x, center.y);
+	for (int i = 0; i < 40; ++i)
+		draw();
+	EXPECT_TRUE(tooltipVisible());
+	ImGui::ActivateItemByID(comboId);
+	draw();
+	draw();
+	ASSERT_NE(popup(), nullptr);
+	ImGui::GetIO().AddMousePosEvent(popup()->InnerRect.GetCenter().x, popup()->DC.CursorStartPos.y + 6.f);
+	for (int i = 0; i < 40; ++i)
+		draw();
+	EXPECT_TRUE(tooltipVisible());
+	EXPECT_EQ(value, 1);
 }
 
 TEST_F(SettingsPopupTest, SingleChoiceStillAppliesImmediately)

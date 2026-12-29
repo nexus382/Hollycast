@@ -36,6 +36,8 @@ struct VertexShaderParams
 	u32 hash() { return (u32)gouraud | ((u32)naomi2 << 1) | ((u32)scalePos << 2) | ((u32)texture << 3); }
 };
 
+enum class EdgeSampling : u8 { Off, Texture, Triangle, Hud };
+
 struct FragmentShaderParams
 {
 	bool alphaTest;
@@ -56,6 +58,7 @@ struct FragmentShaderParams
 	bool scalePos;
 	bool dithering;
 	bool secAccum;
+	EdgeSampling edgeSampling = EdgeSampling::Off;
 
 	u32 hash()
 	{
@@ -65,7 +68,8 @@ struct FragmentShaderParams
 			| ((u32)bumpmap << 11) | ((u32)clamping << 12) | ((u32)trilinear << 13)
 			| ((u32)palette << 14) | ((u32)scalePos << 16) | ((u32)dithering << 17)
 			| ((u32)secAccum << 18)
-			| (sample_filter::Settings(sampleTextureFilter, maxFilteredTextureSize).key() << 19);
+			| (sample_filter::Settings(sampleTextureFilter, maxFilteredTextureSize).key() << 19)
+			| (static_cast<u32>(edgeSampling) << 28);
 		return hash;
 	}
 };
@@ -157,6 +161,10 @@ public:
 		}
 	}
 
+	vk::ShaderModule GetFinalFragmentShader();
+	vk::ShaderModule GetFastFragmentShader();
+	vk::ShaderModule GetFSRFragmentShader(bool rcas);
+
 	void term()
 	{
 		vertexShaders.clear();
@@ -168,6 +176,10 @@ public:
 		quadRotateVertexShader.reset();
 		quadFragmentShader.reset();
 		quadNoAlphaFragmentShader.reset();
+		finalFragmentShader.reset();
+		fastFragmentShader.reset();
+		easuFragmentShader.reset();
+		rcasFragmentShader.reset();
 	}
 
 private:
@@ -196,4 +208,8 @@ private:
 	vk::UniqueShaderModule quadRotateVertexShader;
 	vk::UniqueShaderModule quadFragmentShader;
 	vk::UniqueShaderModule quadNoAlphaFragmentShader;
+	vk::UniqueShaderModule finalFragmentShader;
+	vk::UniqueShaderModule fastFragmentShader;
+	vk::UniqueShaderModule easuFragmentShader;
+	vk::UniqueShaderModule rcasFragmentShader;
 };

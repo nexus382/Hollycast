@@ -316,6 +316,20 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (getApplicationContext() instanceof Emulator)
+            AdaptivePowerMonitor.start(getApplicationContext());
+    }
+
+    @Override
+    protected void onStop() {
+        if (getApplicationContext() instanceof Emulator)
+            AdaptivePowerMonitor.stop(getApplicationContext());
+        super.onStop();
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
         AppUpdateInstaller.pause(this);

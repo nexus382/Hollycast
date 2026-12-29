@@ -99,6 +99,7 @@
 #include "vgamepad.h"
 #include "settings.h"
 #include "settings_new.h"
+#include "graphics_compare.h"
 #ifndef LIBRETRO
 #include "rend/postprocess/shader_chain.h"
 #endif
@@ -449,7 +450,12 @@ static void emuEventCallback(Event event, void *)
 		game_started = true;
 		vgamepad::startGame();
 		break;
+	case Event::DiskChange:
+	case Event::LoadState:
+		graphics_compare::invalidate();
+		break;
 	case Event::Start:
+		graphics_compare::invalidate();
 		cheatAvailabilityPending = !settings.content.gameId.empty();
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 		// Loading a title can replace the global controller with a per-game device.
@@ -471,6 +477,7 @@ static void emuEventCallback(Event event, void *)
 		break;
 	case Event::Terminate:
 	{
+		graphics_compare::invalidate();
 		cheatAvailabilityPending = false;
 		auto restart = pendingRestart.load();
 		if (restart == PendingRestart::Save || restart == PendingRestart::Discard)
@@ -535,6 +542,8 @@ void gui_init()
 	EventManager::listen(Event::Pause, emuEventCallback);
     EventManager::listen(Event::Start, emuEventCallback);
 	EventManager::listen(Event::Terminate, emuEventCallback);
+	EventManager::listen(Event::DiskChange, emuEventCallback);
+	EventManager::listen(Event::LoadState, emuEventCallback);
 	EventManager::listen(Event::VBlank, emuEventCallback);
     ggpo::receiveChatMessages([](int playerNum, const std::string& msg) { chat.receive(playerNum, msg); });
 
@@ -1070,6 +1079,11 @@ void gui_open_settings()
 	}
 	else if (gui_state == GuiState::Commands)
 	{
+		if (graphics_compare::active())
+		{
+			graphics_compare::cancel();
+			return;
+		}
 		const bool resumeNow = gui_resume_game();
 		GamepadDevice::load_system_mappings();
 		if (resumeNow)
@@ -1769,6 +1783,9 @@ static void gui_display_commands()
 			if (IconButton(ICON_FA_TROPHY, T("Achievements"), ScaledVec2(buttonWidth, 50)).realize() && achievements::isActive())
 				gui_setState(GuiState::Achievements);
 		}
+		if (graphics_compare::available()
+				&& IconButton(ICON_FA_DISPLAY, T("Compare Graphics"), ScaledVec2(buttonWidth, 50)).realize())
+			graphics_compare::open(graphics_compare::Panel::Quick);
 #ifdef USE_HIKARU
         if (hikaru::frontend::cardReaderAvailable()) {
             if (ImGui::Button(T("Cards"), ScaledVec2(buttonWidth, 50))) ImGui::OpenPopup("HikaruCards");
@@ -5734,7 +5751,10 @@ void gui_display_ui()
 		gui_display_settings();
 		break;
 	case GuiState::Commands:
-		gui_display_commands();
+		if (graphics_compare::active())
+			graphics_compare::draw();
+		else
+			gui_display_commands();
 		break;
 	case GuiState::Pause:
 		toast.draw();
@@ -5842,6 +5862,13 @@ void gui_draw_osd()
 {
 	gui_newFrame();
 	ImGui::NewFrame();
+	if (graphics_compare::replaying())
+	{
+		graphics_compare::draw();
+		SettingsNew::renderShaderLoadingOverlay();
+		ImGui::Render();
+		return;
+	}
 
 	if (emu.steppingFrame())
 	{
@@ -6006,6 +6033,8 @@ void gui_term()
 		EventManager::unlisten(Event::Pause, emuEventCallback);
 	    EventManager::unlisten(Event::Start, emuEventCallback);
 	    EventManager::unlisten(Event::Terminate, emuEventCallback);
+	    EventManager::unlisten(Event::DiskChange, emuEventCallback);
+	    EventManager::unlisten(Event::LoadState, emuEventCallback);
 	    EventManager::unlisten(Event::VBlank, emuEventCallback);
 	    clearVmuIconLookups();
 	    boxart.term();
@@ -6070,6 +6099,10 @@ static void pauseForQuickState()
 void gui_loadState(int slot, const std::string& statePath, bool resume)
 {
 	const LockGuard lock(guiMutex);
+
+	// Loading resumes emulation, including while Compare has hidden its UI to capture frames.
+	if (graphics_compare::ownsConfig())
+		return;
 
 	if (dc_savestateAllowed())
 	{
@@ -6190,6 +6223,7 @@ bool gui_poll_frame_step()
 
 	const LockGuard lock(guiMutex);
 	if (!game_started || showAutoLoadDialog || showExitSaveDialog || pendingRestart != PendingRestart::Idle
+			|| graphics_compare::ownsConfig() || graphics_compare::needsImage()
 			|| settings.raHardcoreMode || settings.network.online || config::GGPOEnable || ggpo::active()
 			|| config::BattleCableEnable || NetworkHandshake::instance != nullptr || ice::getState() != ice::Offline
 			|| net::modbba::isCapcomDirectActive() || settings.naomi.multiboard || settings.naomi.slave

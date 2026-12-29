@@ -19,5 +19,5 @@ associated files together.
    unavailable during online play.
 
 On supported macOS hardware, the experimental native Metal renderer also offers
-MetalFX upscaling under **Video > Rendering Options**. Spatial and optional
+MetalFX upscaling under **Video > Resolution and Upscaling**. Spatial and optional
 temporal upscaling are described in the [Metal renderer guide](Native%20Metal%20renderer.md).

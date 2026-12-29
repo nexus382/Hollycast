@@ -34,6 +34,7 @@
 #include "gui_debugger.h"
 #include "gui_menu.h"
 #include "settings_new.h"
+#include "graphics_compare.h"
 #include "oslib/oslib.h"
 #include "wsi/context.h"
 #include "cfg/option.h"
@@ -90,9 +91,12 @@ void mainui_wait_for_frame()
 
 	const auto now = FramePacer::Clock::now();
 	const auto deadline = framePacer.schedule(now, timing.cycles, timing.fieldCycles, SH4_MAIN_CLOCK);
-	if (deadline <= now)
-		return;
+	if (deadline > now)
+		FramePacer::waitUntil(deadline);
+}
 
+void FramePacer::waitUntil(Clock::time_point deadline)
+{
 #if defined(_WIN32) && !defined(TARGET_UWP)
 	// Windows' ordinary sleep can overshoot a short frame deadline. Reuse a
 	// high-resolution timer when available, falling back on older systems.
@@ -148,6 +152,7 @@ bool mainui_rend_frame()
 #endif
 	rewind_state::poll(gui_state == GuiState::Loading && !game_started);
 	test_harness::poll();
+	graphics_compare::poll();
 	gui_poll_debugger();
 #ifdef USE_HIKARU
 	// Recreate before the first frame when entering or leaving Hikaru. In
@@ -197,6 +202,8 @@ bool mainui_rend_frame()
 			// A menu hotkey can open Commands before the lifecycle pause is acknowledged.
 			emu.finishPendingPause();
 #endif
+			if (graphics_compare::renderPending())
+				return true;
 			gui_display_ui();
 			tickUiSound();
 		} catch (const FlycastException& e) {
@@ -211,6 +218,8 @@ bool mainui_rend_frame()
 			tickUiSound();
 			const int uiFrame = ImGui::GetFrameCount();
 			const bool frameRendered = emu.render();
+			if (frameRendered && settings.platform.isHikaru())
+				graphics_compare::presented();
 			// Shared-thread execution leaves the guest's rounding mode active,
 			// including when a breakpoint or no-video program ends the slice.
 			if (!config::ThreadedRendering)

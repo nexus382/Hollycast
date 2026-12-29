@@ -40,6 +40,8 @@ static bool swappyInitAttempted;
 static bool swappyAvailable;
 static bool swappyActive;
 static int gameSwapInterval = 1;
+static u64 refreshDuration;
+static u64 pairedInterval;
 
 void setQueueFamilyIndex(bool googleTimingSupported, vk::Device device, vk::Queue queue, u32 queueFamilyIndex)
 {
@@ -62,7 +64,6 @@ static void initSwappy()
 	char *requiredExtension = extension;
 	SwappyVk_determineDeviceExtensions((VkPhysicalDevice)phyDevice, 1, &prop, &requiredExtensionCount, &requiredExtension);
 
-	u64 refreshDuration;
 	if (SwappyVk_initAndGetRefreshCycleDuration(jni::env(), g_activity, (VkPhysicalDevice)phyDevice, (VkDevice)device,
 			(VkSwapchainKHR)swapchain, &refreshDuration))
 		SwappyVk_isEnabled((VkSwapchainKHR)swapchain, &swappyAvailable);
@@ -83,28 +84,58 @@ void init(vk::PhysicalDevice phyDevice, vk::Device device, vk::SwapchainKHR swap
 	swappyvk::swapchain = swapchain;
 }
 
+static bool nativePacing()
+{
+	return config::FramePacing && config::VSync && !config::VariableRefreshRate
+			&& !settings.input.fastForwardMode && !mainui_frame_pacing_active();
+}
+
+double frameGenerationRefreshRate()
+{
+	if (!swapchain || !nativePacing())
+		return 0;
+	initSwappy();
+	if (!swappyAvailable)
+		return 0;
+
+	// A surface vote may have changed the refresh rate since initialization.
+	vk::RefreshCycleDurationGOOGLE cycle;
+	if (device.getRefreshCycleDurationGOOGLE(swapchain, &cycle) == vk::Result::eSuccess && cycle.refreshDuration)
+		refreshDuration = cycle.refreshDuration;
+	return refreshDuration ? 1e9 / refreshDuration : 0;
+}
+
+static void applyInterval(u64 outputIntervalNs)
+{
+	pairedInterval = outputIntervalNs;
+	SwappyVk_setSwapIntervalNS((VkDevice)device, (VkSwapchainKHR)swapchain,
+			pairedInterval ? pairedInterval : SWAPPY_SWAP_60FPS * gameSwapInterval);
+}
+
 void setSwapInterval(int interval)
 {
 	gameSwapInterval = interval;
-	if (swappyActive)
-		SwappyVk_setSwapIntervalNS((VkDevice)device, (VkSwapchainKHR)swapchain, SWAPPY_SWAP_60FPS * interval);
+	if (swappyActive && !pairedInterval)
+		applyInterval(0);
 }
 
 static void detachWindow(SwappyDisplayMode mode)
 {
+	if (pairedInterval)
+		applyInterval(0);
 	updateSwappyDisplayMode(swappyWindow, mode);
 	SwappyVk_setWindow((VkDevice)device, (VkSwapchainKHR)swapchain, nullptr);
 	swappyWindow = nullptr;
 }
 
-vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo)
+vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo, u64 outputIntervalNs)
 {
-	const bool nativePacing = config::FramePacing && config::VSync && !config::VariableRefreshRate
-			&& !settings.input.fastForwardMode && !mainui_frame_pacing_active();
-	if (nativePacing)
+	const bool requested = nativePacing();
+	if (requested)
 		initSwappy();
 
-	const bool useSwappy = nativePacing && swappyAvailable;
+	const bool useSwappy = requested && swappyAvailable;
+	const bool activating = useSwappy && !swappyActive;
 	if (swappyActive != useSwappy)
 	{
 		swappyActive = useSwappy;
@@ -118,7 +149,6 @@ vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo)
 				SwappyVk_setWindow((VkDevice)device, (VkSwapchainKHR)swapchain, swappyWindow);
 			}
 			updateSwappyDisplayMode(nullptr, SwappyDisplayMode::Active);
-			SwappyVk_setSwapIntervalNS((VkDevice)device, (VkSwapchainKHR)swapchain, SWAPPY_SWAP_60FPS * gameSwapInterval);
 		}
 		else
 		{
@@ -130,6 +160,13 @@ vk::Result present(vk::Queue queue, const vk::PresentInfoKHR& presentInfo)
 
 	if (!useSwappy)
 		return queue.presentKHR(presentInfo);
+
+	// Snap compatible fractional NTSC periods to the surface. Even a small
+	// excess can make Swappy wait a whole extra refresh on each present.
+	if (outputIntervalNs && refreshDuration)
+		outputIntervalNs = ((outputIntervalNs + refreshDuration / 2) / refreshDuration) * refreshDuration;
+	if (activating || pairedInterval != outputIntervalNs)
+		applyInterval(outputIntervalNs);
 
 	const auto result = static_cast<vk::Result>(SwappyVk_queuePresent((VkQueue)queue, (const VkPresentInfoKHR *)&presentInfo));
 	vk::detail::resultCheck(result, "SwappyVk_queuePresent", { vk::Result::eSuccess, vk::Result::eSuboptimalKHR });
@@ -147,6 +184,7 @@ void detachSwapchain()
 	swappyInitAttempted = false;
 	swappyAvailable = false;
 	swappyActive = false;
+	refreshDuration = 0;
 }
 
 void detachDevice()

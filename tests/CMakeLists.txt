@@ -42,6 +42,8 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/HttpTest.cpp
         src/IniFileTest.cpp
         src/rend/PostProcessingChainTest.cpp
+        src/rend/FastHudTest.cpp
+        src/rend/GeometryMotionTest.cpp
         src/rend/TexCacheEvictionTest.cpp
         src/rend/MetalShaderCompilerTest.cpp
         src/rend/ShaderLayerTest.cpp
@@ -161,6 +163,9 @@ if(NOT LIBRETRO)
         src/ui/ThemeInstallTest.cpp
         src/ui/ThemeRepositoryTest.cpp
         src/ui/VideoPresetTest.cpp
+        src/ui/GraphicsProfileTest.cpp
+        src/ui/AdaptiveResolutionTest.cpp
+        src/ui/FrameGenPacingTest.cpp
         src/ui/AndroidMenuPopupTest.cpp
         src/ui/ShaderPreviewLayoutTest.cpp)
 endif()

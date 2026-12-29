@@ -19,7 +19,14 @@
 */
 #define GLM_FORCE_SWIZZLE 1
 #include "transform_matrix.h"
+#if defined(USE_VULKAN) && !defined(LIBRETRO)
+#include "cfg/final_scaling.h"
+#include "postprocess/shader_chain.h"
+#include "ui/settings_new.h"
+#endif
 #include <glm/gtx/transform.hpp>
+#include <algorithm>
+#include <cmath>
 
 static void getTAViewport(const rend_context& rendCtx, int& width, int& height) {
 	width = rendCtx.globClip.x;
@@ -267,6 +274,59 @@ TileClipping TransformMatrix::getTileClip(u32 val, Rect& clipRect)
 	return tileClippingMode;
 }
 
+int getAutomaticUpscaleHeight(int target)
+{
+#if defined(USE_VULKAN) && !defined(LIBRETRO)
+	if (!config::upscalerSelected() || config::UpscalingQuality == 0
+			|| config::EmulateFramebuffer || config::IntegerScale || config::StereoSbs
+			|| settings.platform.isHikaru() || postprocess::hasConfiguredShaderSelection()
+			|| SettingsNew::shaderLiveTuneActive()
+			|| (config::RenderResolution.isReadOnly() && !config::isTransient("config", "rend.Resolution")))
+		return 0;
+
+	// Presets use the saved vertical resolution, independent of window size,
+	// borders and rotation. Round to the nearest even number of scanlines.
+	if (target < 240 || target > 16384)
+		return 0;
+	int ninths;
+	switch (static_cast<config::UpscalePreset>(config::UpscalingQuality.get()))
+	{
+	case config::UpscalePreset::Performance: ninths = 6; break;
+	case config::UpscalePreset::Balanced:    ninths = 7; break;
+	case config::UpscalePreset::Quality:     ninths = 8; break;
+	default: return 0;
+	}
+	return (target * ninths + 9) / 18 * 2;
+#else
+	(void)target;
+	return 0;
+#endif
+}
+
+glm::ivec2 getUpscaleSize(int height)
+{
+	if (height <= 0 || height > 16384)
+		return {};
+	// The target is in game coordinates. Rotation and stretch are applied
+	// only when the reconstructed frame is fitted to the window.
+	const float scale = config::Widescreen && !config::Rotate90 ? getWidescreenHorizontalScale() : 1.f;
+	const float width = height * (4.f / 3.f) * scale;
+	if (!(width > 0.f && width <= 65536.f))
+		return {};
+	return { int(std::round(width / 2.f)) * 2, height };
+}
+
+glm::ivec2 getUpscaleTargetSize()
+{
+	return getAutomaticUpscaleHeight() ? getUpscaleSize(config::RenderResolution.get()) : glm::ivec2(0);
+}
+
+int getInternalRenderHeight()
+{
+	const int automatic = getAutomaticUpscaleHeight();
+	return automatic ? automatic : config::RenderResolution.get();
+}
+
 void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& height)
 {
 	getPvrFramebufferSize(rendCtx, width, height);
@@ -275,7 +335,7 @@ void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& heig
 		// Render to screen
 		if (!config::EmulateFramebuffer)
 		{
-			float upscaling = config::RenderResolution / 480.f;
+			const float upscaling = getInternalRenderHeight() / 480.f;
 			float w = width * upscaling;
 			float h = height * upscaling;
 			if (config::Widescreen && !config::Rotate90)
@@ -294,7 +354,7 @@ void getScaledFramebufferSize(const rend_context& rendCtx, int& width, int& heig
 		{
 			if (!config::EmulateFramebuffer)
 			{
-				float upscaling = config::RenderResolution / 480.f;
+				const float upscaling = getInternalRenderHeight() / 480.f;
 				float w = width * upscaling;
 				float h = height * upscaling;
 				width = std::round(w);
@@ -460,8 +520,9 @@ void getVideoShift(float& x, float& y, float displayAspect)
 	}
 	if (!config::EmulateFramebuffer)
 	{
-		x *= config::RenderResolution / 480.f;
-		y *= config::RenderResolution / 480.f;
+		const float scale = getInternalRenderHeight() / 480.f;
+		x *= scale;
+		y *= scale;
 	}
 	if (config::StretchToFill)
 	{

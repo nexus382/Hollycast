@@ -104,6 +104,7 @@ public:
 	vk::DeviceSize GetMaxMemoryAllocationSize() const { return maxMemoryAllocationSize; }
 	u32 GetMaxStorageBufferRange() const { return maxStorageBufferRange; }
 	f32 GetMaxSamplerAnisotropy() const { return samplerAnisotropy ? maxSamplerAnisotropy : 1.f; }
+	f32 GetMaxSamplerLodBias() const { return maxSamplerLodBias; }
 	u32 GetVendorID() const { return vendorID; }
 	void addToFlight(Deletable *object) override {
 		commandPool.addToFlight(object);
@@ -144,6 +145,7 @@ public:
 	static bool fragmentStoresAndAtomics;
 	static bool samplerAnisotropy;
 	f32 maxSamplerAnisotropy = 0.f;
+	f32 maxSamplerLodBias = 0.f;
 	static bool dedicatedAllocationSupported;
 	static bool provokingVertexSupported;
 	static bool bufferDeviceAddressSupported;

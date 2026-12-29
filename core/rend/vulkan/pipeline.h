@@ -122,14 +122,15 @@ public:
 		}
 	}
 
-	vk::Pipeline GetPipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering)
+	vk::Pipeline GetPipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering,
+			EdgeSampling edges)
 	{
-		u64 pipehash = hash(listType, sortTriangles, &pp, gpuPalette, dithering);
+		const u64 pipehash = hash(listType, sortTriangles, &pp, gpuPalette, dithering) | (static_cast<u64>(edges) << 44);
 		const auto &pipeline = pipelines.find(pipehash);
 		if (pipeline != pipelines.end())
 			return pipeline->second.get();
 
-		CreatePipeline(listType, sortTriangles, pp, gpuPalette, dithering);
+		CreatePipeline(listType, sortTriangles, pp, gpuPalette, dithering, edges, pipehash);
 
 		return *pipelines[pipehash];
 	}
@@ -246,7 +247,8 @@ private:
 		);
 	}
 
-	void CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering);
+	void CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering,
+			EdgeSampling edges, u64 pipehash);
 
 	std::map<u64, vk::UniquePipeline> pipelines;
 	std::map<u32, vk::UniquePipeline> modVolPipelines;

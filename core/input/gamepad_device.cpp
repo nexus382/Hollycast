@@ -23,6 +23,7 @@
 #include "cfg/cfg.h"
 #include "stdclass.h"
 #include "ui/gui.h"
+#include "ui/graphics_compare.h"
 #include "ui/test_harness.h"
 #include "emulator.h"
 #include "hw/maple/maple_devs.h"
@@ -63,12 +64,36 @@ bool fastForwardHoldAllowed = false;
 // An all-ports device can hold the action on more than one mapping port.
 std::unordered_map<const GamepadDevice*, unsigned> fastForwardHolders;
 std::unordered_map<const GamepadDevice*, unsigned> frameStepHolders;
+std::unordered_map<const GamepadDevice*, unsigned> compareHolders;
 unsigned pendingFrameSteps = 0;
 std::chrono::steady_clock::time_point nextFrameStep;
 
 void updateFastForwardMode()
 {
 	settings.input.fastForwardMode = fastForwardToggled || !fastForwardHolders.empty();
+}
+
+// Each device can map Hold on several ports. A release or disconnect must
+// leave the opposite capture visible while any other binding is still down.
+void updateCompareHold(const GamepadDevice *device, unsigned ports, bool pressed)
+{
+	const std::lock_guard lock(hotkeyMutex);
+	if (pressed)
+	{
+		if (!device->is_registered() || !graphics_compare::active())
+			return;
+		compareHolders[device] |= ports;
+	}
+	else
+	{
+		auto holder = compareHolders.find(device);
+		if (holder == compareHolders.end())
+			return;
+		holder->second &= ~ports;
+		if (holder->second == 0)
+			compareHolders.erase(holder);
+	}
+	graphics_compare::setHold(!compareHolders.empty());
 }
 }
 
@@ -151,6 +176,8 @@ void GamepadDevice::releaseHotkeyHolds()
 {
 	const std::lock_guard lock(hotkeyMutex);
 	frameStepHolders.erase(this);
+	if (compareHolders.erase(this) != 0)
+		graphics_compare::setHold(!compareHolders.empty());
 	if (fastForwardHolders.erase(this) != 0)
 		updateFastForwardMode();
 }
@@ -172,6 +199,13 @@ bool GamepadDevice::ConsumeFrameStep(std::chrono::steady_clock::time_point now)
 	// Start each interval at the actual step. A slow frame must not queue a burst.
 	nextFrameStep = now + std::chrono::microseconds(1'000'000 / 3);
 	return true;
+}
+
+void GamepadDevice::ClearGraphicsCompareHold()
+{
+	const std::lock_guard lock(hotkeyMutex);
+	compareHolders.clear();
+	graphics_compare::setHold(false);
 }
 
 bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
@@ -242,7 +276,9 @@ bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
 			break;
 		}
 		case EMU_BTN_REWIND:
-			rewind_state::setRequested(this, pressed);
+			// Rewind restores guest state directly while a comparison capture runs.
+			if (!pressed || !graphics_compare::ownsConfig())
+				rewind_state::setRequested(this, pressed);
 			break;
 		case EMU_BTN_LOADSTATE:
 			if (pressed)
@@ -271,6 +307,13 @@ bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
 		case EMU_BTN_SCREENSHOT:
 			if (pressed)
 				gui_takeScreenshot();
+			break;
+		case EMU_BTN_GRAPHICS_COMPARE_FLIP:
+			if (pressed)
+				graphics_compare::flip();
+			break;
+		case EMU_BTN_GRAPHICS_COMPARE_HOLD:
+			updateCompareHold(this, 1u << (port + 1), pressed);
 			break;
 		case DC_AXIS_LT:
 			if (port >= 0)
