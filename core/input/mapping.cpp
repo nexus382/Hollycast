@@ -66,6 +66,12 @@ button_list[] =
 	{ DC_AXIS_RIGHT, "compat", "btn_analog_right" },
 	{ DC_BTN_RELOAD, "dreamcast", "reload" },
 	{ DC_BTN_INSERT_CARD, "emulator", "insert_card" },
+	{ DC_BTN_9, "dreamcast", "btn_9" },
+	{ DC_BTN_10, "dreamcast", "btn_10" },
+	{ DC_BTN_11, "dreamcast", "btn_11" },
+	{ DC_BTN_12, "dreamcast", "btn_12" },
+	{ DC_BTN_13, "dreamcast", "btn_13" },
+	{ DC_BTN_14, "dreamcast", "btn_14" },
 	{ EMU_BTN_LOADSTATE, "emulator", "btn_jump_state" },
 	{ EMU_BTN_SAVESTATE, "emulator", "btn_quick_save" },
 	{ EMU_BTN_NEXTSLOT, "emulator", "btn_next_slot" },
@@ -444,8 +450,21 @@ static DreamcastKey getKeyId(const std::string& name)
 		if (name == axis_list[i].option)
 			return axis_list[i].id;
 
-	WARN_LOG(INPUT, "Unknown key/axis: %s", name.c_str());
 	return EMU_BTN_NONE;
+}
+
+static std::pair<DreamcastKey, int> parseKeyAndPort(const std::string& key)
+{
+	// A complete name such as btn_11 takes precedence over a port suffix.
+	if (const auto id = getKeyId(key); id != EMU_BTN_NONE)
+		return { id, 0 };
+	if (key.size() > 1 && key.back() >= '1' && key.back() <= '3')
+	{
+		if (const auto id = getKeyId(key.substr(0, key.size() - 1)); id != EMU_BTN_NONE)
+			return { id, key.back() - '0' };
+	}
+	WARN_LOG(INPUT, "Unknown key/axis: %s", key.c_str());
+	return { EMU_BTN_NONE, 0 };
 }
 
 void InputMapping::load(hostfs::File* fp)
@@ -488,14 +507,9 @@ void InputMapping::load(hostfs::File* fp)
 			WARN_LOG(INPUT, "Invalid bind entry: %s", s.c_str());
 			break;
 		}
-		int port = 0;
-		if (key[key.size() - 1] >= '1' && key[key.size() - 1] <= '3')
-		{
-			port = key[key.size() - 1] - '0';
-			key = key.substr(0, key.size() - 1);
-		}
-		DreamcastKey id = getKeyId(key);
-		set_button(port, id, code);
+		const auto [id, port] = parseKeyAndPort(key);
+		if (id != EMU_BTN_NONE)
+			set_button(port, id, code);
 	}
 	bindIndex = 0;
 	while (true)
@@ -517,14 +531,9 @@ void InputMapping::load(hostfs::File* fp)
 			WARN_LOG(INPUT, "Invalid bind entry: %s", s.c_str());
 			break;
 		}
-		int port = 0;
-		if (key[key.size() - 1] >= '1' && key[key.size() - 1] <= '3')
-		{
-			port = key[key.size() - 1] - '0';
-			key = key.substr(0, key.size() - 1);
-		}
-		DreamcastKey id = getKeyId(key);
-		set_axis(port, id, code, positive);
+		const auto [id, port] = parseKeyAndPort(key);
+		if (id != EMU_BTN_NONE)
+			set_axis(port, id, code, positive);
 	}
 	bindIndex = 0;
 	if (version >= 4)
@@ -561,13 +570,9 @@ void InputMapping::load(hostfs::File* fp)
 				WARN_LOG(INPUT, "Invalid bind entry: %s", s.c_str());
 				break;
 			}
-			int port = 0;
-			if (key[key.size() - 1] >= '1' && key[key.size() - 1] <= '3')
-			{
-				port = key[key.size() - 1] - '0';
-				key = key.substr(0, key.size() - 1);
-			}
-			DreamcastKey id = getKeyId(key);
+			const auto [id, port] = parseKeyAndPort(key);
+			if (id == EMU_BTN_NONE)
+				continue;
 			bool sequential = true;
 			if (parts.size() > 2)
 			{

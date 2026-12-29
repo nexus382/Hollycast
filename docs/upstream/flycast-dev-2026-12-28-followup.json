@@ -1,0 +1,103 @@
+{
+  "snapshot_date": "2026-12-28",
+  "flycast_repository": "https://github.com/flyinghead/flycast",
+  "branch": "dev",
+  "hollycast_base": "5004bd0d3aea302168767a0b16c68766f67abec7",
+  "previous_ledger": "docs/upstream/flycast-dev-2026-12-28.json",
+  "last_master_ledger": "docs/upstream/flycast-master-2026-12-25.json",
+  "selection_rule": "Review all remaining merged Flycast PRs regardless of age. Include only required dependencies and upstream corrections. Master PRs #2703 and #2707 were already integrated separately.",
+  "range": {
+    "base": "4dcfd9a4d25f61242cb192a65f4aa7dba5614fb5",
+    "head": "fca27f0acddac84e997ecf4bfb2e6e12a8df8ecc"
+  },
+  "pull_requests": [
+    {
+      "number": 2701,
+      "merged_at": "2026-12-22T09:32:16Z",
+      "sha": "98e349a49cc1ea7947f3f52c1dcc44f77094fce7",
+      "subject": "gles: reuse the render to texture framebuffer when the size doesn't change",
+      "disposition": "adapted",
+      "reason": "Reuse matching render-to-texture framebuffers with either Hollycast depth textures or renderbuffers."
+    },
+    {
+      "number": 2702,
+      "merged_at": "2026-12-22T09:32:39Z",
+      "sha": "7cff2a08dd7c60cb529c418b480380347e3d7e4e",
+      "subject": "Windows: Use bundled SDL2 to preserve controller mappings",
+      "disposition": "already_present",
+      "reason": "Master PR #2703 already covers the Windows SDL2 pin in all three Hollycast jobs."
+    },
+    {
+      "number": 2704,
+      "merged_at": "2026-12-26T11:00:27Z",
+      "sha": "13c6c91682332080e5e187f6393ee72c7b520ff7",
+      "subject": "lua: run emulator state changes on the UI thread",
+      "disposition": "adapted",
+      "reason": "Defer script state changes to the main loop using the scheduling change from 23b66ba. Preserve timed requests and partial-load recovery."
+    },
+    {
+      "number": 2705,
+      "merged_at": "2026-12-26T11:03:22Z",
+      "sha": "afcbc304a5303c0d820e57f8b25cf72f4ffa8d36",
+      "subject": "lua: add screenshot and audio capture functions",
+      "disposition": "adapted",
+      "reason": "Add scripted screenshots and stereo WAV recording with the corrections from #2712. Keep remote audio and achievement sounds separate."
+    },
+    {
+      "number": 2706,
+      "merged_at": "2026-12-26T11:04:41Z",
+      "sha": "332fdd15e4407973a144132df53032bcf5190e9a",
+      "subject": "mmu: rebuild the code when full MMU is enabled on demand",
+      "disposition": "adapted",
+      "reason": "Apply the surviving cache reset to the on-demand full MMU path in fastmmu.cpp. Omit dynarec changes reverted by 2278ad4."
+    },
+    {
+      "number": 2708,
+      "merged_at": "2026-12-26T11:05:53Z",
+      "sha": "630e444ec577c12c8f5f8248d7cda3200e059387",
+      "subject": "naomi: support extra arcade buttons (Button 9-14) and fix Virtual-On QM / Driving Simulator inputs",
+      "disposition": "adapted",
+      "reason": "Map arcade buttons 9 through 14 and correct Virtual-On QM and Driving Simulator controls. Negotiate extended input only where needed and preserve existing Dreamcast analog triggers."
+    },
+    {
+      "number": 2710,
+      "merged_at": "2026-12-26T11:06:31Z",
+      "sha": "c8bcf25881c80e066ab74573de0fe7e0dca01d5d",
+      "subject": "libretro: reset AV timing state on unload and propagate stable SPG rate",
+      "disposition": "adapted",
+      "reason": "Reset Libretro AV state across game changes and publish stable SPG timing after two rendered frames. Retain Hollycast VBlank pacing."
+    },
+    {
+      "number": 2711,
+      "merged_at": "2026-12-26T11:07:23Z",
+      "sha": "35bc7e3d895498e83494aa95695ec2600cb3f689",
+      "subject": "sdl: update the refresh rate when the window moves to another monitor",
+      "disposition": "adapted",
+      "reason": "Refresh the monitor rate after moving the SDL window and recalculate the OpenGL swap interval."
+    },
+    {
+      "number": 2712,
+      "merged_at": "2026-12-27T09:51:26Z",
+      "sha": "97ab190777928ea6e0451a760f722498fdda6f21",
+      "subject": "lua, audio: address the review comments on #2704 and #2705",
+      "disposition": "adapted",
+      "reason": "Apply the Lua scheduling, audio write error handling and capture tests with #2704 and #2705."
+    },
+    {
+      "number": 2713,
+      "merged_at": "2026-12-27T09:52:17Z",
+      "sha": "efacef4a8512a73db543f1f31f13141613a7045d",
+      "subject": "tests: run the SH4 op tests on the recompiler",
+      "disposition": "adapted",
+      "reason": "Run the 15 SH-4 operation suites on the recompiler. Include the MAC.W and MAC.L saturation prerequisite from c4762d4, reuse the Hollycast emulator fixture and bound interpreter FTRC before conversion after a MinGW failure at positive overflow."
+    },
+    {
+      "number": 2714,
+      "merged_at": "2026-12-27T09:51:51Z",
+      "sha": "1b60decf8cf4023a8cd1a67475824bd7032baf46",
+      "subject": "Crowdin Translations",
+      "disposition": "already_present",
+      "reason": "All 23 matching Swedish messages already have translations. Keep Hollycast wording and omit nine keys without matching source strings."
+    }
+  ]
+}
