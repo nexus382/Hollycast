@@ -198,7 +198,10 @@ static void gd_set_state(gd_states state)
 			break;
 
 		case gds_procata:
-			//verify(prev==gds_waitcmd);    // Validate the previous command ;)
+			// ATA NOP aborts a stopped DMA read before its completion callback can
+			// settle the drive. Dino Crisis polls for pause after skipping a movie.
+			if (ata_command == ATA_NOP && prev == gds_readsector_dma && SB_GDST == 0)
+				cddaTransition(GD_PAUSE, 67_sh4ms, GD_PLAY);
 
 			GDStatus.DRDY=0;   // Can't accept ATA command
 			GDStatus.BSY=1;    // Accessing command block to process command

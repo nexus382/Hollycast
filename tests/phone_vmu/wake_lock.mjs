@@ -20,7 +20,7 @@ function page({native=true,blockVideo=false}={}){
  const requests=[],videos=[];
  elements.lcd.getContext=()=>({fillRect(){}});
  elements.slot.value='0';elements.slot.selectedOptions=[{text:'A1'}];
- const document={hidden:false,documentElement:{},body:element(),callbacks:{},
+ const document={hidden:false,documentElement:{},body:{...element(),style:{setProperty(){}}},callbacks:{},
   addEventListener(name,cb){this.callbacks[name]=cb;},getElementById:id=>elements[id],querySelectorAll:()=>hardware,
   createElement(tag){
    if(tag!=='video'){assert.equal(tag,'source');return element();}
@@ -42,7 +42,7 @@ function page({native=true,blockVideo=false}={}){
  const context=vm.createContext({document,window,navigator,PhoneVmuPlayer:Player,VMS:{},Uint8Array,AbortController,crypto:webcrypto,
   confirm:()=>true,requestAnimationFrame(){},setTimeout(){},clearTimeout(){},fetch:()=>new Promise(()=>{})});
  vm.runInContext(media,context);vm.runInContext(readAsset('../../core/network/phone_vmu_sync.h','VMUSYNC'),context);
- vm.runInContext(readAsset('../../core/network/phone_vmu_link.h','VMULINK'),context);vm.runInContext(script,context);
+ vm.runInContext(readAsset('../../core/network/phone_vmu_link.h','VMULINK'),context);vm.runInContext(readAsset('../../core/network/phone_vmu_display.h','VMUDISPLAY'),context);vm.runInContext(script,context);
  return {elements,hardware,document,window,requests,videos,allowVideo(){blockVideo=false;},
   tap(){document.callbacks.pointerdown({target:{closest:()=>null}});},
   visible(visible){document.hidden=!visible;document.callbacks.visibilitychange();},

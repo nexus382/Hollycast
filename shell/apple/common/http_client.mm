@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -36,6 +38,7 @@ struct BoundedGetState
 	NSInteger statusCode = 500;
 	int failure = 0;
 	bool done = false;
+	bool followRedirects = true;
 };
 
 @interface HollycastBoundedGetDelegate : NSObject <NSURLConnectionDataDelegate>
@@ -56,6 +59,12 @@ struct BoundedGetState
 		_maxBytes = maxBytes;
 	}
 	return self;
+}
+
+- (NSURLRequest *)connection:(NSURLConnection *)connection willSendRequest:(NSURLRequest *)request
+		redirectResponse:(NSURLResponse *)response
+{
+	return response == nil || _state->followRedirects ? request : nil;
 }
 
 - (void)connection:(NSURLConnection *)connection didReceiveResponse:(NSURLResponse *)response
@@ -106,10 +115,85 @@ struct BoundedGetState
 }
 @end
 
+#ifdef HOLLYCAST_HAVE_WEBRTC
+@interface StatusOnlyPostDelegate : NSObject<NSURLSessionDataDelegate> {
+@public
+	std::mutex mutex;
+	std::condition_variable changed;
+	bool done;
+	int status;
+}
+@end
+
+@implementation StatusOnlyPostDelegate
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+	willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+	completionHandler:(void (^)(NSURLRequest *))completionHandler
+{
+	completionHandler(nil);
+}
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
+	didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if ([response isKindOfClass:[NSHTTPURLResponse class]])
+			status = static_cast<int>(((NSHTTPURLResponse *)response).statusCode);
+		done = true;
+		changed.notify_one();
+	}
+	completionHandler(NSURLSessionResponseCancel);
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	done = true;
+	changed.notify_one();
+}
+@end
+#endif
+
 namespace http {
 
-int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders,
-		int timeoutMs, const std::atomic_bool *cancelled, size_t maxBytes)
+#ifdef HOLLYCAST_HAVE_WEBRTC
+int postNoReplyPlatform(const std::string& url, const std::string& payload, int timeoutMs)
+{
+	@autoreleasepool {
+		NSString *urlString = [NSString stringWithUTF8String:url.c_str()];
+		NSURL *endpoint = urlString == nil ? nil : [NSURL URLWithString:urlString];
+		if (endpoint == nil)
+			return 0;
+		NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:endpoint];
+		request.HTTPMethod = @"POST";
+		request.HTTPBody = [NSData dataWithBytes:payload.data() length:payload.size()];
+		[request setValue:@"text/plain" forHTTPHeaderField:@"Content-Type"];
+		[request setValue:[NSString stringWithUTF8String:getUserAgent().c_str()] forHTTPHeaderField:@"User-Agent"];
+
+		NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		config.HTTPShouldSetCookies = NO;
+		config.URLCredentialStorage = nil;
+		config.timeoutIntervalForRequest = timeoutMs / 1000.0;
+		config.timeoutIntervalForResource = timeoutMs / 1000.0;
+		StatusOnlyPostDelegate *delegate = [StatusOnlyPostDelegate new];
+		NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
+		NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
+		[task resume];
+		std::unique_lock<std::mutex> lock(delegate->mutex);
+		const bool completed = delegate->changed.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+			[&] { return delegate->done; });
+		const int status = completed ? delegate->status : 0;
+		lock.unlock();
+		[session invalidateAndCancel];
+#if !__has_feature(objc_arc)
+		[delegate release];
+#endif
+		return status;
+	}
+}
+#endif
+
+static int getImpl(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders,
+		int timeoutMs, const std::atomic_bool *cancelled, size_t maxBytes, bool followRedirects)
 {
 	content.clear();
 	if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
@@ -140,6 +224,7 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 			const int timeout = timeoutMs > 0 ? timeoutMs : 30000;
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
 			auto state = std::make_shared<BoundedGetState>();
+			state->followRedirects = followRedirects;
 			HollycastBoundedGetDelegate *delegate = [[HollycastBoundedGetDelegate alloc] initWithState:state maxBytes:maxBytes];
 			NSURLConnection *connection = [[NSURLConnection alloc] initWithRequest:urlRequest delegate:delegate startImmediately:NO];
 #if !__has_feature(objc_arc)
@@ -217,6 +302,22 @@ int get(const std::string& url, std::vector<u8>& content, const Headers *reqHead
 	
 	return [httpResponse statusCode];
 }
+
+int get(const std::string& url, std::vector<u8>& content, const Headers *reqHeaders, Headers *respHeaders,
+		int timeoutMs, const std::atomic<bool> *cancelled, size_t maxBodyBytes)
+{
+	return getImpl(url, content, reqHeaders, respHeaders, timeoutMs, cancelled, maxBodyBytes, true);
+}
+
+#ifdef HOLLYCAST_HAVE_WEBRTC
+int getRoomSignalPlatform(const std::string& url, std::vector<u8>& content, const std::atomic<bool>& cancelled,
+		int timeoutMs, size_t maxBodyBytes)
+{
+	@autoreleasepool {
+		return getImpl(url, content, nullptr, nullptr, timeoutMs, &cancelled, maxBodyBytes, false);
+	}
+}
+#endif
 
 int post(const std::string& url, const char *payload, const char *contentType, std::vector<u8>& reply)
 {

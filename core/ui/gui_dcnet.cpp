@@ -7,6 +7,7 @@
 #include "gui_font.h"
 #include "gui_menu.h"
 #include "oslib/http_client.h"
+#include "oslib/storage.h"
 #include "boxart/boxart.h"
 #include "game_scanner.h"
 #include "imgui_driver.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <stdexcept>
@@ -30,6 +32,12 @@ namespace
 
 using Clock = std::chrono::steady_clock;
 constexpr auto refreshInterval = std::chrono::seconds(15);
+constexpr int requestTimeoutMs = 10000;
+// The games feed is a catalog; player records can grow with the active population.
+constexpr size_t maxGamesBytes = 512 * 1024;
+constexpr size_t maxPlayersBytes = 2 * 1024 * 1024;
+constexpr size_t maxCoverBytes = 2 * 1024 * 1024;
+std::atomic<bool> cancelRequests{false};
 dcnet::Status status;
 struct StatusResult
 {
@@ -45,7 +53,8 @@ std::string selectedGame;
 ImGuiTextFilter filter;
 bool activeOnly = false;
 bool ownedOnly = false;
-size_t selectedCopy = 0;
+std::string selectedCopyPath;
+bool copySelectionLost = false;
 Clock::time_point nextLibraryRefresh;
 
 bool hasFreshStatus()
@@ -87,8 +96,8 @@ struct ServiceCheck
 };
 // Separate availability from the feed, so probes cannot change activity totals.
 std::array<ServiceCheck, 2> serviceChecks{{
-	{"catalog:pba-bowling-2001", [] { return dcnet::probePba(); }, Tnop("PBA lobby query through the DCnet VPN.")},
-	{"catalog:sega-rally-2", [] { return dcnet::probeSegaRally(); }, Tnop("Sega Rally 2 initialization handshake with DCnet.")},
+	{"catalog:pba-bowling-2001", [] { return dcnet::probePba(dcnet::PublicHost, dcnet::PppPort, dcnet::PbaProbeTimeout, &cancelRequests); }, Tnop("PBA lobby query through the DCnet VPN.")},
+	{"catalog:sega-rally-2", [] { return dcnet::probeSegaRally(dcnet::PublicHost, dcnet::SegaRallyPort, dcnet::SegaRallyProbeTimeout, &cancelRequests); }, Tnop("Sega Rally 2 initialization handshake with DCnet.")},
 }};
 constexpr auto serviceRefreshInterval = std::chrono::minutes(2);
 constexpr auto serviceExpiry = std::chrono::minutes(3);
@@ -193,7 +202,8 @@ void refreshLibrary(GameScanner& scanner, Boxart& boxart)
 std::string downloadCover(const std::string& url, const std::string& path)
 {
 	std::vector<u8> body;
-	if (http::get(url, body, nullptr, nullptr, 10000) != 200 || body.empty() || body.size() > 2 * 1024 * 1024)
+	if (http::get(url, body, nullptr, nullptr, requestTimeoutMs, &cancelRequests, maxCoverBytes) != 200
+			|| cancelRequests.load() || body.empty())
 		return {};
 	int width, height, channels;
 	if (!stbi_info_from_memory(body.data(), static_cast<int>(body.size()), &width, &height, &channels)
@@ -258,11 +268,14 @@ std::string remoteCover(const std::string& url)
 	return cached->second.ready ? cached->second.path : std::string();
 }
 
-std::string fetchStatus(const char *endpoint)
+std::string fetchStatus(const char *endpoint, size_t maxBodyBytes)
 {
+	if (cancelRequests.load())
+		throw std::runtime_error("DCnet refresh cancelled.");
 	std::vector<u8> body;
 	const http::Headers headers { { "Cache-Control", "no-cache" } };
-	const int code = http::get(std::string("https://dcnet.flyca.st/status/api/") + endpoint, body, &headers, nullptr, 10000);
+	const int code = http::get(std::string("https://dcnet.flyca.st/status/api/") + endpoint, body,
+			&headers, nullptr, requestTimeoutMs, &cancelRequests, maxBodyBytes);
 	if (code != 200)
 		throw std::runtime_error("DCnet is unavailable (HTTP " + std::to_string(code) + ").");
 	return std::string(body.begin(), body.end());
@@ -289,8 +302,10 @@ void refreshStatus()
 	{
 		try {
 			pending = std::async(std::launch::async, [] {
-				const std::string games = fetchStatus("games");
-				const std::string players = fetchStatus("players");
+				const std::string games = fetchStatus("games", maxGamesBytes);
+				const std::string players = fetchStatus("players", maxPlayersBytes);
+				if (cancelRequests.load())
+					throw std::runtime_error("DCnet refresh cancelled.");
 				return StatusResult{dcnet::parseStatus(games, players), Clock::now()};
 			});
 		} catch (const std::exception&) {
@@ -612,7 +627,8 @@ void gui_display_dcnet(GameScanner& scanner, Boxart& boxart)
 						if (ImGui::Selectable("##game", selectedGame == game.titleId(), ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap, ImVec2(0, rowHeight)))
 						{
 							selectedGame = game.titleId();
-							selectedCopy = 0;
+							selectedCopyPath.clear();
+							copySelectionLost = false;
 							openDetails = true;
 						}
 						ImGui::SetCursorPos(labelPos);
@@ -660,8 +676,30 @@ void gui_display_dcnet(GameScanner& scanner, Boxart& boxart)
 						return game.titleId() == selectedGame;
 					});
 					const auto owned = selected == status.games.end() ? ownedGames.end() : ownedGames.find(selected->titleId());
-					if (owned != ownedGames.end() && selectedCopy >= owned->second.copies.size())
-						selectedCopy = 0;
+					const GameMedia *selectedCopy = nullptr;
+					if (owned != ownedGames.end() && !owned->second.copies.empty())
+					{
+						const auto& copies = owned->second.copies;
+						if (selectedCopyPath.empty() && !copySelectionLost)
+						{
+							selectedCopy = &copies.front();
+							selectedCopyPath = selectedCopy->path;
+						}
+						else if (!selectedCopyPath.empty())
+						{
+							const auto copy = std::find_if(copies.begin(), copies.end(), [](const GameMedia& media) {
+								return media.path == selectedCopyPath;
+							});
+							if (copy != copies.end())
+								selectedCopy = &*copy;
+						}
+					}
+					if (selectedCopy == nullptr && !selectedCopyPath.empty())
+					{
+						// Refresh may remove the selected path while the dialog is open.
+						selectedCopyPath.clear();
+						copySelectionLost = true;
+					}
 					if (ImGui::BeginChild("gameDetails", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()),
 							ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_DragScrolling))
 					{
@@ -688,22 +726,28 @@ void gui_display_dcnet(GameScanner& scanner, Boxart& boxart)
 							ImGui::Text("%s:", T("Lobbies / matches"));
 							ImGui::SameLine();
 							renderCount(selected->matches, !selected->sharedStatusId.empty());
+							if (copySelectionLost)
+								ImGui::TextWrapped("%s", T("The selected copy is no longer available."));
 							if (owned != ownedGames.end() && !owned->second.copies.empty())
 							{
 								ImGui::SeparatorText(T("Your copy"));
-								if (owned->second.copies.size() > 1)
+								if (owned->second.copies.size() > 1 || selectedCopy == nullptr)
 								{
 									ImGui::SetNextItemWidth(-1.f);
-									if (ImGui::BeginCombo("##gameCopy", owned->second.copies[selectedCopy].fileName.c_str()))
+									if (ImGui::BeginCombo("##gameCopy", selectedCopy != nullptr ? selectedCopy->fileName.c_str() : T("Select a copy")))
 									{
-										for (size_t i = 0; i < owned->second.copies.size(); ++i)
+										for (const auto& copy : owned->second.copies)
 										{
-											ImguiID copyId(owned->second.copies[i].path);
-											if (ImGui::Selectable(owned->second.copies[i].fileName.c_str(), selectedCopy == i))
-												selectedCopy = i;
+											ImguiID copyId(copy.path);
+											if (ImGui::Selectable(copy.fileName.c_str(), selectedCopy == &copy))
+											{
+												selectedCopy = &copy;
+												selectedCopyPath = copy.path;
+												copySelectionLost = false;
+											}
 											if (ImGui::IsItemHovered())
-												ImGui::SetTooltip("%s", owned->second.copies[i].path.c_str());
-											if (selectedCopy == i)
+												ImGui::SetTooltip("%s", copy.path.c_str());
+											if (selectedCopy == &copy)
 												ImGui::SetItemDefaultFocus();
 										}
 										ImGui::EndCombo();
@@ -729,13 +773,30 @@ void gui_display_dcnet(GameScanner& scanner, Boxart& boxart)
 					{
 						const float launchWidth = std::max(uiScaled(100), ImGui::GetContentRegionAvail().x - uiScaled(80) - ImGui::GetStyle().ItemSpacing.x);
 						const std::string label = std::string(ICON_FA_PLAY) + " " + T("Launch game");
-						if (ImGui::Button(label.c_str(), ImVec2(launchWidth, 0)))
 						{
-							// Copy the path before leaving this frame; refreshing the scanner
-							// or starting the loader can invalidate library-owned data.
-							launchPath = owned->second.copies[selectedCopy].path;
-							launchTitle = selected->name;
-							ImGui::CloseCurrentPopup();
+							DisabledScope disabled(selectedCopy == nullptr);
+							if (ImGui::Button(label.c_str(), ImVec2(launchWidth, 0)) && selectedCopy != nullptr)
+							{
+								bool available = false;
+								try {
+									available = hostfs::storage().exists(selectedCopy->path);
+								} catch (const hostfs::StorageException&) {
+									// The Android provider can revoke access to a listed copy.
+								}
+								if (available)
+								{
+									// The loader can invalidate library-owned data.
+									launchPath = selectedCopy->path;
+									launchTitle = selected->name;
+									ImGui::CloseCurrentPopup();
+								}
+								else
+								{
+									selectedCopyPath.clear();
+									copySelectionLost = true;
+									nextLibraryRefresh = {};
+								}
+							}
 						}
 						ImGui::SameLine();
 					}
@@ -769,7 +830,8 @@ void gui_display_dcnet(GameScanner& scanner, Boxart& boxart)
 
 void gui_term_dcnet()
 {
-	// Finish the worker before the shared HTTP subsystem is shut down.
+	// Signal every worker before waiting so none can start another request.
+	cancelRequests.store(true);
 	if (pending.valid())
 	{
 		pending.wait();
@@ -797,6 +859,8 @@ void gui_term_dcnet()
 	hasStatus = false;
 	error.clear();
 	selectedGame.clear();
-	selectedCopy = 0;
+	selectedCopyPath.clear();
+	copySelectionLost = false;
 	nextRefresh = {};
+	cancelRequests.store(false);
 }

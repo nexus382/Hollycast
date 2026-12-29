@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 package com.hollycast.emulator;
 
 import java.io.ByteArrayOutputStream;
@@ -48,6 +49,27 @@ final class SaveSlotJournal {
 
     SaveSlotJournal(Provider provider) {
         this.provider = provider;
+    }
+
+    synchronized boolean publishNew(String temporary, String destination) throws IOException {
+        String parent = provider.parentOf(destination);
+        String name = provider.nameOf(destination);
+        if (parent == null || parent.isEmpty() || name == null || name.isEmpty()
+                || name.indexOf('/') >= 0 || ".".equals(name) || "..".equals(name))
+            throw new IOException("New save has no parent or leaf name");
+
+        // Replacement recovery works by name and may restore or remove the live slot.
+        // New publication must leave any existing document and journal untouched.
+        if (!findMarkers(parent, name).isEmpty())
+            return false;
+        String child = createNamedChild(parent, name);
+        boolean published = false;
+        try {
+            published = copyAndVerify(temporary, child) && child.equals(provider.findChild(parent, name));
+            return published;
+        } finally {
+            removeQuietly(published ? temporary : child);
+        }
     }
 
     synchronized boolean replace(String temporary, String destination) {
@@ -200,22 +222,31 @@ final class SaveSlotJournal {
         removeOrphanBackups(parent, name);
     }
 
-    private String createNamedChild(String parent, String name) throws IOException {
-        if (provider.findChild(parent, name) != null)
-            throw new IOException("A document already occupies save transaction name " + name);
+    String createNamedChild(String parent, String name) throws IOException {
+        List<Child> existingChildren = provider.listChildren(parent);
+        for (Child existing : existingChildren)
+            if (name.equalsIgnoreCase(existing.name))
+                throw new IOException("A document already occupies save transaction name " + name);
+
+        // createDocument returns a fresh ID. A provider may choose a different
+        // display name if another client creates the requested name first.
         String child = provider.createChild(parent, name);
         if (child == null)
             throw new IOException("Could not create save transaction document " + name);
-        if (!name.equals(provider.nameOf(child))) {
+        for (Child existing : existingChildren)
+            if (child.equals(existing.uri))
+                throw new IOException("Provider returned an existing save transaction document " + name);
+
+        try {
+            if (!name.equals(provider.nameOf(child)))
+                throw new IOException("Provider changed save transaction document name " + name);
+            if (!child.equals(provider.findChild(parent, name)))
+                throw new IOException("Provider returned an ambiguous save transaction document " + name);
+            return child;
+        } catch (IOException | RuntimeException error) {
             removeQuietly(child);
-            throw new IOException("Provider changed save transaction document name " + name);
+            throw error;
         }
-        String resolved = provider.findChild(parent, name);
-        if (!child.equals(resolved)) {
-            removeQuietly(child);
-            throw new IOException("Provider returned an ambiguous save transaction document " + name);
-        }
-        return child;
     }
 
     private void writeAndVerify(String document, byte[] bytes) throws IOException {

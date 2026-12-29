@@ -5,9 +5,11 @@ The host runs Hollycast and shares the game with up to four browser guests,
 one per controller port. The browser acts as a controller. For GGPO rollback
 netplay, each player runs the same compatible game in Hollycast.
 
+For phone controls, see [Phone accessories](Phone%20Accessories.md). If both players have the game, see [Playing together](Playing%20together.md).
+
 ## Quick start
 
-1. Use OpenGL in Hollycast's Video settings.
+1. Use OpenGL or Vulkan in Hollycast's Video settings.
 2. Open **Settings → Network → Remote Play (browser)**. Choose **Local (this PC or home network)**
    and start the session on a trusted local network. This mode uses HTTP.
 3. To invite someone on another network, choose **Internet via Cloudflare (experimental)**.
@@ -32,6 +34,42 @@ When a guest connects, Hollycast automatically adds a Sega Controller to that
 player's port if it was set to "None" (the default for Players 2–4), so games
 can detect every guest.
 
+## Join with a short link or code
+
+On builds with WebRTC and GGPO, the [HollyCast Worker](Playing%20together.md#cloudflare-workers) is configured by default.
+Internet Remote Play shows an eight-digit join code and a temporary short link.
+Choose **Copy short link** or open **Short link QR code**. Guests can also
+open [Join Remote Play](https://hollycast-netplay-rooms.tnt-studios-607.workers.dev/), enter all eight digits and choose **Find host**.
+
+Check that the invitation came from someone you trust. Choose **Continue to
+host** to open the temporary Cloudflare address. Enter the host's separate
+PIN there and select a controller. Never enter the PIN on the code lookup page.
+
+The link lasts about three minutes. Use **Create short link** for another
+guest after it expires. The direct address remains available if the short link
+expires or the service is down. Expiration does not disconnect players.
+Choose **Stop Remote Play** to end the session.
+
+The Worker receives the tunnel's public hostname. The PIN stays out of the
+link and QR code. Only the host needs the service configured. To override
+the build's default, set `RemotePlayJoinServer` in the `remoteplay` section
+of `emu.cfg` to a trusted HTTPS origin without a trailing slash. Leave it
+empty to use only the direct link. Local play and phone controllers keep
+their own connection flows.
+
+## Phone Accessories
+
+Open **Settings → Phone Accessories** to pair a VMU, steering wheel or fishing
+rod. Choose the Dreamcast device in **Controls** first. Existing shortcuts
+under Controls and On-screen display still work.
+
+In wheel **Settings** or rod **Motion settings**, name and save up to 20
+profiles per controller. Choosing the same name updates a profile. Wheel
+profiles include steering, pedals, button visibility and placement. Rod
+profiles store cast thresholds and steering adjustments. Profiles stay in
+this browser for the current address. A new temporary Cloudflare address
+uses separate storage, so use a stable local address for repeat touch play.
+
 ## Use a phone as a Dreamcast fishing rod
 
 In **Settings → Controls**, select **Fishing Controller** on the Dreamcast port the game uses.
@@ -41,7 +79,11 @@ The code pairs the browser to that port. Keep it private.
 For motion controls, choose the temporary HTTPS connection via Cloudflare.
 Tap **Enable motion** on the phone and allow motion access when prompted.
 Hold the phone upright with the screen facing you and use **Recenter** to reset its resting position.
-Move the phone to cast and move your thumb around the reel to wind the line.
+Keep still during calibration. Open **Motion settings** to practice a swing, tune
+the cast thresholds, and adjust lateral sensitivity and dead zone. Return to rest
+before the next swing. If your browser lacks usable rotation data, select a cast
+power and tap **Cast**. Circle the reel to vary the winding speed or hold the
+reel button for steady input.
 Local Wi-Fi mode works with the **Cast**, **Hook** and reel controls on the page.
 The phone displays game vibration feedback and vibrates when the browser supports it.
 
@@ -69,11 +111,28 @@ then tap **Hide buttons** again to hide the selections. Reopen selection mode
 to reveal hidden buttons and change the selection. LT and RT buttons are also available.
 Adjust **Pedal travel** in **Wheel settings** from 10% to 90% of screen height.
 
-The wheel negotiates a direct WebRTC input channel using local network
-candidates. **Direct Wi-Fi** confirms that controller inputs use that connection.
-Cloudflare still serves the HTTPS page and carries connection setup and heartbeat
-messages. If direct input cannot connect, **Cloudflare fallback** indicates that
-inputs use the HTTPS tunnel. The direct wheel connection uses no TURN relay.
+Choose **Arcade** for quicker turns, **Standard** for the original steering
+response or **Simulation** for a wider range. Adjusting the steering settings
+creates a custom profile. You can also invert steering, tune smoothing, or
+switch from drag pedals to fixed or digital pedals. After rotating the phone,
+hold it steady and check the center before driving again.
+
+## Phone controller connection and recovery
+
+Both controllers try a direct, ordered WebRTC input channel using local
+network candidates. **Direct Wi-Fi** means input is using that channel.
+**Local Wi-Fi** or **Cloudflare fallback** means input uses the original
+WebSocket. The socket stays connected for setup and rod vibration feedback.
+Neither controller requires a TURN relay or streams video.
+
+Leaving the page releases the controls. If input stops for 350 ms during
+play, Hollycast neutralizes the controller and requests a reset. Release
+and press again after an interruption. If the socket drops, the open page
+tries to reconnect to the same port up to four times. The pairing PIN stays
+in page memory only. Closing the tab or choosing **Disconnect** on the rod
+ends automatic recovery. If another page already controls the port, close
+it before connecting again. If you restart pairing in Hollycast, scan the
+new QR code.
 
 ## Stream settings and connection quality
 
@@ -102,8 +161,11 @@ sound button controls its own playback. JPEG fallback has no game audio.
   video capture, decoding and the game's own processing add further delay.
 - If WebRTC is unavailable, video falls back to motion JPEG and input uses
   WebSocket. This fallback has more delay and no phone audio.
-- Desktop OpenGL 3.2+ and OpenGL ES 3+ capture use bounded asynchronous GPU readback, preserving the
-  game's rendering state and dropping captures while the GPU is busy.
+- Keep the renderer that runs the game best on your device. Android WebRTC hosting
+  can send OpenGL ES or Vulkan frames directly to the H.264 encoder when the device
+  supports it. If the encoder surface is unavailable or a guest needs JPEG, Hollycast
+  captures pixels from the selected renderer. Vulkan, desktop OpenGL 3.2+ and
+  OpenGL ES 3+ support asynchronous readback.
 - Direct WebRTC may require a TURN relay on restrictive networks. Configure
   the TURN URL and credentials below if the connection repeatedly falls back.
 - The guest's sound button mutes or enables its game audio. If its browser
@@ -117,8 +179,8 @@ sound button controls its own playback. JPEG fallback has no game audio.
   if Hollycast crashes or is force-quit, `cloudflared` is killed with it
   instead of being left running.
 - Remote Play hosting is available in standalone Windows desktop, Android, macOS and
-  Linux builds with OpenGL. The standard Windows MinGW build and Linux builds
-  use the video-only fallback. The guest's browser may restrict gamepad
+  Linux builds with OpenGL or Vulkan. The Windows release builds enable WebRTC for
+  both renderers. Linux uses the video-only fallback. The guest's browser may restrict gamepad
   access over local HTTP. Touch controls remain available.
 
 ## Settings (`[remoteplay]` in the config file)
@@ -138,10 +200,14 @@ sound button controls its own playback. JPEG fallback has no game audio.
 
 ## Developer checks
 
-For a Windows desktop MSVC build with WebRTC, initialize the submodules
+For a Windows desktop MSVC or MinGW-w64 build with WebRTC, initialize the submodules
 recursively and configure with `-DHOLLYCAST_REMOTEPLAY_WINDOWS_WEBRTC=ON`.
 CMake must be able to find OpenSSL for the target architecture. The Windows
-encoder uses Media Foundation, and game video capture uses OpenGL.
+encoder uses Media Foundation, and game video capture uses OpenGL or Vulkan.
+To embed the Internet hosting helper, pass `-DHOLLYCAST_CLOUDFLARED=<path-to-cloudflared.exe>`
+with `cloudflared-LICENSE.txt` beside the build input. The HTTPS invite carries the
+join page and WebRTC signaling. Once connected, WebRTC carries game video, audio
+and controller input over the negotiated peer connection.
 
 `RemotePlayCaptureTest.*` opens a hidden OpenGL context and verifies that
 repeated captures preserve rendering state and return the expected pixels.

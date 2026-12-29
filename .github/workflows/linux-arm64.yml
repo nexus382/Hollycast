@@ -3,6 +3,13 @@ name: Linux ARM64 libretro
 
 on:
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Master release number (e.g. 1.4.6). Leave blank for ordinary builds.'
+        type: string
+
+env:
+  HOLLYCAST_RELEASE_VERSION: ${{ inputs.release_version }}
 
 permissions:
   contents: read

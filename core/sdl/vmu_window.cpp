@@ -88,33 +88,27 @@ bool isVmuWindow(SDL_Window *window)
 	return false;
 }
 
-SDL_Point reachablePosition(int index, int width, int height, int x = INT_MIN, int y = INT_MIN)
+bool getPlacementArea(SDL_Point position, int display, SDL_Rect& area)
 {
-	// Wayland deliberately has no global placement API. Let its compositor place
-	// the utility window; never persist synthetic coordinates returned by SDL.
-	if (wayland)
-		return {SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED};
-	const std::string key = std::to_string(index);
-	if (x == INT_MIN && y == INT_MIN)
+	// Wayland leaves placement to the compositor. Its reported display is
+	// still useful for sizing, while its window coordinates are not.
+	if (!wayland && position.x != INT_MIN && position.y != INT_MIN)
 	{
-		x = config::loadInt("vmu-sdl", key + ".left", INT_MIN);
-		y = config::loadInt("vmu-sdl", key + ".top", INT_MIN);
-	}
-	SDL_Rect area;
-	int display = SDL_GetWindowDisplayIndex(owner);
-	if (x != INT_MIN && y != INT_MIN)
-	{
-		const SDL_Point point {x, y};
 		// Keep compatibility with the project's SDL 2.0.18 minimum.
 		for (int candidate = 0; candidate < SDL_GetNumVideoDisplays(); ++candidate)
-			if (SDL_GetDisplayBounds(candidate, &area) == 0 && SDL_PointInRect(&point, &area))
+			if (SDL_GetDisplayBounds(candidate, &area) == 0 && SDL_PointInRect(&position, &area))
 			{
 				display = candidate;
 				break;
 			}
 	}
-	if (display < 0 || SDL_GetDisplayUsableBounds(display, &area) != 0)
-		return {SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED};
+	return display >= 0 && SDL_GetDisplayUsableBounds(display, &area) == 0;
+}
+
+SDL_Point reachablePosition(int index, int width, int height, SDL_Point preferred, const SDL_Rect& area)
+{
+	int x = preferred.x;
+	int y = preferred.y;
 	if (x == INT_MIN || y == INT_MIN)
 	{
 		SDL_GetWindowPosition(owner, &x, &y);
@@ -194,8 +188,6 @@ void update(SDL_Window *parent, bool pointerAvailable)
 		SDL_GetDisplayDPI(SDL_GetWindowDisplayIndex(parent), &dpi, nullptr, nullptr);
 	const float scale = std::clamp(dpi / 100.f * 0.75f, 1.f, 4.f)
 		* std::clamp(config::VmuWindowSize.get(), MinSizePercent, MaxSizePercent) / 100.f;
-	const int width = int(std::lround(96.f * scale));
-	const int height = int(std::lround(64.f * scale));
 	for (int i = 0; i < ScreenCount; ++i)
 	{
 		LcdWindow& lcd = windows[i];
@@ -224,12 +216,37 @@ void update(SDL_Window *parent, bool pointerAvailable)
 			lcd.displayed = false;
 			continue;
 		}
-		if (lcd.window == nullptr)
+		const bool creating = lcd.window == nullptr;
+		if (creating && SDL_GetTicks64() < lcd.retryAt)
+			continue;
+
+		SDL_Point preferred {INT_MIN, INT_MIN};
+		if (!wayland)
 		{
-			if (SDL_GetTicks64() < lcd.retryAt)
-				continue;
+			if (creating)
+			{
+				const std::string key = std::to_string(i);
+				preferred.x = config::loadInt("vmu-sdl", key + ".left", INT_MIN);
+				preferred.y = config::loadInt("vmu-sdl", key + ".top", INT_MIN);
+			}
+			else
+				SDL_GetWindowPosition(lcd.window, &preferred.x, &preferred.y);
+		}
+
+		// Use the same monitor for size and placement, even if the LCD
+		// was saved on a different monitor from the game window.
+		SDL_Rect area;
+		const int display = SDL_GetWindowDisplayIndex(creating ? parent : lcd.window);
+		const bool hasArea = getPlacementArea(preferred, display, area);
+		const float fittedScale = hasArea
+				? std::min({scale, area.w / 96.f, std::max(1, area.h - 32) / 64.f}) : scale;
+		const int width = std::max(1, int(std::lround(96.f * fittedScale)));
+		const int height = std::max(1, int(std::lround(64.f * fittedScale)));
+		if (creating)
+		{
 			lcd.retryAt = SDL_GetTicks64() + 1000;
-			const SDL_Point pos = reachablePosition(i, width, height);
+			const SDL_Point pos = !wayland && hasArea ? reachablePosition(i, width, height, preferred, area)
+					: SDL_Point{SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED};
 			const std::string title = "Hollycast VMU " + std::string(1, char('A' + i / 2)) + std::to_string(i % 2 + 1);
 			lcd.window = SDL_CreateWindow(title.c_str(), pos.x, pos.y, width, height,
 				SDL_WINDOW_HIDDEN | SDL_WINDOW_UTILITY | SDL_WINDOW_SKIP_TASKBAR | SDL_WINDOW_ALLOW_HIGHDPI);
@@ -264,6 +281,12 @@ void update(SDL_Window *parent, bool pointerAvailable)
 		if (oldWidth != width || oldHeight != height)
 		{
 			SDL_SetWindowSize(lcd.window, width, height);
+			if (!creating && !wayland && hasArea && (width > oldWidth || height > oldHeight))
+			{
+				const SDL_Point pos = reachablePosition(i, width, height, preferred, area);
+				if (pos.x != preferred.x || pos.y != preferred.y)
+					SDL_SetWindowPosition(lcd.window, pos.x, pos.y);
+			}
 			lcd.repaint = true;
 			lcd.placing = true;
 		}
@@ -341,9 +364,14 @@ bool handleEvent(const SDL_Event& event)
 						int width, height;
 						SDL_GetWindowSize(lcd.window, &width, &height);
 						// Clamp only the visible target if its monitor/work area changed.
-						const SDL_Point pos = reachablePosition(i, width, height, lcd.left, lcd.top);
-						if (event.window.data1 != pos.x || event.window.data2 != pos.y)
-							SDL_SetWindowPosition(lcd.window, pos.x, pos.y);
+						const SDL_Point preferred {lcd.left, lcd.top};
+						SDL_Rect area;
+						if (getPlacementArea(preferred, SDL_GetWindowDisplayIndex(owner), area))
+						{
+							const SDL_Point pos = reachablePosition(i, width, height, preferred, area);
+							if (event.window.data1 != pos.x || event.window.data2 != pos.y)
+								SDL_SetWindowPosition(lcd.window, pos.x, pos.y);
+						}
 					}
 					break;
 				}

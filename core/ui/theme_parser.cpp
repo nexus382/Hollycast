@@ -623,7 +623,8 @@ Theme parse(const std::string& json, const std::string& directory)
 				{
 					element.fields = metadataFieldList(required(source, "fields", ep), ep + ".fields");
 					if (auto field = source.find("columns"); field != source.end()) element.columns = integerValue(*field, ep + ".columns", 1, 3);
-					if (auto field = source.find("autoFit"); field != source.end()) element.autoFit = boolValue(*field, ep + ".autoFit");
+					// Validate the legacy key so existing themes remain compatible. Details always fit.
+					if (auto field = source.find("autoFit"); field != source.end()) boolValue(*field, ep + ".autoFit");
 					if (element.zIndex < 0) invalid(ep + ".zIndex", "details must draw above the browser");
 				}
 				else if (source.count("columns")) invalid(ep + ".columns", "is only valid on details elements");

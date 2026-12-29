@@ -8,6 +8,9 @@
 #include "hw/sh4/sh4_mmr.h"
 #include "hw/sh4/sh4_sched.h"
 
+#include <array>
+#include <vector>
+
 class TimerTest : public ::testing::Test {
 	void SetUp() override {
 		ASSERT_TRUE(addrspace::reserve());
@@ -106,3 +109,59 @@ TEST_F(TimerTest, underflow)
 	ASSERT_EQ(0x100, tmu.read<u16>(TMU_TCR0_addr));
 }
 
+TEST_F(TimerTest, RecurringDeadlinesCompensateForJitterAndHonorCancellation)
+{
+	struct Trace
+	{
+		std::vector<std::array<int, 3>> events;
+		int first = -1;
+	} trace;
+	auto callback = [](int tag, int cycles, int jitter, void *ptr) {
+		auto& trace = *static_cast<Trace *>(ptr);
+		trace.events.push_back({tag, cycles, jitter});
+		if (tag == 2 && trace.events.size() == 4)
+			sh4_sched_request(trace.first, -1);
+		return tag == 1 ? 120 : 130;
+	};
+	trace.first = sh4_sched_register(1, callback, &trace);
+	const int second = sh4_sched_register(2, callback, &trace);
+	const u64 start = sh4_sched_now64();
+	sh4_sched_request(trace.first, 80);
+	sh4_sched_request(second, 80);
+	tick(100);
+	EXPECT_EQ(100, Sh4cntx.sh4_sched_next);
+	tick(115);
+	EXPECT_FALSE(sh4_sched_is_scheduled(trace.first));
+	EXPECT_EQ(125, Sh4cntx.sh4_sched_next);
+	tick(126);
+	EXPECT_EQ(start + 341, sh4_sched_now64());
+	const std::vector<std::array<int, 3>> expected{
+		{1, 80, 20}, {2, 80, 20}, {1, 100, 15}, {2, 110, 5}, {2, 125, 1}
+	};
+	EXPECT_EQ(expected, trace.events);
+	sh4_sched_unregister(second);
+	sh4_sched_unregister(trace.first);
+}
+
+TEST_F(TimerTest, DeadlineDoesNotDisappearAtTheDisabledSentinel)
+{
+	sh4_sched_reset(true);
+	tick(0x7fffffff);
+	tick(0x7fffffff);
+	EXPECT_EQ(0xfffffffeull, sh4_sched_now64());
+	std::vector<std::array<int, 2>> events;
+	int id = sh4_sched_register(0, [](int, int cycles, int jitter, void *ptr) {
+		static_cast<decltype(events) *>(ptr)->push_back({cycles, jitter});
+		return 20;
+	}, &events);
+	sh4_sched_request(id, 1);
+	EXPECT_TRUE(sh4_sched_is_scheduled(id));
+	EXPECT_EQ(2, Sh4cntx.sh4_sched_next);
+	tick(3);
+	EXPECT_EQ(19, Sh4cntx.sh4_sched_next);
+	tick(24);
+	EXPECT_EQ(0x100000019ull, sh4_sched_now64());
+	const std::vector<std::array<int, 2>> expected{{2, 1}, {19, 5}};
+	EXPECT_EQ(expected, events);
+	sh4_sched_unregister(id);
+}

@@ -1,0 +1,33 @@
+<!-- Portions Copyright 2026 The Hollycast Authors -->
+# Controls and hotkeys
+
+## Map a keyboard or controller
+
+1. Connect the controller, then open **Settings → Controls → Physical Devices**. Find the device and assign the port your game uses, usually **A** for player one.
+2. Choose **Map** beside the device. In **Controller Mapping**, select **Dreamcast Controls** or **Arcade Controls**. Check the port if a port selector appears.
+3. Choose **Map** beside an action and press the physical control you want. Use **Unmap** to clear a binding. Choose **Done** to keep your changes.
+4. In **Dreamcast Devices**, check what is plugged into the emulated port. A controller assigned to A still needs the right emulated device on A. See [phone controls](Phone%20Accessories.md) for the wheel and fishing rod.
+
+Use **Make Game Config** when available to customize just the current title. **Delete Game Config** removes its override. Use **Reset...** only if you want the default layout again.
+
+## Resize a VMU screen
+
+Under **Settings → On-screen display**, enable **Show VMU In-Game** and **Move VMU** on supported builds. Drag the display into place and adjust **VMU Size** independently of the interface scale. The range is 50% to 2,000% on desktop and 50% to 400% on Android. Choose 100% for the original size. Turn off **Move VMU** to lock the position.
+
+To display a card on a separate device, see [Phone VMU](Phone%20VMU.md).
+
+## Fast forward
+
+- Map **Fast Forward (Hold)** for a temporary boost. Hold the button during offline play and release it to end the boost.
+- Map **Fast Forward (Toggle)** to switch fast forward on and off with separate presses. If releasing Hold leaves the game running fast, turn off the toggle and release any other held fast-forward buttons.
+- On touch builds, choose **Settings** beside the virtual device in **Controls → Physical Devices**. In the layout editor, check **Hold to Fast Forward** and choose **Done**. The on-screen fast-forward button now works while pressed.
+
+Hold is disabled during online and multiboard play. If a binding seems to do nothing, check the selected layout and per-game configuration before remapping.
+
+Under **Settings → Advanced → CPU & Emulation**, set **Fast-Forward Speed** to a cap or **Infinite** and choose whether to use **Fast-Forward Audio**.
+
+## Rewind and states
+
+Enable [Rewind](Rewind.md) before starting the game, then map **Rewind (hold)**. The touch editor also offers **Place Rewind (hold) button**. Release to resume from the earlier point.
+
+**Save State** and **Load State** operate on the selected state slot. Check the slot first and use separate buttons for saving and loading. [Recover a previous manual state](Save-state%20backups.md) if you overwrite one. RetroAchievements Hardcore restricts loading states and rewinding.

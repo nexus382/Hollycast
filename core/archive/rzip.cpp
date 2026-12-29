@@ -24,8 +24,7 @@
 
 namespace
 {
-constexpr u32 WriterChunkSize = 1_MB;
-constexpr u32 MaxPlausibleChunkSize = 64 * WriterChunkSize;
+constexpr u32 MaxPlausibleChunkSize = 64 * RZipFile::WriterChunkSize;
 
 constexpr u64 maxCompressedChunkSize(u32 chunkSize)
 {
@@ -64,7 +63,6 @@ bool RZipFile::Open(hostfs::File *file, bool write)
 			file->seek(startOffset, SEEK_SET);
 			return false;
 		}
-		chunk = new u8[maxChunkSize];
 		chunkIndex = 0;
 		chunkSize = 0;
 	}
@@ -102,21 +100,17 @@ bool RZipFile::Open(const std::string& path, bool write)
 
 void RZipFile::Close()
 {
-	if (write)
-		Finish();
-	else if (file != nullptr)
-	{
-		delete file;
-		file = nullptr;
-	}
-	delete [] chunk;
-	chunk = nullptr;
+	Finish();
 }
 
 bool RZipFile::Finish()
 {
 	if (file == nullptr)
 		return completionSucceeded;
+	// A subsequent Open can advertise larger chunks than this stream.
+	chunk.reset();
+	compressed.reset();
+	compressedCapacity = 0;
 	if (!write)
 	{
 		delete file;
@@ -171,25 +165,37 @@ size_t RZipFile::Read(void *data, size_t length)
 				completionSucceeded = false;
 				break;
 			}
-			u8 *zipped = new u8[zippedSize];
-			if (file->read(zipped, zippedSize, 1) != 1)
+			if (compressedCapacity < zippedSize)
 			{
-				delete [] zipped;
+				compressed.reset(new u8[zippedSize]);
+				compressedCapacity = zippedSize;
+			}
+			if (file->read(compressed.get(), zippedSize, 1) != 1)
+			{
 				completionSucceeded = false;
 				break;
 			}
-			uLongf tl = maxChunkSize;
-			if (uncompress(chunk, &tl, zipped, zippedSize) != Z_OK)
+			// Full-state loads have room for whole chunks in the destination.
+			// Keep a staging buffer only for reads ending inside a chunk.
+			const bool direct = length - rv >= maxChunkSize;
+			if (!direct && !chunk)
+				chunk.reset(new u8[maxChunkSize]);
+			uLongf actual = maxChunkSize;
+			if (uncompress(direct ? p : chunk.get(), &actual, compressed.get(), zippedSize) != Z_OK)
 			{
-				delete [] zipped;
 				completionSucceeded = false;
 				break;
 			}
-			delete [] zipped;
-			chunkSize = (u32)tl;
+			if (direct)
+			{
+				p += actual;
+				rv += actual;
+				continue;
+			}
+			chunkSize = static_cast<u32>(actual);
 		}
-		u32 l = std::min(chunkSize - chunkIndex, (u32)(length - rv));
-		memcpy(p, chunk + chunkIndex, l);
+		const size_t l = std::min<size_t>(chunkSize - chunkIndex, length - rv);
+		memcpy(p, chunk.get() + chunkIndex, l);
 		p += l;
 		chunkIndex += l;
 		rv += l;
@@ -208,13 +214,17 @@ size_t RZipFile::Write(const void *data, size_t length)
 	const u8 *p = (const u8 *)data;
 	// compression output buffer must be 0.1% larger + 12 bytes
 	uLongf maxZippedSize = maxCompressedChunkSize(maxChunkSize);
-	u8 *zipped = new u8[maxZippedSize];
+	if (compressedCapacity < maxZippedSize)
+	{
+		compressed.reset(new u8[maxZippedSize]);
+		compressedCapacity = maxZippedSize;
+	}
 	size_t rv = 0;
 	while (rv < length)
 	{
 		uLongf zippedSize = maxZippedSize;
-		uLongf uncompressedSize = std::min(maxChunkSize, (u32)(length - rv));
-		u32 rc = compress(zipped, &zippedSize, p, uncompressedSize);
+		const uLong uncompressedSize = static_cast<uLong>(std::min<size_t>(maxChunkSize, length - rv));
+		int rc = compress(compressed.get(), &zippedSize, p, uncompressedSize);
 		if (rc != Z_OK)
 		{
 			WARN_LOG(SAVESTATE, "Compression error: %d", rc);
@@ -223,7 +233,7 @@ size_t RZipFile::Write(const void *data, size_t length)
 		}
 		u32 sz = (u32)zippedSize;
 		if (file->write(&sz, sizeof(sz), 1) != 1
-			|| file->write(zipped, zippedSize, 1) != 1)
+			|| file->write(compressed.get(), zippedSize, 1) != 1)
 		{
 			writeFailed = true;
 			break;
@@ -232,8 +242,7 @@ size_t RZipFile::Write(const void *data, size_t length)
 		rv += uncompressedSize;
 		size += uncompressedSize;
 	}
-	delete [] zipped;
-	
+
 	if (rv != length)
 		writeFailed = true;
 	return rv;

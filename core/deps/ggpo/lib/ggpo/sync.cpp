@@ -166,7 +166,10 @@ Sync::AdjustSimulation(int seek_to)
     */
    ResetPrediction(_framecount);
    for (int i = 0; i < count; i++) {
-      _callbacks.advance_frame(0);
+      if (!_callbacks.advance_frame(0)) {
+         _rollingback = false;
+         throw GGPOException("Failed to replay frame", GGPO_ERRORCODE_GENERAL_FAILURE);
+      }
    }
    ASSERT(_framecount == framecount);
 
@@ -212,8 +215,12 @@ Sync::SaveCurrentFrame()
       _callbacks.free_buffer(state->buf);
       state->buf = NULL;
    }
+   // A failed save must never become a rollback target, even during replay.
+   state->frame = -1;
+   if (!_callbacks.save_game_state(&state->buf, &state->cbuf, &state->checksum, _framecount)) {
+      throw GGPOException("Failed to save rollback frame", GGPO_ERRORCODE_GENERAL_FAILURE);
+   }
    state->frame = _framecount;
-   _callbacks.save_game_state(&state->buf, &state->cbuf, &state->checksum, state->frame);
 
    Log("=== Saved frame info %d (size: %d  checksum: %08x).", state->frame, state->cbuf, state->checksum);
    _savedstate.head = (_savedstate.head + 1) % ARRAY_SIZE(_savedstate.frames);

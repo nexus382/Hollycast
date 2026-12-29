@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <string>
@@ -20,6 +21,18 @@ namespace phone_vmu
 #ifdef HAVE_PHONE_VMU
 constexpr std::size_t CardSize = 128 * 1024;
 
+inline constexpr std::array SlotLabels { "A1", "A2", "B1", "B2", "C1", "C2", "D1", "D2" };
+
+enum class SlotState
+{
+	Empty,
+	Available,
+	ReadOnly,
+	OnPhone,
+	SyncPending,
+	SyncFailed,
+};
+
 struct Status
 {
 	bool running = false;
@@ -29,12 +42,14 @@ struct Status
 	// Last successful phone save-back, for the settings status line.
 	int lastSyncSlot = -1;
 	std::string lastSyncTime;
+	std::array<SlotState, SlotLabels.size()> slots {};
 };
 
 // Lifecycle and status are owned by the UI thread. Sharing is opt-in per session.
 void start();
 void stop();
 Status status();
+bool hasCheckedOutCard();
 // Supplies the persisted pairing identity before start(). An empty token is
 // generated once and retained until regeneratePairing(); port 0 asks the OS
 // for an available port. The UI layer owns saving these values.

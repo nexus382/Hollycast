@@ -34,7 +34,8 @@ public:
 
    Udp();
 
-   void Init(uint16 port, Poll *p, Callbacks *callbacks, uintptr_t *bound_socket = nullptr);
+   void Init(uint16 port, Poll *p, Callbacks *callbacks, uintptr_t *bound_socket = nullptr,
+             const GGPODatagramTransport *transport = nullptr);
    
    void SendTo(char *buffer, int len, int flags, struct sockaddr *dst, int destlen);
 
@@ -46,6 +47,7 @@ public:
 protected:
    // Network transmission information
    SOCKET         _socket;
+   GGPODatagramTransport _transport{};
 
    // state management
    Callbacks      *_callbacks;

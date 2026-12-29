@@ -6,6 +6,7 @@
 #include "hw/maple/maple_devs.h"
 #include "emulator.h"
 #include "cfg/option.h"
+#include "network/ggpo.h"
 
 // Regression coverage for the GGPO session device profile: a netplay session
 // must enumerate a standard pad on port B even when the saved configuration
@@ -47,6 +48,40 @@ TEST_F(MapleGgpoTest, GgpoSessionAssignsControllerToPortB)
 	EXPECT_EQ(deviceTypes[1 * 6 + MAPLE_MAIN_DEV_IDX], MDT_SegaController);
 	// The upgrade is session-scoped: the saved configuration is untouched.
 	EXPECT_EQ((MapleDeviceType)config::MapleMainDevices[1], MDT_None);
+}
+
+TEST_F(MapleGgpoTest, PlayOnlineSetsBothRolesAndReleasesOverridesOnUnload)
+{
+	auto& options = config::Settings::instance();
+	options.reset();
+	setTwoPlayerConfig();
+	config::EnableUPnP = true;
+	config::BattleCableEnable = true;
+	config::WidescreenGameHacks = true;
+	for (bool host : { true, false })
+	{
+		ggpo::quickSession = { "192.168.1.20", host, true };
+		ggpo::quickSession.apply();
+		EXPECT_TRUE(config::GGPOEnable.get());
+		EXPECT_EQ(config::ActAsServer.get(), host);
+		EXPECT_EQ(config::NetworkServer.get(), "192.168.1.20");
+		EXPECT_FALSE(config::EnableUPnP.get());
+		EXPECT_FALSE(config::BattleCableEnable.get());
+		EXPECT_FALSE(config::WidescreenGameHacks.get());
+		EXPECT_TRUE(config::GGPOAutoDelay.get());
+		EXPECT_EQ(config::GGPOAnalogAxes.get(), 2);
+		EXPECT_EQ(config::MapleMainDevices[1].get(), MDT_SegaController);
+		EXPECT_EQ(config::MapleExpansionDevices[0][0].get(), MDT_SegaVMU);
+		EXPECT_EQ(config::MapleExpansionDevices[0][1].get(), MDT_None);
+	}
+	emu.unloadGame();
+	EXPECT_FALSE(ggpo::quickSession.active());
+	options.reset();
+	setTwoPlayerConfig();
+	ggpo::quickSession.apply();
+	EXPECT_FALSE(config::GGPOEnable.get());
+	EXPECT_EQ(config::MapleMainDevices[1].get(), MDT_None);
+	EXPECT_EQ(config::MapleExpansionDevices[0][1].get(), MDT_SegaVMU);
 }
 
 TEST_F(MapleGgpoTest, OfflineSessionKeepsPortBEmpty)

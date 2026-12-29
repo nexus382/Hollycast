@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 
 namespace vmu_window {
 constexpr int ScreenCount = 8;
@@ -38,6 +39,17 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		return frames;
+	}
+
+	std::optional<Frame> snapshotIfChanged(int index, std::optional<std::uint64_t> revision)
+	{
+		if (index < 0 || index >= ScreenCount)
+			return std::nullopt;
+		std::lock_guard<std::mutex> lock(mutex);
+		const Frame& frame = frames[index];
+		if (revision == frame.revision)
+			return std::nullopt;
+		return frame;
 	}
 
 private:

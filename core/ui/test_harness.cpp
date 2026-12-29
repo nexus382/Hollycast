@@ -88,7 +88,14 @@ bool acceptsControllerInput(std::string_view api, std::string_view id)
 {
 	constexpr std::string_view phoneRodPrefix = "phone_fishing_rod_uid";
 	constexpr std::string_view phoneWheelPrefix = "phone_steering_wheel_uid";
-	return !controllerInputOwned() || api == ControllerApiName
+	if (!controllerInputOwned() || api == ControllerApiName)
+		return true;
+	// Explicit opt-in for testing the real browser-to-guest input path.
+	static const bool allowRemotePlay = [] {
+		const char *value = std::getenv("HOLLYCAST_HARNESS_ALLOW_REMOTE_PLAY");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return (allowRemotePlay && api == "remoteplay")
 			|| (api == "remoteplay"
 				&& ((allowPhoneRodInput.load(std::memory_order_relaxed)
 					&& id.substr(0, phoneRodPrefix.size()) == phoneRodPrefix)
@@ -255,6 +262,9 @@ static const char *settingsPageName()
 	case SettingsNew::SettingsTab::OnScreenDisplay: return "osd";
 	case SettingsNew::SettingsTab::Audio: return "audio";
 	case SettingsNew::SettingsTab::Controls: return "controls";
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+	case SettingsNew::SettingsTab::PhoneAccessories: return "phone";
+#endif
 	case SettingsNew::SettingsTab::Network: return "network";
 	case SettingsNew::SettingsTab::Advanced: return "advanced";
 	case SettingsNew::SettingsTab::About: return "about";
@@ -276,6 +286,9 @@ static SettingsNew::SettingsTab settingsTabFromName(const std::string& page)
 	if (page == "osd") return SettingsNew::SettingsTab::OnScreenDisplay;
 	if (page == "audio") return SettingsNew::SettingsTab::Audio;
 	if (page == "controls") return SettingsNew::SettingsTab::Controls;
+#if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
+	if (page == "phone") return SettingsNew::SettingsTab::PhoneAccessories;
+#endif
 	if (page == "network") return SettingsNew::SettingsTab::Network;
 	if (page == "advanced") return SettingsNew::SettingsTab::Advanced;
 	if (page == "about") return SettingsNew::SettingsTab::About;

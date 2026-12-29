@@ -7,6 +7,7 @@
 #include "hw/sh4/modules/modules.h"
 #include "hw/sh4/sh4_sched.h"
 #include "cfg/option.h"
+#include "network/ggpo.h"
 #include "stdclass.h"
 #include "serialize.h"
 #include "rewind.h"
@@ -489,8 +490,9 @@ public:
 
 static void createDreamcastDevices()
 {
-	// Check for and instantiate DreamLink devices first
-	createDreamLinkDevices();
+	// A physical expansion would replace the agreed virtual devices in Play Online.
+	if (!ggpo::quickSession.active())
+		createDreamLinkDevices();
 
 	for (int bus = 0; bus < MAPLE_PORTS; ++bus)
 	{

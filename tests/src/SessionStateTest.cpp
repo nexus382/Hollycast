@@ -1,6 +1,7 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "network/session_state.h"
+#include "network/ggpo_input.h"
 #include <array>
 #include <chrono>
 #include <future>
@@ -93,7 +94,7 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 
 	using sessionstate::TransferResult;
 	using namespace std::chrono_literals;
-	constexpr u32 protocol = 10;
+	constexpr u32 protocol = ggpo::DREAMCAST_SESSION_PROTOCOL_VERSION;
 	constexpr sessionstate::GameDigest game{ 42 };
 	std::atomic<bool> stop{ false };
 	const auto fetch = [&](sock_t client, const sessionstate::GameDigest& digest, std::vector<sessionstate::Item>& items) {
@@ -171,7 +172,7 @@ TEST(SessionStateTest, RequiresProofAndAdoptionBeforeCompletingTransfer)
 		// Local adoption failed. End the TCP stream without acknowledging the bundle.
 		EXPECT_EQ(shutdown(client.get(), SHUT_WR), 0);
 		EXPECT_EQ(server.wait_for(1s), std::future_status::ready);
-		EXPECT_EQ(server.get(), TransferResult::Retry);
+		EXPECT_EQ(server.get(), TransferResult::AdoptionUnconfirmed);
 		EXPECT_EQ(rejected.sin_port, 0);
 	}
 
