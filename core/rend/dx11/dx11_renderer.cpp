@@ -25,6 +25,7 @@
 #ifndef LIBRETRO
 #include "ui/performance_overlay.h"
 #include "ui/settings_new.h"
+#include "ui/graphics_compare.h"
 #include "ui/shader_preview_layout.h"
 #endif
 #include "rend/sorter.h"
@@ -786,6 +787,7 @@ void DX11Renderer::displayStereoFramebuffer()
 void DX11Renderer::displayFramebuffer()
 {
 #ifndef LIBRETRO
+	comparisonOutput.reset();
 	if (updateStereoSbs() && (stereoSceneValid || frameSource != FrameSource::Scene))
 	{
 		displayStereoFramebuffer();
@@ -845,6 +847,9 @@ void DX11Renderer::displayFramebuffer()
 	float h = (float)viewportHeight;
 #ifndef LIBRETRO
 	performance_overlay::recordOutputViewport(viewportWidth, viewportHeight);
+	if (graphics_compare::needsImage())
+		graphics_compare::setFrameDimensions(sourceWidth, sourceHeight, config::Rotate90 ? viewportHeight : viewportWidth,
+				config::Rotate90 ? viewportWidth : viewportHeight);
 #endif
 	bool presentationTransformApplied = false;
 	bool fullPresentation = false;
@@ -887,6 +892,14 @@ void DX11Renderer::displayFramebuffer()
 		const bool processed = shaderChain->render(source, shaderFrame, displayTexture, presentationTransformApplied,
 				sceneDepthValid ? shaderDepthView : ComPtr<ID3D11ShaderResourceView> {});
 		fullPresentation = processed && shaderChain->startsInDisplaySpace() && shaderFrame.presentation.hasBorders();
+		if (processed && graphics_compare::needsImage())
+		{
+			comparisonOutput = displayTexture;
+			comparisonTransformed = presentationTransformApplied;
+			comparisonFull = fullPresentation;
+			if (fullPresentation)
+				graphics_compare::setShaderPresentation(shaderFrame.presentation);
+		}
 	}
 
 	// Shader passes bind their own intermediate render targets. The final blit
@@ -1736,32 +1749,51 @@ bool DX11Renderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	if (!frameRenderedOnce)
 		return false;
 
+	bool rotate = config::Rotate90;
+	float aspect = aspectRatio;
 #ifndef LIBRETRO
 	const bool useUpload = frameSource == FrameSource::DirectUpload;
-	const u32 sourceWidth = useUpload ? directFramebufferWidth : this->width;
-	const u32 sourceHeight = useUpload ? directFramebufferHeight : this->height;
-	auto& source = useUpload ? dcfbTextureView : fbTextureView;
+	u32 sourceWidth = useUpload ? directFramebufferWidth : this->width;
+	u32 sourceHeight = useUpload ? directFramebufferHeight : this->height;
+	auto source = useUpload ? dcfbTextureView : fbTextureView;
+	if (comparisonOutput && graphics_compare::needsImage())
+	{
+		source = std::move(comparisonOutput);
+		comparisonOutput.reset();
+		ComPtr<ID3D11Resource> resource;
+		ComPtr<ID3D11Texture2D> texture;
+		source->GetResource(&resource.get());
+		if (!resource || FAILED(resource.as(texture)))
+			return false;
+		D3D11_TEXTURE2D_DESC description {};
+		texture->GetDesc(&description);
+		sourceWidth = description.Width;
+		sourceHeight = description.Height;
+		rotate &= !comparisonTransformed;
+		if (comparisonFull || comparisonTransformed)
+			aspect = float(sourceWidth) / sourceHeight;
+	}
 #else
 	const u32 sourceWidth = this->width;
 	const u32 sourceHeight = this->height;
 	auto& source = fbTextureView;
 #endif
 	if (width != 0) {
-		height = width / aspectRatio;
+		height = width / aspect;
 	}
 	else if (height != 0) {
-		width = aspectRatio * height;
+		width = aspect * height;
 	}
 	else
 	{
 		width = sourceWidth;
 		height = sourceHeight;
-		if (config::Rotate90)
+		if (rotate)
 			std::swap(width, height);
 		// We need square pixels for PNG
-		int w = aspectRatio * height;
+		int w = aspect * height;
 		if (width > w)
-			height = width / aspectRatio;
+			height = width / aspect;
 		else
 			width = w;
 	}
@@ -1787,7 +1819,7 @@ bool DX11Renderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	deviceContext->DSSetShader(nullptr, nullptr, 0);
 	deviceContext->CSSetShader(nullptr, nullptr, 0);
 
-	quad->draw(source, samplers->getSampler(true), nullptr, -1.f, -1.f, 2.f, 2.f, config::Rotate90);
+	quad->draw(source, samplers->getSampler(true), nullptr, -1.f, -1.f, 2.f, 2.f, rotate);
 
 #ifndef LIBRETRO
 	deviceContext->OMSetRenderTargets(1, &DX11Context::Instance()->getRenderTarget().get(), nullptr);

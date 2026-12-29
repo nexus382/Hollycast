@@ -6,6 +6,7 @@
 #include "performance_overlay.h"
 
 #include "cfg/cfg.h"
+#include "cfg/frame_generation.h"
 #include "cfg/option.h"
 #include "gui_font.h"
 #include "gui_menu.h"
@@ -1141,7 +1142,7 @@ bool currentThreadCpuTimeMicroseconds(std::uint64_t& microseconds)
 	return false;
 }
 
-void draw()
+static bool updateCollection(std::uint32_t items)
 {
 	if (resetPending.exchange(false, std::memory_order_acq_rel))
 	{
@@ -1150,8 +1151,6 @@ void draw()
 		metrics.gpuAdapters.clear();
 		gpuTimingSupported.store(false, std::memory_order_relaxed);
 	}
-	const int overlayMode = mode();
-	const std::uint32_t items = visibleItems(overlayMode);
 	if (items == 0)
 	{
 		requestedItems.store(0, std::memory_order_relaxed);
@@ -1166,7 +1165,7 @@ void draw()
 			gpuTimingNanoseconds.store(0, std::memory_order_relaxed);
 			gpuTimingSampleCount.store(0, std::memory_order_relaxed);
 		}
-		return;
+		return false;
 	}
 	if (requestedItems.load(std::memory_order_relaxed) != items)
 	{
@@ -1197,10 +1196,38 @@ void draw()
 
 	const bool measurementsReset = metrics.lastSampleTime == 0;
 	updateMetrics(items);
+	return measurementsReset;
+}
+
+void draw()
+{
+	const std::uint32_t items = visibleItems(mode());
+	const bool measurementsReset = updateCollection(items);
+	// Frame generation already tracks presentations. Showing those counts
+	// alone must leave the performance monitor's collectors disabled.
+#ifdef HOLLYCAST_HAVE_FG
+	const int preview = framegen::preview();
+	const bool showFrameGen = framegen::enabled() && isVulkan(config::RendererType) && settings.platform.isConsole();
+	const int frameStats = preview >= 0 ? 3 : showFrameGen ? std::clamp(config::FrameGenStats.get(), 0, 3) : 0;
+	const auto diagnostic = showFrameGen ? framegen::debugView() : framegen::DebugView::Normal;
+	const bool showCoverage = diagnostic == framegen::DebugView::Coverage;
+	const bool trackRates = frameStats != 0 || diagnostic != framegen::DebugView::Normal;
+	const auto rates = trackRates ? framegen::stats() : framegen::Stats {};
+	const char *reason = trackRates && preview != 0 && rates.generatedFps <= 0.f ? framegen::status() : nullptr;
+	if (items == 0 && frameStats == 0 && !showCoverage && !reason)
+		return;
+	const float coverage = showCoverage ? framegen::coveragePercent.load(std::memory_order_relaxed) : -1.f;
+#else
+	if (items == 0)
+		return;
+#endif
 
 	// Most readings change once a second. Include live labels and dimensions
 	// in the key so hotkeys, resolution and language changes still show at once.
 	const auto textInputs = std::make_tuple(items, metrics.lastSampleTime, metrics.lastMemorySampleTime,
+#ifdef HOLLYCAST_HAVE_FG
+		frameStats, preview, reason, rates.realFps, rates.generatedFps, rates.presentedFps, showCoverage, coverage,
+#endif
 		settings.input.fastForwardMode.load(), config::FastForwardSpeedLimit.get(), SPG_CONTROL.isPAL(),
 		config::ThreadedRendering.get(), config::RendererType.get(), config::IntegerScale.get(), config::UILanguage.get(),
 		rawRenderWidth.load(std::memory_order_relaxed), rawRenderHeight.load(std::memory_order_relaxed),
@@ -1210,12 +1237,41 @@ void draw()
 	static auto cachedTextInputs = textInputs;
 	static std::vector<std::string> lines;
 	static bool widthsDirty = true;
-	const bool textChanged = measurementsReset || textInputs != cachedTextInputs;
+	const bool textChanged = widthsDirty || measurementsReset || textInputs != cachedTextInputs;
 	if (textChanged)
 	{
 		widthsDirty = true;
 		cachedTextInputs = textInputs;
 		lines.clear();
+#ifdef HOLLYCAST_HAVE_FG
+		if (frameStats)
+		{
+			if (preview >= 0)
+				lines.emplace_back(preview == 0 ? i18n::T("A · Real frames") : i18n::T("B · Frame generation"));
+			char text[128];
+			if (frameStats == 1)
+				std::snprintf(text, sizeof(text), i18n::T("%.1f real FPS"), rates.realFps);
+			else if (frameStats == 2)
+				std::snprintf(text, sizeof(text), i18n::T("%.1f generated FPS"), rates.generatedFps);
+			else
+				std::snprintf(text, sizeof(text), i18n::T("%.1f real + %.1f generated | %.1f FPS"),
+						rates.realFps, rates.generatedFps, rates.presentedFps);
+			lines.emplace_back(text);
+		}
+		if (reason && *reason)
+			lines.emplace_back(reason);
+		if (showCoverage)
+		{
+			if (coverage >= 0.f)
+			{
+				char text[128];
+				std::snprintf(text, sizeof(text), i18n::T("Interpolation coverage %.1f%%"), coverage);
+				lines.emplace_back(text);
+			}
+			else
+				lines.emplace_back(i18n::T("Interpolation coverage unavailable"));
+		}
+#endif
 		if ((items & (Fps | Speed)) != 0)
 			lines.push_back(formatFrameRate((items & Fps) != 0, (items & Speed) != 0));
 		// Call formatters only for visible rows, including in Minimal mode.

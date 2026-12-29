@@ -220,6 +220,9 @@ void input_x11_handle()
 				x11Keyboard->releaseKeys();
 				rewind_state::releaseRequests();
 				GamepadDevice::ClearFastForwardHold();
+#ifndef LIBRETRO
+				GamepadDevice::ClearGraphicsCompareHold();
+#endif
 				break;
 
 			case ButtonPress:

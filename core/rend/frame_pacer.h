@@ -11,6 +11,9 @@ class FramePacer
 public:
 	using Clock = std::chrono::steady_clock;
 
+	// Both ordinary and interpolated frames use the same platform timer.
+	static void waitUntil(Clock::time_point deadline);
+
 	// Advance from the previous target so small wake-up errors do not build up.
 	// Preserve the cadence through small misses and cap the hold to one guest field.
 	Clock::time_point schedule(Clock::time_point now, std::uint64_t cycles,

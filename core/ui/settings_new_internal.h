@@ -91,8 +91,10 @@ void ShowFooterHelpMarker(const char* desc);
 extern bool g_mapleDevicesChangedInSettings;
 extern int g_controllerPopupDepth;
 std::array<const char*, 19> getSampleTextureFilterLabels();
+std::array<const char*, 19> getSampleTextureFilterHelp();
 int getSampleTextureFilterOptionIndex(int value);
 std::array<const char*, 8> getMaxFilteredTextureSizeLabels();
+std::array<const char*, 8> getMaxFilteredTextureSizeHelp();
 bool RenderCollapsingHeader(const char* id, const char* labelIcon, const char* labelText,
 		ImGuiTreeNodeFlags flags = 0);
 

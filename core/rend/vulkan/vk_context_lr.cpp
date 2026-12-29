@@ -326,6 +326,7 @@ bool VulkanContext::init(retro_hw_render_interface_vulkan *retro_render_if)
 	storageBufferAlignment = properties->limits.minStorageBufferOffsetAlignment;
 	maxStorageBufferRange = properties->limits.maxStorageBufferRange;
 	maxSamplerAnisotropy =  properties->limits.maxSamplerAnisotropy;
+	maxSamplerLodBias = properties->limits.maxSamplerLodBias;
 	vendorID = properties->vendorID;
 
 	vk::FormatProperties formatProperties = physicalDevice.getFormatProperties(vk::Format::eR5G5B5A1UnormPack16);

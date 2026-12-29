@@ -24,6 +24,7 @@
 #include "texture.h"
 #include "rend/stereo_sbs.h"
 #include <array>
+#include <memory>
 #include <unordered_map>
 
 class VulkanDriver final : public ImGuiDriver
@@ -36,6 +37,7 @@ public:
 		linearSampler.reset();
 		pointSampler.reset();
 		ImGui_ImplVulkan_Shutdown();
+		newFrameStarted = false;
 		justStarted = true;
 	}
 
@@ -116,23 +118,31 @@ public:
 
 	ImTextureID getTexture(const std::string& name) override {
 		auto it = textures.find(name);
-		if (it != textures.end())
-			return it->second.textureId;
+		if (it != textures.end() && it->second && it->second->current)
+			return it->second->current->textureId;
 		else
 			return ImTextureID{};
 	}
 
 	ImTextureID updateTexture(const std::string& name, const u8 *data, int width, int height, bool nearestSampling) override
 	{
+		return upload(name, data, width, height, nearestSampling, false);
+	}
+
+	ImTextureID updateStreamingTexture(const std::string& name, const u8 *data, int width, int height, bool nearestSampling) override
+	{
+		return upload(name, data, width, height, nearestSampling, true);
+	}
+
+private:
+	ImTextureID upload(const std::string& name, const u8 *data, int width, int height, bool nearestSampling, bool streaming)
+	{
 		if (justStarted)
 			// give it some more time
 			return {};
 		try {
-			VkTexture vkTex(std::make_unique<Texture>());
-			vkTex.texture->tex_type = TextureType::_8888;
-			vkTex.texture->SetCommandBuffer(getCommandBuffer());
-			vkTex.texture->UploadToGPU(width, height, data, false);
-			vkTex.texture->SetCommandBuffer(nullptr);
+			// Acquiring an image can reset the driver and retire completed uploads.
+			const auto commandBuffer = getCommandBuffer();
 			VkSampler sampler;
 			if (nearestSampling)
 			{
@@ -166,48 +176,84 @@ public:
 				}
 				sampler = (VkSampler)*linearSampler;
 			}
-			ImTextureID texId = vkTex.textureId = (ImTextureID)ImGui_ImplVulkan_AddTexture(sampler, (VkImageView)vkTex.texture->GetImageView(),
-					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-			// Keep the old image and descriptor alive until in-flight draws finish.
-			deleteTexture(name);
-			textures[name] = std::move(vkTex);
-
-			return texId;
+			auto& slot = textures[name];
+			if (!slot)
+				slot = std::make_shared<TextureSlot>();
+			auto next = std::move(slot->spare);
+			if (!next || !next->matches(sampler, vk::Extent2D(width, height)))
+				next = std::make_unique<VkTexture>(sampler);
+			next->texture.SetCommandBuffer(commandBuffer);
+			next->texture.UploadToGPU(width, height, data, false);
+			next->texture.SetCommandBuffer(nullptr);
+			if (!next->textureId)
+				next->textureId = (ImTextureID)ImGui_ImplVulkan_AddTexture(sampler, (VkImageView)next->texture.GetImageView(),
+						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			if (slot->current)
+			{
+				if (streaming)
+					getContext()->addToFlight(new RetiredTexture(slot));
+				else
+					getContext()->addToFlight(slot->current.release());
+			}
+			slot->current = std::move(next);
+			return slot->current->textureId;
+		} catch (const InvalidVulkanContext&) {
+			return {};
 		} catch (const vk::SystemError& e) {
 			ERROR_LOG(RENDERER, "Vulkan system error: %s", e.what());
 			throw FlycastException("Vulkan system error");
 		}
 	}
 
+public:
 	void deleteTexture(const std::string& name) override
 	{
 		auto it = textures.find(name);
 		if (it != textures.end())
 		{
-			class DescSetDeleter : public Deletable
-			{
-			public:
-				DescSetDeleter(VkDescriptorSet descSet) : descSet(descSet) {}
-				~DescSetDeleter() {
-					ImGui_ImplVulkan_RemoveTexture(descSet);
-				}
-				VkDescriptorSet descSet;
-			};
-			getContext()->addToFlight(new DescSetDeleter((VkDescriptorSet)it->second.textureId));
-			if (it->second.texture != nullptr)
-				it->second.texture->deferDeleteResource(getContext());
+			// An invalid swapchain has already drained the queue and cleared its flight lists.
+			if (it->second && it->second->current && getContext()->IsValid())
+				getContext()->addToFlight(it->second->current.release());
 			textures.erase(it);
 		}
 	}
 
 private:
-	struct VkTexture {
-		VkTexture() = default;
-		VkTexture(std::unique_ptr<Texture>&& texture, ImTextureID textureId = ImTextureID())
-			: texture(std::move(texture)), textureId(textureId) {}
+	struct VkTexture final : Deletable {
+		explicit VkTexture(VkSampler sampler) : sampler(sampler) {
+			texture.tex_type = TextureType::_8888;
+		}
+		~VkTexture() override {
+			if (textureId)
+				ImGui_ImplVulkan_RemoveTexture((VkDescriptorSet)textureId);
+		}
+		bool matches(VkSampler sampling, vk::Extent2D extent) const {
+			return sampler == sampling && texture.getSize() == extent;
+		}
 
-		std::unique_ptr<Texture> texture;
+		Texture texture;
+		VkSampler sampler;
 		ImTextureID textureId{};
+	};
+
+	struct TextureSlot {
+		std::unique_ptr<VkTexture> current;
+		std::unique_ptr<VkTexture> spare;
+	};
+
+	// Reuse at most one completed image and its staging buffer per name. The
+	// flight list releases this object only after its draw fence has signaled.
+	struct RetiredTexture final : Deletable {
+		explicit RetiredTexture(const std::shared_ptr<TextureSlot>& slot)
+			: owner(slot), previous(std::move(slot->current)) {}
+		~RetiredTexture() override {
+			if (auto slot = owner.lock(); slot && slot->current
+					&& slot->current->matches(previous->sampler, previous->texture.getSize()))
+				slot->spare = std::move(previous);
+		}
+
+		std::weak_ptr<TextureSlot> owner;
+		std::unique_ptr<VkTexture> previous;
 	};
 
 	VulkanContext *getContext() {
@@ -228,7 +274,7 @@ private:
 	}
 
 	std::array<VkRect2D, 2> stereoUiRects{};
-	std::unordered_map<std::string, VkTexture> textures;
+	std::unordered_map<std::string, std::shared_ptr<TextureSlot>> textures;
 	vk::UniqueSampler linearSampler;
 	vk::UniqueSampler pointSampler;
 	bool newFrameStarted = false;

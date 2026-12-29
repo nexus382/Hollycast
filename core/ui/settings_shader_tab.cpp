@@ -18,6 +18,8 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "settings_new.h"
+#include "graphics_compare.h"
+#include "graphics_help.h"
 #include "settings_new_internal.h"
 #include "shader_preview_layout.h"
 #include "gui_menu.h"
@@ -200,6 +202,7 @@ static std::atomic_bool g_shaderLiveTune { false };
 static std::function<void()> g_shaderAction;
 static uint64_t g_shaderActionGeneration = 0;
 static bool g_shaderActionQueuedLive = false;
+static bool g_shaderActionQueuedInCompare = false;
 static std::optional<PendingShaderSettings> g_pendingShaderSettings;
 
 static void deferShaderSettingsSave(bool defer)
@@ -262,6 +265,7 @@ static void queueShaderAction(std::function<void()> action)
 	g_shaderAction = std::move(action);
 	g_shaderActionGeneration = postprocess::shaderChainReloadGeneration();
 	g_shaderActionQueuedLive = g_shaderLiveTune;
+	g_shaderActionQueuedInCompare = graphics_compare::ownsConfig();
 	postprocess::prepareShaderCompilation();
 }
 
@@ -272,7 +276,9 @@ void processShaderLoading()
 	finishPendingShaderSettings();
 	postprocess::advanceShaderCompilationFrame();
 	if (g_shaderAction) {
+		// Cancel can leave the reload generation unchanged if the queued edit has not run yet.
 		if (g_shaderActionGeneration != postprocess::shaderChainReloadGeneration()
+				|| g_shaderActionQueuedInCompare != graphics_compare::ownsConfig()
 				|| (g_shaderActionQueuedLive && !g_shaderLiveTune)) {
 			g_shaderAction = {};
 			postprocess::finishShaderCompilation();
@@ -294,7 +300,7 @@ void processShaderLoading()
 				|| postprocess::shaderChainReloadGeneration() == previousReload)
 			postprocess::finishShaderCompilation();
 	}
-	else if (gui_is_open()) {
+	else if (gui_is_open() && !graphics_compare::preparingShader()) {
 		// Pausing can postpone renderer activation. Do not block the settings
 		// screen waiting for a pipeline that will compile only after resuming.
 		postprocess::finishShaderCompilation();
@@ -610,7 +616,7 @@ static void applyShaderSettings(ShaderSettingsSnapshot previous)
 		deferShaderSettingsSave(true);
 		g_pendingShaderSettings = PendingShaderSettings { std::move(previous), g_shaderPreview.activationGeneration,
 				config::Settings::instance().hasPerGameConfig() };
-	} else {
+	} else if (!graphics_compare::ownsConfig()) {
 		// Clearing effects needs no GPU validation. Paused settings also work
 		// before a title is running, so they retain their ordinary save behavior.
 		SaveSettings();
@@ -685,7 +691,8 @@ static void resetShaderParameters()
 						parameter.values.data(), parameter.componentCount);
 		}
 	}
-	SaveSettings();
+	if (!graphics_compare::ownsConfig())
+		SaveSettings();
 }
 
 static void renderShaderActivationStatus(bool compact = false)
@@ -716,8 +723,7 @@ static void renderShaderActivationStatus(bool compact = false)
 		if (compact) {
 			shaderTextWrapped(ImVec4(.35f, 1.f, .55f, 1.f), T("Active: %u layer(s), %u pass(es)"),
 					static_cast<unsigned>(g_shaderPreview.paths.size()), static_cast<unsigned>(g_shaderPreview.chain.passes.size()));
-			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("%s", status.activePath.c_str());
+			graphics_help::tooltip(status.activePath.c_str());
 		}
 		else
 			shaderTextWrapped(ImVec4(.35f, 1.f, .55f, 1.f), T("Active: %s"), status.activePath.c_str());
@@ -743,6 +749,81 @@ static void applyShaderTechniqueSelection(std::string technique)
 	applyShaderSettings(std::move(previous));
 }
 
+static int shaderTechniqueCombo(const char *label, const std::vector<std::string>& techniques, int selected)
+{
+	if (!ImGui::BeginCombo(label, techniques[selected].c_str())) {
+		graphics_help::tooltip(T("Choose which set of passes this layer runs. Switching techniques can change the effect and GPU load."));
+		return -1;
+	}
+	int choice = -1;
+	for (int index = 0; index < static_cast<int>(techniques.size()); ++index) {
+		const char *name = techniques[index].c_str();
+		if (ImGui::Selectable(name, index == selected) && index != selected)
+			choice = index;
+		if (index == selected)
+			ImGui::SetItemDefaultFocus();
+		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+			graphics_help::tooltip(strprintf(index == selected ? T("This layer already uses %s.")
+					: T("Run %s in this layer. Switching techniques reloads the shader stack."), name).c_str());
+	}
+	ImGui::EndCombo();
+	return choice;
+}
+
+static int shaderChoiceIndex(const postprocess::ShaderParameter& parameter)
+{
+	return static_cast<int>(std::clamp(std::round(static_cast<double>(parameter.value)),
+			0.0, static_cast<double>(parameter.choiceLabels.size() - 1)));
+}
+
+static void shaderParameterHelp(size_t index, int component = -1, const char *choice = nullptr)
+{
+	if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+		return;
+	const auto& parameter = g_shaderPreview.chain.parameters[index];
+	std::string help = parameter.label;
+	if (parameter.label != parameter.name)
+		help += " (" + parameter.name + ")";
+	help += '\n';
+	const bool multiComponent = parameter.componentCount > 1;
+	const auto *defaults = index < g_shaderPreview.defaults.size() ? &g_shaderPreview.defaults[index] : nullptr;
+	if (multiComponent && component < 0)
+		help += T("Drag each numbered value to adjust one component of this setting independently.");
+	else if (parameter.type == postprocess::SlangParameterType::Bool) {
+		help += T("Turn this shader option on or off for this layer.");
+		if (defaults) {
+			help += ' ';
+			help += defaults->value != 0.f ? T("The default is on.") : T("The default is off.");
+		}
+	}
+	else if (!parameter.choiceLabels.empty()) {
+		help += choice ? strprintf(T("Use %s for this setting in this layer."), choice)
+				: T("Choose one of the modes provided by this shader.");
+		if (defaults && !defaults->choiceLabels.empty()) {
+			help += ' ';
+			help += strprintf(T("The default is %s."), defaults->choiceLabels[shaderChoiceIndex(*defaults)].c_str());
+		}
+	}
+	else {
+		const float minimum = multiComponent ? parameter.minimumValues[component] : parameter.minimum;
+		const float maximum = multiComponent ? parameter.maximumValues[component] : parameter.maximum;
+		if (multiComponent)
+			help += strprintf(T("Adjust component %d."), component + 1);
+		if (minimum < maximum) {
+			if (multiComponent)
+				help += ' ';
+			help += strprintf(T("Drag to adjust from %g to %g."), minimum, maximum);
+		}
+		else if (!multiComponent)
+			help += T("This value is read-only because the shader specifies no adjustable range.");
+		if (defaults) {
+			help += ' ';
+			help += strprintf(T("The default is %g."), multiComponent ? defaults->values[component] : defaults->value);
+		}
+	}
+	graphics_help::tooltip(help.c_str());
+}
+
 static void renderShaderParameterControls()
 {
 	for (postprocess::ShaderTechniqueGroup& group : g_shaderPreview.chain.techniqueGroups) {
@@ -753,19 +834,12 @@ static void renderShaderParameterControls()
 				? group.selectedTechnique : 0;
 		ImGui::PushID(static_cast<int>(group.layerIndex));
 		std::string selection;
-		if (ImGui::BeginCombo(group.label.c_str(), group.techniques[selectedTechnique].c_str())) {
-			for (size_t index = 0; index < group.techniques.size(); ++index) {
-				const bool selected = static_cast<int>(index) == selectedTechnique;
-				if (ImGui::Selectable(group.techniques[index].c_str(), selected) && !selected) {
-					const int previousIndex = group.selectedTechnique;
-					group.selectedTechnique = static_cast<int>(index);
-					selection = postprocess::serializeShaderTechniqueSelections(g_shaderPreview.chain.techniqueGroups);
-					group.selectedTechnique = previousIndex;
-				}
-				if (selected)
-					ImGui::SetItemDefaultFocus();
-			}
-			ImGui::EndCombo();
+		const int choice = shaderTechniqueCombo(group.label.c_str(), group.techniques, selectedTechnique);
+		if (choice >= 0) {
+			const int previousIndex = group.selectedTechnique;
+			group.selectedTechnique = choice;
+			selection = postprocess::serializeShaderTechniqueSelections(g_shaderPreview.chain.techniqueGroups);
+			group.selectedTechnique = previousIndex;
 		}
 		ImGui::PopID();
 		if (!selection.empty()) {
@@ -777,19 +851,9 @@ static void renderShaderParameterControls()
 		const int selectedTechnique = g_shaderPreview.chain.selectedTechnique >= 0
 				&& g_shaderPreview.chain.selectedTechnique < static_cast<int>(g_shaderPreview.chain.techniques.size())
 				? g_shaderPreview.chain.selectedTechnique : 0;
-		std::string selection;
-		if (ImGui::BeginCombo(T("Technique"), g_shaderPreview.chain.techniques[selectedTechnique].c_str())) {
-			for (size_t index = 0; index < g_shaderPreview.chain.techniques.size(); ++index) {
-				const bool selected = static_cast<int>(index) == selectedTechnique;
-				if (ImGui::Selectable(g_shaderPreview.chain.techniques[index].c_str(), selected) && !selected)
-					selection = g_shaderPreview.chain.techniques[index];
-				if (selected)
-					ImGui::SetItemDefaultFocus();
-			}
-			ImGui::EndCombo();
-		}
-		if (!selection.empty())
-			queueShaderAction([selection = std::move(selection)] { applyShaderTechniqueSelection(selection); });
+		const int choice = shaderTechniqueCombo(T("Technique"), g_shaderPreview.chain.techniques, selectedTechnique);
+		if (choice >= 0 && !g_shaderPreview.chain.techniques[choice].empty())
+			queueShaderAction([selection = g_shaderPreview.chain.techniques[choice]] { applyShaderTechniqueSelection(selection); });
 	}
 	if (g_shaderPreview.chain.parameters.empty()) {
 		ImGui::TextDisabled("%s", T("This shader stack exposes no adjustable parameters."));
@@ -797,9 +861,11 @@ static void renderShaderParameterControls()
 	}
 	if (ImGui::SmallButton(T("Reset All Parameters")))
 		resetShaderParameters();
+	graphics_help::tooltip(T("Restore the values supplied by each shader or preset. Layer order and techniques stay the same."));
 	ImGui::Separator();
 
-	for (postprocess::ShaderParameter& parameter : g_shaderPreview.chain.parameters) {
+	for (size_t parameterIndex = 0; parameterIndex < g_shaderPreview.chain.parameters.size(); ++parameterIndex) {
+		postprocess::ShaderParameter& parameter = g_shaderPreview.chain.parameters[parameterIndex];
 		if (!parameter.hostSource.empty())
 			continue;
 		ImGui::PushID(postprocess::shaderParameterKey(parameter).c_str());
@@ -811,15 +877,17 @@ static void renderShaderParameterControls()
 			float value = parameter.value;
 			if (parameter.type == postprocess::SlangParameterType::Bool) {
 				ImGui::TextWrapped("%s", parameter.label.c_str());
+				shaderParameterHelp(parameterIndex);
 				bool enabled = value != 0.f;
 				changed = ImGui::Checkbox(T("Enabled"), &enabled);
+				shaderParameterHelp(parameterIndex);
 				value = enabled ? 1.f : 0.f;
 				saveAfterEdit = changed;
 			}
 			else if (!parameter.choiceLabels.empty()) {
-				const int selected = static_cast<int>(std::clamp(std::round(static_cast<double>(value)),
-						0.0, static_cast<double>(parameter.choiceLabels.size() - 1)));
+				const int selected = shaderChoiceIndex(parameter);
 				ImGui::TextWrapped("%s", parameter.label.c_str());
+				shaderParameterHelp(parameterIndex);
 				ImGui::SetNextItemWidth(-1.f);
 				if (ImGui::BeginCombo("##choice", parameter.choiceLabels[selected].c_str())) {
 					ImGui::GetCurrentWindow()->Flags |= ImGuiWindowFlags_DragScrolling;
@@ -832,11 +900,14 @@ static void renderShaderParameterControls()
 						}
 						if (isSelected)
 							ImGui::SetItemDefaultFocus();
+						shaderParameterHelp(parameterIndex, -1, parameter.choiceLabels[index].c_str());
 					}
 					scrollWhenDraggingOnVoid();
 					windowDragScroll(false);
 					ImGui::EndCombo();
 				}
+				else
+					shaderParameterHelp(parameterIndex);
 			}
 			else if (parameter.minimum < parameter.maximum) {
 				const double range = static_cast<double>(parameter.maximum) - parameter.minimum;
@@ -850,6 +921,7 @@ static void renderShaderParameterControls()
 					const int stepCount = static_cast<int>(std::clamp(std::ceil((maximum - minimum) / step), 1.0, 1000000.0));
 					int stepIndex = static_cast<int>(std::clamp(std::round((value - minimum) / step), 0.0, static_cast<double>(stepCount)));
 					ImGui::TextWrapped("%s: %.0f", parameter.label.c_str(), static_cast<double>(value));
+					shaderParameterHelp(parameterIndex);
 					ImGui::SetNextItemWidth(-1.f);
 					changed = allowSettingsTouchDrag(ImGui::SliderInt("##value", &stepIndex, 0, stepCount, ""));
 					value = static_cast<float>(std::min(maximum, minimum + stepIndex * step));
@@ -859,20 +931,25 @@ static void renderShaderParameterControls()
 					const int stepCount = static_cast<int>(std::clamp(std::ceil(range / step), 1.0, 1000000.0));
 					int stepIndex = static_cast<int>(std::clamp(std::round((value - parameter.minimum) / step), 0.0, static_cast<double>(stepCount)));
 					ImGui::TextWrapped("%s: %.3f", parameter.label.c_str(), value);
+					shaderParameterHelp(parameterIndex);
 					ImGui::SetNextItemWidth(-1.f);
 					changed = allowSettingsTouchDrag(ImGui::SliderInt("##value", &stepIndex, 0, stepCount, ""));
 					value = static_cast<float>(std::clamp(parameter.minimum + stepIndex * step,
 							static_cast<double>(parameter.minimum), static_cast<double>(parameter.maximum)));
 				}
 				saveAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
+				shaderParameterHelp(parameterIndex);
 			}
-			else
+			else {
 				ImGui::TextDisabled("%s: %.3f", parameter.label.c_str(), parameter.value);
+				shaderParameterHelp(parameterIndex);
+			}
 			if (changed)
 				setPreviewParameter(postprocess::shaderParameterKey(parameter), &value, 1);
 		}
 		else {
 			ImGui::TextWrapped("%s", parameter.label.c_str());
+			shaderParameterHelp(parameterIndex);
 			float values[16] {};
 			std::copy(parameter.values.begin(), parameter.values.end(), values);
 			for (uint32_t component = 0; component < parameter.componentCount; ++component) {
@@ -881,6 +958,7 @@ static void renderShaderParameterControls()
 				const float maximum = parameter.maximumValues[component];
 				const float step = parameter.stepValues[component] > 0.f ? parameter.stepValues[component] : 0.01f;
 				ImGui::TextDisabled("%u", component + 1);
+				shaderParameterHelp(parameterIndex, component);
 				ImGui::SameLine();
 				ImGui::SetNextItemWidth(-1.f);
 				changed = allowSettingsTouchDrag(ImGui::DragFloat("##component", &values[component],
@@ -890,18 +968,13 @@ static void renderShaderParameterControls()
 					values[component] = std::clamp(minimum + std::round((values[component] - minimum) / step) * step,
 							minimum, maximum);
 				saveAfterEdit = ImGui::IsItemDeactivatedAfterEdit() || saveAfterEdit;
+				shaderParameterHelp(parameterIndex, component);
 				ImGui::PopID();
 			}
 			if (changed)
 				setPreviewParameter(postprocess::shaderParameterKey(parameter), values, parameter.componentCount);
 		}
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-			ImGui::BeginTooltip();
-			ImGui::Text("%s", parameter.label.c_str());
-			ImGui::TextDisabled("%s", parameter.name.c_str());
-			ImGui::EndTooltip();
-		}
-		if (saveAfterEdit)
+		if (saveAfterEdit && !graphics_compare::ownsConfig())
 			SaveSettings();
 		ImGui::PopID();
 	}
@@ -987,15 +1060,57 @@ static void requestShaderSelection(std::vector<std::string> paths, std::vector<s
 	});
 }
 
-static std::string selectedShaderLabel(const std::string& path)
+enum class ShaderEntryAction { Add, RemoveAll, StackFull, ActiveLayer };
+
+static void shaderEntryHelp(const ShaderBrowserEntry& entry, const ShaderBrowserMetadata *metadata, ShaderEntryAction action)
+{
+	if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+		return;
+	std::string help;
+	if (metadata && !metadata->name.empty())
+		help += metadata->name + '\n';
+	help += entry.displayPath + " (" + postprocess::formatName(entry.format) + ")\n";
+	if (metadata) {
+		if (!metadata->description.empty())
+			help += metadata->description + '\n';
+		if (!metadata->author.empty())
+			help += strprintf(T("Created by %s"), metadata->author.c_str()) + '\n';
+		if (!metadata->performance.empty())
+			help += strprintf(T("Performance impact — %s"), metadata->performance.c_str()) + '\n';
+		if (metadata->mobileRecommended)
+			help += std::string(T("Recommended for mobile GPUs")) + '\n';
+	}
+	if (action == ShaderEntryAction::ActiveLayer)
+		help += T("This layer processes the image after the layers above it. Moving it can change how the effects combine.");
+	else if (action == ShaderEntryAction::RemoveAll)
+		help += T("Uncheck to remove every copy of this shader. To remove one copy, use Remove in Active Shader Layers.");
+	else if (action == ShaderEntryAction::StackFull)
+		help += T("The stack is full. Remove a layer before adding another shader.");
+	else
+		help += T("Add this effect after the selected layers. Extra passes can slow rendering. Compatibility is checked on activation.");
+	graphics_help::tooltip(help.c_str());
+}
+
+static void renderSelectedShaderLabel(const std::string& path)
 {
 	const auto entry = std::find_if(g_shaderBrowserEntries.begin(), g_shaderBrowserEntries.end(),
 			[&](const ShaderBrowserEntry& value) { return value.path == path; });
-	if (entry == g_shaderBrowserEntries.end())
-		return path;
+	if (entry == g_shaderBrowserEntries.end()) {
+		ImGui::TextWrapped("%s", path.c_str());
+		graphics_help::tooltip(T("This file is missing from the current list. Refresh the library or check the shader folder."));
+		return;
+	}
 	const auto metadata = g_shaderBrowserMetadata.find(entry->catalogKey);
-	return metadata != g_shaderBrowserMetadata.end() && !metadata->second.name.empty()
-			? metadata->second.name : entry->displayPath;
+	const auto *info = metadata != g_shaderBrowserMetadata.end() ? &metadata->second : nullptr;
+	ImGui::TextWrapped("%s", info && !info->name.empty() ? info->name.c_str() : entry->displayPath.c_str());
+	shaderEntryHelp(*entry, info, ShaderEntryAction::ActiveLayer);
+}
+
+static bool shaderCompareButton()
+{
+	const bool pressed = ImGui::Button(T("Compare A/B"));
+	graphics_help::tooltip(T("Capture the game and compare shader setups. Choose a profile to keep its changes or cancel to restore the starting settings."));
+	return pressed;
 }
 
 void renderShaderTab()
@@ -1004,7 +1119,8 @@ void renderShaderTab()
 	ImGui::Separator();
 	ensureShaderPreview();
 	if (g_shaderAction) return;
-	if (!shaderLiveTuneActive()) {
+	const bool comparing = graphics_compare::ownsConfig();
+	if (!shaderLiveTuneActive() && !comparing) {
 		const bool online = shaderPreviewBlockedByNetwork();
 		const bool canLiveTune = !online && shaderRendererSupported() && game_started
 				&& (!emu.running() || achievements::canPause());
@@ -1019,12 +1135,20 @@ void renderShaderTab()
 		}
 		if (!canLiveTune)
 			ImGui::EndDisabled();
+		graphics_help::tooltip(online ? T("Live shader preview is unavailable during online play.")
+				: !shaderRendererSupported() ? T("Select OpenGL, Vulkan, DirectX 11, or Metal in Video settings to preview shaders.")
+				: !game_started ? T("Start a game to preview shader changes.")
+				: !canLiveTune ? T("Gameplay must be pausable to preview shader changes.")
+				: T("Apply pending settings and resume the game beside the controls. Shader edits take effect and are saved as you go."));
+		if (canLiveTune && graphics_compare::available()) {
+			ImGui::SameLine();
+			if (shaderCompareButton()) {
+				applyPendingSettings();
+				graphics_compare::open(graphics_compare::Panel::Shaders);
+			}
+		}
 		if (online)
 			ImGui::TextWrapped("%s", T("Live shader preview is unavailable during online play."));
-		else if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-			ImGui::SetTooltip("%s", !shaderRendererSupported() ? T("Select OpenGL, Vulkan, DirectX 11, or Metal in Video settings to preview shaders.")
-					: !game_started ? T("Start a game to preview shader changes.")
-					: T("See shader changes beside the running game. Gameplay must be pausable."));
 		ImGui::Separator();
 	}
 
@@ -1033,39 +1157,47 @@ void renderShaderTab()
 		refreshShaderBrowser();
 	pollShaderBrowserScan();
 
-	if (RenderCollapsingHeader("ShaderLibrarySection", ICON_FA_FOLDER_OPEN, T("Shader Library"), ImGuiTreeNodeFlags_DefaultOpen))
+	const bool libraryOpen = RenderCollapsingHeader("ShaderLibrarySection", ICON_FA_FOLDER_OPEN, T("Shader Library"), ImGuiTreeNodeFlags_DefaultOpen);
+	graphics_help::tooltip(T("Browse shader files and presets. Check an effect to add it to the end of the stack."));
+	if (libraryOpen)
 	{
-		ImGui::TextWrapped("%s", T("Hollycast scans this folder recursively for GLSL, GLSLP, Slang, Slang presets, and supported ReShade FX files."));
-		ImGui::TextWrapped(T("Folder: %s"), directory.c_str());
+		if (!comparing)
+		{
+			ImGui::TextWrapped("%s", T("Hollycast scans this folder recursively for GLSL, GLSLP, Slang, Slang presets, and supported ReShade FX files."));
+			ImGui::TextWrapped(T("Folder: %s"), directory.c_str());
 
-		const char *folderPopup = T("Select Shader Folder");
-		const auto folderSelected = [](bool cancelled, const std::string& selection) {
-			if (!cancelled && !selection.empty()) {
-				config::PostProcessShaderDirectory.get() = selection;
-				refreshShaderBrowser();
-			}
-			return true;
-		};
-		const bool changeFolder = ImGui::Button(T("Change Folder"));
+			const char *folderPopup = T("Select Shader Folder");
+			const auto folderSelected = [](bool cancelled, const std::string& selection) {
+				if (!cancelled && !selection.empty() && !graphics_compare::ownsConfig()) {
+					config::PostProcessShaderDirectory.get() = selection;
+					refreshShaderBrowser();
+				}
+				return true;
+			};
+			const bool changeFolder = ImGui::Button(T("Change Folder"));
+			graphics_help::tooltip(T("Choose a folder to scan for shaders and presets, including its subfolders. Existing layers stay selected."));
 #ifdef __ANDROID__
-		if (changeFolder && select_storage_popup(true, false, folderPopup, folderSelected)
-				== StoragePopupResult::Unsupported)
-			ImGui::OpenPopup(folderPopup);
+			if (changeFolder && select_storage_popup(true, false, folderPopup, folderSelected)
+					== StoragePopupResult::Unsupported)
+				ImGui::OpenPopup(folderPopup);
 #else
-		if (changeFolder)
-			ImGui::OpenPopup(folderPopup);
+			if (changeFolder)
+				ImGui::OpenPopup(folderPopup);
 #endif
-		ImGui::SameLine();
+			select_file_popup(folderPopup, folderSelected, false);
+			ImGui::SameLine();
+		}
 		if (ImGui::Button(T("Refresh List")))
 			refreshShaderBrowser();
-		if (!config::PostProcessShaderDirectory.get().empty()) {
+		graphics_help::tooltip(T("Scan the folder again for new or removed files and updated catalog details. Use Reload Active Stack for edits to selected shaders."));
+		if (!comparing && !config::PostProcessShaderDirectory.get().empty()) {
 			ImGui::SameLine();
 			if (ImGui::Button(T("Use Default Folder"))) {
 				config::PostProcessShaderDirectory.get().clear();
 				refreshShaderBrowser();
 			}
+			graphics_help::tooltip(T("Return to the shaders folder in the Hollycast data directory. Files stay where they are."));
 		}
-		select_file_popup(folderPopup, folderSelected, false);
 
 		std::vector<std::string> selectedPaths = postprocess::configuredShaderPaths();
 		ImGui::Text(T("Recognized: %u    Selected layers: %u / %u"),
@@ -1080,6 +1212,7 @@ void renderShaderTab()
 
 		ImGui::SetNextItemWidth(-1.f);
 		ImGui::InputTextWithHint("##ShaderFilter", T("Filter recognized shaders..."), &g_shaderFilter);
+		graphics_help::tooltip(T("Search by file path, name, description or author. Filtering the list keeps all selected layers active."));
 		if (g_shaderAppliedFilter != g_shaderFilter || g_shaderVisibleGeneration != g_shaderBrowserGeneration) {
 			g_shaderAppliedFilter = g_shaderFilter;
 			g_shaderVisibleGeneration = g_shaderBrowserGeneration;
@@ -1092,7 +1225,7 @@ void renderShaderTab()
 					g_shaderVisibleEntries.push_back(index);
 		}
 
-		ImGui::BeginChild("RecognizedShaderList", ImVec2(0.f, SettingsLayoutScaled(260.f)),
+		ImGui::BeginChild("RecognizedShaderList", ImVec2(0.f, SettingsLayoutScaled(comparing ? 150.f : 260.f)),
 				ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_DragScrolling);
 		if (g_shaderVisibleEntries.empty())
 			ImGui::TextDisabled("%s", g_shaderBrowserEntries.empty()
@@ -1106,6 +1239,8 @@ void renderShaderTab()
 				const auto selected = std::find(selectedPaths.begin(), selectedPaths.end(), entry.path);
 				bool enabled = selected != selectedPaths.end();
 				const bool canEnable = enabled || selectedPaths.size() < postprocess::MaxShaderLayers;
+				const auto metadata = g_shaderBrowserMetadata.find(entry.catalogKey);
+				const auto *info = metadata != g_shaderBrowserMetadata.end() ? &metadata->second : nullptr;
 				if (!canEnable)
 					ImGui::BeginDisabled();
 				if (ImGui::Checkbox("##Selected", &enabled)) {
@@ -1117,34 +1252,15 @@ void renderShaderTab()
 				}
 				if (!canEnable)
 					ImGui::EndDisabled();
+				const auto action = enabled ? ShaderEntryAction::RemoveAll
+						: canEnable ? ShaderEntryAction::Add : ShaderEntryAction::StackFull;
+				shaderEntryHelp(entry, info, action);
 				ImGui::SameLine();
-				const auto metadata = g_shaderBrowserMetadata.find(entry.catalogKey);
-				const bool hasDisplayName = metadata != g_shaderBrowserMetadata.end() && !metadata->second.name.empty();
-				ImGui::TextUnformatted(hasDisplayName ? metadata->second.name.c_str() : entry.displayPath.c_str());
+				ImGui::TextUnformatted(info && !info->name.empty() ? info->name.c_str() : entry.displayPath.c_str());
+				shaderEntryHelp(entry, info, action);
 				ImGui::SameLine();
 				ImGui::TextDisabled("(%s)", postprocess::formatName(entry.format));
-				if (ImGui::IsItemHovered()) {
-					ImGui::BeginTooltip();
-					if (hasDisplayName)
-						ImGui::TextUnformatted(metadata->second.name.c_str());
-					ImGui::TextWrapped("%s", entry.displayPath.c_str());
-					ImGui::TextDisabled(T("Format: %s"), postprocess::formatName(entry.format));
-					if (metadata != g_shaderBrowserMetadata.end()) {
-						if (!metadata->second.description.empty())
-							ImGui::TextWrapped("%s", metadata->second.description.c_str());
-						if (!metadata->second.author.empty())
-							ImGui::TextDisabled(T("Author: %s"), metadata->second.author.c_str());
-						if (!metadata->second.performance.empty())
-							ImGui::TextDisabled(T("Performance: %s"), metadata->second.performance.c_str());
-						if (metadata->second.mobileRecommended)
-							ImGui::TextColored(ImVec4(.35f, 1.f, .55f, 1.f), "%s", T("Recommended for mobile GPUs"));
-					}
-					ImGui::Separator();
-					ImGui::TextDisabled("%s", enabled
-							? T("Selected. Stack compatibility is shown below.")
-							: T("Graphics API compatibility is checked when selected and activated."));
-					ImGui::EndTooltip();
-				}
+				shaderEntryHelp(entry, info, action);
 				ImGui::PopID();
 			}
 		}
@@ -1159,7 +1275,9 @@ void renderShaderTab()
 	}
 
 	std::vector<std::string> selectedPaths = postprocess::configuredShaderPaths();
-	if (RenderCollapsingHeader("ShaderLayersSection", ICON_FA_WAND_MAGIC, T("Active Shader Layers"), ImGuiTreeNodeFlags_DefaultOpen))
+	const bool layersOpen = RenderCollapsingHeader("ShaderLayersSection", ICON_FA_WAND_MAGIC, T("Active Shader Layers"), ImGuiTreeNodeFlags_DefaultOpen);
+	graphics_help::tooltip(T("Run effects from top to bottom. Each layer processes the previous result, so the order can change the picture."));
+	if (layersOpen)
 	{
 		ImGui::TextWrapped("%s", T("Layers run from top to bottom. A preset remains one selectable layer even when it contains several internal passes."));
 		if (selectedPaths.size() > 1)
@@ -1182,7 +1300,7 @@ void renderShaderTab()
 				ImGui::TableSetColumnIndex(0);
 				ImGui::Text("%u", static_cast<unsigned>(index + 1));
 				ImGui::TableSetColumnIndex(1);
-				ImGui::TextWrapped("%s", selectedShaderLabel(selectedPaths[index]).c_str());
+				renderSelectedShaderLabel(selectedPaths[index]);
 				ImGui::TableSetColumnIndex(2);
 				if (index == 0)
 					ImGui::BeginDisabled();
@@ -1192,6 +1310,8 @@ void renderShaderTab()
 				}
 				if (index == 0)
 					ImGui::EndDisabled();
+				graphics_help::tooltip(index == 0 ? T("This layer already runs first.")
+						: T("Run this layer before the one above it. Its settings move with it."));
 				ImGui::SameLine();
 				if (index + 1 == selectedPaths.size())
 					ImGui::BeginDisabled();
@@ -1201,6 +1321,8 @@ void renderShaderTab()
 				}
 				if (index + 1 == selectedPaths.size())
 					ImGui::EndDisabled();
+				graphics_help::tooltip(index + 1 == selectedPaths.size() ? T("This layer already runs last.")
+						: T("Run this layer after the one below it. Its settings move with it."));
 				ImGui::TableSetColumnIndex(3);
 				if (selectedPaths.size() >= postprocess::MaxShaderLayers)
 					ImGui::BeginDisabled();
@@ -1208,9 +1330,13 @@ void renderShaderTab()
 					duplicateIndex = static_cast<int>(index);
 				if (selectedPaths.size() >= postprocess::MaxShaderLayers)
 					ImGui::EndDisabled();
+				graphics_help::tooltip(selectedPaths.size() >= postprocess::MaxShaderLayers
+						? T("The stack is full. Remove a layer before duplicating this one.")
+						: T("Insert a copy below this layer with its current settings. You can adjust each copy separately. Running both adds GPU work."));
 				ImGui::SameLine();
 				if (ImGui::SmallButton(T("Remove")))
 					removeIndex = static_cast<int>(index);
+				graphics_help::tooltip(T("Remove only this layer and its adjustments. Other copies and the shader file stay intact."));
 				ImGui::PopID();
 			}
 			ImGui::EndTable();
@@ -1241,13 +1367,19 @@ void renderShaderTab()
 					requestShaderActivation();
 				});
 			}
+			graphics_help::tooltip(T("Read the selected shader files again and rebuild their passes with your current settings. Compilation may briefly pause rendering."));
 			ImGui::SameLine();
 			if (ImGui::Button(T("Clear All")))
 				requestShaderSelection({});
+			graphics_help::tooltip(T("Remove all layers and their adjustments to turn off display shaders. Files stay in the library."));
 		}
 	}
 
-	if (RenderCollapsingHeader("ShaderStatusSection", ICON_FA_SLIDERS, T("Status and Parameters"), ImGuiTreeNodeFlags_DefaultOpen))
+	const bool statusOpen = RenderCollapsingHeader("ShaderStatusSection", ICON_FA_SLIDERS, T("Status and Parameters"), ImGuiTreeNodeFlags_DefaultOpen);
+	graphics_help::tooltip(comparing ? T("Check shader status and tune the profile you are editing. Choose a profile to keep its settings.")
+			: shaderLiveTuneActive() ? T("Check which effects are active and adjust their settings while the game runs.")
+			: T("Check for shader errors and tune each layer. Resume the game or open Preview and Adjust to see the result."));
+	if (statusOpen)
 	{
 		renderShaderActivationStatus();
 		renderShaderParameterControls();
@@ -1280,20 +1412,28 @@ void renderShaderLiveTuneOverlay()
 	if (ImGui::Begin(T("Shader Preview###ShaderLiveTune"), &open, flags)) {
 		if (ImGui::Button(T("Back to Settings")))
 			returnToSettings = true;
+		graphics_help::tooltip(T("Leave live preview and return to Shader settings. Your adjustments are kept."));
 		ImGui::SameLine();
 		if (ImGui::Button(T("Done")))
 			open = false;
+		graphics_help::tooltip(T("Close the editor and return control to the game with your current shader settings."));
+		if (graphics_compare::available() && !g_pendingShaderSettings && shaderCompareButton())
+			graphics_compare::open(graphics_compare::Panel::Shaders);
 		ImGui::TextWrapped("%s", T("Live game preview. Changes apply as you adjust the controls."));
 		ImGui::TextWrapped("%s", T("Game inputs are held while this editor is open."));
 		ImGui::Separator();
 		if (ImGui::BeginTabBar("ShaderPreviewTabs")) {
-			if (ImGui::BeginTabItem(T("Parameters"))) {
+			const bool parametersOpen = ImGui::BeginTabItem(T("Parameters"));
+			graphics_help::tooltip(T("Adjust the selected effects while watching the game. Changes are saved as you edit."));
+			if (parametersOpen) {
 				renderShaderActivationStatus(true);
 				ImGui::Separator();
 				renderShaderParameterControls();
 				ImGui::EndTabItem();
 			}
-			if (ImGui::BeginTabItem(T("Shader Stack"))) {
+			const bool stackOpen = ImGui::BeginTabItem(T("Shader Stack"));
+			graphics_help::tooltip(T("Add, remove or reorder effects in the live preview. Each extra shader may increase GPU load."));
+			if (stackOpen) {
 				renderShaderTab();
 				ImGui::EndTabItem();
 			}

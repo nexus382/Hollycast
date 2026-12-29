@@ -106,6 +106,7 @@ void openTab(SettingsTab tab);
 bool liveTuneActive();
 bool textureFilterLiveTuneActive();
 void stopTextureFilterLiveTune();
+void renderTextureFilterControls();
 void renderTextureFilterLiveTuneOverlay();
 
 } // namespace SettingsNew

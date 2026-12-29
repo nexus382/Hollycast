@@ -5,6 +5,7 @@
 #include "imgread/common.h"
 #include "ui/gui.h"
 #include "rend/osd.h"
+#include "rend/vulkan/android_power.h"
 #include "cfg/cfg.h"
 #include "log/LogManager.h"
 #include "wsi/context.h"
@@ -57,6 +58,17 @@ extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_emu_JNIdc_screenCh
 
 static std::atomic<bool> game_started{false};
 static std::atomic<bool> hikaruGuestLoaded{false};
+static std::atomic<int> adaptivePressure{0};
+
+extern "C" JNIEXPORT void JNICALL Java_com_hollycast_emulator_AdaptivePowerMonitor_setPressure(JNIEnv *, jclass, jint pressure)
+{
+	adaptivePressure.store(pressure, std::memory_order_relaxed);
+}
+
+int adaptive_resolution::androidAdaptivePressure()
+{
+	return adaptivePressure.load(std::memory_order_relaxed);
+}
 
 //stuff for saving prefs
 jobject g_emulator;

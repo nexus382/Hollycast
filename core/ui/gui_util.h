@@ -490,6 +490,8 @@ struct PopupOptionsConfig {
     // Optional: Called when an option is hovered/focused/selected in the popup.
     // Params: storage index, option label text.
     std::function<void(int, const char*)> onOptionHighlight = nullptr;
+    // Explanation for a choice, indexed after storageIndexMap.
+    std::function<const char*(int)> optionHelp;
 
     // Optional: Disabled state
     bool disabled = false;

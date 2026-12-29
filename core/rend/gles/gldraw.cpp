@@ -17,6 +17,7 @@
 #include "input/mouse.h"
 #endif
 #include "ui/settings_new.h"
+#include "ui/graphics_compare.h"
 #include "ui/shader_preview_layout.h"
 #include "hw/pvr/Renderer_if.h"
 #endif
@@ -896,6 +897,9 @@ bool OpenGLRenderer::presentStereoFrame(const GlFramebuffer& left, const GlFrame
 
 bool OpenGLRenderer::renderLastFrame()
 {
+#ifndef LIBRETRO
+	comparisonOutput = nullptr;
+#endif
 	GlFramebuffer *framebuffer = gl.ofbo2.ready ? gl.ofbo2.framebuffer.get() : gl.ofbo.framebuffer.get();
 	if (framebuffer == nullptr)
 		return false;
@@ -935,6 +939,8 @@ bool OpenGLRenderer::renderLastFrame()
 	bool presentationTransformApplied = false;
 #ifndef LIBRETRO
 	performance_overlay::recordOutputViewport(outwidth - dx * 2, outheight - dy * 2);
+	if (graphics_compare::needsImage())
+		graphics_compare::setFrameDimensions(sourceWidth, sourceHeight, outwidth - dx * 2, outheight - dy * 2);
 	// GL4 shares this presentation path. During context teardown, it may reach
 	// here before the chain is recreated, so leave the unprocessed frame intact.
 	if (gl.shaderChain != nullptr)
@@ -953,6 +959,14 @@ bool OpenGLRenderer::renderLastFrame()
 		{
 			framebuffer = processed;
 			const bool fullPresentation = gl.shaderChain->startsInDisplaySpace() && shaderFrame.presentation.hasBorders();
+			if (graphics_compare::needsImage())
+			{
+				comparisonOutput = processed;
+				comparisonTransformed = presentationTransformApplied;
+				comparisonFull = fullPresentation;
+				if (fullPresentation)
+					graphics_compare::setShaderPresentation(shaderFrame.presentation);
+			}
 			// Display shifts are measured in source pixels. Scale them after a pass
 			// changes resolution so post-processing does not move the picture.
 			presentShiftX *= static_cast<float>(framebuffer->getWidth()) / sourceWidth;
@@ -1087,24 +1101,36 @@ bool OpenGLRenderer::GetLastFrameForRemotePlay(std::vector<u8>& data, int& width
 bool OpenGLRenderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 {
 	GlFramebuffer *framebuffer = gl.ofbo2.ready ? gl.ofbo2.framebuffer.get() : gl.ofbo.framebuffer.get();
+	bool rotate = config::Rotate90;
+	float aspect = gl.ofbo.aspectRatio;
+#ifndef LIBRETRO
+	if (comparisonOutput && graphics_compare::needsImage())
+	{
+		framebuffer = comparisonOutput;
+		comparisonOutput = nullptr;
+		rotate &= !comparisonTransformed;
+		if (comparisonFull || comparisonTransformed)
+			aspect = float(framebuffer->getWidth()) / framebuffer->getHeight();
+	}
+#endif
 	if (framebuffer == nullptr)
 		return false;
 	if (width != 0) {
-		height = width / gl.ofbo.aspectRatio;
+		height = width / aspect;
 	}
 	else if (height != 0) {
-		width = gl.ofbo.aspectRatio * height;
+		width = aspect * height;
 	}
 	else
 	{
 		width = framebuffer->getWidth();
 		height = framebuffer->getHeight();
-		if (config::Rotate90)
+		if (rotate)
 			std::swap(width, height);
 		// We need square pixels for PNG
-		int w = gl.ofbo.aspectRatio * height;
+		int w = aspect * height;
 		if (width > w)
-			height = width / gl.ofbo.aspectRatio;
+			height = width / aspect;
 		else
 			width = w;
 	}
@@ -1118,7 +1144,7 @@ bool OpenGLRenderer::GetLastFrame(std::vector<u8>& data, int& width, int& height
 		return false;
 	}
 	const float *vertices = nullptr;
-	if (config::Rotate90)
+	if (rotate)
 	{
 		static float rvertices[4][5] = {
 			{ -1.f,  1.f, 1.f, 1.f, 0.f },
@@ -1128,7 +1154,7 @@ bool OpenGLRenderer::GetLastFrame(std::vector<u8>& data, int& width, int& height
 		};
 		vertices = &rvertices[0][0];
 	}
-	gl.quadDrawer->draw(framebuffer->getTexture(), config::Rotate90, false, vertices);
+	gl.quadDrawer->draw(framebuffer->getTexture(), rotate, false, vertices);
 
 	data.resize(width * height * 3);
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);

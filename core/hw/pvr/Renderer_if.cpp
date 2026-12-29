@@ -18,6 +18,7 @@
 #include "network/ggpo.h"
 #ifndef LIBRETRO
 #include "ui/performance_overlay.h"
+#include "ui/graphics_compare.h"
 #endif
 
 #include <cstdint>
@@ -262,6 +263,10 @@ private:
 		}
 		#endif
 		bool renderToScreen = !taContext->rend.isRTT && !config::EmulateFramebuffer;
+#ifndef LIBRETRO
+		if (renderToScreen)
+			graphics_compare::record(*taContext);
+#endif
 #ifdef LIBRETRO
 		if (renderToScreen)
 			retro_resize_renderer(taContext->rend.framebufferWidth, taContext->rend.framebufferHeight,
@@ -350,6 +355,7 @@ private:
 			presented = true;
 #ifndef LIBRETRO
 			presentedTiming = msg.timing;
+			graphics_compare::presented(msg.timing.cycles, msg.timing.fieldCycles);
 #endif
 			if (!config::ThreadedRendering && !config::VblankPacing && !ggpo::active())
 				emu.getSh4Executor()->Stop();

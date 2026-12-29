@@ -61,6 +61,8 @@ enum DreamcastKey
 	EMU_BTN_SRVMODE,		// used internally by virtual gamepad
 	EMU_BTN_REWIND,
 	EMU_BTN_FFORWARD_HOLD,
+	EMU_BTN_GRAPHICS_COMPARE_FLIP,
+	EMU_BTN_GRAPHICS_COMPARE_HOLD,
 
 	// Real axes
 	DC_AXIS_TRIGGERS	= 0x1000000,

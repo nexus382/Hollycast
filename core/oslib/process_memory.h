@@ -15,5 +15,7 @@ struct Stats {
 };
 
 Stats queryCurrentProcess();
+// Available physical memory in bytes, or zero if the OS cannot estimate it.
+std::uint64_t availableBytes();
 
 } // namespace process_memory

@@ -24,6 +24,11 @@
 #include "rend/sorter.h"
 #include "rend/stereo_sbs.h"
 #include "rend/osd.h"
+#ifndef LIBRETRO
+#include "cfg/final_scaling.h"
+#include "cfg/frame_generation.h"
+#include "fast_hud.h"
+#endif
 
 TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::Rect2D& clipRect)
 {
@@ -151,6 +156,7 @@ void Drawer::NewImage()
 	}
 }
 
+
 void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
 {
 	if (!renderDelegate->beforeDrawPoly(cmdBuffer, listType, sortTriangles, poly, first, count))
@@ -199,7 +205,29 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 		cmdBuffer.pushConstants<float>(pipelineManager->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, pushConstants);
 	}
 
-	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering);
+	EdgeSampling edges = EdgeSampling::Off;
+#ifndef LIBRETRO
+	if (config::SelectiveSupersampling && listType == ListType_Opaque && poly.pcw.Texture
+			&& !rendContext->isRTT && !config::EmulateFramebuffer && config::SampleTextureFilter == 0
+			&& poly.tcw.PixelFmt != PixelBumpMap && poly.tcw.PixelFmt != PixelPal4 && poly.tcw.PixelFmt != PixelPal8
+			&& !gpuPalette && !poly.tsp.SrcSelect && poly.texture != nullptr)
+		edges = GetContext()->supportsBarycentrics() ? EdgeSampling::Triangle : EdgeSampling::Texture;
+	else if ((fastHud || protectFrameGenHud) && listType == ListType_Translucent && poly.pcw.Texture && poly.texture != nullptr
+			&& !poly.isNaomi2() && !poly.tsp.SrcSelect && !poly.tsp.DstSelect
+			&& poly.tsp.SrcInstr == 4 && poly.tsp.DstInstr == 5 && !poly.tsp.IgnoreTexA && poly.tsp.ShadInstr != 2
+			&& !poly.tcw.MipMapped && (poly.tcw.PixelFmt == Pixel1555 || poly.tcw.PixelFmt == Pixel4444
+					|| poly.tcw.PixelFmt == PixelPal4 || poly.tcw.PixelFmt == PixelPal8)
+			&& fast_hud::isSpriteBatch(*rendContext, first, count, sortTriangles && !perStripSorting,
+					matrices.GetNormalMatrix()))
+	{
+		if (fastHud)
+			edges = EdgeSampling::Hud;
+		if (protectFrameGenHud)
+			fast_hud::markSprites(GetContext()->GetFrameGenHud(), *rendContext, first, count,
+					sortTriangles && !perStripSorting, matrices.GetViewportMatrix(), viewport.width, viewport.height);
+	}
+#endif
+	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering, edges);
 	cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
 	if (poly.pcw.Texture || poly.isNaomi2())
 	{
@@ -226,6 +254,11 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 		descriptorSets.bindPerPolyDescriptorSets(cmdBuffer, poly, index, curMainBuffer, offset, offsets.lightsOffset,
 				listType == ListType_Punch_Through);
 	}
+	DrawPolyIndexed(cmdBuffer, listType, poly, first, count);
+}
+
+void Drawer::DrawPolyIndexed(const vk::CommandBuffer& cmdBuffer, u32 listType, const PolyParam& poly, u32 first, u32 count, bool depthOnly)
+{
 	cmdBuffer.drawIndexed(count, 1, first, 0, 0);
 }
 
@@ -252,7 +285,7 @@ void Drawer::DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<So
 			cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
 			vk::Rect2D scissorRect;
 			SetTileClip(cmdBuffer, polyParam.tileclip, scissorRect);
-			cmdBuffer.drawIndexed(param.count, 1, param.first, 0, 0);
+			DrawPolyIndexed(cmdBuffer, ListType_Translucent, polyParam, param.first, param.count, true);
 		}
 	}
 }
@@ -491,6 +524,21 @@ vk::CommandBuffer TextureDrawer::BeginRenderPass()
 	textureAddr = rendContext->fb_W_SOF1 & VRAM_MASK;
 	u32 width = rendContext->framebufferWidth;
 	u32 height = rendContext->framebufferHeight;
+	int wpo2 = 0, hpo2 = 0;
+	if (!config::RenderToTextureBuffer)
+	{
+		getPvrFramebufferSize(*rendContext, wpo2, hpo2);
+#ifndef LIBRETRO
+		// Keep the guest texture address, UVs and cache key unchanged. Only
+		// lower the GPU attachment size for enhanced render-to-texture passes.
+		if (config::MixedResolution && !config::EmulateFramebuffer
+				&& width > static_cast<u32>(wpo2) && height > static_cast<u32>(hpo2))
+		{
+			width = wpo2;
+			height = hpo2;
+		}
+#endif
+	}
 	matrices.CalcMatrices(rendContext, width, height);
 
 	VulkanContext *context = GetContext();
@@ -518,8 +566,6 @@ vk::CommandBuffer TextureDrawer::BeginRenderPass()
 
 	if (!config::RenderToTextureBuffer)
 	{
-		int wpo2, hpo2;
-		getPvrFramebufferSize(*rendContext, wpo2, hpo2);
 		texture = textureCache->getRTTexture(textureAddr, rendContext->fb_W_CTRL.fb_packmode, wpo2, hpo2);
 		if (textureCache->IsInFlight(texture, false))
 		{
@@ -643,6 +689,9 @@ ScreenDrawer::ScreenDrawer()
 
 void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderManager, const vk::Extent2D& extent, bool stereo)
 {
+#ifdef HOLLYCAST_HAVE_FG
+	geometryMotion.reset();
+#endif
 	this->stereo = stereo;
 	const vk::Extent2D viewport(stereo ? extent.width * 2 : extent.width, extent.height);
 	emulateFramebuffer = config::EmulateFramebuffer;
@@ -668,7 +717,7 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 void ScreenDrawer::allocateAttachments()
 {
 #ifndef LIBRETRO
-	const bool preserveDepth = GetContext()->ShouldPreserveSceneDepth();
+	bool preserveDepth = GetContext()->ShouldPreserveSceneDepth();
 	if (preserveSceneDepth != preserveDepth) {
 		if (depthAttachment)
 			commandPool->addToFlight(new Deleter(std::move(depthAttachment)));
@@ -776,10 +825,24 @@ void ScreenDrawer::createAttachments(vk::CommandBuffer cmdBuffer)
 			colorAttachments[GetCurrentImage()]->GetImage());
 }
 
+
 vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 {
+#ifdef HOLLYCAST_HAVE_FG
+	const float targetMs = (rendContext->palVideoMode ? 20.f : 1000.f / 60.f) * std::max(1, rendContext->swapInterval);
+	// The current cadence determines whether a FIFO display can fit a midpoint.
+	GetContext()->SetFrameGenerationTime(targetMs);
+	const bool firstScene = !renderPassStarted;
+#endif
 	if (!renderPassStarted)
 	{
+#ifdef HOLLYCAST_HAVE_FG
+		if (frameRendered)
+			geometryMotion.reset(); // The previous image was never presented.
+		protectFrameGenHud = framegen::enabled() && config::FrameGenHud && !stereo && !emulateFramebuffer && !config::Rotate90;
+		if (protectFrameGenHud)
+			GetContext()->GetFrameGenHud().fill(0);
+#endif
 		NewImage();
 		frameRendered = false;
 		vk::CommandBuffer commandBuffer = commandPool->Allocate(true);
@@ -799,7 +862,25 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 	const float displayAspect = stereo_sbs::nativeFullEyeAspect(stereo, settings.display.width,
 			settings.display.height, getScaledTopInset());
 	matrices.CalcMatrices(rendContext, eyeWidth, viewport.height, displayAspect);
+#ifdef HOLLYCAST_HAVE_FG
+	// A game can submit several scenes into the same displayed image.
+	if (firstScene)
+	{
+		auto& hints = GetContext()->GetFrameGenGeometry();
+		if (!stereo && !emulateFramebuffer && GetContext()->WantsFrameGenGeometry())
+			hints = geometryMotion.update(*rendContext, matrices.GetViewportMatrix(), eyeWidth, viewport.height);
+		else
+		{
+			geometryMotion.reset();
+			hints = {};
+		}
+	}
+#endif
 	aspectRatio = getOutputFramebufferAspectRatio(displayAspect);
+#ifndef LIBRETRO
+	fastHud = config::fastSelected() && config::FastHud && !stereo && !emulateFramebuffer && !config::Rotate90
+			&& config::SampleTextureFilter == 0 && config::TextureFiltering == 0 && GetContext()->FastUpscales(viewport, aspectRatio);
+#endif
 
 	SetBaseScissor(vk::Extent2D(eyeWidth, viewport.height));
 	currentCommandBuffer.setScissor(0, baseScissor);
@@ -1050,6 +1131,28 @@ void DynamicRender::prepareAttachments()
 void DynamicRender::beginRender(vk::CommandBuffer cmdBuffer, int index)
 {
 	prepareAttachments();
+	// Dynamic rendering does not make the implicit layout transitions of a
+	// classic render pass. Both scratch attachments are cleared on entry.
+	using Stage = vk::PipelineStageFlagBits;
+	using Access = vk::AccessFlagBits;
+	using Aspect = vk::ImageAspectFlagBits;
+	const auto tests = Stage::eEarlyFragmentTests | Stage::eLateFragmentTests;
+	const auto stages = tests | Stage::eColorAttachmentOutput | Stage::eFragmentShader;
+	auto previous = stages;
+#ifndef LIBRETRO
+	if (drawer->preserveSceneDepth && vkCtx()->SupportsGraphicsCompute())
+		previous |= Stage::eComputeShader;
+#endif
+	const std::array<vk::ImageMemoryBarrier, 2> transitions {{
+		{ Access::eDepthStencilAttachmentWrite, Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite,
+		  vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+		  vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, drawer->depthAttachment->GetImage(),
+		  { Aspect::eDepth | Aspect::eStencil, 0, 1, 0, 1 } },
+		{ Access::eColorAttachmentWrite, Access::eInputAttachmentRead | Access::eColorAttachmentRead | Access::eColorAttachmentWrite,
+		  vk::ImageLayout::eUndefined, vk::ImageLayout::eRenderingLocalReadKHR,
+		  vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, secAccum->GetImage(), { Aspect::eColor, 0, 1, 0, 1 } }
+	}};
+	cmdBuffer.pipelineBarrier(previous, stages, {}, nullptr, nullptr, transitions);
 	vk::RenderingAttachmentInfoKHR colorAttachments[2] {};
 	colorAttachments[0].imageView = renderTarget;
 	colorAttachments[0].imageLayout = vk::ImageLayout::eColorAttachmentOptimal;

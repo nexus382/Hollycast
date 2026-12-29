@@ -48,6 +48,11 @@ public:
 
 	virtual ImTextureID getTexture(const std::string& name) = 0;
 	virtual ImTextureID updateTexture(const std::string& name, const u8 *data, int width, int height, bool nearestSampling) = 0;
+	// Repeated updates can reuse completed uploads. Static images never
+	// need to keep a second copy alive.
+	virtual ImTextureID updateStreamingTexture(const std::string& name, const u8 *data, int width, int height, bool nearestSampling) {
+		return updateTexture(name, data, width, height, nearestSampling);
+	}
 	virtual void deleteTexture(const std::string& name) = 0;
 
 	ImTextureID updateTextureAndAspectRatio(const std::string& name, const u8 *data, int width, int height, bool nearestSampling)

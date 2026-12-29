@@ -23,6 +23,7 @@
 
 #ifdef USE_VULKAN
 #include "vulkan.h"
+#include "cfg/frame_generation.h"
 
 #include <array>
 #include <stdexcept>
@@ -89,9 +90,12 @@ public:
 
 #include "vmallocator.h"
 #include "quad.h"
+#include "adaptive_resolution.h"
+#include "fsr_status.h"
 #include "rend/texconv.h"
 #include "overlay.h"
 #include "wsi/context.h"
+#include <optional>
 #include <vector>
 
 struct ImDrawData;
@@ -106,13 +110,24 @@ public:
 	VkInstance GetInstance() const { return static_cast<VkInstance>(instance.get()); }
 	u32 GetGraphicsQueueFamilyIndex() const { return graphicsQueueIndex; }
 	bool SupportsGraphicsCompute() const { return graphicsComputeSupported; }
+#ifdef HOLLYCAST_HAVE_FG
+	vk::Fence GetFrameGenDrawFence(u32 index) const { return *drawFences[index]; }
+	void SetFrameGenerationTime(float milliseconds);
+	std::array<u32, 20>& GetFrameGenHud() { return frameGenHud; }
+	std::array<u32, 4>& GetFrameGenGeometry() { return frameGenGeometry; }
+	bool WantsFrameGenGeometry() const;
+#endif
 	void resize() override { resized = true; }
 	bool IsValid() { return width != 0 && height != 0; }
-	void NewFrame();
+	void NewFrame(bool completingPair = false);
 	void BeginRenderPass();
 	void EndFrame(vk::CommandBuffer cmdBuffer = vk::CommandBuffer());
 	void BeginGpuTiming(vk::CommandBuffer commandBuffer);
 	void EndGpuTiming(vk::CommandBuffer commandBuffer);
+	bool ConfigureAdaptiveResolution(bool enabled, float targetMs, int minimumPercent);
+	int AdaptiveResolutionPercent() const { return adaptiveResolution.scalePercent(); }
+	void SetAdaptivePressure(int pressure) { adaptiveResolution.setPressure(pressure); }
+	bool FastUpscales(vk::Extent2D input, float aspectRatio) const;
 	// Call only after the graphics queue is idle, before discarding renderer work.
 	void ResetGpuTiming();
 	void Present() noexcept;
@@ -131,7 +146,8 @@ public:
 	void SetStereoSceneWidth(u32 width) { stereoSceneWidth = width; }
 	void SetStereoAllocationFailed(bool failed) { stereoAllocationFailed = failed; }
 #endif
-	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
+	uint64_t RetainedOutputId() const;
+	bool GetLastFrame(std::vector<u8>& data, int& width, int& height, uint64_t retainedId = 0);
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 	bool GetLastFrameForRemotePlay(std::vector<u8>& data, int& width, int& height);
 	vk::Extent2D RemotePlayExtent(int width) const;
@@ -191,9 +207,11 @@ public:
 	static VulkanContext *Instance() { return static_cast<VulkanContext *>(GraphicsContext::Instance()); }
 	bool SupportsSamplerAnisotropy() const { return samplerAnisotropy; }
 	float GetMaxSamplerAnisotropy() const { return samplerAnisotropy ? maxSamplerAnisotropy : 1.f; }
+	float GetMaxSamplerLodBias() const { return maxSamplerLodBias; }
 	bool SupportsDedicatedAllocation() const { return dedicatedAllocationSupported; }
 	bool SupportsBufferDeviceAddress() const { return bufferDeviceAddressSupported; }
 	bool supportsDynamicLocalRead() const { return dynamicLocalReadSupported; }
+	bool supportsBarycentrics() const { return barycentricsSupported; }
 	const VMAllocator& GetAllocator() const { return allocator; }
 	vk::DeviceSize GetMaxMemoryAllocationSize() const { return maxMemoryAllocationSize; }
 	u32 GetMaxStorageBufferRange() const { return maxStorageBufferRange; }
@@ -243,6 +261,7 @@ private:
 	bool InitInstance(const char** extensions, uint32_t extensions_count);
 	void InitImgui();
 	void DoSwapAutomation();
+	void PrepareFSR();
 	void DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 			bool presentationTransformApplied, bool fullPresentation, bool precomposed);
 	void DrawStereoFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio, bool packed);
@@ -259,6 +278,7 @@ private:
 	u32 height = 0;
 	bool resized = false;
 	bool swapOnVSync = true;
+	bool fifoPresent = true;
 	bool variableRefresh = false;
 	vk::UniqueInstance instance;
 	vk::PhysicalDevice physicalDevice;
@@ -276,10 +296,12 @@ private:
 	bool fragmentStoresAndAtomics = false;
 	bool samplerAnisotropy = false;
 	float maxSamplerAnisotropy = 0.f;
+	float maxSamplerLodBias = 0.f;
 	bool dedicatedAllocationSupported = false;
 	bool provokingVertexSupported = false;
 	bool bufferDeviceAddressSupported = false;
 	bool dynamicLocalReadSupported = false;
+	bool barycentricsSupported = false;
 	u32 vendorID = 0;
 	int swapInterval = 1;
 	vk::UniqueDevice device;
@@ -319,10 +341,14 @@ private:
 	vk::UniqueQueryPool gpuTimingQueryPool;
 	std::array<int, GpuTimingQueryCount> gpuTimingFenceIndices { -1, -1, -1, -1 };
 	std::array<u32, GpuTimingQueryCount> gpuTimingEpochs {};
+	std::array<float, GpuTimingQueryCount> gpuTimingTargetsMs {};
 	std::size_t gpuTimingReadIndex = 0;
 	std::size_t gpuTimingWriteIndex = 0;
 	std::size_t gpuTimingWaitingCount = 0;
 	bool gpuTimingAvailable = false;
+	bool adaptiveResolutionEnabled = false;
+	float adaptiveResolutionTargetMs = 0.f;
+	adaptive_resolution::Controller adaptiveResolution;
 	vk::CommandBuffer gpuTimingCommandBuffer;
 	double gpuTimestampPeriod = 0.0;
 	u64 gpuTimestampMask = 0;
@@ -335,8 +361,36 @@ private:
 	std::unique_ptr<QuadDrawer> quadRotateDrawer;
 	std::unique_ptr<ShaderManager> shaderManager;
 	std::unique_ptr<VulkanShaderChain> shaderChain;
+	struct FsrPass;
+	std::unique_ptr<FsrPass> fsrPass;
+#ifdef HOLLYCAST_HAVE_FG
+	struct FrameGeneration;
+	std::unique_ptr<FrameGeneration> frameGeneration;
+	std::array<u32, 20> frameGenHud {};
+	std::array<u32, 4> frameGenGeometry {};
+	float frameGenerationMs = 0.f;
+	unsigned frameGenDepthHold = 0;
+#endif
 
+	// The stored image precedes the final quad. Retain its presentation state
+	// for screenshots even if a different comparison profile has been selected.
+	struct FramePresentation
+	{
+		void updateFilter(vk::Extent2D scene, vk::Extent2D texture);
+		vk::Extent2D outputExtent() const { return rotate ? vk::Extent2D(extent.height, extent.width) : extent; }
+		bool needsEasuPass() const { return fsrState == fsr::FrameStatus::Active && filter.detail.sharpness > 0.f; }
+		uint64_t id = 0;
+		vk::Extent2D extent;
+		QuadFilter filter;
+		fsr::FrameStatus fsrState = fsr::FrameStatus::Inactive;
+		QuadVertex vertices[4];
+		vk::ClearColorValue border;
+		bool nearest = false;
+		bool rotate = false;
+	};
+	std::optional<FramePresentation> lastPresentation;
 	struct FrameReadback;
+	std::unique_ptr<FrameReadback> comparisonReadback;
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 	std::unique_ptr<FrameReadback> remotePlayReadback;
 	bool rotateRemotePlayFrame() const;

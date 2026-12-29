@@ -329,6 +329,8 @@ static constexpr MappingEntry dcButtons_src[] = {
 	{ EMU_BTN_SAVESTATE_RAM, Tnop("Save State in RAM") },
 	{ EMU_BTN_BYPASS_KB, Tnop("Bypass Emulated Keyboard") },
 	{ EMU_BTN_SCREENSHOT, Tnop("Save Screenshot") },
+	{ EMU_BTN_GRAPHICS_COMPARE_FLIP, Tnop("Graphics A/B (Flip)") },
+	{ EMU_BTN_GRAPHICS_COMPARE_HOLD, Tnop("Graphics A/B (Hold)") },
 
 	{ EMU_BTN_NONE, nullptr }
 };
@@ -388,6 +390,8 @@ static constexpr MappingEntry arcadeButtons_src[] = {
 	{ EMU_BTN_SAVESTATE_RAM, Tnop("Save State in RAM") },
 	{ EMU_BTN_BYPASS_KB, Tnop("Bypass Emulated Keyboard") },
 	{ EMU_BTN_SCREENSHOT, Tnop("Save Screenshot") },
+	{ EMU_BTN_GRAPHICS_COMPARE_FLIP, Tnop("Graphics A/B (Flip)") },
+	{ EMU_BTN_GRAPHICS_COMPARE_HOLD, Tnop("Graphics A/B (Hold)") },
 
 	{ EMU_BTN_NONE, nullptr }
 };

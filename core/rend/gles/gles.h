@@ -647,6 +647,12 @@ protected:
 	}
 
 	bool renderLastFrame();
+#ifndef LIBRETRO
+	// Owned by the shader chain until the next presentation.
+	GlFramebuffer *comparisonOutput = nullptr;
+	bool comparisonTransformed = false;
+	bool comparisonFull = false;
+#endif
 	void renderVideoRouting();
 	void drawOSD();
 

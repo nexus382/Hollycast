@@ -224,6 +224,9 @@ private:
 	std::unique_ptr<Quad> quad;
 #ifndef LIBRETRO
 	std::unique_ptr<Dx11ShaderChain> shaderChain;
+	ComPtr<ID3D11ShaderResourceView> comparisonOutput;
+	bool comparisonTransformed = false;
+	bool comparisonFull = false;
 #endif
 	ComPtr<ID3D11Buffer> vtxConstants;
 	ComPtr<ID3D11Buffer> pxlConstants;

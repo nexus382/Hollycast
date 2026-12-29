@@ -27,6 +27,9 @@
 #include "pipeline.h"
 #include "shaders.h"
 #include "texture.h"
+#ifdef HOLLYCAST_HAVE_FG
+#include "geometry_motion.h"
+#endif
 
 #include <array>
 #include <memory>
@@ -280,12 +283,17 @@ protected:
 	std::vector<std::unique_ptr<FramebufferAttachment>> colorAttachments;
 	std::unique_ptr<FramebufferAttachment> depthAttachment;
 	bool preserveSceneDepth = false;
+#ifndef LIBRETRO
+	bool fastHud = false;
+	bool protectFrameGenHud = false;
+#endif
 	vk::Extent2D viewport;
 	vk::ImageView secAccumView {};
 
 private:
 	void SortTriangles();
 	void DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count);
+	void DrawPolyIndexed(const vk::CommandBuffer& cmdBuffer, u32 listType, const PolyParam& poly, u32 first, u32 count, bool depthOnly = false);
 	void DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<SortedTriangle>& polys, u32 first, u32 last, bool multipass);
 	void DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const std::vector<PolyParam>& polys, u32 first, u32 last);
 	void DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int count);
@@ -338,6 +346,9 @@ private:
 	void allocateAttachments();
 	void createAttachments(vk::CommandBuffer cmdBuffer);
 
+#ifdef HOLLYCAST_HAVE_FG
+	framegen::GeometryMotion geometryMotion;
+#endif
 	bool stereo = false;
 	bool frameRendered = false;
 	bool hasColor = false;
@@ -449,4 +460,3 @@ public:
 private:
 	vk::Image renderImage;
 };
-

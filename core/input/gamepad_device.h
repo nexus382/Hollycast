@@ -55,6 +55,7 @@ public:
 	static void ResetFastForward();
 	static void ClearFastForwardHold();
 	static void SetFastForwardHoldAllowed(bool allowed);
+	static void ClearGraphicsCompareHold();
 
 	void detectInput(bool combo, input_detected_cb input_changed);
 	void cancel_detect_input() {

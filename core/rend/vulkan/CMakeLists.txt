@@ -50,6 +50,17 @@ else()
             vulkan_shader_chain.h
             vulkan_driver.h
             vulkan_context.cpp
+            adaptive_resolution.h
+            android_power.h
+            fast_hud.h
+            fast_scaling_shader.h
+            framegen_pacing.h
+            fsr_shaders.h
+            fsr_status.h
+            geometry_motion.h
+            portable_framegen.cpp
+            portable_framegen.h
+            portable_framegen_shaders.h
             "${IMGUI_BACKENDS_DIR}/imgui_impl_vulkan.cpp"
             "${IMGUI_BACKENDS_DIR}/imgui_impl_vulkan.h")
     if(ANDROID)

@@ -21,6 +21,14 @@
 */
 #include "vulkan_context.h"
 #include "vulkan_shader_chain.h"
+#include "cfg/final_scaling.h"
+#ifdef HOLLYCAST_HAVE_FG
+#include "portable_framegen.h"
+#include "framegen_pacing.h"
+#include "network/ggpo.h"
+#include <chrono>
+#include "rend/frame_pacer.h"
+#endif
 #include "vulkan_renderer.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
@@ -35,6 +43,7 @@
 #include "ui/mainui.h"
 #include "ui/performance_overlay.h"
 #include "ui/settings_new.h"
+#include "ui/graphics_compare.h"
 #include "ui/shader_preview_layout.h"
 #endif
 #ifdef USE_SDL
@@ -66,8 +75,254 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 #include <set>
 #include <vulkan/vulkan_format_traits.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+
+static std::atomic<fsr::FrameStatus> displayedFsr { fsr::FrameStatus::Inactive };
+static std::atomic<fsr::FrameStatus> capturedFsr { fsr::FrameStatus::Inactive };
+
+fsr::FrameStatus fsr::status()
+{
+	return displayedFsr.load(std::memory_order_relaxed);
+}
+
+fsr::FrameStatus fsr::captureStatus()
+{
+	return capturedFsr.load(std::memory_order_relaxed);
+}
+
+#ifdef HOLLYCAST_HAVE_FG
+namespace framegen
+{
+namespace
+{
+std::atomic<const char *> message { "Waiting for a game frame" };
+std::atomic<float> realRate { 0.f }, generatedRate { 0.f };
+}
+
+const char *status() noexcept
+{
+	return message.load(std::memory_order_relaxed);
+}
+
+Stats stats() noexcept
+{
+	const float real = realRate.load(std::memory_order_relaxed);
+	const float generated = generatedRate.load(std::memory_order_relaxed);
+	return { real, generated, real + generated };
+}
+}
+
+// Diagnostics may repeat a generated image within its presentation pair.
+// Screenshots, recording and the next game tick retain the original scene.
+struct VulkanContext::FrameGeneration
+{
+	using Clock = FrameGenPacing::Clock;
+	using BudgetSample = FrameGenPacing::BudgetSample;
+	PortableFrameGen portable;
+	FrameGenPacing pacing;
+	BudgetSample budgetSample = BudgetSample::None;
+	bool requested = false;
+	bool pendingReal = false;
+	bool midpoint = false;
+	bool useSwappy = false;
+	int sampleSide = -1;
+	bool counting = false;
+	Clock::time_point midpointDue {}, sampleStart {};
+	unsigned realCount = 0, generatedCount = 0;
+	const char *lastReason = nullptr;
+
+	static const char *blockedReason(const VulkanContext& context)
+	{
+		if (!settings.platform.isConsole())
+			return "Dreamcast games only";
+		if (config::RendererType.get() != RenderType::Vulkan)
+			return "Use Vulkan with Per Triangle or Per Strip sorting";
+		if (settings.network.online || ggpo::active())
+			return "Unavailable during online play";
+		if (settings.input.fastForwardMode)
+			return "Unavailable during fast forward";
+		if (config::EmulateFramebuffer || config::StereoSbs || config::Rotate90)
+			return "Disable full framebuffer emulation, side-by-side 3D and rotation";
+		if (postprocess::hasConfiguredShaderSelection() || SettingsNew::shaderLiveTuneActive())
+			return "Disable display shaders";
+		if (!context.SupportsGraphicsCompute())
+			return "Requires a Vulkan graphics queue with compute support";
+		return nullptr;
+	}
+
+	void resetCounters()
+	{
+		sampleStart = {};
+		realCount = generatedCount = 0;
+		framegen::realRate.store(0.f, std::memory_order_relaxed);
+		framegen::generatedRate.store(0.f, std::memory_order_relaxed);
+	}
+
+	void resetTiming()
+	{
+		pendingReal = midpoint = useSwappy = false;
+		budgetSample = BudgetSample::None;
+		portable.setBudgetLimited(false);
+		pacing.reset();
+	}
+
+	void invalidateHistory()
+	{
+		portable.resetHistory();
+	}
+
+	void reset()
+	{
+		resetTiming();
+		invalidateHistory();
+	}
+
+	void release(VulkanContext& context)
+	{
+		resetTiming();
+		portable.release(context);
+		requested = false;
+		lastReason = nullptr;
+		framegen::message.store("Waiting for a game frame", std::memory_order_relaxed);
+	}
+
+	void newFrame(VulkanContext& context)
+	{
+		const int side = framegen::preview();
+		const bool track = config::FrameGeneration || side >= 0;
+		if (requested && !track)
+			release(context);
+		const bool show = track && !gui_is_open() && emu.running();
+		if (show != counting || side != sampleSide)
+		{
+			counting = show;
+			sampleSide = side;
+			resetCounters();
+			if (requested)
+				reset();
+		}
+	}
+
+	vk::ImageView bypass(const char *reason)
+	{
+		if (reason != lastReason)
+		{
+			reset();
+			lastReason = reason;
+			framegen::message.store(reason, std::memory_order_relaxed);
+			INFO_LOG(RENDERER, "Frame generation bypassed: %s", reason);
+		}
+		return {};
+	}
+
+	vk::ImageView generate(VulkanContext& context, vk::Image image, vk::Image depth,
+			vk::ImageView depthView, vk::ImageAspectFlags depthAspects)
+	{
+		if (!counting || graphics_compare::active() || graphics_compare::ownsConfig() || graphics_compare::needsImage())
+		{
+			reset();
+			return {};
+		}
+		requested = true;
+		if (const auto reason = blockedReason(context))
+			return bypass(reason);
+		if (!context.lastPresentation
+				|| context.lastFrameStereoSource != StereoSource::None
+				|| !context.lastFrameExtent.width || !context.lastFrameExtent.height)
+			return bypass("Waiting for a compatible game scene");
+		const float frameMs = context.frameGenerationMs;
+		const auto nativeHz = swappyvk::frameGenerationRefreshRate();
+		const bool native = nativeHz > 0;
+		if (!FrameGenPacing::eligible(frameMs, config::FrameGenMode != 1, config::FrameGenTarget.get(),
+				native ? nativeHz : settings.display.refreshRate, context.fifoPresent || native))
+			return bypass("Check the game frame rate, output limit and display refresh rate");
+		if (native && !FrameGenPacing::swappyCompatible(frameMs, nativeHz))
+			return bypass("Display refresh rate cannot pace both frames evenly");
+		lastReason = nullptr;
+		useSwappy = native;
+		if (pacing.begin(frameMs, Clock::now(), config::FrameGenPacing == 1))
+			invalidateHistory();
+		budgetSample = BudgetSample::None;
+		auto view = portable.execute(context, image, context.lastFrameView, context.lastFrameExtent,
+				depth, depthView, depthAspects, frameMs);
+		if (view)
+			budgetSample = native ? BudgetSample::Swappy : BudgetSample::Software;
+		framegen::message.store(PortableFrameGen::status(), std::memory_order_relaxed);
+		if (!portable.available())
+		{
+			resetTiming();
+			return {};
+		}
+		pendingReal = true;
+		if (!view)
+			return {};
+		const auto due = pacing.midpointDeadline(Clock::now());
+		if (!due && !native)
+		{
+			framegen::message.store("Late midpoint skipped to keep the game responsive", std::memory_order_relaxed);
+			return {};
+		}
+		midpointDue = due.value_or(Clock::time_point {});
+		midpoint = true;
+		return view;
+	}
+
+	void waitForSlot(Clock::time_point deadline)
+	{
+		if (useSwappy)
+			return;
+		const auto now = Clock::now();
+		if (now < deadline)
+			FramePacer::waitUntil(deadline);
+		else if (budgetSample == BudgetSample::Software)
+			pacing.recordReady(now, deadline);
+	}
+
+	void presentMidpoint(VulkanContext& context)
+	{
+		waitForSlot(midpointDue);
+		context.renderDone = false;
+		const auto result = swappyvk::present(context.presentQueue, vk::PresentInfoKHR(1,
+				&*context.renderCompleteSemaphores[context.currentImage], 1, &*context.swapChain, &context.currentImage),
+				pacing.outputIntervalNs());
+		if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR)
+			throw InvalidVulkanContext();
+		performance_overlay::recordPresentedFrame();
+		pacing.presentedMidpoint(Clock::now());
+		++generatedCount;
+		midpoint = false;
+	}
+
+	void presentedReal()
+	{
+		const auto now = Clock::now();
+		if (pendingReal)
+		{
+			pacing.presentedReal(now, budgetSample);
+			if (budgetSample != BudgetSample::None)
+				portable.setBudgetLimited(pacing.budgetLimited());
+		}
+		pendingReal = false;
+		if (sampleStart == Clock::time_point {})
+		{
+			sampleStart = now;
+			generatedCount = 0;
+			return;
+		}
+		++realCount;
+		const auto elapsed = std::chrono::duration<float>(now - sampleStart).count();
+		if (elapsed >= 0.5f)
+		{
+			framegen::realRate.store(realCount / elapsed, std::memory_order_relaxed);
+			framegen::generatedRate.store(generatedCount / elapsed, std::memory_order_relaxed);
+			sampleStart = now;
+			realCount = generatedCount = 0;
+		}
+	}
+};
+#endif
 
 void ReInitOSD();
 
@@ -181,13 +436,9 @@ bool VulkanContext::InitInstance(const char** extensions, uint32_t extensions_co
 		}
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(vkGetInstanceProcAddr);
 #endif
-		bool vulkan11 = false;
-		if (VULKAN_HPP_DEFAULT_DISPATCHER.vkEnumerateInstanceVersion != nullptr)
-		{
-			const u32 apiVersion = vk::enumerateInstanceVersion();
-
-			vulkan11 = (apiVersion >= VK_API_VERSION_1_1);
-		}
+		const u32 loaderVersion = VULKAN_HPP_DEFAULT_DISPATCHER.vkEnumerateInstanceVersion != nullptr
+				? vk::enumerateInstanceVersion() : VK_API_VERSION_1_0;
+		const bool vulkan11 = loaderVersion >= VK_API_VERSION_1_1;
 
 		vk::ApplicationInfo applicationInfo("Flycast", 1, "Flycast", 1, vulkan11 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0);
 		std::vector<const char *> vext;
@@ -256,9 +507,7 @@ bool VulkanContext::InitInstance(const char** extensions, uint32_t extensions_co
 			}
 		}
 #endif
-		vk::InstanceCreateInfo instanceCreateInfo(instanceFlags, &applicationInfo, layer_names, vext);
-		// create a UniqueInstance
-		instance = vk::createInstanceUnique(instanceCreateInfo);
+			instance = vk::createInstanceUnique(vk::InstanceCreateInfo(instanceFlags, &applicationInfo, layer_names, vext));
 
 #if VULKAN_HPP_DISPATCH_LOADER_DYNAMIC == 1
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(*instance);
@@ -339,8 +588,10 @@ bool VulkanContext::InitInstance(const char** extensions, uint32_t extensions_co
 		storageBufferAlignment = properties.limits.minStorageBufferOffsetAlignment;
 		maxStorageBufferRange = properties.limits.maxStorageBufferRange;
 		maxSamplerAnisotropy =  properties.limits.maxSamplerAnisotropy;
+		maxSamplerLodBias = properties.limits.maxSamplerLodBias;
 		vendorID = properties.vendorID;
-		NOTICE_LOG(RENDERER, "Vulkan API %s. Device %s", vulkan11 ? "1.1" : "1.0", properties.deviceName.data());
+		NOTICE_LOG(RENDERER, "Vulkan API %u.%u. Device %s", VK_API_VERSION_MAJOR(applicationInfo.apiVersion),
+				VK_API_VERSION_MINOR(applicationInfo.apiVersion), properties.deviceName.data());
 
 		vk::FormatProperties formatProperties = physicalDevice.getFormatProperties(vk::Format::eR5G5B5A1UnormPack16);
 		if ((formatProperties.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage)
@@ -433,10 +684,27 @@ bool VulkanContext::InitDevice()
 						qfp.queueCount, vk::to_string(qfp.queueFlags).c_str(), qfp.minImageTransferGranularity.width, qfp.minImageTransferGranularity.height,
 						qfp.minImageTransferGranularity.depth); });
 #endif
-		// get the first index into queueFamiliyProperties which supports graphics
+		// Never query presentation on an out-of-range queue family.
 		graphicsQueueIndex = (u32)std::distance(queueFamilyProperties.begin(),
 				std::find_if(queueFamilyProperties.begin(), queueFamilyProperties.end(),
 						[](vk::QueueFamilyProperties const& qfp) { return qfp.queueFlags & vk::QueueFlagBits::eGraphics; }));
+		if (graphicsQueueIndex == queueFamilyProperties.size())
+			return false;
+#ifdef HOLLYCAST_HAVE_FG
+		// Prefer a combined graphics/compute/present family when available.
+		// Leave ordinary queue selection unchanged when the portable
+		// provider is not requested at device creation.
+		if (framegen::enabled())
+		{
+			const auto required = vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute;
+			for (u32 i = graphicsQueueIndex; i < queueFamilyProperties.size(); ++i)
+				if ((queueFamilyProperties[i].queueFlags & required) == required && physicalDevice.getSurfaceSupportKHR(i, GetSurface()))
+				{
+					graphicsQueueIndex = i;
+					break;
+				}
+		}
+#endif
 
 		// determine a queueFamilyIndex that supports present
 		// first check if the graphicsQueueFamilyIndex is good enough
@@ -467,7 +735,7 @@ bool VulkanContext::InitDevice()
 				}
 			}
 		}
-		if (graphicsQueueIndex == queueFamilyProperties.size() || presentQueueIndex == queueFamilyProperties.size()) {
+		if (presentQueueIndex == queueFamilyProperties.size()) {
 			ERROR_LOG(RENDERER, "Could not find a queue for graphics or present");
 			return false;
 		}
@@ -549,6 +817,10 @@ bool VulkanContext::InitDevice()
 			NOTICE_LOG(RENDERER, "VK_GOOGLE_display_timing supported");
 #endif
 
+		// The edge sampler can use triangle coordinates on Vulkan 1.1+
+		// devices. Plain derivatives still work on devices without them.
+		barycentricsSupported = physicalDeviceProperties.apiVersion >= VK_API_VERSION_1_1
+				&& tryAddDeviceExtension(vk::KHRFragmentShaderBarycentricExtensionName);
 		dynamicLocalReadSupported = tryAddDeviceExtension(vk::KHRCreateRenderpass2ExtensionName)
 				&& tryAddDeviceExtension(vk::KHRDepthStencilResolveExtensionName)
 				&& tryAddDeviceExtension(vk::KHRDynamicRenderingExtensionName)
@@ -558,6 +830,7 @@ bool VulkanContext::InitDevice()
 
 		vk::StructureChain<
 			vk::PhysicalDeviceFeatures2,
+			vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_REMOTE_PLAY) && defined(HOLLYCAST_HAVE_WEBRTC)
 			vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR,
 #endif
@@ -569,6 +842,8 @@ bool VulkanContext::InitDevice()
 
 		vk::PhysicalDeviceFeatures2& featuresChain = featuresChainHelper.get();
 		vk::PhysicalDeviceFeatures& features = featuresChain.features;
+		if (!barycentricsSupported)
+			featuresChainHelper.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
 
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_REMOTE_PLAY) && defined(HOLLYCAST_HAVE_WEBRTC)
 		const bool swapchainMaintenance = physicalDeviceProperties.apiVersion >= VK_API_VERSION_1_1
@@ -605,6 +880,8 @@ bool VulkanContext::InitDevice()
 			physicalDevice.getFeatures(&features);
 		}
 
+		barycentricsSupported = barycentricsSupported
+				&& featuresChainHelper.get<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>().fragmentShaderBarycentric;
 		if (provokingVertexSupported)
 		{
 			provokingVertexSupported &= provokingVertexFeatures.provokingVertexLast;
@@ -635,18 +912,21 @@ bool VulkanContext::InitDevice()
 
 		// create a UniqueDevice
 		float queuePriority = 1.0f;
-		vk::DeviceQueueCreateInfo deviceQueueCreateInfo(vk::DeviceQueueCreateFlags(), graphicsQueueIndex, 1, &queuePriority);
+		std::vector<vk::DeviceQueueCreateInfo> queues;
+		queues.emplace_back(vk::DeviceQueueCreateFlags(), graphicsQueueIndex, 1, &queuePriority);
+		if (presentQueueIndex != graphicsQueueIndex)
+			queues.emplace_back(vk::DeviceQueueCreateFlags(), presentQueueIndex, 1, &queuePriority);
 
 		if (getPhysicalDeviceProperties2Supported)
 		{
-			vk::DeviceCreateInfo deviceCreateInfo(vk::DeviceCreateFlags(), deviceQueueCreateInfo,
+			vk::DeviceCreateInfo deviceCreateInfo(vk::DeviceCreateFlags(), queues,
 				nullptr, enabledExtensions);
 			deviceCreateInfo.pNext = &featuresChain;
 			device = physicalDevice.createDeviceUnique(deviceCreateInfo);
 		}
 		else
 		{
-			device = physicalDevice.createDeviceUnique(vk::DeviceCreateInfo(vk::DeviceCreateFlags(), deviceQueueCreateInfo,
+			device = physicalDevice.createDeviceUnique(vk::DeviceCreateInfo(vk::DeviceCreateFlags(), queues,
 				nullptr, enabledExtensions, &features));
 		}
 
@@ -784,17 +1064,19 @@ void VulkanContext::CreateSwapChain()
 	try
 	{
 		device->waitIdle();
+		comparisonReadback.reset();
+		fsrPass.reset();
+#ifdef HOLLYCAST_HAVE_FG
+		// Provider-owned descriptors and fences belong to this swapchain.
+		if (frameGeneration->requested)
+			frameGeneration->release(*this);
+#endif
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 		ResetRemotePlayCapture();
 #endif
 
-		if (!drawFences.empty())
-		{
-			std::vector<vk::Fence> allFences = vk::uniqueToRaw(drawFences);
-			vk::Result res = device->waitForFences(allFences, true, UINT64_MAX);
-			if (res != vk::Result::eSuccess)
-				WARN_LOG(RENDERER, "VulkanContext::CreateSwapChain: waitForFences failed %d", (int)res);
-		}
+		// The device is idle. A rejected submission may have reset its fence
+		// without submitting any work to signal it.
 		inFlightObjects.clear();
 		ResetGpuTiming();
 		overlay->Term();
@@ -881,6 +1163,7 @@ void VulkanContext::CreateSwapChain()
 					swapchainPresentMode = vk::PresentModeKHR::eMailbox;
 				}
 			}
+			fifoPresent = swapchainPresentMode == vk::PresentModeKHR::eFifo;
 #ifndef SWAPPY
 			if (swapOnVSync && !variableRefresh && config::DupeFrames && settings.display.refreshRate > 60.f)
 				swapInterval = settings.display.refreshRate / 60.f;
@@ -1100,10 +1383,15 @@ bool VulkanContext::recreateSwapChainIfNeeded()
 		return false;
 }
 
-void VulkanContext::NewFrame()
+void VulkanContext::NewFrame(bool completingPair)
 {
-	recreateSwapChainIfNeeded();
-	if (!IsValid())
+#ifdef HOLLYCAST_HAVE_FG
+	frameGeneration->newFrame(*this);
+#endif
+	if (comparisonReadback && !graphics_compare::active())
+		comparisonReadback.reset();
+	const bool replaced = recreateSwapChainIfNeeded();
+	if (!IsValid() || (replaced && completingPair))
 		throw InvalidVulkanContext();
 	vk::Result res = device->acquireNextImageKHR(*swapChain, UINT64_MAX, *imageAcquiredSemaphores[currentSemaphore], nullptr, &currentImage);
 	if (res != vk::Result::eSuccess)
@@ -1129,6 +1417,8 @@ void VulkanContext::BeginRenderPass()
 {
 	if (!IsValid())
 		return;
+	if (fsrPass || config::fsrSelected())
+		PrepareFSR();
 	const std::array<vk::ClearValue, 2> clear_colors = { getBorderColor(), vk::ClearDepthStencilValue{ 0.f, 0 } };
 	vk::CommandBuffer commandBuffer = *commandBuffers[currentImage];
 	commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(*renderPass, *framebuffers[currentImage], vk::Rect2D({0, 0}, {width, height}), clear_colors),
@@ -1157,7 +1447,11 @@ void VulkanContext::EndFrame(vk::CommandBuffer overlayCmdBuffer)
 		encoderSurface.reset();
 	}
 #endif
-	if (lastFrameView && remoteplay::capturePresentedFrame([&] { graphicsQueue.submit(submitInfo, vk::Fence{}); }))
+	if (lastFrameView
+#ifdef HOLLYCAST_HAVE_FG
+			&& !frameGeneration->midpoint
+#endif
+			&& remoteplay::capturePresentedFrame([&] { graphicsQueue.submit(submitInfo, vk::Fence{}); }))
 		graphicsQueue.submit({}, *drawFences[currentImage]);
 	else
 #endif
@@ -1205,15 +1499,20 @@ void VulkanContext::pollGpuTiming()
 			// be narrower than the 64-bit query result even on a 64-bit host.
 			const u64 ticks = (timestamps[1] - timestamps[0]) & gpuTimestampMask;
 			const double nanoseconds = static_cast<double>(ticks) * gpuTimestampPeriod;
+			if (adaptiveResolutionEnabled && gpuTimingTargetsMs[gpuTimingReadIndex] > 0.f)
+				adaptiveResolution.observe(static_cast<float>(nanoseconds / 1e6), gpuTimingTargetsMs[gpuTimingReadIndex]);
 			performance_overlay::recordGpuTimingSample(
 				static_cast<std::uint64_t>(nanoseconds), gpuTimingEpochs[gpuTimingReadIndex]);
 		}
 		else
 		{
 			gpuTimingAvailable = false;
+			adaptiveResolutionEnabled = false;
+			adaptiveResolution.reset();
 			performance_overlay::setGpuTimingSupported(false);
 		}
 		gpuTimingFenceIndices[gpuTimingReadIndex] = -1;
+		gpuTimingTargetsMs[gpuTimingReadIndex] = 0.f;
 		gpuTimingReadIndex = (gpuTimingReadIndex + 1) % GpuTimingQueryCount;
 		--gpuTimingWaitingCount;
 	}
@@ -1223,7 +1522,7 @@ void VulkanContext::pollGpuTiming()
 void VulkanContext::BeginGpuTiming(vk::CommandBuffer commandBuffer)
 {
 #ifndef LIBRETRO
-	if (!performance_overlay::isGpuTimingRequested())
+	if (!adaptiveResolutionEnabled && !performance_overlay::isGpuTimingRequested())
 		return;
 	performance_overlay::setGpuTimingSupported(gpuTimingAvailable);
 	// An unfinished pair still belongs to its recorded command buffer.
@@ -1234,6 +1533,7 @@ void VulkanContext::BeginGpuTiming(vk::CommandBuffer commandBuffer)
 
 	const std::uint32_t firstQuery = static_cast<std::uint32_t>(gpuTimingWriteIndex * 2);
 	gpuTimingEpochs[gpuTimingWriteIndex] = performance_overlay::getGpuTimingEpoch();
+	gpuTimingTargetsMs[gpuTimingWriteIndex] = adaptiveResolutionEnabled ? adaptiveResolutionTargetMs : 0.f;
 	commandBuffer.resetQueryPool(*gpuTimingQueryPool, firstQuery, 2);
 	commandBuffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *gpuTimingQueryPool, firstQuery);
 	gpuTimingCommandBuffer = commandBuffer;
@@ -1259,14 +1559,43 @@ void VulkanContext::EndGpuTiming(vk::CommandBuffer commandBuffer)
 #endif
 }
 
+bool VulkanContext::ConfigureAdaptiveResolution(bool enabled, float targetMs, int minimumPercent)
+{
+	if (!enabled && !adaptiveResolutionEnabled)
+		return false;
+	if (!enabled || !std::isfinite(targetMs) || targetMs <= 0.f || !gpuTimingAvailable || !gpuTimingQueryPool)
+	{
+		adaptiveResolutionEnabled = false;
+		adaptiveResolutionTargetMs = 0.f;
+		adaptiveResolution.reset();
+		gpuTimingTargetsMs.fill(0.f);
+		return false;
+	}
+	if (adaptiveResolutionTargetMs != targetMs)
+	{
+		// Pending queries from a different cadence still belong to the
+		// overlay, but must not influence the new resolution budget.
+		gpuTimingTargetsMs.fill(0.f);
+		adaptiveResolution.reset();
+	}
+	adaptiveResolution.setMinimumPercent(minimumPercent);
+	adaptiveResolutionTargetMs = targetMs;
+	adaptiveResolutionEnabled = true;
+	return true;
+}
+
 void VulkanContext::ResetGpuTiming()
 {
 	gpuTimingFenceIndices.fill(-1);
 	gpuTimingEpochs.fill(0);
+	gpuTimingTargetsMs.fill(0.f);
 	gpuTimingReadIndex = 0;
 	gpuTimingWriteIndex = 0;
 	gpuTimingWaitingCount = 0;
 	gpuTimingCommandBuffer = nullptr;
+	adaptiveResolutionEnabled = false;
+	adaptiveResolutionTargetMs = 0.f;
+	adaptiveResolution.reset();
 	performance_overlay::setGpuTimingSupported(false);
 }
 
@@ -1276,10 +1605,28 @@ void VulkanContext::Present() noexcept
 	{
 		try {
 			DoSwapAutomation();
-			mainui_wait_for_frame();
-			vk::Result res = swappyvk::present(presentQueue, vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentImage]), 1, &(*swapChain), &currentImage));
+			u64 outputIntervalNs = 0;
+#ifdef HOLLYCAST_HAVE_FG
+			const auto deadline = frameGeneration->pacing.realDeadline();
+			const bool pairedFrame = frameGeneration->pendingReal && deadline != FrameGeneration::Clock::time_point {};
+			// Swappy applies the interval to the following present. Arm it on
+			// a successful history seed so the first midpoint gets half a slot.
+			if (pairedFrame || (frameGeneration->pendingReal && frameGeneration->useSwappy))
+				outputIntervalNs = frameGeneration->pacing.outputIntervalNs();
+			if (pairedFrame)
+				frameGeneration->waitForSlot(deadline);
+			else
+#endif
+				mainui_wait_for_frame();
+			vk::Result res = swappyvk::present(presentQueue, vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentImage]), 1, &(*swapChain), &currentImage), outputIntervalNs);
 			if (res == vk::Result::eSuccess || res == vk::Result::eSuboptimalKHR)
+			{
 				performance_overlay::recordPresentedFrame();
+#ifdef HOLLYCAST_HAVE_FG
+				if (frameGeneration->counting)
+					frameGeneration->presentedReal();
+#endif
+			}
 #if defined(VK_USE_PLATFORM_METAL_EXT) || defined(__APPLE__)
 			// presentKHR lists eSuboptimalKHR as a success code so it is
 			// returned rather than thrown. Treat it as a request to
@@ -1294,6 +1641,9 @@ void VulkanContext::Present() noexcept
 #endif
 #ifndef SWAPPY
 			if (lastFrameView && IsValid() && !gui_is_open() && !mainui_frame_pacing_active()
+#ifdef HOLLYCAST_HAVE_FG
+					&& !pairedFrame
+#endif
 					&& swapOnVSync && !variableRefresh && config::DupeFrames)
 			{
 				const int interval = swapInterval * gameSwapInterval;
@@ -1363,14 +1713,213 @@ static std::array<float, 2> stereoEyeClamp(u32 packedWidth, unsigned eye)
 	return { eye * 0.5f + halfTexel, (eye + 1) * 0.5f - halfTexel };
 }
 
+static fsr::FrameStatus spatialScaleStatus(vk::Extent2D input, vk::Extent2D output)
+{
+	if (postprocess::hasConfiguredShaderSelection() || SettingsNew::shaderLiveTuneActive())
+		return fsr::FrameStatus::DisplayShader;
+	if (config::StereoSbs)
+		return fsr::FrameStatus::Unsupported;
+	if (!input.width || !input.height || input == output || input.width > output.width || input.height > output.height)
+		return fsr::FrameStatus::NoUpscale;
+	return fsr::FrameStatus::Active;
+}
+
+bool VulkanContext::FastUpscales(vk::Extent2D input, float aspectRatio) const
+{
+	return spatialScaleStatus(input, getPresentRect(width, height, aspectRatio).extent) == fsr::FrameStatus::Active;
+}
+
+// RCAS needs the four adjacent *upscaled* pixels. Render EASU once at the
+// unrotated game viewport, retaining the original image for other profiles.
+// All reads and writes are on the graphics queue. The incoming dependency
+// lets successive frames share one attachment instead of one per swap image.
+struct VulkanContext::FsrPass final : Deletable
+{
+	FsrPass(VulkanContext& context, vk::Extent2D output)
+		: extent(output), attachment(context.physicalDevice, *context.device) {}
+
+	void init(VulkanContext& context)
+	{
+		constexpr auto format = vk::Format::eR8G8B8A8Unorm;
+		attachment.Init(extent.width, extent.height, format,
+				vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled, "FSR 1 EASU");
+		const vk::AttachmentDescription color({}, format, vk::SampleCountFlagBits::e1,
+				vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eStore,
+				vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
+				vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal);
+		const vk::AttachmentReference reference(0, vk::ImageLayout::eColorAttachmentOptimal);
+		const vk::SubpassDescription subpass({}, vk::PipelineBindPoint::eGraphics, nullptr, reference, nullptr, nullptr);
+		constexpr auto fragment = vk::PipelineStageFlagBits::eFragmentShader;
+		constexpr auto output = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		constexpr auto read = vk::AccessFlagBits::eShaderRead;
+		constexpr auto write = vk::AccessFlagBits::eColorAttachmentWrite;
+		const std::array<vk::SubpassDependency, 2> dependencies {{
+			{ VK_SUBPASS_EXTERNAL, 0, fragment | output, fragment | output, read | write, read | write },
+			{ 0, VK_SUBPASS_EXTERNAL, output, fragment, write, read }
+		}};
+		renderPass = context.device->createRenderPassUnique(vk::RenderPassCreateInfo({}, color, subpass, dependencies));
+		const auto view = attachment.GetImageView();
+		framebuffer = context.device->createFramebufferUnique(vk::FramebufferCreateInfo({}, *renderPass, view,
+				extent.width, extent.height, 1));
+		pipeline.Init(context.shaderManager.get(), *renderPass, 0);
+		drawer.Init(&pipeline);
+	}
+
+	vk::ImageView view(uint64_t id, vk::Extent2D output) const
+	{
+		return sourceId == id && extent == output && !failed ? attachment.GetImageView() : vk::ImageView{};
+	}
+
+	static vk::ImageView prepare(std::unique_ptr<FsrPass>& pass, VulkanContext& context,
+			vk::CommandBuffer cmd, vk::ImageView input, uint64_t id, vk::Extent2D output)
+	{
+		if (pass && pass->extent != output)
+			context.addToFlight(pass.release());
+		if (pass && (pass->failed || pass->sourceId == id))
+			return pass->view(id, output);
+		bool recording = false;
+		try {
+			if (!pass)
+			{
+				pass = std::make_unique<FsrPass>(context, output);
+				pass->init(context);
+			}
+			pass->drawer.PrepareFrame(context.GetCurrentImageIndex());
+			QuadFilter easu;
+			easu.scaling = config::fsrFinalScaling;
+			if (!pass->pipeline.BindPipeline(cmd, easu))
+			{
+				pass->failed = true;
+				return {};
+			}
+			const vk::Rect2D rect({0, 0}, output);
+			cmd.beginRenderPass(vk::RenderPassBeginInfo(*pass->renderPass, *pass->framebuffer, rect),
+					vk::SubpassContents::eInline);
+			recording = true;
+			cmd.setViewport(0, vk::Viewport(0, 0, output.width, output.height));
+			cmd.setScissor(0, rect);
+			pass->drawer.Draw(cmd, input, nullptr, true, nullptr, QuadDrawer::UnclampedU, easu);
+			cmd.endRenderPass();
+			pass->sourceId = id;
+			return pass->attachment.GetImageView();
+		} catch (const std::exception& e) {
+			if (recording)
+				cmd.endRenderPass();
+			if (pass)
+				pass->failed = true;
+			WARN_LOG(RENDERER, "Vulkan FSR 1 unavailable: %s", e.what());
+			return {};
+		}
+	}
+
+	const vk::Extent2D extent;
+	uint64_t sourceId = 0;
+	bool failed = false;
+	FramebufferAttachment attachment;
+	vk::UniqueRenderPass renderPass;
+	vk::UniqueFramebuffer framebuffer;
+	QuadPipeline pipeline { true };
+	QuadDrawer drawer;
+};
+
+void VulkanContext::PrepareFSR()
+{
+	if (lastFrameView && lastPresentation && config::fsrSelected()
+			&& config::FSRSharpness.get() > 0)
+	{
+		auto output = getPresentRect(width, height, lastFrameSourceAR).extent;
+		if (config::Rotate90)
+			std::swap(output.width, output.height);
+		if (spatialScaleStatus(lastFrameExtent, output) == fsr::FrameStatus::Active)
+		{
+			FsrPass::prepare(fsrPass, *this, GetCurrentCommandBuffer(), lastFrameView, lastPresentation->id, output);
+			return;
+		}
+	}
+	if (fsrPass)
+		addToFlight(fsrPass.release());
+}
+
+static QuadFilter getFinalFilter(vk::Extent2D scene, vk::Extent2D texture, vk::Extent2D output)
+{
+	QuadFilter filter;
+	// An exact fit needs no resampling, even with edge or detail filters.
+	if (texture != output)
+	{
+		const int scaling = config::FinalScaling;
+		filter.scaling = scaling == 1 || scaling == 2 ? scaling : 0;
+		filter.antiRinging = config::FinalAntiRinging;
+		// A reduced comparison preview must still reconstruct at the game's
+		// display scale. Fragment derivatives would use the preview size.
+		filter.footprint = { float(texture.width) / output.width, float(texture.height) / output.height };
+	}
+	auto& detail = filter.detail;
+	detail.sharpening = std::clamp(config::FinalSharpening.get(), 0, 3);
+	detail.edgeAA = std::clamp(config::FinalEdgeAA.get(), 0, 100) * 0.01f;
+	if (detail.sharpening != 0)
+	{
+		detail.sharpness = std::clamp(config::FinalSharpness.get(), 0, 100) * 0.01f;
+		if (detail.sharpening == 3 && detail.sharpness > 0.f)
+		{
+			// Ordinary scaling eases off at native resolution and below.
+			const float scale = std::min(float(output.width) / scene.width, float(output.height) / scene.height);
+			detail.sharpness *= std::min(1.f, scale * 0.5f);
+		}
+	}
+	return filter;
+}
+
+void VulkanContext::FramePresentation::updateFilter(vk::Extent2D scene, vk::Extent2D texture)
+{
+	fsrState = fsr::FrameStatus::Inactive;
+	const auto output = outputExtent();
+	if (config::fastSelected())
+	{
+		filter = {};
+		if (spatialScaleStatus(texture, output) == fsr::FrameStatus::Active)
+		{
+			filter.scaling = config::fastFinalScaling;
+			filter.detail.sharpness = std::clamp(config::FastSharpness.get(), 0, 100) * 0.01f;
+			filter.detail.edgeAA = std::clamp(config::FinalEdgeAA.get(), 0, 100) * 0.01f;
+			nearest = false;
+		}
+		else
+			nearest = !config::LinearInterpolation
+					&& !config::fractionalFinalScale(texture.width, texture.height, output.width, output.height);
+		return;
+	}
+	if (config::fsrSelected())
+	{
+		fsrState = spatialScaleStatus(texture, output);
+		filter = {};
+		if (fsrState == fsr::FrameStatus::Active)
+		{
+			filter.scaling = config::fsrFinalScaling;
+			filter.detail.sharpness = std::clamp(config::FSRSharpness.get(), 0, 100) * 0.01f;
+		}
+		// The FSR kernels always use point taps. Keep Auto interpolation
+		// ready for native sizes, downscaling and optional pipeline failure.
+		nearest = !config::LinearInterpolation
+				&& !config::fractionalFinalScale(texture.width, texture.height, output.width, output.height);
+		return;
+	}
+	filter = getFinalFilter(scene, texture, output);
+	const bool fractional = config::FinalScaling == config::automaticFinalScaling
+			&& config::fractionalFinalScale(texture.width, texture.height, output.width, output.height);
+	nearest = !config::LinearInterpolation && !fractional && filter.scaling == 0;
+}
+
 void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
 		bool presentationTransformApplied, bool fullPresentation, bool precomposed)
 {
+	if (lastPresentation)
+		lastPresentation->extent = vk::Extent2D{};
 	const bool packed = lastFrameStereoSource == StereoSource::Packed;
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	PrepareStereoPresentation();
 	if (LastFrameIsStereoSbs())
 	{
+		displayedFsr.store(config::fsrSelected() ? fsr::FrameStatus::Unsupported : fsr::FrameStatus::Inactive, std::memory_order_relaxed);
 		DrawStereoFrame(imageView, extent, aspectRatio, packed);
 		return;
 	}
@@ -1378,7 +1927,7 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 	ClearMouseStereoViewport();
 #endif
-	const vk::Rect2D contentRect = getPresentRect(width, height, aspectRatio);
+	vk::Rect2D contentRect = getPresentRect(width, height, aspectRatio);
 	const vk::Rect2D presentRect = fullPresentation ? getPresentRect(width, height, aspectRatio, true) : contentRect;
 	const u32 sourceWidth = packed ? extent.width / 2 : extent.width;
 	if (sourceWidth == 0 || extent.height == 0 || presentRect.extent.width == 0 || presentRect.extent.height == 0)
@@ -1393,7 +1942,6 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 	if (!precomposed) {
 		float shiftX, shiftY;
 		getVideoShift(shiftX, shiftY);
-		// The guest shift is relative to the source image and follows its rotation.
 		shiftX /= sourceWidth;
 		shiftY /= extent.height;
 		if (presentationTransformApplied && config::Rotate90) {
@@ -1418,21 +1966,63 @@ void VulkanContext::DrawFrame(vk::ImageView imageView, const vk::Extent2D& exten
 
 	const bool rotate = precomposed ? lastFramePrecomposedRotation : config::Rotate90.get();
 	const bool rotateAtPresentation = rotate && !presentationTransformApplied;
-	if (rotateAtPresentation)
-		quadRotatePipeline->BindPipeline(commandBuffer);
-	else
-		quadPipeline->BindPipeline(commandBuffer);
+	if (lastPresentation)
+	{
+		auto& frame = *lastPresentation;
+		frame.extent = presentRect.extent;
+		frame.rotate = rotateAtPresentation;
+		frame.updateFilter(extent, lastFrameExtent);
+		frame.border = getBorderColor();
+		std::copy_n(vtx, 4, frame.vertices);
+		if (frame.needsEasuPass())
+		{
+			const auto upscaled = fsrPass ? fsrPass->view(frame.id, frame.outputExtent()) : vk::ImageView{};
+			if (upscaled)
+				imageView = upscaled;
+			else
+			{
+				frame.filter = {};
+				frame.fsrState = fsr::FrameStatus::Unavailable;
+			}
+		}
+	}
+	const auto& filter = lastPresentation ? lastPresentation->filter : QuadDrawer::Unfiltered;
+	if (!(rotateAtPresentation ? *quadRotatePipeline : *quadPipeline).BindPipeline(commandBuffer, filter)
+			&& lastPresentation)
+	{
+		lastPresentation->filter = {};
+		if (lastPresentation->fsrState == fsr::FrameStatus::Active)
+		{
+			imageView = lastFrameView;
+			lastPresentation->fsrState = fsr::FrameStatus::Unavailable;
+		}
+		else
+			lastPresentation->nearest = !config::LinearInterpolation;
+	}
+	auto fsrState = lastPresentation ? lastPresentation->fsrState : fsr::FrameStatus::Inactive;
+	if (!lastPresentation && config::fsrSelected())
+		fsrState = postprocess::hasConfiguredShaderSelection() || SettingsNew::shaderLiveTuneActive()
+				? fsr::FrameStatus::DisplayShader : fsr::FrameStatus::Unsupported;
+	if (fsrState != fsr::status())
+	{
+		displayedFsr.store(fsrState, std::memory_order_relaxed);
+		if (fsrState == fsr::FrameStatus::Active)
+			INFO_LOG(RENDERER, "Vulkan FSR 1 EASU %ux%u -> %ux%u, RCAS %.0f%%", sourceWidth, extent.height,
+					presentRect.extent.width, presentRect.extent.height, filter.detail.sharpness * 100.f);
+	}
+	const bool nearest = lastPresentation ? lastPresentation->nearest : !config::LinearInterpolation;
 
 #ifndef LIBRETRO
 	performance_overlay::recordOutputViewport(presentRect.extent.width, presentRect.extent.height);
+	if (graphics_compare::needsImage())
+		graphics_compare::setFrameDimensions(sourceWidth, extent.height, contentRect.extent.width, contentRect.extent.height);
 #endif
 	vk::Viewport viewport(static_cast<float>(presentRect.offset.x), static_cast<float>(presentRect.offset.y),
 			static_cast<float>(presentRect.extent.width), static_cast<float>(presentRect.extent.height));
 	commandBuffer.setViewport(0, viewport);
 	commandBuffer.setScissor(0, presentRect);
-	const bool nearest = !config::LinearInterpolation;
 	const auto uClamp = packed && !nearest ? stereoEyeClamp(extent.width, 0) : QuadDrawer::UnclampedU;
-	(rotateAtPresentation ? *quadRotateDrawer : *quadDrawer).Draw(commandBuffer, imageView, vtx, nearest, nullptr, uClamp);
+	(rotateAtPresentation ? *quadRotateDrawer : *quadDrawer).Draw(commandBuffer, imageView, vtx, nearest, nullptr, uClamp, filter);
 }
 
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
@@ -1583,11 +2173,45 @@ void VulkanContext::DrawOverlay(float scaling, bool vmu, bool crosshair)
 
 extern Renderer *renderer;
 
+#ifdef HOLLYCAST_HAVE_FG
+void VulkanContext::SetFrameGenerationTime(float milliseconds)
+{
+	frameGenerationMs = milliseconds;
+	// Auto bypasses 60 Hz scenes. Let those use transient depth, but avoid
+	// replacing the attachment every time there is a short cadence change.
+	if (!framegen::enabled())
+		frameGenDepthHold = 0;
+	else if (FrameGenPacing::eligible(milliseconds, config::FrameGenMode != 1, config::FrameGenTarget.get(), 0, false))
+		frameGenDepthHold = 30;
+	else if (frameGenDepthHold)
+		--frameGenDepthHold;
+}
+
+bool VulkanContext::WantsFrameGenGeometry() const
+{
+	if (!frameGenDepthHold || framegen::portableQuality() == 0 || !frameGeneration->portable.available()
+			|| frameGeneration->portable.isBudgetLimited() || !frameGeneration->counting)
+		return false;
+	return !FrameGeneration::blockedReason(*this) && !graphics_compare::active()
+			&& !graphics_compare::ownsConfig() && !graphics_compare::needsImage();
+}
+#endif
+
 bool VulkanContext::ShouldPreserveSceneDepth() const
 {
+#ifdef HOLLYCAST_HAVE_FG
+	if (framegen::enabled() && CanSampleDepth() && !gui_is_open()
+			&& !graphics_compare::active() && !graphics_compare::ownsConfig() && !graphics_compare::needsImage()
+			&& !FrameGeneration::blockedReason(*this))
+	{
+		// Keep the attachment stable when the adaptive budget changes.
+		return frameGenDepthHold && framegen::portableQuality() > 0 && frameGeneration->portable.available();
+	}
+#endif
 	return shaderChain && CanSampleDepth() && !config::EmulateFramebuffer
 			&& postprocess::hasConfiguredShaderSelection();
 }
+
 
 bool VulkanContext::HikaruShaderNeedsSceneDepth() const
 {
@@ -1600,8 +2224,16 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 	lastFrameView = imageView;
 	lastFrameSourceExtent = extent;
 	lastFrameSourceAR = aspectRatio;
-	if (image || !imageView)
+	if (!imageView)
+		displayedFsr.store(fsr::FrameStatus::Inactive, std::memory_order_relaxed);
+#ifdef HOLLYCAST_HAVE_FG
+	if (frameGeneration->requested && (!imageView || !IsValid()))
+		frameGeneration->reset();
+#endif
+	if (image || !imageView) {
 		lastFrameStereoSource = stereoSource;
+		lastPresentation.reset();
+	}
 	bool presentationTransformApplied = image ? false : lastFramePresentationTransformApplied;
 	bool fullPresentation = image ? false : lastFrameFullPresentation;
 	// With shaders or preview active, Hikaru has already composed the display canvas.
@@ -1615,6 +2247,8 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 	{
 		try {
 			NewFrame();
+			if (!image)
+				imageView = lastFrameView; // A swapchain recreation invalidates the retained frame.
 #ifdef HOLLYCAST_HAVE_STEREO_SBS
 			PrepareStereoPresentation();
 #endif
@@ -1635,6 +2269,8 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 						shaderFrame, processedView,
 						presentationTransformApplied, depthImage, depthView, depthAspects);
 				fullPresentation = processed && shaderChain->startsInDisplaySpace() && shaderFrame.presentation.hasBorders();
+				if (fullPresentation && !hikaru)
+					graphics_compare::setShaderPresentation(shaderFrame.presentation);
 				if (processed)
 				{
 					imageView = processedView;
@@ -1642,6 +2278,20 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 				}
 				if (processed && presentationTransformApplied)
 					drawExtent = fullPresentation ? fullRect.extent : presentRect.extent;
+			}
+			static uint64_t nextSourceId = 0;
+			if (image)
+			{
+				// A display shader owns its own sampling and borders. Packed eyes
+				// must never be read through a kernel that crosses the seam.
+				if (!processed && !hikaru && stereoSource != StereoSource::Packed
+						&& !SettingsNew::shaderLiveTuneActive())
+				{
+					// Only a new source can advance the token. Duplicate draws
+					// and readbacks must leave chained output-only edits valid.
+					auto& frame = lastPresentation.emplace();
+					frame.id = ++nextSourceId;
+				}
 			}
 			lastFrameView = imageView;
 			lastFrameExtent = drawExtent;
@@ -1652,6 +2302,11 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 			lastFrameFullPresentation = fullPresentation;
 			lastFramePrecomposed = precomposed;
 			lastFramePrecomposedRotation = precomposed && rotate;
+#ifdef HOLLYCAST_HAVE_FG
+			vk::ImageView generated;
+			if (image && framegen::enabled())
+				generated = frameGeneration->generate(*this, image, depthImage, depthView, depthAspects);
+#endif
 			auto overlayCmdBuffer = PrepareOverlay(config::FloatVMUs, true);
 			gui_draw_osd();
 			if (GetVendorID() == VulkanContext::VENDOR_NVIDIA && image && !processed)
@@ -1673,17 +2328,56 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 						barrier
 				);
 			}
-			BeginRenderPass();
-
-			if (lastFrameView) // Might have been nullified if swap chain recreated
-				DrawFrame(imageView, extent, aspectRatio, presentationTransformApplied, fullPresentation, precomposed);
-
-			DrawOverlay(settings.display.uiScale, config::FloatVMUs, true);
-			imguiDriver->renderDrawData(ImGui::GetDrawData(), false);
-			EndFrame(overlayCmdBuffer);
+			const auto drawPresentation = [&] {
+				BeginRenderPass();
+				if (lastFrameView) // Might have been nullified if swap chain recreated
+					DrawFrame(lastFrameView, extent, aspectRatio, presentationTransformApplied, fullPresentation, precomposed);
+#ifdef HOLLYCAST_HAVE_FG
+				if (generated && lastFrameView == generated)
+				{
+					// Restore the game view before EndFrame can capture it for
+					// Remote Play. Its FSR pass must not reuse the midpoint.
+					lastFrameView = imageView;
+					lastPresentation->id = ++nextSourceId;
+				}
+#endif
+				DrawOverlay(settings.display.uiScale, config::FloatVMUs, true);
+				imguiDriver->renderDrawData(ImGui::GetDrawData(), false);
+				EndFrame(overlayCmdBuffer);
+			};
+#ifdef HOLLYCAST_HAVE_FG
+			if (generated)
+			{
+				// Composite the same OSD over each image. Upload it once and do
+				// not run the emulator, input polling or GUI callbacks a second time.
+				try {
+					lastFrameView = generated;
+					drawPresentation();
+					frameGeneration->presentMidpoint(*this);
+					NewFrame(true);
+					if (frameGeneration->pendingReal && framegen::debugView() != framegen::DebugView::Normal)
+						lastFrameView = generated;
+					overlayCmdBuffer = nullptr;
+				} catch (const InvalidVulkanContext&) {
+					throw;
+				} catch (const std::exception& e) {
+					WARN_LOG(RENDERER, "Frame generation presentation interrupted: %s", e.what());
+					throw InvalidVulkanContext();
+				}
+			}
+#endif
+			drawPresentation();
 			static_cast<BaseVulkanRenderer*>(renderer)->RenderVideoRouting();
 
 		} catch (const InvalidVulkanContext&) {
+#ifdef HOLLYCAST_HAVE_FG
+			if (frameGeneration->requested)
+			{
+				frameGeneration->reset();
+				lastFrameView = nullptr;
+				renderDone = false;
+			}
+#endif
 			// Re-create swap chain
 			resized = true;
 		}
@@ -1700,8 +2394,18 @@ void VulkanContext::PresentLastFrame()
 void VulkanContext::term()
 {
 	lastFrameView = nullptr;
+	lastPresentation.reset();
 	if (device && graphicsQueue)
 		WaitIdle();
+#ifdef HOLLYCAST_HAVE_FG
+	if (frameGeneration && frameGeneration->requested)
+		frameGeneration->release(*this);
+	frameGeneration.reset();
+#endif
+	comparisonReadback.reset();
+	fsrPass.reset();
+	displayedFsr.store(fsr::FrameStatus::Inactive, std::memory_order_relaxed);
+	capturedFsr.store(fsr::FrameStatus::Inactive, std::memory_order_relaxed);
 #ifdef SWAPPY
 	// Swappy's present semaphores belong to the present queue, which can be separate.
 	if (device && presentQueue && presentQueue != graphicsQueue)
@@ -1716,16 +2420,7 @@ void VulkanContext::term()
 #ifdef HOLLYCAST_HAVE_REMOTE_PLAY
 	ResetRemotePlayCapture();
 #endif
-	if (device && !drawFences.empty())
-	{
-		std::vector<vk::Fence> allFences = vk::uniqueToRaw(drawFences);
-		try {
-			vk::Result res = device->waitForFences(allFences, true, UINT64_MAX);
-			if (res != vk::Result::eSuccess)
-				INFO_LOG(RENDERER, "VulkanContext::term: waitForFences failed %d", (int)res);
-		} catch (const vk::SystemError& e) {
-		}
-	}
+	// WaitIdle already retired accepted draws, including generated frames.
 	inFlightObjects.clear();
 	imguiDriver.reset();
 	if (device && pipelineCache)
@@ -1990,8 +2685,8 @@ struct VulkanContext::FrameReadback
 		fence = device->createFenceUnique(vk::FenceCreateInfo());
 	}
 
-	void record(VulkanContext& context, vk::ImageView source, float u1 = 1.f,
-			const std::array<float, 2>& uClamp = QuadDrawer::UnclampedU)
+	bool record(VulkanContext& context, vk::ImageView source, float u1 = 1.f,
+			const std::array<float, 2>& uClamp = QuadDrawer::UnclampedU, const FramePresentation *presentation = nullptr)
 	{
 		context.device->resetFences(*fence);
 		commandBuffer->reset();
@@ -1999,11 +2694,25 @@ struct VulkanContext::FrameReadback
 		const vk::MemoryBarrier sourceReady(vk::AccessFlagBits::eMemoryWrite, vk::AccessFlagBits::eShaderRead);
 		commandBuffer->pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 				vk::PipelineStageFlagBits::eFragmentShader, {}, sourceReady, nullptr, nullptr);
+		fsrState = presentation ? presentation->fsrState : fsr::status();
+		vk::ImageView upscaled;
+		if (presentation && presentation->needsEasuPass())
+		{
+			// Only a retained profile change can require a new EASU pass.
+			// Keep its descriptors separate from the in-flight display draw.
+			const auto output = presentation->outputExtent();
+			if (context.fsrPass)
+				upscaled = context.fsrPass->view(presentation->id, output);
+			if (!upscaled)
+				upscaled = FsrPass::prepare(fsrPass, context, *commandBuffer, source, presentation->id, output);
+			if (!upscaled)
+				fsrState = fsr::FrameStatus::Unavailable;
+		}
 		vk::ClearValue clearValue{};
+		if (presentation)
+			clearValue.color = presentation->border;
 		commandBuffer->beginRenderPass(vk::RenderPassBeginInfo(*renderPass, *framebuffer, vk::Rect2D({0, 0}, {(u32)width, (u32)height}), clearValue),
 				vk::SubpassContents::eInline);
-
-		pipeline.BindPipeline(*commandBuffer);
 
 		// Draw
 		QuadVertex vtx[4] {
@@ -2016,7 +2725,21 @@ struct VulkanContext::FrameReadback
 		vk::Viewport viewport(0, 0, width, height);
 		commandBuffer->setViewport(0, viewport);
 		commandBuffer->setScissor(0, vk::Rect2D(vk::Offset2D(0, 0), vk::Extent2D(width, height)));
-		drawer.Draw(*commandBuffer, source, vtx, false, nullptr, uClamp);
+		const auto *vertices = presentation ? presentation->vertices : vtx;
+		const bool nearest = presentation && presentation->nearest;
+		{
+			const auto *filter = presentation && fsrState != fsr::FrameStatus::Unavailable
+					? &presentation->filter : &QuadDrawer::Unfiltered;
+			if (!pipeline.BindPipeline(*commandBuffer, *filter))
+			{
+				if (fsrState != fsr::FrameStatus::Active)
+					return false;
+				fsrState = fsr::FrameStatus::Unavailable;
+				upscaled = nullptr;
+				filter = &QuadDrawer::Unfiltered;
+			}
+			drawer.Draw(*commandBuffer, upscaled ? upscaled : source, vertices, nearest, nullptr, uClamp, *filter);
+		}
 		commandBuffer->endRenderPass();
 
 		// Copy back
@@ -2039,6 +2762,7 @@ struct VulkanContext::FrameReadback
 		commandBuffer->pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader,
 				vk::PipelineStageFlagBits::eAllCommands, {}, nullptr, nullptr, nullptr);
 		commandBuffer->end();
+		return true;
 	}
 
 	void submit(VulkanContext& context)
@@ -2050,12 +2774,21 @@ struct VulkanContext::FrameReadback
 
 	void read(std::vector<u8>& data) const
 	{
-		data.resize(static_cast<size_t>(width) * height * 3);
-		const auto *img = static_cast<const u8 *>(attachment.GetBufferData()->MapMemory());
+		const size_t pixels = static_cast<size_t>(width) * height;
+		data.resize(pixels * 3);
+		const auto& allocation = attachment.GetBufferData()->allocation;
+		const auto *img = static_cast<const u8 *>(allocation.MapMemory(false));
+		struct Unmap
+		{
+			const Allocation& allocation;
+			~Unmap() { allocation.UnmapMemory(false); }
+		} unmap { allocation };
+		// The staging allocation can be non-coherent, even on uncached heaps.
+		allocation.InvalidateMemory(0, pixels * (nativeRgb8 ? 3 : 4));
 		if (nativeRgb8)
 		{
 			// Format is already RGB, can be directly copied
-			std::memcpy(data.data(), img, width * height * 3);
+			std::memcpy(data.data(), img, data.size());
 		}
 		else
 		{
@@ -2066,13 +2799,13 @@ struct VulkanContext::FrameReadback
 				data[i + 2] = img[2];
 			}
 		}
-		attachment.GetBufferData()->UnmapMemory();
-
 	}
 
 	const int width, height;
 	const bool rotate, nativeRgb8;
 	bool pending = false;
+	fsr::FrameStatus fsrState = fsr::FrameStatus::Inactive;
+	std::unique_ptr<FsrPass> fsrPass;
 	FramebufferAttachment attachment;
 	vk::UniqueRenderPass renderPass;
 	vk::UniqueFramebuffer framebuffer;
@@ -2086,6 +2819,9 @@ struct VulkanContext::FrameReadback
 VulkanContext::VulkanContext(void *window, void *display)
 	: GraphicsContext(window, display)
 {
+#ifdef HOLLYCAST_HAVE_FG
+	frameGeneration = std::make_unique<FrameGeneration>();
+#endif
 	if (!init())
 		throw FlycastException("Vulkan initialization failed");
 }
@@ -2169,23 +2905,77 @@ bool VulkanContext::GetLastFrameForRemotePlay(std::vector<u8>& data, int& width,
 			|| remotePlayReadback->rotate != rotateAtCapture)
 		remotePlayReadback = std::make_unique<FrameReadback>(*this, width, height, vk::Format::eR8G8B8A8Unorm,
 				rotateAtCapture);
-	remotePlayReadback->record(*this, lastFrameView);
-	remotePlayReadback->submit(*this);
+	if (remotePlayReadback->record(*this, lastFrameView))
+		remotePlayReadback->submit(*this);
 	return captured;
 }
 #endif
 
-bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
+uint64_t graphics_compare::retainedOutputId()
 {
-	if (!lastFrameView)
+	const auto *context = dynamic_cast<VulkanContext *>(GraphicsContext::Instance());
+	return context ? context->RetainedOutputId() : 0;
+}
+
+bool graphics_compare::readRetainedOutput(uint64_t id, std::vector<u8>& data, int& width, int& height)
+{
+	auto *context = dynamic_cast<VulkanContext *>(GraphicsContext::Instance());
+	return id && context && active() && context->GetLastFrame(data, width, height, id);
+}
+
+uint64_t VulkanContext::RetainedOutputId() const
+{
+	if (!lastFrameView || !lastPresentation || !lastPresentation->extent.width || !lastPresentation->extent.height
+			|| !lastFrameSourceExtent.width || !lastFrameSourceExtent.height || resized || rendering
+			|| renderType() != config::RendererType.get() || lastFrameStereoSource != StereoSource::None
+			|| config::StereoSbs || config::EmulateFramebuffer || postprocess::hasConfiguredShaderSelection()
+			|| SettingsNew::shaderLiveTuneActive() || lastPresentation->rotate != config::Rotate90.get())
+		return 0;
+	return lastPresentation->id;
+}
+
+bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height, uint64_t retainedId)
+{
+	if (!lastFrameView || !(lastFrameAR > 0.f) || !std::isfinite(lastFrameAR))
 		return false;
 	// Both screenshots and save-state thumbnails use the uncompressed left eye.
 	const bool packed = lastFrameStereoSource == StereoSource::Packed;
+	// Compare every bank at the actual game viewport, including the unfiltered
+	// baseline, so the two images use the same output dimensions.
+	const bool screenshot = width == 0 && height == 0;
+	std::optional<FramePresentation> preview;
+	const FramePresentation *presentation = nullptr;
+	if (retainedId)
+	{
+		if (retainedId != RetainedOutputId())
+			return false;
+		// Keep screenshots and other readers tied to the actual presentation.
+		preview = lastPresentation;
+		preview->updateFilter(lastFrameSourceExtent, lastFrameExtent);
+		presentation = &*preview;
+	}
+	else if (lastPresentation && lastPresentation->extent.width != 0
+			&& (graphics_compare::needsImage() || (screenshot && lastPresentation->filter.enabled())))
+		presentation = &*lastPresentation;
 	// The retained shader output may already include the display rotation.
 	const bool rotate = lastFramePrecomposed ? lastFramePrecomposedRotation : config::Rotate90.get();
-	const bool rotateAtCapture = rotate && !lastFramePresentationTransformApplied;
+	const bool rotateAtCapture = presentation ? presentation->rotate : rotate && !lastFramePresentationTransformApplied;
 
-	if (width != 0) {
+	if (presentation) {
+		// Motion loops and oversized stills request bounded readbacks. Keep
+		// the exact viewport aspect, including any output-pixel rounding.
+		const int w = presentation->extent.width;
+		const int h = presentation->extent.height;
+		if (width > 0 && width < w)
+			height = std::max(1, int((int64_t(h) * width + w / 2) / w));
+		else if (height > 0 && height < h)
+			width = std::max(1, int((int64_t(w) * height + h / 2) / h));
+		else {
+			width = w;
+			height = h;
+		}
+	}
+	else if (width != 0) {
 		height = width / lastFrameAR;
 	}
 	else if (height != 0) {
@@ -2205,6 +2995,9 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 			width = w;
 	}
 
+	// FramebufferAttachment sizes its staging buffer in 32-bit RGBA bytes.
+	if (width <= 0 || height <= 0 || uint64_t(width) * height > UINT32_MAX / 4)
+		return false;
 	vk::Format imageFormat = vk::Format::eR8G8B8A8Unorm;
 	const vk::ImageUsageFlags imageUsage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc;
 
@@ -2215,18 +3008,39 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 		imageFormat = vk::Format::eR8G8B8Unorm;
 	}
 
-	FrameReadback readback(*this, width, height, imageFormat, rotateAtCapture);
-	const auto uClamp = packed ? stereoEyeClamp(lastFrameExtent.width, 0) : QuadDrawer::UnclampedU;
-	readback.record(*this, lastFrameView, packed ? 0.5f : 1.f, uClamp);
-	readback.submit(*this);
-	const auto result = device->waitForFences(*readback.fence, true, UINT64_MAX);
-	if (result != vk::Result::eSuccess)
-	{
-		WARN_LOG(RENDERER, "VulkanContext::GetLastFrame: waitForFences failed %d", (int)result);
-		return false;
+	try {
+		if (retainedId && HasSurfaceDimensionChanged())
+			return false;
+		// Consecutive slider edits use the same target. Its previous submission
+		// has finished at the fence below before the UI can request another.
+		std::unique_ptr<FrameReadback> temporary;
+		auto& target = retainedId ? comparisonReadback : temporary;
+		if (!target || target->width != width || target->height != height || target->rotate != rotateAtCapture)
+			target = std::make_unique<FrameReadback>(*this, width, height, imageFormat, rotateAtCapture);
+		auto& readback = *target;
+		const auto uClamp = packed ? stereoEyeClamp(lastFrameExtent.width, 0) : QuadDrawer::UnclampedU;
+		if (!readback.record(*this, lastFrameView, packed ? 0.5f : 1.f, uClamp, presentation))
+			return false;
+		readback.submit(*this);
+		// Use the non-throwing wait so a host error cannot unwind live resources.
+		const auto fence = *readback.fence;
+		const auto result = device->waitForFences(1, &fence, true, UINT64_MAX);
+		if (result != vk::Result::eSuccess)
+		{
+			WARN_LOG(RENDERER, "Vulkan frame readback fence wait failed: %d", (int)result);
+			if (result != vk::Result::eErrorDeviceLost)
+				graphicsQueue.waitIdle();
+			return false;
+		}
+		readback.read(data);
+		capturedFsr.store(readback.fsrState, std::memory_order_relaxed);
+		return true;
+	} catch (const vk::SystemError& e) {
+		WARN_LOG(RENDERER, "Vulkan frame readback failed: %s", e.what());
+	} catch (const std::bad_alloc& e) {
+		WARN_LOG(RENDERER, "Vulkan frame readback allocation failed: %s", e.what());
 	}
-	readback.read(data);
-	return true;
+	return false;
 }
 
 void VulkanContext::setSwapInterval(int interval)

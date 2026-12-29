@@ -21,6 +21,7 @@
 */
 #include "quad.h"
 #include "vulkan_context.h"
+#include "cfg/final_scaling.h"
 
 #include <algorithm>
 #include <memory>
@@ -31,6 +32,10 @@ namespace {
 		float color[4];
 		std::array<float, 2> uClamp;
 	};
+	// Match the GLSL push blocks, including vec2 alignment after the detail fields.
+	static_assert(sizeof(QuadPushConstants) == 24 && sizeof(QuadFilter) == 32);
+	static_assert(offsetof(QuadFilter, detail) == 8 && offsetof(QuadFilter, footprint) == 24);
+	static_assert(offsetof(QuadFilter, detail) + offsetof(QuadDetail, sharpness) == 12);
 
 	size_t hashQuadVertex(const QuadVertex& vertex)
 	{
@@ -69,7 +74,42 @@ vk::PipelineVertexInputStateCreateInfo GetQuadInputStateCreateInfo(bool uv)
 			vertexInputAttributeDescriptions);
 }
 
-void QuadPipeline::CreatePipeline()
+bool QuadPipeline::BindPipeline(vk::CommandBuffer commandBuffer, const QuadFilter& filter)
+{
+	// Keep the inexpensive original shader for overlays, stereo and ordinary
+	// presentation. Each optional variant can fail independently.
+	if (filter.enabled())
+	{
+		const bool fsr = filter.scaling == config::fsrFinalScaling;
+		const bool fastEdge = filter.scaling == config::fastFinalScaling;
+		const bool sharpen = filter.detail.sharpness > 0.f;
+		auto& variant = fsr ? (sharpen ? rcas : easu) : (fastEdge ? fast : filtered);
+		if (!variant.pipeline && !variant.failed)
+		{
+			try {
+				const auto fragment = fsr ? shaderManager->GetFSRFragmentShader(sharpen)
+						: (fastEdge ? shaderManager->GetFastFragmentShader() : shaderManager->GetFinalFragmentShader());
+				if (fragment)
+					variant.pipeline = CreatePipeline(fragment, *pipelineLayout);
+			} catch (const vk::SystemError& e) {
+				WARN_LOG(RENDERER, "Vulkan final scaling unavailable: %s", e.what());
+			}
+			variant.failed = !variant.pipeline;
+		}
+		if (variant.pipeline)
+		{
+			commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *variant.pipeline);
+			return true;
+		}
+	}
+	if (!pipeline)
+		pipeline = CreatePipeline(shaderManager->GetQuadFragmentShader(ignoreTexAlpha), *pipelineLayout);
+	commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+	return !filter.enabled();
+}
+
+
+vk::UniquePipeline QuadPipeline::CreatePipeline(vk::ShaderModule fragment, vk::PipelineLayout layout)
 {
 	vk::PipelineVertexInputStateCreateInfo pipelineVertexInputStateCreateInfo = GetQuadInputStateCreateInfo(true);
 
@@ -114,7 +154,7 @@ void QuadPipeline::CreatePipeline()
 
 	std::array<vk::PipelineShaderStageCreateInfo, 2> stages = {
 			vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(), vk::ShaderStageFlagBits::eVertex, shaderManager->GetQuadVertexShader(rotate), "main"),
-			vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(), vk::ShaderStageFlagBits::eFragment, shaderManager->GetQuadFragmentShader(ignoreTexAlpha), "main"),
+			vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(), vk::ShaderStageFlagBits::eFragment, fragment, "main"),
 	};
 	vk::GraphicsPipelineCreateInfo graphicsPipelineCreateInfo
 	(
@@ -129,12 +169,12 @@ void QuadPipeline::CreatePipeline()
 	  &pipelineDepthStencilStateCreateInfo,       // pDepthStencilState
 	  &pipelineColorBlendStateCreateInfo,         // pColorBlendState
 	  &pipelineDynamicStateCreateInfo,            // pDynamicState
-	  *pipelineLayout,                            // layout
+	  layout,                                     // layout
 	  renderPass,                                 // renderPass
 	  subpass                                     // subpass
 	);
 
-	pipeline = GetContext()->GetDevice().createGraphicsPipelineUnique(GetContext()->GetPipelineCache(), graphicsPipelineCreateInfo).value;
+	return GetContext()->GetDevice().createGraphicsPipelineUnique(GetContext()->GetPipelineCache(), graphicsPipelineCreateInfo).value;
 }
 
 void QuadPipeline::Init(ShaderManager *shaderManager, vk::RenderPass renderPass, int subpass)
@@ -145,7 +185,7 @@ void QuadPipeline::Init(ShaderManager *shaderManager, vk::RenderPass renderPass,
 		vk::DescriptorSetLayoutBinding binding(0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment); // texture
 		descSetLayout = GetContext()->GetDevice().createDescriptorSetLayoutUnique(
 				vk::DescriptorSetLayoutCreateInfo(vk::DescriptorSetLayoutCreateFlags(), binding));
-		vk::PushConstantRange pushConstant(vk::ShaderStageFlagBits::eFragment, 0, sizeof(QuadPushConstants));
+		vk::PushConstantRange pushConstant(vk::ShaderStageFlagBits::eFragment, 0, sizeof(QuadFilter));
 		pipelineLayout = GetContext()->GetDevice().createPipelineLayoutUnique(
 				vk::PipelineLayoutCreateInfo(vk::PipelineLayoutCreateFlags(), descSetLayout.get(), pushConstant));
 	}
@@ -178,6 +218,10 @@ void QuadPipeline::Init(ShaderManager *shaderManager, vk::RenderPass renderPass,
 		this->renderPass = renderPass;
 		this->subpass = subpass;
 		pipeline.reset();
+		filtered = {};
+		fast = {};
+		easu = {};
+		rcas = {};
 	}
 }
 
@@ -211,8 +255,9 @@ void QuadDrawer::PrepareFrame(unsigned imageIndex)
 	}
 }
 
-void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, QuadVertex vertices[4],
-		bool nearestFilter, const float *color, std::array<float, 2> uClamp)
+
+void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, const QuadVertex vertices[4],
+		bool nearestFilter, const float *color, std::array<float, 2> uClamp, const QuadFilter& filter)
 {
 	VulkanContext *context = GetContext();
 	const unsigned imageIndex = context->GetCurrentImageIndex();
@@ -220,7 +265,8 @@ void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, 
 	const auto& descSet = descriptorSets[imageIndex];
 	if (imageView)
 	{
-		vk::DescriptorImageInfo imageInfo(nearestFilter ? pipeline->GetNearestSampler() : pipeline->GetLinearSampler(), imageView, vk::ImageLayout::eShaderReadOnlyOptimal);
+		const bool point = nearestFilter || filter.scaling == config::fsrFinalScaling;
+		vk::DescriptorImageInfo imageInfo(point ? pipeline->GetNearestSampler() : pipeline->GetLinearSampler(), imageView, vk::ImageLayout::eShaderReadOnlyOptimal);
 		vk::WriteDescriptorSet writeDescriptorSet(*descSet, 0, 0, vk::DescriptorType::eCombinedImageSampler, imageInfo);
 		context->GetDevice().updateDescriptorSets(writeDescriptorSet, nullptr);
 	}
@@ -230,14 +276,19 @@ void QuadDrawer::Draw(vk::CommandBuffer commandBuffer, vk::ImageView imageView, 
 	buffer->Update(vertices);
 	buffer->Bind(commandBuffer);
 
-	QuadPushConstants constants { { 1.f, 1.f, 1.f, 1.f }, uClamp };
-	if (color != nullptr)
-		std::copy_n(color, 4, constants.color);
-	commandBuffer.pushConstants(pipeline->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants), &constants);
+	if (filter.enabled())
+		commandBuffer.pushConstants(pipeline->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, sizeof(filter), &filter);
+	else
+	{
+		QuadPushConstants constants { { 1.f, 1.f, 1.f, 1.f }, uClamp };
+		if (color != nullptr)
+			std::copy_n(color, 4, constants.color);
+		commandBuffer.pushConstants(pipeline->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants), &constants);
+	}
 	buffer->Draw(commandBuffer);
 }
 
-size_t QuadBuffer::hashQuadVertexData(QuadVertex vertices[4]) const
+size_t QuadBuffer::hashQuadVertexData(const QuadVertex vertices[4]) const
 {
 	size_t seed = 0;
 	seed ^= hashQuadVertex(vertices[0]) + 0x9e3779b9 + (seed << 6) + (seed >> 2);

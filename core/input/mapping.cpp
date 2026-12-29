@@ -75,6 +75,8 @@ button_list[] =
 	{ EMU_BTN_BYPASS_KB, "emulator", "btn_bypass_kb" },
 	{ EMU_BTN_SCREENSHOT, "emulator", "btn_screenshot" },
 	{ EMU_BTN_REWIND, "emulator", "btn_rewind" },
+	{ EMU_BTN_GRAPHICS_COMPARE_FLIP, "emulator", "btn_graphics_compare_flip" },
+	{ EMU_BTN_GRAPHICS_COMPARE_HOLD, "emulator", "btn_graphics_compare_hold" },
 };
 
 static struct

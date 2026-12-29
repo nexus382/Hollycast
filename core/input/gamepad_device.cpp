@@ -23,6 +23,7 @@
 #include "cfg/cfg.h"
 #include "stdclass.h"
 #include "ui/gui.h"
+#include "ui/graphics_compare.h"
 #include "ui/test_harness.h"
 #include "emulator.h"
 #include "hw/maple/maple_devs.h"
@@ -65,6 +66,32 @@ std::unordered_map<const GamepadDevice*, unsigned> fastForwardHolders;
 void updateFastForwardMode()
 {
 	settings.input.fastForwardMode = fastForwardToggled || !fastForwardHolders.empty();
+}
+
+std::mutex compareHoldMutex;
+std::unordered_map<const GamepadDevice*, unsigned> compareHolders;
+
+// Each device can map Hold on several ports. A release or disconnect must
+// leave the opposite capture visible while any other binding is still down.
+void updateCompareHold(const GamepadDevice *device, unsigned ports, bool pressed)
+{
+	const std::lock_guard lock(compareHoldMutex);
+	if (pressed)
+	{
+		if (!device->is_registered() || !graphics_compare::active())
+			return;
+		compareHolders[device] |= ports;
+	}
+	else
+	{
+		auto holder = compareHolders.find(device);
+		if (holder == compareHolders.end())
+			return;
+		holder->second &= ~ports;
+		if (holder->second == 0)
+			compareHolders.erase(holder);
+	}
+	graphics_compare::setHold(!compareHolders.empty());
 }
 }
 
@@ -150,6 +177,13 @@ void GamepadDevice::releaseFastForwardHold()
 		updateFastForwardMode();
 }
 
+void GamepadDevice::ClearGraphicsCompareHold()
+{
+	const std::lock_guard lock(compareHoldMutex);
+	compareHolders.clear();
+	graphics_compare::setHold(false);
+}
+
 bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
 {
 	if (key == EMU_BTN_NONE)
@@ -210,7 +244,9 @@ bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
 			break;
 		}
 		case EMU_BTN_REWIND:
-			rewind_state::setRequested(this, pressed);
+			// Rewind restores guest state directly while a comparison capture runs.
+			if (!pressed || !graphics_compare::ownsConfig())
+				rewind_state::setRequested(this, pressed);
 			break;
 		case EMU_BTN_LOADSTATE:
 			if (pressed)
@@ -239,6 +275,13 @@ bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
 		case EMU_BTN_SCREENSHOT:
 			if (pressed)
 				gui_takeScreenshot();
+			break;
+		case EMU_BTN_GRAPHICS_COMPARE_FLIP:
+			if (pressed)
+				graphics_compare::flip();
+			break;
+		case EMU_BTN_GRAPHICS_COMPARE_HOLD:
+			updateCompareHold(this, 1u << (port + 1), pressed);
 			break;
 		case DC_AXIS_LT:
 			if (port >= 0)
@@ -699,6 +742,7 @@ void GamepadDevice::releaseMappedInputs()
 {
 	rewind_state::releaseSource(this);
 	releaseFastForwardHold();
+	updateCompareHold(this, ~0u, false);
 	const auto mapping = gamepadPreset ? gamepadPreset : input_mapper;
 	if (!mapping || _maple_port < 0 || _maple_port > MAPLE_PORTS)
 		return;
@@ -1125,6 +1169,7 @@ void GamepadDevice::Unregister(const std::shared_ptr<GamepadDevice>& gamepad)
 	}
 	rewind_state::releaseSource(gamepad.get());
 	gamepad->releaseFastForwardHold();
+	updateCompareHold(gamepad.get(), ~0u, false);
 	// Keep the device alive, and run native callbacks outside the registry lock.
 	if (removed && removed->cabinetForceActive.exchange(false, std::memory_order_relaxed))
 		removed->setForceFeedback(0.f);
