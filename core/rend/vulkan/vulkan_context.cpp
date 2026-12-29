@@ -1941,7 +1941,7 @@ void VulkanContext::FramePresentation::updateFilter(vk::Extent2D scene, vk::Exte
 			filter.scaling = config::FinalScaling;
 			if (config::fastSelected())
 			{
-				filter.detail.sharpness = std::clamp(config::FastSharpness.get(), 0, 100) * 0.01f;
+				filter.detail.sharpness = std::clamp(config::FastSharpness.get(), 0, config::maxFastSharpness) * 0.01f;
 				filter.detail.edgeAA = std::clamp(config::FinalEdgeAA.get(), 0, 100) * 0.01f;
 				nearest = false;
 			}
@@ -2961,6 +2961,19 @@ bool VulkanContext::GetLastFrameForRemotePlay(std::vector<u8>& data, int& width,
 	return captured;
 }
 #endif
+
+upscaling::FrameInfo upscaling::lastFrame()
+{
+	const auto *context = dynamic_cast<const VulkanContext *>(GraphicsContext::Instance());
+	if (!context || !context->lastFrameView || !context->lastPresentation)
+		return {};
+	const auto& frame = *context->lastPresentation;
+	if (!frame.extent.width || !frame.extent.height)
+		return {};
+	const auto input = context->lastFrameExtent;
+	return { { input.width, input.height }, { frame.target.width, frame.target.height },
+			{ frame.extent.width, frame.extent.height }, frame.filter.scaling };
+}
 
 uint64_t graphics_compare::retainedOutputId()
 {

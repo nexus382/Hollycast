@@ -1,7 +1,7 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # AMD FidelityFX Super Resolution 1
 
-In standalone Hollycast, choose **Settings > Video > Graphics API > Vulkan**. Under **Rendering Options**, set **Upscaling Method** to **AMD FSR 1**. In [Compare Graphics](Graphics%20comparison.md), use **Quick settings > Upscaling method**. Each profile remembers its method, quality and sharpness.
+In standalone Hollycast, choose **Settings > Video > Graphics API > Vulkan**. Under **Resolution and Upscaling**, set **Upscaling Method** to **AMD FSR 1**. In [Compare Graphics](Graphics%20comparison.md), use **Quick settings > Upscaling method**. Each profile remembers its method, quality and sharpness.
 
 Set **Target Resolution** to the size you want FSR to produce. Start with **Quality** for fine detail. If the GPU needs more headroom, try **Balanced** or **Performance**. For a 4:3 game with a 1080p target, Performance normally renders 960 × 720 and enlarges it to 1440 × 1080. Match the target to the game area to avoid an additional resize. Choose **Manual** to set Internal Resolution yourself and upscale directly to the window.
 

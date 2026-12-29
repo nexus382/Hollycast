@@ -303,18 +303,22 @@ int getAutomaticUpscaleHeight(int target)
 #endif
 }
 
-glm::ivec2 getUpscaleTargetSize()
+glm::ivec2 getUpscaleSize(int height)
 {
-	if (!getAutomaticUpscaleHeight())
+	if (height <= 0 || height > 16384)
 		return {};
 	// The target is in game coordinates. Rotation and stretch are applied
 	// only when the reconstructed frame is fitted to the window.
-	const int height = config::RenderResolution.get();
 	const float scale = config::Widescreen && !config::Rotate90 ? getWidescreenHorizontalScale() : 1.f;
 	const float width = height * (4.f / 3.f) * scale;
 	if (!(width > 0.f && width <= 65536.f))
 		return {};
 	return { int(std::round(width / 2.f)) * 2, height };
+}
+
+glm::ivec2 getUpscaleTargetSize()
+{
+	return getAutomaticUpscaleHeight() ? getUpscaleSize(config::RenderResolution.get()) : glm::ivec2(0);
 }
 
 int getInternalRenderHeight()

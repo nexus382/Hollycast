@@ -38,6 +38,8 @@ protected:
 		// Exercise the real preset selector without opening unrelated settings.
 		for (const char* section : {
 			"###GraphicsAPISection", "###TransparentSortingSection",
+			"###ResolutionSection", "###FrameGenerationSection",
+			"###AdvancedScalingSection", "###FrameTimingSection",
 			"###RenderingOptionsSection", "###AspectRatioSection",
 			"###PerPixelSettingsSection", "###PerformanceSection",
 			"###AdvancedSection", "###VideoRoutingSection" })

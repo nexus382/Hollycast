@@ -27,7 +27,7 @@ To compare spatial scaling on a 1080p screen, try **A** at 1080p with Upscaling 
 
 ### Vulkan rendering options
 
-In **Settings > Video > Rendering Options** or **Compare Graphics > Quick settings**, choose **Upscaling Method**. With **Fast Edge** or **AMD FSR 1**, choose **Target Resolution**, then **Upscaling Quality**. The same resolution selector sets **Internal Resolution** when the method is Off or the quality is Manual. [Frame generation](Frame%20generation.md) is independent.
+In **Settings > Video > Resolution and Upscaling** or **Compare Graphics > Quick settings**, choose **Upscaling Method**. With **Fast Edge** or **AMD FSR 1**, choose **Target Resolution**, then **Upscaling Quality**. The same resolution selector sets **Internal Resolution** when the method is Off or the quality is Manual. [Frame generation](Frame%20generation.md) is independent.
 
 | Upscaling Quality | Input for a 1080p target | Scene pixels vs. full resolution |
 | --- | --- | --- |
@@ -36,11 +36,13 @@ In **Settings > Video > Rendering Options** or **Compare Graphics > Quick settin
 | Performance | 720p | 44% |
 | Manual | Your chosen input | Depends on the input |
 
+The quality row shows the typical input and target for the selected preset. During a game, **Last frame** reports the actual Vulkan input and upscaled size. **Game area** appears when the image also needs to fit a different viewport. A bypass message means the upscaler did not run on that frame. Adaptive Resolution and unusual game video modes can change the input.
+
 Changing the target keeps the preset. At 4:3, Quality renders a typical scene at 1280 × 960 and reconstructs it at 1440 × 1080. At 16:9, the same 1080p target produces 1920 × 1080. Resizing the window keeps the target height. Match the target to the visible game area to avoid a final resize. Higher targets can add work even if the window is small. The percentages describe the scene pixel count. Actual GPU savings depend on the game and the cost of the upscaler.
 
-**Manual** enlarges your chosen input directly to the game area when it is smaller. Turning upscaling off renders at the selected resolution. Older profiles without a quality setting keep their original input sizes. Integer scaling, full framebuffer emulation and display shaders suspend automatic sizing. **Advanced scaling** in Video holds the resize filter, integer scaling, edge smoothing and scene options.
+**Manual** enlarges your chosen input directly to the game area when it is smaller. Turning upscaling off renders at the selected resolution. Older profiles without a quality setting keep their original input sizes. Integer scaling, full framebuffer emulation and display shaders suspend automatic sizing. **Advanced Scaling** in Video holds the resize filter, integer scaling, edge smoothing and scene options.
 
-**Fast Edge** smooths along diagonals to reduce stair steps. It uses a narrower filter on high-contrast strokes to keep small letters and digits distinct. Sharpness defaults to 60%. Existing settings and saved profiles keep their values. Zero keeps edge smoothing active. Raise sharpness if textures look soft, or lower it if you see grain or flickering edges. Compare thin railings, text and slow camera pans. Raise **Output Edge AA** to smooth diagonal steps further. Reduce it if you start losing fine detail.
+**Fast Edge** uses a five-sample approximation of cubic interpolation. It restores texture contrast in a single pass. It reduces sharpening near strong edges and limits overshoot to control ringing. Sharpness supports 0–300% and defaults to 60%. Existing settings and saved profiles keep their values. Higher settings can increase grain and edge shimmer in motion. Zero disables added sharpening and keeps resize filtering available. Compare thin railings, text and slow camera pans. Raise **Output Edge AA** to reduce sharpening and soften strong diagonal contrast using the same samples.
 
 **HUD Enhancement** for Fast Edge averages four samples for small, flat, alpha-blended rectangles. It weights each color by opacity to keep transparent texels from staining the edges of letters. This happens at the internal resolution before upscaling. Switch it off to compare thin type and sprites. Use Per Triangle or Per Strip sorting, automatic texture filtering and no extra sample filter. Depth, clipping and draw order stay with the original scene.
 

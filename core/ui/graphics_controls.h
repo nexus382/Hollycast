@@ -51,8 +51,8 @@ inline Choices<3> upscaleMethod()
 		T("Render the game at a lower resolution and upscale it to the selected target. Frame generation works independently."),
 		{ T("Off"), T("Fast Edge"), T("AMD FSR 1") },
 		{
-			T("Use the manual internal resolution and the resize filter under Advanced scaling."),
-			T("Smooth diagonal steps and restore contrast in one pass. Use HUD enhancement for small text and counters."),
+			T("Use the manual internal resolution and the resize filter under Advanced Scaling."),
+			T("Reconstruct edges and restore texture contrast in one pass. Use HUD enhancement for small text and counters."),
 			T("Use AMD FidelityFX Super Resolution 1 to reconstruct edges, then sharpen the enlarged image in a second pass.")
 		}
 	};
@@ -103,7 +103,7 @@ inline const char *fastHudHelp()
 
 inline const char *fastSharpnessHelp()
 {
-	return T("Adjust how much Fast Edge sharpens textures and tightens the edges of small text. The default is 60%. Zero keeps edge smoothing active. Lower it if textures look grainy or edges shimmer in motion.");
+	return T("Adjust Fast Edge reconstruction and texture contrast from 0% to 300%. The default is 60%. Higher settings can accentuate grain, outlines and shimmering. Zero disables added sharpening while output edge AA remains available.");
 }
 
 inline const char *selectiveSupersamplingHelp()
@@ -334,14 +334,43 @@ inline void selectResolution(int height)
 
 inline constexpr int quickResolutions[] = { 240, 360, 480, 600, 720, 840, 960, 1080, 1200, 1440, 1920, 2160 };
 
-inline void drawUpscalerInput(const char *upscaler, [[maybe_unused]] bool showLastFrame,
-		[[maybe_unused]] bool showFSRStatus = false)
+inline std::string upscaleSummary()
+{
+	if (const int height = getAutomaticUpscaleHeight())
+	{
+		const auto input = getUpscaleSize(height);
+		const auto target = getUpscaleTargetSize();
+		if (input.x && target.x)
+			return strprintf(T("Preset input %dx%d   Target %dx%d"), input.x, input.y, target.x, target.y);
+	}
+	return T("Use a smaller internal resolution to upscale to the game area.");
+}
+
+#if defined(USE_VULKAN) && !defined(LIBRETRO)
+inline std::string upscaleFrameText(const upscaling::FrameInfo& frame)
+{
+	if (!frame.input.x || !frame.viewport.x)
+		return {};
+	if (!frame.target.x)
+		return strprintf(T("Last frame %ux%u   Game area %ux%u   Upscaling bypassed"),
+				frame.input.x, frame.input.y, frame.viewport.x, frame.viewport.y);
+
+	const char *method = frame.method == config::fsrFinalScaling ? T("AMD FSR 1") : T("Fast Edge");
+	std::string text = strprintf(T("Last frame   %s   %ux%u to %ux%u"), method,
+			frame.input.x, frame.input.y, frame.target.x, frame.target.y);
+	if (frame.target != frame.viewport)
+		text += strprintf(T("   Game area %ux%u"), frame.viewport.x, frame.viewport.y);
+	return text;
+}
+#endif
+
+inline void drawUpscaleStatus([[maybe_unused]] bool showLastFrame)
 {
 #if defined(USE_VULKAN) && !defined(LIBRETRO)
 	const bool unsupported = settings.platform.isHikaru() || config::StereoSbs;
 	if (unsupported || postprocess::hasConfiguredShaderSelection())
 	{
-		if (showFSRStatus)
+		if (config::fsrSelected())
 			ImGui::TextWrapped("%s", fsrStatusText(unsupported ? fsr::FrameStatus::Unsupported : fsr::FrameStatus::DisplayShader));
 		else if (unsupported)
 			ImGui::TextWrapped("%s", T("Fast Edge is unavailable for Hikaru and side-by-side 3D."));
@@ -349,25 +378,26 @@ inline void drawUpscalerInput(const char *upscaler, [[maybe_unused]] bool showLa
 			ImGui::TextWrapped("%s", T("Display shaders bypass Fast Edge. Clear the shader stack to enable it."));
 		return;
 	}
-	if (showLastFrame && showFSRStatus)
+	if (showLastFrame)
 	{
-		const auto status = fsr::status();
-		if (status != fsr::FrameStatus::Inactive)
-			ImGui::TextWrapped(T("Last frame — %s"), fsrStatusText(status));
+		const auto text = upscaleFrameText(upscaling::lastFrame());
+		if (!text.empty())
+			ImGui::TextWrapped("%s", text.c_str());
+		if (config::fsrSelected())
+		{
+			const auto status = fsr::status();
+			if (status != fsr::FrameStatus::Inactive && (text.empty() || status != fsr::FrameStatus::Active))
+				ImGui::TextWrapped("%s", fsrStatusText(status));
+		}
 	}
 #endif
 	if (config::EmulateFramebuffer)
-	{
-		ImGui::TextWrapped(T("Full framebuffer emulation sets the input size. %s only runs when the game area is larger."), upscaler);
-		return;
-	}
-	if (const int height = getAutomaticUpscaleHeight())
-		ImGui::TextWrapped(T("Render at %dp, upscale to %dp"), height, config::RenderResolution.get());
+		ImGui::TextWrapped("%s", T("Full framebuffer emulation sets the input size."));
 	else if (config::IntegerScale)
-		ImGui::TextWrapped("%s", T("Integer Scaling uses the manual resolution. Turn it off under Advanced scaling to use automatic input sizes."));
+		ImGui::TextWrapped("%s", T("Turn off Integer Scaling under Advanced Scaling to use automatic input sizes."));
 	else if (resolutionLocked())
 		ImGui::TextWrapped("%s", T("An override fixes the internal resolution for this game."));
-	else if (config::UpscalingQuality != 0)
+	else if (config::UpscalingQuality != 0 && !getAutomaticUpscaleHeight())
 		ImGui::TextWrapped("%s", T("Automatic sizing is unavailable. Using the manual internal resolution."));
 }
 
@@ -379,10 +409,10 @@ inline void combo(const char *label, config::Option<int, false>& setting, const 
 	ImGui::EndDisabled();
 }
 
-inline void slider(const char *label, config::Option<int, false>& setting, const char *help)
+inline void slider(const char *label, config::Option<int, false>& setting, const char *help, int maximum = 100)
 {
 	ImGui::BeginDisabled(locked(setting));
-	ImGui::SliderInt(label, &setting.get(), 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderInt(label, &setting.get(), 0, maximum, "%d%%", ImGuiSliderFlags_AlwaysClamp);
 	graphics_help::tooltip(help);
 	ImGui::EndDisabled();
 }
@@ -428,16 +458,16 @@ inline void drawQuickScalingControls()
 	if (graphics_help::combo(T("Upscaling quality"), index, quality.labels, quality.description, quality.tips))
 		options::selectQuality(index);
 	ImGui::EndDisabled();
+	ImGui::TextWrapped("%s", options::upscaleSummary().c_str());
+	options::drawUpscaleStatus(false);
 	if (config::fsrSelected())
 	{
 		options::slider(T("FSR sharpness"), config::FSRSharpness, options::fsrSharpnessHelp());
-		options::drawUpscalerInput(T("FSR 1"), false, true);
 	}
 	else if (config::fastSelected())
 	{
-		options::slider(T("Fast Edge sharpness"), config::FastSharpness, options::fastSharpnessHelp());
+		options::slider(T("Fast Edge sharpness"), config::FastSharpness, options::fastSharpnessHelp(), config::maxFastSharpness);
 		options::toggle(T("HUD enhancement"), config::FastHud, options::fastHudHelp());
-		options::drawUpscalerInput(T("Fast Edge"), false);
 	}
 }
 

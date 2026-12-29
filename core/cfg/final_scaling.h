@@ -15,6 +15,7 @@ inline Option<int, false> UpscalingQuality("rend.UpscalingQuality", static_cast<
 inline constexpr int defaultFSRSharpness = 50;
 inline Option<int, false> FSRSharpness("rend.FSRSharpness", defaultFSRSharpness);
 inline constexpr int defaultFastSharpness = 60;
+inline constexpr int maxFastSharpness = 300;
 inline Option<int, false> FastSharpness("rend.FastSharpness", defaultFastSharpness);
 inline Option<bool, false> FastHud("rend.FastHud", true);
 inline Option<bool, false> SelectiveSupersampling("rend.SelectiveSupersampling", false);

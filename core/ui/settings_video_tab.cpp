@@ -258,7 +258,8 @@ namespace SettingsNew {
 
 
 static void filterSlider(const char *id, const char *popup, const char *label, const char *description,
-		config::Option<int, false>& value, int defaultValue, int minimum = 0, int maximum = 100)
+		config::Option<int, false>& value, int defaultValue, int minimum = 0, int maximum = 100,
+		const char *summary = nullptr)
 {
 	SettingsUI::PopupConfig row {};
 	row.type = SettingsUI::PopupType::Slider;
@@ -272,12 +273,12 @@ static void filterSlider(const char *id, const char *popup, const char *label, c
 	row.slider.defaultValue = defaultValue;
 	row.slider.valueWidth = 220.f;
 	row.slider.sliderWidth = 320.f;
-	RenderGeneralPopupSettingRow(id, description, row, nullptr, graphics_compare::options::locked(value));
+	RenderGeneralPopupSettingRow(id, summary ? summary : description, row, description, graphics_compare::options::locked(value));
 }
 
 template<size_t N, typename Apply>
 static void filterChoiceRow(const char *id, const char *popup, const char *label, int value,
-		const graphics_compare::options::Choices<N>& choices, Apply apply, bool locked)
+		const graphics_compare::options::Choices<N>& choices, Apply apply, bool locked, const char *summary = nullptr)
 {
 	SettingsUI::PopupConfig row {};
 	row.type = SettingsUI::PopupType::Options;
@@ -294,7 +295,7 @@ static void filterChoiceRow(const char *id, const char *popup, const char *label
 		apply(index);
 		return true;
 	};
-	RenderGeneralPopupSettingRow(id, choices.description, row, nullptr, locked);
+	RenderGeneralPopupSettingRow(id, summary ? summary : choices.description, row, choices.description, locked);
 }
 
 template<size_t N>
@@ -305,10 +306,11 @@ static void filterChoice(const char *id, const char *popup, const char *label,
 			graphics_compare::options::locked(value));
 }
 
-static void filterSwitch(const char *id, const char *label, const char *description, config::Option<bool, false>& value)
+static void filterSwitch(const char *id, const char *label, const char *description,
+		config::Option<bool, false>& value, const char *summary = nullptr)
 {
-	RenderGeneralToggleSettingRow(id, ICON_FA_WAND_MAGIC, label, description, value.get(),
-			[&value](bool enabled) { value.set(enabled); }, nullptr, graphics_compare::options::locked(value));
+	RenderGeneralToggleSettingRow(id, ICON_FA_WAND_MAGIC, label, summary ? summary : description, value.get(),
+			[&value](bool enabled) { value.set(enabled); }, description, graphics_compare::options::locked(value));
 }
 
 static void renderInternalResolution()
@@ -327,9 +329,10 @@ static void renderInternalResolution()
 	std::array<const char*, scalings.size()> resolutionLabelPtrs {};
 	int internalResSelection = -1;
 	const int configuredRenderResolution = config::RenderResolution.get();
+	const bool automatic = getAutomaticUpscaleHeight() != 0;
 	// Read both toggles every frame so labels also preview widescreen cheats before a game is loaded.
 	float widthScale = 1.f;
-	if (!settings.platform.isHikaru() && (config::Widescreen || (config::WidescreenGameHacks && !getAutomaticUpscaleHeight()))
+	if (!automatic && !settings.platform.isHikaru() && (config::Widescreen || config::WidescreenGameHacks)
 			&& !config::Rotate90 && !config::EmulateFramebuffer)
 	{
 		widthScale = config::Widescreen && config::SuperWidescreen
@@ -342,7 +345,8 @@ static void renderInternalResolution()
 	{
 		verticalRes[i] = static_cast<int>(scalings[i] * 480.0f);
 		// Keep the renderer's even-pixel width rounding for the selected aspect ratio.
-		const int horizontalRes = static_cast<int>(std::round(scalings[i] * 640.f * widthScale / 2.f) * 2.f);
+		const int horizontalRes = automatic ? getUpscaleSize(verticalRes[i]).x
+				: static_cast<int>(std::round(scalings[i] * 640.f * widthScale / 2.f) * 2.f);
 
 		if (verticalRes[i] == configuredRenderResolution)
 			internalResSelection = static_cast<int>(i);
@@ -353,7 +357,7 @@ static void renderInternalResolution()
 
 	SettingsUI::PopupConfig internalResCfg {};
 	internalResCfg.type = SettingsUI::PopupType::Options;
-	internalResCfg.options.label = getAutomaticUpscaleHeight() ? T("Target Resolution") : T("Internal Resolution");
+	internalResCfg.options.label = automatic ? T("Target Resolution") : T("Internal Resolution");
 	internalResCfg.options.icon = ICON_FA_DISPLAY;
 	internalResCfg.options.popupID = Tnop("InternalResPopup");
 	internalResCfg.options.options = resolutionLabelPtrs.data();
@@ -387,7 +391,8 @@ static void renderInternalResolution()
 	};
 	RenderGeneralPopupSettingRow(
 		Tnop("InternalResolutionSetting"),
-		graphics_compare::options::resolutionHelp(), internalResCfg, nullptr, graphics_compare::options::resolutionLocked()
+		automatic ? T("Choose the image size after upscaling.") : T("Choose the resolution the game renders."),
+		internalResCfg, graphics_compare::options::resolutionHelp(), graphics_compare::options::resolutionLocked()
 	);
 }
 
@@ -408,37 +413,38 @@ static void renderIntegerScaling()
 		));
 }
 
-static void renderOutputControls(bool vulkan)
+static void renderUpscaling()
 {
 	namespace choices = graphics_compare::options;
-	if (vulkan)
+	filterChoiceRow("UpscalingMethod", "UpscalingMethodPopup", T("Upscaling Method"),
+			choices::upscaleMethodIndex(), choices::upscaleMethod(), choices::selectUpscaleMethod,
+			choices::locked(config::FinalScaling), T("Render fewer pixels and enlarge the image."));
+	renderInternalResolution();
+	if (!config::upscalerSelected())
+		return;
+
+	const auto summary = choices::upscaleSummary();
+	filterChoiceRow("UpscalingQuality", "UpscalingQualityPopup", T("Upscaling Quality"),
+			choices::qualityIndex(), choices::upscaleQuality(), choices::selectQuality, choices::qualityLocked(),
+			summary.c_str());
+	choices::drawUpscaleStatus(game_started && !graphics_compare::ownsConfig());
+	if (config::fsrSelected())
+		filterSlider("FSRSharpness", "FSRSharpnessPopup", T("FSR Sharpness"),
+				choices::fsrSharpnessHelp(), config::FSRSharpness, config::defaultFSRSharpness, 0, 100,
+				T("Restore detail after upscaling. Set to zero for scaling alone."));
+	else
 	{
-		filterChoiceRow("UpscalingMethod", "UpscalingMethodPopup", T("Upscaling Method"),
-				choices::upscaleMethodIndex(), choices::upscaleMethod(), choices::selectUpscaleMethod,
-				choices::locked(config::FinalScaling));
-		renderInternalResolution();
-		if (config::upscalerSelected())
-		{
-			filterChoiceRow("UpscalingQuality", "UpscalingQualityPopup", T("Upscaling Quality"),
-					choices::qualityIndex(), choices::upscaleQuality(), choices::selectQuality, choices::qualityLocked());
-		}
-		if (config::fsrSelected())
-		{
-			filterSlider("FSRSharpness", "FSRSharpnessPopup", T("FSR Sharpness"),
-					choices::fsrSharpnessHelp(), config::FSRSharpness, config::defaultFSRSharpness);
-			choices::drawUpscalerInput(T("FSR 1"), game_started && !graphics_compare::ownsConfig(), true);
-		}
-		else if (config::fastSelected())
-		{
-			filterSlider("FastSharpness", "FastSharpnessPopup", T("Fast Edge Sharpness"),
-					choices::fastSharpnessHelp(), config::FastSharpness, config::defaultFastSharpness);
-			filterSwitch("FastHud", T("HUD Enhancement"), choices::fastHudHelp(), config::FastHud);
-			choices::drawUpscalerInput(T("Fast Edge"), game_started && !graphics_compare::ownsConfig());
-		}
-		if (!choices::section(T("Advanced scaling"),
-				T("Adjust integer scaling, resize filters, edge smoothing and how the scene is rendered.")))
-			return;
+		filterSlider("FastSharpness", "FastSharpnessPopup", T("Fast Edge Sharpness"),
+				choices::fastSharpnessHelp(), config::FastSharpness, config::defaultFastSharpness,
+				0, config::maxFastSharpness, T("Increase texture contrast. Lower it if fine edges shimmer."));
+		filterSwitch("FastHud", T("HUD Enhancement"), choices::fastHudHelp(), config::FastHud,
+				T("Smooth small text and counters before upscaling."));
 	}
+}
+
+static void renderScalingFilters(bool vulkan)
+{
+	namespace choices = graphics_compare::options;
 	renderIntegerScaling();
 	RenderGeneralToggleSettingRow(
 		"LinearInterpolation",
@@ -480,7 +486,6 @@ static void renderOutputControls(bool vulkan)
 				filterSlider("AdaptiveMinPercent", "AdaptiveMinPercentPopup", T("Minimum Internal Resolution"),
 						choices::adaptiveMinHelp(), config::AdaptiveMinPercent, 67, 50, 100);
 		}
-		ImGui::TreePop();
 	}
 }
 
@@ -505,7 +510,8 @@ static void renderFrameGeneration(bool perPixel)
 			static_cast<int>(framegen::preset()), choices::frameGenPreset(),
 			[](int index) { framegen::setPreset(static_cast<framegen::Preset>(index)); },
 			choices::locked(config::FrameGeneration) || choices::locked(config::FrameGenQuality)
-					|| choices::locked(config::FrameGenLowPower));
+					|| choices::locked(config::FrameGenLowPower),
+			T("Add an intermediate frame in 30 FPS Dreamcast games. Input stays at game speed."));
 	if (!config::FrameGeneration)
 		return;
 	if (const char *hint = frameGenerationHint(perPixel))
@@ -513,7 +519,7 @@ static void renderFrameGeneration(bool perPixel)
 	else if (game_started)
 	{
 		if (const char *status = framegen::status(); status && *status)
-			ImGui::TextWrapped(T("Last frame generation status — %s"), status);
+			ImGui::TextWrapped(T("Last status — %s"), status);
 	}
 }
 #endif
@@ -913,10 +919,11 @@ void renderVideoTab()
 		}
 	}
 
-	// Rendering Options section
-	if (RenderCollapsingHeader("RenderingOptionsSection", ICON_FA_SLIDERS, T("Rendering Options"), ImGuiTreeNodeFlags_DefaultOpen))
+	if (RenderCollapsingHeader("ResolutionSection", ICON_FA_DISPLAY, T("Resolution and Upscaling"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
-		if (renderApi != 1)
+		if (renderApi == 1)
+			renderUpscaling();
+		else
 			renderInternalResolution();
 
 #ifdef USE_METAL
@@ -954,8 +961,29 @@ void renderVideoTab()
 		}
 #endif
 
-		renderOutputControls(renderApi == 1);
+		if (renderApi != 1)
+			renderScalingFilters(false);
+	}
 
+#ifdef HOLLYCAST_HAVE_FG
+	if (!comparing && (!game_started || settings.platform.isConsole())
+			&& RenderCollapsingHeader("FrameGenerationSection", ICON_FA_TIMELINE, T("Frame Generation"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		if (renderApi == 1)
+			renderFrameGeneration(perPixel);
+		else
+			ImGui::TextWrapped("%s", T("Select Vulkan under Graphics API to use frame generation with Dreamcast games."));
+	}
+#endif
+
+	if (renderApi == 1 && RenderCollapsingHeader("AdvancedScalingSection", ICON_FA_SLIDERS, T("Advanced Scaling")))
+		renderScalingFilters(true);
+
+#ifdef TARGET_IPHONE
+	if (!hikaruPlatform)
+#endif
+	if (RenderCollapsingHeader("FrameTimingSection", ICON_FA_TIMELINE, T("Frame Pacing and Sync")))
+	{
 #ifdef __ANDROID__
 		RenderGeneralToggleSettingRow(
 			"FramePacing",
@@ -1038,7 +1066,10 @@ void renderVideoTab()
 
 		ImGui::Unindent();
 #endif
+	}
 
+	if (RenderCollapsingHeader("RenderingOptionsSection", ICON_FA_SLIDERS, T("Rendering Options")))
+	{
 		RenderGeneralToggleSettingRow(
 			"Framebuffer",
 			ICON_FA_FILE,
@@ -1226,17 +1257,6 @@ void renderVideoTab()
 		);
 		ImGui::Unindent();
 	}
-
-#ifdef HOLLYCAST_HAVE_FG
-	if (!comparing && (!game_started || settings.platform.isConsole())
-			&& RenderCollapsingHeader("FrameGenerationSection", ICON_FA_TIMELINE, T("Frame Generation"), ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		if (renderApi == 1)
-			renderFrameGeneration(perPixel);
-		else
-			ImGui::TextWrapped("%s", T("Select Vulkan under Graphics API to use frame generation with Dreamcast games."));
-	}
-#endif
 
 	// Aspect Ratio section
 	if (RenderCollapsingHeader("AspectRatioSection", ICON_FA_TV, T("Aspect Ratio"), ImGuiTreeNodeFlags_DefaultOpen))

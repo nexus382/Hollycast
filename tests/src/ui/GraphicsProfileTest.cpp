@@ -384,6 +384,29 @@ TEST_F(GraphicsProfileTest, FastEdgeDefaultsToSixtyAndPreservesSavedSharpness)
 	EXPECT_EQ(0, config::FastSharpness.get());
 }
 
+TEST_F(GraphicsProfileTest, FastEdgeSharpnessSupportsExtendedRangeAndRejectsInvalidProfiles)
+{
+	config::FastSharpness.set(config::maxFastSharpness);
+	const std::string saved = Profile::serializeCurrent("Fast Edge");
+	config::FastSharpness.reset();
+	ASSERT_TRUE(Profile::loadSaved(saved));
+	EXPECT_EQ(config::maxFastSharpness, config::FastSharpness.get());
+
+	auto invalid = nlohmann::json::parse(saved);
+	invalid["graphics"]["rend.FastSharpness"] = config::maxFastSharpness + 1;
+	EXPECT_FALSE(Profile::loadSaved(invalid.dump()));
+	EXPECT_EQ(config::maxFastSharpness, config::FastSharpness.get());
+
+	invalid["graphics"]["rend.FastSharpness"] = -1;
+	EXPECT_FALSE(Profile::loadSaved(invalid.dump()));
+	EXPECT_EQ(config::maxFastSharpness, config::FastSharpness.get());
+
+	invalid = nlohmann::json::parse(saved);
+	invalid["graphics"]["rend.FSRSharpness"] = 101;
+	EXPECT_FALSE(Profile::loadSaved(invalid.dump()));
+	EXPECT_EQ(config::maxFastSharpness, config::FastSharpness.get());
+}
+
 TEST_F(GraphicsProfileTest, FastEdgeHudSamplingRequiresANewSceneAndSurvivesProfileLoad)
 {
 	config::RendererType = RenderType::Vulkan;
@@ -552,6 +575,54 @@ TEST_F(GraphicsProfileTest, UpscalingPresetsRenderBelowTheSelectedTarget)
 	EXPECT_EQ(1080, config::RenderResolution.get());
 	EXPECT_EQ(960, getInternalRenderHeight());
 }
+
+#ifndef LIBRETRO
+TEST_F(GraphicsProfileTest, UpscaleReadoutFollowsTargetAndDistinguishesTheLastFrame)
+{
+	using namespace graphics_compare::options;
+	config::RendererType.set(RenderType::Vulkan);
+	config::IntegerScale.set(false);
+	config::EmulateFramebuffer.set(false);
+	config::Widescreen.set(false);
+	config::SuperWidescreen.set(false);
+	config::Rotate90.set(false);
+	config::StereoSbs.set(false);
+	config::PostProcessShaders.set({});
+	config::PostProcessShader.set("");
+	for (int method : { 1, 2 })
+	{
+		selectUpscaleMethod(method);
+		selectResolution(1080);
+		selectQuality(0);
+		EXPECT_NE(std::string::npos, upscaleSummary().find("1280x960"));
+		EXPECT_NE(std::string::npos, upscaleSummary().find("1440x1080"));
+		selectQuality(1);
+		EXPECT_NE(std::string::npos, upscaleSummary().find("1120x840"));
+		selectQuality(2);
+		EXPECT_NE(std::string::npos, upscaleSummary().find("960x720"));
+		selectResolution(1440);
+		EXPECT_NE(std::string::npos, upscaleSummary().find("1920x1440"));
+		EXPECT_EQ(960, getInternalRenderHeight());
+		config::Widescreen.set(true);
+		selectResolution(2160);
+		EXPECT_NE(std::string::npos, upscaleSummary().find("2560x1440"));
+		EXPECT_NE(std::string::npos, upscaleSummary().find("3840x2160"));
+		config::Widescreen.set(false);
+		selectQuality(3);
+		EXPECT_EQ(std::string::npos, upscaleSummary().find("3840x2160"));
+		EXPECT_EQ(2160, getInternalRenderHeight());
+	}
+
+	EXPECT_TRUE(upscaleFrameText({}).empty());
+	upscaling::FrameInfo frame { { 960, 720 }, { 1440, 1080 }, { 1024, 768 }, config::fastFinalScaling };
+	const auto text = upscaleFrameText(frame);
+	EXPECT_NE(std::string::npos, text.find("960x720"));
+	EXPECT_NE(std::string::npos, text.find("1440x1080"));
+	EXPECT_NE(std::string::npos, text.find("1024x768"));
+	frame.target = glm::uvec2(0);
+	EXPECT_EQ(std::string::npos, upscaleFrameText(frame).find("1440x1080"));
+}
+#endif
 
 TEST_F(GraphicsProfileTest, IncompatibleUpscalingModesLeaveTheResolutionIntact)
 {

@@ -18,7 +18,7 @@
 */
 #pragma once
 
-// Reconstruct sharp strokes and smooth slanted contours in a single pass.
+// Five-sample cubic reconstruction with bounded sharpening and optional edge smoothing.
 // The sampler must use linear filtering and clamp to the image edges.
 static const char FastFragmentShaderSource[] = R"(
 layout (set = 0, binding = 0) uniform sampler2D tex;
@@ -39,65 +39,58 @@ layout (push_constant) uniform pushBlock
 layout (location = 0) in vec2 inUV;
 layout (location = 0) out vec4 FragColor;
 
-float fastLuma(vec3 rgb)
-{
-	return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-}
-
 void main()
 {
 	vec2 size = vec2(textureSize(tex, 0));
 	vec2 texel = 1.0 / size;
-	vec2 diagonal = 0.70 * texel;
-	vec3 topLeft = textureLod(tex, inUV - diagonal, 0.0).rgb;
-	vec3 topRight = textureLod(tex, inUV + vec2(diagonal.x, -diagonal.y), 0.0).rgb;
-	vec3 bottomLeft = textureLod(tex, inUV + vec2(-diagonal.x, diagonal.y), 0.0).rgb;
-	vec3 bottomRight = textureLod(tex, inUV + diagonal, 0.0).rgb;
+	vec2 pixel = inUV * size - 0.5;
+	vec2 phase = fract(pixel);
+	vec2 base = (floor(pixel) + 0.5) * texel;
+	float sharpness = pc.detail.sharpness;
+	float edgeAA = pc.detail.edgeAA;
+	// Calibrate the cubic response at the existing 60% default. Increasing
+	// sharpness grows the negative outer weights without moving the inner
+	// interpolation outside the source texel pair.
+	float phaseAmount = min(1.0, sharpness * (1.0 / 0.60));
+	float strength = (0.50 * sharpness + 0.45 * phaseAmount) * (1.0 - 0.65 * edgeAA);
+	// Combine the two positive weights per axis into a single bilinear
+	// sample. Four axial samples supply the negative cubic lobes.
+	vec2 negative = -strength * phase * (1.0 - phase);
+	vec2 leftWeight = negative * (1.0 - phase);
+	vec2 rightWeight = negative * phase;
+	vec2 middleWeight = 1.0 - negative;
+	vec2 curve = mix(phase, phase * phase * (3.0 - 2.0 * phase), phaseAmount * (1.0 - 0.50 * edgeAA));
+	vec2 middle = base + (curve - leftWeight) / middleWeight * texel;
 
-	vec2 delta = vec2(fastLuma(bottomRight - topLeft), fastLuma(bottomLeft - topRight));
-	const float minGradient = 0.016;
-	float gradient = max(abs(delta.x), abs(delta.y));
-
-	// Equal diagonal magnitudes indicate a horizontal or vertical edge.
-	vec2 slope = delta / max(gradient, minGradient);
-	float oblique = abs(abs(slope.x) - abs(slope.y));
-
-	// Tighten bilinear interpolation near high-contrast strokes. Preserve
-	// the texel centers and halfway points so glyph widths stay stable.
-	float highContrast = clamp((gradient - 0.35) * 5.10, 0.0, 1.0);
-	float alignedStroke = highContrast * clamp(1.33 - 3.26 * oblique, 0.0, 1.0);
-	vec2 phase = fract(inUV * size - 0.5);
-	float tightening = 0.35 + 0.25 * pc.detail.sharpness;
-	vec2 shift = clamp(phase + tightening * (phase - 0.5), 0.0, 1.0) - phase;
-	vec3 center = textureLod(tex, inUV + shift * alignedStroke * texel, 0.0).rgb;
-	if (gradient <= minGradient || alignedStroke >= 1.0)
+	vec3 center = textureLod(tex, middle, 0.0).rgb;
+	vec3 left = textureLod(tex, vec2(base.x - texel.x, middle.y), 0.0).rgb;
+	vec3 right = textureLod(tex, vec2(base.x + 2.0 * texel.x, middle.y), 0.0).rgb;
+	vec3 top = textureLod(tex, vec2(middle.x, base.y - texel.y), 0.0).rgb;
+	vec3 bottom = textureLod(tex, vec2(middle.x, base.y + 2.0 * texel.y), 0.0).rgb;
+	// The small corner products are omitted to keep the filter at five
+	// texture reads. Normalize the remaining weights to preserve flat color.
+	vec3 color = (center * (middleWeight.x * middleWeight.y)
+			+ (left * leftWeight.x + right * rightWeight.x) * middleWeight.y
+			+ (top * leftWeight.y + bottom * rightWeight.y) * middleWeight.x)
+			/ (1.0 - negative.x * negative.y);
+	// At higher AA settings, soften strong changes along both axes using the
+	// existing axial samples. At zero AA, keep the cubic reconstruction.
+	if (edgeAA > 0.0)
 	{
-		FragColor = vec4(center, 1.0);
-		return;
+		const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+		vec2 slope = abs(vec2(dot(right - left, luma), dot(bottom - top, luma)));
+		float diagonal = clamp((min(slope.x, slope.y) - 0.025) * 4.0, 0.0, 1.0);
+		color = mix(color, 0.25 * (left + right + top + bottom), 0.16 * edgeAA * diagonal);
 	}
-
-	// Follow the contour even at high contrast. Keep the two taps
-	// closer together on sharp diagonals to avoid crossing thin lines.
-	vec2 tangent = vec2(slope.x + slope.y, slope.y - slope.x);
-	float reach = mix(0.25 + 0.67 * oblique, 0.57, highContrast);
-	vec2 offset = tangent * reach * texel;
-	vec3 along = 0.5 * (textureLod(tex, inUV - offset, 0.0).rgb
-			+ textureLod(tex, inUV + offset, 0.0).rgb);
-	// Edge AA strengthens contour smoothing above the base reconstruction.
-	// At zero this is exactly the previous fixed mix, so existing Fast
-	// Edge output is unchanged unless the user raises Output Edge AA.
-	float edgeAA = clamp(pc.detail.edgeAA, 0.0, 1.0);
-	vec3 filtered = mix(center, along, mix(0.54, 0.85, edgeAA));
-
-	// Limit sharpening to colors already in the neighborhood.
-	vec3 low = min(min(topLeft, topRight), min(bottomLeft, bottomRight));
-	vec3 high = max(max(topLeft, topRight), max(bottomLeft, bottomRight));
-	// Keep more texture contrast while retaining the full AA reduction on diagonals.
-	float gain = (0.19 + 0.99 * pc.detail.sharpness) * (1.0 - 0.41 * highContrast)
-			* (1.0 - mix(0.30, 0.50, oblique) * edgeAA);
-	vec3 midpoint = 0.5 * (low + high);
-	vec3 restored = clamp(filtered + gain * (filtered - midpoint), min(low, center), max(high, center));
-	float strength = smoothstep(minGradient, 0.13, gradient) * (1.0 - alignedStroke);
-	FragColor = vec4(mix(center, restored, strength), 1.0);
+	vec3 low = min(center, min(min(left, right), min(top, bottom)));
+	vec3 high = max(center, max(max(left, right), max(top, bottom)));
+	// Suppress negative lobes at strong boundaries. Fine textures retain
+	// the full reconstruction strength while text and narrow strokes keep
+	// a more conservative response.
+	vec3 range = high - low;
+	float protection = clamp((dot(range, vec3(0.2126, 0.7152, 0.0722)) - 0.42) * 1.8, 0.0, 0.55);
+	color = mix(color, center, protection);
+	vec3 headroom = min(0.085 * range, vec3(0.016));
+	FragColor = vec4(clamp(color, low - headroom, high + headroom), 1.0);
 }
 )";

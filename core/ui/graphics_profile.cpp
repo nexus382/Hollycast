@@ -354,7 +354,9 @@ bool readValue(const Json& data, V& value, const config::BaseOption *key)
 			return value >= 1 && value <= 6;
 		if (key == &MaxThreads)
 			return value >= 0 && value <= 1024;
-		if (key == &FinalSharpness || key == &FinalEdgeAA || key == &FSRSharpness || key == &FastSharpness)
+		if (key == &FastSharpness)
+			return value >= 0 && value <= maxFastSharpness;
+		if (key == &FinalSharpness || key == &FinalEdgeAA || key == &FSRSharpness)
 			return value >= 0 && value <= 100;
 		if (key == &FinalScaling)
 			return value >= 0 && value <= fastFinalScaling;

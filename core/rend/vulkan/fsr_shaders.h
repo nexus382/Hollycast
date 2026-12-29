@@ -115,12 +115,12 @@ void main()
 	float lobe = mix(0.5, 0.21, edge);
 	float window = approxRcp(lobe);
 
-	// Each outer tap is one source texel from a central tap. The columns
-	// of the transform are those steps in the gradient basis.
+	// Rotate one offset. Each column is a one-texel step in the rotated
+	// basis, so the other eleven taps only need vector additions.
 	vec2 pf = transform * -t;
-	vec2 pg = transform * (vec2(1, 0) - t);
-	vec2 pj = transform * (vec2(0, 1) - t);
-	vec2 pk = transform * (vec2(1, 1) - t);
+	vec2 pg = pf + transform[0];
+	vec2 pj = pf + transform[1];
+	vec2 pk = pg + transform[1];
 	vec4 sum = easuTap(pf - transform[1], lobe, window, b);
 	sum += easuTap(pg - transform[1], lobe, window, c);
 	sum += easuTap(pj - transform[0], lobe, window, i);

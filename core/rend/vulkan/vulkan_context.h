@@ -371,6 +371,7 @@ private:
 
 	// The stored image precedes the final quad. Retain its presentation state
 	// for screenshots even if a different comparison profile has been selected.
+	friend upscaling::FrameInfo upscaling::lastFrame();
 	struct FramePresentation
 	{
 		void updateFilter(vk::Extent2D scene, vk::Extent2D texture);
