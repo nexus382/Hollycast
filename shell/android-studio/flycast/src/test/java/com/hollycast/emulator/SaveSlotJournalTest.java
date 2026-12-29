@@ -1,3 +1,4 @@
+// Portions Copyright 2026 The Hollycast Authors
 package com.hollycast.emulator;
 
 import org.junit.Test;
@@ -121,6 +122,59 @@ public class SaveSlotJournalTest {
         assertFalse(new SaveSlotJournal(provider).replace(provider.tempId, SLOT));
         provider.queryFailure = false;
         assertArrayEquals(prior, provider.contentsOfSlot());
+    }
+
+    @Test
+    public void newPublicationCreatesOnlyAnUnoccupiedSlot() throws Exception {
+        FakeProvider empty = providerWithoutSlot();
+        assertTrue(new SaveSlotJournal(empty).publishNew(empty.tempId, SLOT));
+        assertArrayEquals(NEW, empty.contentsOfSlot());
+        assertFalse(empty.docs.containsKey(empty.tempId));
+
+        FakeProvider occupied = providerWithOldSlot();
+        assertThrows(IOException.class, () -> new SaveSlotJournal(occupied).publishNew(occupied.tempId, SLOT));
+        assertArrayEquals(OLD, occupied.contentsOfSlot());
+    }
+
+    @Test
+    public void newPublicationRejectsAutoRenameAndDuplicateDisplayNames() throws Exception {
+        for (boolean autoRename : new boolean[] { false, true }) {
+            FakeProvider provider = providerWithoutSlot();
+            provider.createConcurrentSlot = true;
+            provider.autoRename = autoRename;
+            assertThrows(IOException.class, () -> new SaveSlotJournal(provider).publishNew(provider.tempId, SLOT));
+            assertArrayEquals(OLD, provider.contentsOfSlot());
+            assertEquals(3, provider.docs.size());
+        }
+    }
+
+    @Test
+    public void newPublicationPreservesAnExistingUriReturnedByTheProvider() throws Exception {
+        FakeProvider provider = providerWithoutSlot();
+        provider.reuseExistingChild = true;
+        assertThrows(IOException.class, () -> new SaveSlotJournal(provider).publishNew(provider.tempId, SLOT));
+        assertArrayEquals(bytes("unrelated user document"), provider.data.get(provider.unrelatedId));
+        assertNull(provider.contentsOfSlot());
+    }
+
+    @Test
+    public void newPublicationLeavesExistingReplacementJournalAlone() throws Exception {
+        FakeProvider provider = providerWithOldSlot();
+        String marker = SaveSlotJournal.markerName("slot.state", 'r', UUID.randomUUID().toString());
+        provider.add(ROOT, "file", "marker-id", marker, bytes("HCSJ1\tR\t0\t-\n"));
+        assertFalse(new SaveSlotJournal(provider).publishNew(provider.tempId, SLOT));
+        assertArrayEquals(OLD, provider.contentsOfSlot());
+        assertTrue(provider.docs.containsKey("marker-id"));
+    }
+
+    @Test
+    public void newPublicationRemovesOnlyItsOwnDocumentAfterAnOutputFailure() throws Exception {
+        FakeProvider provider = providerWithoutSlot();
+        provider.readOnlyDestination = true;
+        assertThrows(IOException.class, () -> new SaveSlotJournal(provider).publishNew(provider.tempId, SLOT));
+        assertNull(provider.contentsOfSlot());
+        assertArrayEquals(NEW, provider.data.get(provider.tempId));
+        assertArrayEquals(bytes("unrelated user document"), provider.data.get(provider.unrelatedId));
     }
 
     @Test
@@ -328,6 +382,9 @@ public class SaveSlotJournalTest {
         boolean queryFailure;
         boolean denyBackupDeletion;
         boolean crashOnSlotWrite;
+        boolean createConcurrentSlot;
+        boolean autoRename;
+        boolean reuseExistingChild;
         String tempId = "temp-stage-id";
         String unrelatedId;
 
@@ -402,8 +459,16 @@ public class SaveSlotJournalTest {
         }
 
         @Override public String createChild(String parent, String name) throws IOException {
+            if (reuseExistingChild)
+                return unrelatedId;
+            String createdName = name;
+            if (createConcurrentSlot && "slot.state".equals(name)) {
+                add(parent, "file", "concurrent-slot-id", name, OLD);
+                if (autoRename)
+                    createdName = "slot (1).state";
+            }
             String id = "opaque-created-" + UUID.randomUUID();
-            docs.put(id, new Doc(parent, name, new byte[0]));
+            docs.put(id, new Doc(parent, createdName, new byte[0]));
             data.put(id, new byte[0]);
             event("create:" + name);
             return id;

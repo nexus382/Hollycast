@@ -20,6 +20,12 @@
 #include "cfg/option.h"
 #include "stdclass.h"
 #include "oslib/http_client.h"
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+#include "cfg/cfg.h"
+#include "network/ggpo_invite.h"
+#include "network/play_server.h"
+#include "util/worker_thread.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -30,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 #ifdef _WIN32
@@ -128,12 +135,72 @@ std::string extractCloudflared(HRSRC resource)
 }
 #endif
 
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+struct ShortLink
+{
+	std::string url;
+	std::chrono::steady_clock::time_point expires;
+};
+
+std::shared_ptr<bool> shortLinkSession;
+std::string shortLinkOrigin;
+std::future<ShortLink> shortLinkResult;
+ShortLink shortLink;
+WorkerThread shortLinkWorker{"RemotePlayShortLink"};
+
+void clearShortLink()
+{
+	// WorkerThread futures can be discarded without waiting on a network request.
+	shortLinkSession.reset();
+	shortLinkOrigin.clear();
+	shortLinkResult = {};
+	shortLink = {};
+}
+
+void registerShortLink(const std::string& origin, const std::string& tunnelUrl) try
+{
+	const std::string label = quickTunnelLabel(tunnelUrl);
+	if (label.empty())
+		return;
+
+	// Stop and failure discard this session's result and skip any queued request.
+	shortLinkSession = std::make_shared<bool>();
+	const std::weak_ptr<bool> session = shortLinkSession;
+	shortLinkResult = shortLinkWorker.runFuture([origin, label, session]() -> ShortLink {
+		for (int attempt = 0; attempt < 2 && !session.expired(); ++attempt)
+		{
+			const std::string pairingCode = ggpo::invite::createPairingCode();
+			if (pairingCode.empty())
+				break;
+			std::string url = origin + "/r/" + pairingCode;
+			// Count the request time against the link lifetime.
+			const auto expires = std::chrono::steady_clock::now() + std::chrono::seconds(170);
+			const int status = http::postNoReply(url, label, 2000);
+			if (status == 201 || status == 204)
+				return {std::move(url), expires};
+			if (status != 409)
+				break;
+		}
+		return {};
+	});
+}
+catch (...)
+{
+	clearShortLink();
+}
+#endif
+
 void setState(TunnelState state, const std::string& error = "")
 {
 	std::lock_guard<std::mutex> lock(tunnelMutex);
 	status_.state = state;
 	if (state == TunnelState::Failed)
+	{
 		status_.publicUrl.clear();
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+		clearShortLink();
+#endif
+	}
 	if (!error.empty() || state == TunnelState::Failed)
 		status_.error = error;
 }
@@ -171,6 +238,24 @@ std::string parseQuickTunnelUrl(const std::string& text)
 		start = text.find("https://", start + 1);
 	}
 	return "";
+}
+
+std::string quickTunnelLabel(const std::string& url)
+{
+	constexpr std::string_view prefix = "https://";
+	constexpr std::string_view suffix = ".trycloudflare.com";
+	const std::string_view origin(url);
+	if (origin.size() <= prefix.size() + suffix.size()
+			|| origin.substr(0, prefix.size()) != prefix
+			|| origin.substr(origin.size() - suffix.size()) != suffix)
+		return {};
+	const auto label = origin.substr(prefix.size(), origin.size() - prefix.size() - suffix.size());
+	if (label.size() > 63 || label.front() == '-' || label.back() == '-')
+		return {};
+	for (char c : label)
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+			return {};
+	return std::string(label);
 }
 
 std::string findCloudflared()
@@ -473,7 +558,16 @@ bool tunnelStart(int localPort, std::string& error, const std::string& readiness
 	startupCancelled = false;
 	try
 	{
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+		std::string joinOrigin;
+		if (readinessPath == "/")
+			joinOrigin = config::loadStr("remoteplay", "RemotePlayJoinServer", playserver::defaultOrigin());
+		if (!playserver::validOrigin(joinOrigin))
+			joinOrigin.clear();
+		startupThread = std::thread([localPort, readinessPath, joinOrigin] {
+#else
 		startupThread = std::thread([localPort, readinessPath] {
+#endif
 			try
 			{
 				std::string error;
@@ -506,7 +600,16 @@ bool tunnelStart(int localPort, std::string& error, const std::string& readiness
 						{
 							std::lock_guard<std::mutex> lock(tunnelMutex);
 							if (!startupCancelled && status_.state == TunnelState::Starting)
+							{
 								status_.state = TunnelState::Running;
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+								if (!joinOrigin.empty())
+								{
+									shortLinkOrigin = joinOrigin;
+									registerShortLink(shortLinkOrigin, status_.publicUrl);
+								}
+#endif
+							}
 							return;
 						}
 					}
@@ -544,6 +647,12 @@ bool tunnelStart(int localPort, std::string& error, const std::string& readiness
 void tunnelStop()
 {
 	startupCancelled = true;
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+	{
+		std::lock_guard<std::mutex> lock(tunnelMutex);
+		clearShortLink();
+	}
+#endif
 	if (startupThread.joinable())
 		startupThread.join();
 	stopTunnelProcess();
@@ -590,10 +699,39 @@ static void stopTunnelProcess()
 	status_.publicUrl.clear();
 }
 
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+void createShortLink()
+{
+	std::lock_guard<std::mutex> lock(tunnelMutex);
+	if (status_.state == TunnelState::Running && !shortLinkOrigin.empty() && !shortLinkResult.valid()
+			&& std::chrono::steady_clock::now() >= shortLink.expires)
+		registerShortLink(shortLinkOrigin, status_.publicUrl);
+}
+#endif
+
 TunnelStatus tunnelStatus()
 {
 	std::lock_guard<std::mutex> lock(tunnelMutex);
-	return status_;
+	TunnelStatus result = status_;
+#if defined(HOLLYCAST_HAVE_WEBRTC) && defined(USE_GGPO)
+	if (shortLinkResult.valid()
+			&& shortLinkResult.wait_for(std::chrono::seconds::zero()) == std::future_status::ready)
+	{
+		try
+		{
+			shortLink = shortLinkResult.get();
+		}
+		catch (...)
+		{
+			clearShortLink();
+		}
+	}
+	if (std::chrono::steady_clock::now() < shortLink.expires)
+		result.shortUrl = shortLink.url;
+	else
+		result.canCreateShortLink = !shortLinkOrigin.empty() && !shortLinkResult.valid();
+#endif
+	return result;
 }
 
 } // namespace remoteplay

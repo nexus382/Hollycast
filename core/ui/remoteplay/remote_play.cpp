@@ -24,6 +24,8 @@
 #include "remote_play.h"
 #include "remote_play_page.h"
 #include "fishing_rod_page.h"
+#include "phone_input_route.h"
+#include "phone_controller_page.h"
 #include "remote_play_protocol.h"
 #include "cloudflare_tunnel.h"
 #include "cfg/option.h"
@@ -70,7 +72,6 @@ constexpr auto loginGuardDuration = std::chrono::minutes(1);
 constexpr auto joinTimeout = std::chrono::seconds(10);
 constexpr auto pingInterval = std::chrono::seconds(3);
 constexpr auto pongTimeout = std::chrono::seconds(8);
-constexpr auto phoneInputTimeout = std::chrono::seconds(3);
 constexpr auto rodRumbleInterval = std::chrono::milliseconds(50);
 
 std::atomic<bool> running { false };
@@ -119,7 +120,8 @@ struct CaptureRequest
 	int width = 0;
 	int height = 0;
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
-	std::function<bool(int, int, const std::function<void()>&)> submit;
+	Renderer::RemotePlaySurfaceSubmit submit;
+	bool surfaceUsed = false;
 #endif
 	std::promise<bool> result;
 };
@@ -406,11 +408,13 @@ void handleLogin(sock_t sock, const HttpRequest& req)
 	const bool validPin = pinMatches(pin, expected);
 	if (!updateLoginGuard(req.clientIp, validPin))
 	{
+		WARN_LOG(NETWORK, "Remote Play login rejected: reason=rate_limited");
 		sendResponse(sock, 429, "Too Many Requests", "application/json", "{\"error\":\"Too many failed attempts. Wait a minute and try again.\"}");
 		return;
 	}
 	if (!validPin)
 	{
+		WARN_LOG(NETWORK, "Remote Play login rejected: reason=invalid_pin");
 		sendResponse(sock, 403, "Forbidden", "application/json", "{\"error\":\"Wrong PIN.\"}");
 		return;
 	}
@@ -559,6 +563,8 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 		releasePlayerSession(player);
 		return;
 	}
+	const auto connectedAt = Clock::now();
+	INFO_LOG(NETWORK, "Remote Play player connected: player=%d transport=websocket", player + 1);
 	setNoDelay(sock);
 	if (streaming)
 		ensureControllerDevice(player);
@@ -570,12 +576,7 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	auto sendMutex = std::make_shared<std::mutex>();
 	auto alive = std::make_shared<std::atomic<bool>>(true);
 	auto inputMutex = std::make_shared<std::mutex>();
-	auto directInputActive = std::make_shared<bool>(!wheelMode);
-	auto applyInput = [pad, alive, inputMutex, directInputActive](const std::string& message) {
-		std::lock_guard<std::mutex> lock(*inputMutex);
-		RemoteInputEvent event;
-		if (*alive && *directInputActive && pad && parseRemoteInputMessage(message, event)) pad->applyEvent(event);
-	};
+	auto route = std::make_shared<PhoneInputRoute>(Clock::now());
 	auto sendFrame = [sock, sendMutex, alive](WsOpcode opcode, const std::string& payload) {
 		std::lock_guard<std::mutex> lock(*sendMutex);
 		if (!*alive)
@@ -589,10 +590,30 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	auto sendText = [sendFrame](const std::string& text) {
 		sendFrame(WsOpcode::Text, text);
 	};
-	if ((streaming && webrtcAvailable()) || (wheelMode && webrtcInputAvailable()))
+	auto applyInput = [pad, alive, inputMutex, route, rodMode, streaming, sendText](const std::string& message, bool direct) {
+		RemoteInputEvent event;
+		const bool heartbeat = !streaming && message == R"({"t":"keepalive"})";
+		if (!heartbeat)
+		{
+			if (!parseRemoteInputMessage(message, event, rodMode))
+				return;
+			if (event.type == RemoteInputEvent::Type::Ping)
+			{
+				if (!direct)
+					sendText(R"({"t":"pong"})");
+				return;
+			}
+		}
+		std::lock_guard<std::mutex> lock(*inputMutex);
+		if (!*alive || !pad || (!streaming && !route->accept(direct, Clock::now())))
+			return;
+		if (!heartbeat)
+			pad->applyEvent(event);
+	};
+	if ((streaming && webrtcAvailable()) || (!streaming && webrtcInputAvailable()))
 	{
 		sendText("{\"t\":\"rtc-ready\"}");
-		rtcSessionStart(player, sendText, applyInput, wheelMode);
+		rtcSessionStart(player, sendText, [applyInput](const std::string& message) { applyInput(message, true); }, !streaming);
 	}
 	std::string buffer;
 	std::string message;
@@ -601,7 +622,6 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	// depend on JavaScript timers, even when input is sent over WebRTC.
 	auto nextPing = Clock::now() + pingInterval;
 	auto pongDeadline = Clock::time_point::max();
-	auto inputDeadline = Clock::now() + phoneInputTimeout;
 	auto nextRumble = Clock::now();
 	unsigned pingSequence = 0;
 	std::string pendingPing;
@@ -609,8 +629,24 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 	while (running && *alive)
 	{
 		const auto now = Clock::now();
-		if (now >= pongDeadline || (!streaming && now >= inputDeadline))
+		if (now >= pongDeadline)
 			break;
+		auto inputDeadline = Clock::time_point::max();
+		if (!streaming)
+		{
+			bool notify;
+			{
+				std::lock_guard<std::mutex> lock(*inputMutex);
+				if (route->expired(now))
+					break;
+				notify = route->suspendIfStale(now);
+				if (notify)
+					pad->releaseAll();
+				inputDeadline = route->deadline();
+			}
+			if (notify)
+				sendText(R"({"t":"phone-neutral"})");
+		}
 		if (rodMode && now >= nextRumble)
 		{
 			// The socket thread owns network writes. The Maple thread only
@@ -684,61 +720,36 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 				message.clear();
 				continue;
 			}
-			if (wheelMode && message.size() <= 128)
+			if (!streaming && message.size() <= 128 && (message.find("-route-") != std::string::npos
+					|| message == R"({"t":"phone-resume"})"))
 			{
 				std::string type;
-				if (detail::jsonString(message, "t", type) && type == "wheel-route-fence")
+				detail::jsonString(message, "t", type);
+				if (type == (wheelMode ? "wheel-route-fence" : "rod-route-fence"))
 				{
-					std::lock_guard<std::mutex> lock(*inputMutex);
-					*directInputActive = true;
-					sendText("{\"t\":\"wheel-route-ready\"}");
+					bool ready;
+					{
+						std::lock_guard<std::mutex> lock(*inputMutex);
+						ready = route->select(true);
+					}
+					if (ready)
+						sendText(wheelMode ? R"({"t":"wheel-route-ready"})" : R"({"t":"rod-route-ready"})");
 					message.clear();
 					continue;
 				}
-				if (type == "wheel-route-fallback")
+				if (type == (wheelMode ? "wheel-route-fallback" : "rod-route-fallback") || type == "phone-resume")
 				{
-					// Ignore late data-channel messages once the browser resumes
-					// WebSocket input, including delayed presses after a release.
 					std::lock_guard<std::mutex> lock(*inputMutex);
-					*directInputActive = false;
-					if (pad) pad->releaseAll();
+					if (type == "phone-resume" ? route->resume(Clock::now()) : route->select(false))
+						pad->releaseAll();
 					message.clear();
 					continue;
 				}
 			}
-			if ((streaming || wheelMode) && message.find("\"rtc\"") != std::string::npos && message.find("\"kind\"") != std::string::npos)
-			{
+			if (message.find("\"rtc\"") != std::string::npos && message.find("\"kind\"") != std::string::npos)
 				rtcSessionHandleMessage(player, message);
-				message.clear();
-				continue;
-			}
-			RemoteInputEvent event;
-			if (parseRemoteInputMessage(message, event, rodMode))
-			{
-				if (event.type == RemoteInputEvent::Type::Ping)
-					sendText("{\"t\":\"pong\"}");
-				else if (rodMode)
-				{
-					if (event.type == RemoteInputEvent::Type::Rod)
-						inputDeadline = Clock::now() + phoneInputTimeout;
-					pad->applyEvent(event);
-				}
-				else if (pad != nullptr)
-				{
-					if (wheelMode)
-						inputDeadline = Clock::now() + phoneInputTimeout;
-					std::lock_guard<std::mutex> lock(*inputMutex);
-					if (*alive)
-						pad->applyEvent(event);
-				}
-			}
-			else if (wheelMode && message.size() <= 512)
-			{
-				// Browser Pong replies can continue even if the page stops running.
-				std::string inputType;
-				if (detail::jsonString(message, "t", inputType) && inputType == "keepalive")
-					inputDeadline = Clock::now() + phoneInputTimeout;
-			}
+			else
+				applyInput(message, false);
 			message.clear();
 		}
 		if (dead)
@@ -748,14 +759,15 @@ void handleWebSocket(sock_t sock, const HttpRequest& req)
 		std::lock_guard<std::mutex> lock(*sendMutex);
 		*alive = false;
 	}
-	if (streaming || wheelMode)
-		rtcSessionStop(player);
+	rtcSessionStop(player);
 	if (pad != nullptr)
 	{
 		std::lock_guard<std::mutex> lock(*inputMutex);
 		pad->releaseAll();
 	}
 	// The phone is gone: free its controller slot and end its sessions.
+	INFO_LOG(NETWORK, "Remote Play player disconnected: player=%d duration_seconds=%lld", player + 1,
+			(long long)std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - connectedAt).count());
 	releasePlayerSession(player);
 }
 
@@ -807,19 +819,6 @@ bool requestCapture(const std::shared_ptr<CaptureRequest>& state)
 	return got;
 }
 
-bool captureRgb(int width, std::vector<u8>& rgb, int& w, int& h)
-{
-	auto state = std::make_shared<CaptureRequest>();
-	state->width = width;
-	if (!requestCapture(state) || state->width <= 0 || state->height <= 0
-			|| state->rgb.size() < (size_t)state->width * state->height * 3)
-		return false;
-	rgb = std::move(state->rgb);
-	w = state->width;
-	h = state->height;
-	return true;
-}
-
 bool encodeJpeg(const std::vector<u8>& rgb, int w, int h, int quality, std::string& out)
 {
 	out.clear();
@@ -848,6 +847,7 @@ void captureLoop()
 	};
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
 	std::unique_ptr<H264Encoder> surfaceEncoder;
+	bool surfaceVulkan = false;
 	int surfaceWidth = 0, surfaceHeight = 0, surfaceFps = 0, surfaceBitrate = 0;
 #endif
 	int encoderWidth = 0, encoderHeight = 0, encoderFps = 0, encoderBitrate = 0;
@@ -861,6 +861,10 @@ void captureLoop()
 		bool wantRtc = rtcAnySession();
 		if (!wantJpeg && !wantRtc)
 		{
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+			surfaceEncoder.reset();
+			surfaceWidth = 0;
+#endif
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 			continue;
 		}
@@ -870,9 +874,8 @@ void captureLoop()
 			std::lock_guard<std::mutex> lock(streamSettingsMutex);
 			settings = streamSettings;
 		}
-		std::vector<u8> rgb;
-		int w = 0, h = 0;
-		bool usedSurface = false;
+		auto request = std::make_shared<CaptureRequest>();
+		request->width = settings.width;
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
 		if (wantRtc && !wantJpeg)
 		{
@@ -881,15 +884,15 @@ void captureLoop()
 				WARN_LOG(NETWORK, "Android Remote Play surface encoder stopped; using RGB capture");
 				surfaceEncoder.reset();
 			}
-			auto request = std::make_shared<CaptureRequest>();
-			request->width = settings.width;
-			request->submit = [&](int width, int height, const std::function<void()>& draw) {
-				if (width != surfaceWidth || height != surfaceHeight || settings.fps != surfaceFps
+			request->submit = [&](int width, int height, const Renderer::RemotePlaySurfaceDraw& draw) {
+				const bool vulkan = isVulkan(config::RendererType);
+				if (vulkan != surfaceVulkan || width != surfaceWidth || height != surfaceHeight || settings.fps != surfaceFps
 						|| settings.bitrateKbps != surfaceBitrate)
 				{
 					surfaceEncoder.reset();
 					encoder.reset();
 					encoderWidth = 0;
+					surfaceVulkan = vulkan;
 					surfaceWidth = width;
 					surfaceHeight = height;
 					surfaceFps = settings.fps;
@@ -898,28 +901,13 @@ void captureLoop()
 				}
 				if (!surfaceEncoder)
 					return false;
-				if (!surfaceEncoder->submitSurfaceFrame(draw))
+				if (!draw(*surfaceEncoder))
 				{
 					surfaceEncoder.reset();
 					return false;
 				}
 				return true;
 			};
-			usedSurface = requestCapture(request);
-			if (usedSurface)
-			{
-				if (rtcTakeKeyframeRequest())
-					surfaceEncoder->requestKeyframe();
-				if (!surfaceEncoder->drain(8000))
-				{
-					WARN_LOG(NETWORK, "Android Remote Play surface encoder stopped; using RGB capture");
-					surfaceEncoder.reset();
-					usedSurface = false;
-				}
-			}
-			// A paused or skipped render can miss a capture request. Keep the
-			// established surface encoder rather than starting a second stream.
-			usedSurface = surfaceEncoder != nullptr;
 		}
 		else if (surfaceEncoder)
 		{
@@ -927,7 +915,28 @@ void captureLoop()
 			surfaceWidth = 0;
 		}
 #endif
-		bool gotFrame = !usedSurface && captureRgb(settings.width, rgb, w, h);
+		const bool captured = requestCapture(request);
+#if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
+		if (captured && request->surfaceUsed)
+		{
+			if (rtcTakeKeyframeRequest())
+				surfaceEncoder->requestKeyframe();
+			if (!surfaceEncoder->drain(8000))
+			{
+				WARN_LOG(NETWORK, "Android Remote Play surface encoder stopped; using RGB capture");
+				surfaceEncoder.reset();
+			}
+		}
+		else if (captured && surfaceEncoder)
+		{
+			surfaceEncoder.reset();
+			surfaceWidth = 0;
+		}
+#endif
+		const int w = captured ? request->width : 0;
+		const int h = captured ? request->height : 0;
+		const auto& rgb = request->rgb;
+		const bool gotFrame = w > 0 && h > 0 && rgb.size() >= static_cast<size_t>(w) * h * 3;
 		if (gotFrame)
 			haveRealFrame = true;
 		else if (!haveRealFrame && wantJpeg)
@@ -1011,12 +1020,12 @@ void handleClient(sock_t sock, std::string clientIp)
 		const bool wheelMode = sessionPhoneController == PhoneController::SteeringWheel;
 		const bool streaming = sessionPhoneController == PhoneController::None;
 		if (rodMode && req.method == "GET" && req.path == "/rod")
-			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", fishingRodPage);
+			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", phoneControllerPage(fishingRodPage));
 		else if (!streaming && (req.path == "/api/login" || req.path == "/ws") && !phoneOriginAllowed(req))
 			sendResponse(sock, 403, "Forbidden", "text/plain",
 					rodMode ? "Open the fishing rod page first." : "Open the steering wheel page first.");
 		else if (req.method == "GET" && ((streaming && req.path == "/") || (wheelMode && req.path == "/wheel")))
-			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", remotePlayPage());
+			sendResponse(sock, 200, "OK", "text/html; charset=utf-8", wheelMode ? phoneControllerPage(remotePlayPage()) : remotePlayPage());
 		else if (req.method == "POST" && req.path == "/api/login")
 			handleLogin(sock, req);
 		else if (req.method == "GET" && req.path == "/api/status")
@@ -1112,7 +1121,7 @@ void updateStreamSettings()
 	setAudioStreamingEnabled(config::RemotePlaySendAudio);
 }
 
-void capturePresentedFrame()
+bool capturePresentedFrame(const std::function<void()>& beforeCapture)
 {
 	std::shared_ptr<CaptureRequest> request;
 	{
@@ -1120,22 +1129,33 @@ void capturePresentedFrame()
 		request.swap(pendingCapture);
 	}
 	if (request == nullptr)
-		return;
+		return false;
+	if (beforeCapture)
+	{
+		try {
+			beforeCapture();
+		} catch (...) {
+			request->result.set_value(false);
+			throw;
+		}
+	}
 	bool captured = false;
 	try {
 #if defined(__ANDROID__) && defined(HOLLYCAST_HAVE_WEBRTC)
 		if (request->submit)
 		{
-			captured = running && renderer && renderer->SubmitRemotePlaySurface(request->width, request->submit);
+			request->surfaceUsed = running && renderer && renderer->SubmitRemotePlaySurface(request->width, request->submit);
+			captured = request->surfaceUsed;
 		}
-		else
+		if (!captured)
 #endif
-		captured = running && renderer != nullptr
-			&& renderer->GetLastFrameForRemotePlay(request->rgb, request->width, request->height);
+			captured = running && renderer != nullptr
+				&& renderer->GetLastFrameForRemotePlay(request->rgb, request->width, request->height);
 	} catch (const std::exception& e) {
 		WARN_LOG(RENDERER, "Remote Play capture failed: %s", e.what());
 	}
 	request->result.set_value(captured);
+	return true;
 }
 
 static bool startServer(bool bindLan, int phonePort, PhoneController controller, std::string& error)

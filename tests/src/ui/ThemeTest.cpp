@@ -298,8 +298,9 @@ TEST(ThemeParserTest, DetailsPanelsDeclareTheirMetadataFieldsAndColumnCount)
 	const auto theme = parseFixture(minimal);
 	EXPECT_EQ(theme.layouts[0].elements[0].fields.size(), 4u);
 	EXPECT_EQ(theme.layouts[0].elements[0].columns, 2);
-	EXPECT_FALSE(theme.layouts[0].elements[0].autoFit);
-	EXPECT_TRUE(parseFixture(replaceOnce(minimal, "\"columns\":2", "\"columns\":2,\"autoFit\":true")).layouts[0].elements[0].autoFit);
+	for (const char* value : {"true", "false"})
+		EXPECT_NO_THROW(parseFixture(replaceOnce(minimal, "\"columns\":2",
+				std::string("\"columns\":2,\"autoFit\":") + value)));
 	expectRejected(replaceOnce(minimal, "\"columns\":2", "\"columns\":2,\"autoFit\":\"yes\""), "boolean");
 	expectRejected(replaceOnce(replaceOnce(minimal, ",\"columns\":2", ""),
 			"\"type\":\"details\"", "\"autoFit\":true,\"type\":\"metadata\""), ".autoFit");

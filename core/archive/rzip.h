@@ -22,11 +22,13 @@
 #pragma once
 #include "types.h"
 #include "oslib/storage.h"
+#include <memory>
 
 class RZipFile
 {
 public:
 	static constexpr u64 MaxStateSize = 1ull << 30;
+	static constexpr u32 WriterChunkSize = 1_MB;
 	~RZipFile() { Close(); }
 
 	bool Open(const std::string& path, bool write);
@@ -44,7 +46,9 @@ private:
 	hostfs::File *file = nullptr;
 	u64 size = 0;
 	u32 maxChunkSize = 0;
-	u8 *chunk = nullptr;
+	std::unique_ptr<u8[]> chunk;
+	std::unique_ptr<u8[]> compressed;
+	size_t compressedCapacity = 0;
 	u32 chunkSize = 0;
 	u32 chunkIndex = 0;
 	bool write = false;

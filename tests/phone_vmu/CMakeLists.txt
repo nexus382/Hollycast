@@ -2,6 +2,9 @@
 # Portions Copyright 2026 The Hollycast Authors
 cmake_minimum_required(VERSION 3.20)
 project(PhoneVmuTests LANGUAGES CXX)
+# Match the emulator's filesystem UTF-8 API even on compilers defaulting to C++20.
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -15,8 +18,12 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/maple_sync.inc"
     DEPENDS generate_maple_sync_test.py "${core}/hw/maple/maple_devs.cpp" "${core}/hw/maple/maple_devs.h"
     VERBATIM)
 target_sources(phone_vmu_server PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/maple_sync.inc")
-target_compile_features(phone_vmu_server PRIVATE cxx_std_17)
 target_include_directories(phone_vmu_server PRIVATE "${core}" "${ASIO_INCLUDE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+if(MINGW)
+    # MinGW exposes _POSIX_THREADS depending on include order. Mixing Asio
+    # thread layouts can leave the timer thread running after server shutdown.
+    target_compile_definitions(phone_vmu_server PRIVATE ASIO_HAS_PTHREADS=1)
+endif()
 target_link_libraries(phone_vmu_server PRIVATE Threads::Threads)
 if(WIN32)
     target_link_libraries(phone_vmu_server PRIVATE ws2_32 mswsock)
@@ -35,6 +42,5 @@ if(NODE_EXECUTABLE)
 endif()
 
 add_executable(phone_vmu_backup backup.cpp "${core}/network/phone_vmu_backup.cpp")
-target_compile_features(phone_vmu_backup PRIVATE cxx_std_17)
 target_include_directories(phone_vmu_backup PRIVATE "${core}")
 add_test(NAME phone_vmu_backup COMMAND phone_vmu_backup)

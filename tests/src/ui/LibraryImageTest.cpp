@@ -1,11 +1,17 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
+#include "emulator.h"
+#include "hw/mem/addrspace.h"
+#include "hw/sh4/sh4_mem.h"
+#include "ui/gui.h"
 #include "ui/gui_util.h"
+#include "ui/gui_menu.h"
 #include "ui/imgui_driver.h"
 #include "imgui.h"
 #include <stb_image_write.h>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <unordered_map>
 
@@ -179,4 +185,168 @@ TEST_F(LibraryImageTest, PixelArtworkKeepsItsOwnTextureAndSampling)
 	EXPECT_EQ(2u, gpu->images.size());
 	for (const auto& image : gpu->images)
 		if (image.second.id == pixelId) EXPECT_TRUE(image.second.nearest);
+}
+
+class SavePreviewTest : public LibraryImageTest
+{
+protected:
+	std::string oldData = get_writable_data_path("");
+	std::string oldName = settings.content.fileName;
+	std::string oldPath = settings.content.path;
+	int oldSlot = config::SavestateSlot;
+	GuiState oldGui = gui_state;
+	std::vector<std::string> oldFolders = config::SavestatePath.get();
+	float oldScale = settings.display.uiScale;
+
+	void SetUp() override
+	{
+		LibraryImageTest::SetUp();
+		set_user_data_dir(directory.string());
+		config::SavestatePath = std::vector<std::string>{};
+		settings.content.fileName = "preview.gdi";
+		settings.content.path = (directory / settings.content.fileName).string();
+		settings.display.uiScale = 1;
+	}
+	void TearDown() override
+	{
+		if (gui_state != oldGui)
+			gui_setState(oldGui);
+		config::SavestateSlot = oldSlot;
+		settings.content.path = oldPath;
+		set_user_data_dir(oldData);
+		config::SavestatePath = oldFolders;
+		settings.content.fileName = oldName;
+		settings.display.uiScale = oldScale;
+		LibraryImageTest::TearDown();
+	}
+
+	void writeState(int slot, int red, bool backup = false)
+	{
+		std::vector<u8> png;
+		if (red >= 0)
+		{
+			// Alternating stripes make unfiltered decimation visible.
+			std::vector<u8> pixels(72 * 72 * 4, 255);
+			for (int i = 0; i < 72 * 72; ++i)
+				pixels[i * 4] = red + (i % 2) * 2;
+			auto append = [](void* context, void* data, int count) {
+				auto& bytes = *static_cast<std::vector<u8>*>(context);
+				auto* start = static_cast<u8*>(data);
+				bytes.insert(bytes.end(), start, start + count);
+			};
+			ASSERT_NE(0, stbi_write_png_to_func(append, &png, 72, 72, 4, pixels.data(), 72 * 4));
+		}
+		std::ofstream out(hostfs::getSavestatePath(slot, true, backup), std::ios::binary);
+		const u64 date = 1234;
+		const u32 version = 1, size = static_cast<u32>(png.size());
+		out.write("FLYSAVE1", 8);
+		out.write(reinterpret_cast<const char*>(&date), sizeof(date));
+		out.write(reinterpret_cast<const char*>(&version), sizeof(version));
+		out.write(reinterpret_cast<const char*>(&size), sizeof(size));
+		if (!png.empty())
+			out.write(reinterpret_cast<const char*>(png.data()), png.size());
+		ASSERT_TRUE(out.good());
+	}
+
+	ImGuiID drawMenu(bool saving = true)
+	{
+		ImGui::NewFrame();
+		ImGui::SetNextWindowSize(ImVec2(640, 480));
+		ImGui::Begin("Slots");
+		render_save_state_slots(saving);
+		const ImGuiID id = ImGui::GetItemID();
+		ImGui::End();
+		ImGui::Render();
+		return id;
+	}
+};
+
+TEST_F(SavePreviewTest, UsesDisplayPixelsAndRefreshesOnReopenOrRendererReset)
+{
+	writeState(0, 40);
+	writeState(1, -1);
+	drawMenu();
+	ASSERT_EQ(1u, gpu->images.size());
+	const auto first = gpu->images.at("savestate_0");
+	EXPECT_EQ(24 * 24 * 4u, first.bytes);
+	EXPECT_EQ(41, first.red);
+	writeState(0, 80);
+	writeState(1, 90);
+	writeState(2, 100);
+	drawMenu();
+	ASSERT_EQ(1u, gpu->images.size());
+	EXPECT_EQ(first.id, gpu->images.at("savestate_0").id);
+
+	nextFrame();
+	drawMenu();
+	ASSERT_EQ(3u, gpu->images.size());
+	EXPECT_EQ(81, gpu->images.at("savestate_0").red);
+	gpu->images.clear();
+	drawMenu();
+	EXPECT_EQ(3u, gpu->images.size());
+	ImGui::GetIO().DisplayFramebufferScale = ImVec2(2, 2);
+	drawMenu();
+	EXPECT_EQ(48 * 48 * 4u, gpu->images.at("savestate_2").bytes);
+	settings.content.fileName = "other.gdi";
+	drawMenu(false);
+	EXPECT_TRUE(gpu->images.empty());
+}
+
+TEST_F(SavePreviewTest, BackupPreviewsOnlyAppearWhenLoading)
+{
+	writeState(0, 40);
+	writeState(0, 90, true);
+	writeState(1, 120, true);
+	drawMenu();
+	ASSERT_EQ(1u, gpu->images.size());
+	drawMenu(false);
+	ASSERT_EQ(3u, gpu->images.size());
+	EXPECT_EQ(41, gpu->images.at("savestate_0").red);
+	EXPECT_EQ(91, gpu->images.at("savestate_" + std::to_string(NUM_SAVE_SLOTS)).red);
+	EXPECT_EQ(121, gpu->images.at("savestate_" + std::to_string(NUM_SAVE_SLOTS + 1)).red);
+	drawMenu();
+	EXPECT_EQ(1u, gpu->images.size());
+}
+
+TEST_F(SavePreviewTest, ClosingTheMenuKeepsTheSelectedBackupPath)
+{
+	ASSERT_TRUE(addrspace::reserve());
+	emu.init();
+	emu.dc_reset(true);
+	const int last = NUM_SAVE_SLOTS - 1;
+	mem_b[0x2000] = 0x31;
+	ASSERT_TRUE(dc_savestate(last));
+	mem_b[0x2000] = 0x32;
+	ASSERT_TRUE(dc_savestate(last));
+	mem_b[0x2000] = 0;
+
+	gui_setState(GuiState::Commands);
+	// The final row is the backup of the last slot.
+	drawMenu(false);
+	const auto backup = drawMenu(false);
+	ASSERT_NE(0u, backup);
+	ImGui::ActivateItemByID(backup);
+	drawMenu(false);
+	EXPECT_EQ(GuiState::Closed, gui_state);
+	EXPECT_EQ(last, config::SavestateSlot.get());
+	EXPECT_EQ(0x31, mem_b[0x2000]);
+}
+
+TEST_F(SavePreviewTest, SwitchingSlotsDiscardsThePreviousDecode)
+{
+	writeState(0, 40);
+	writeState(1, 90);
+	EXPECT_EQ(ImTextureID{}, ImguiStateTexture(0).getId());
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!ImguiStateTexture(1).getId() && std::chrono::steady_clock::now() < deadline)
+	{
+		nextFrame();
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	ASSERT_EQ(1u, gpu->images.size());
+	const auto image = gpu->images.at(hostfs::getSavestatePath(1, false));
+	EXPECT_EQ(90, image.red);
+	EXPECT_EQ(72 * 72 * 4u, image.bytes);
+	ImguiStateTexture(1).invalidate();
+	EXPECT_TRUE(gpu->images.empty());
 }

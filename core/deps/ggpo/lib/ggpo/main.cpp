@@ -41,8 +41,12 @@ ggpo_start_session(GGPOSession **session,
 GGPOErrorCode
 ggpo_start_session_with_socket(GGPOSession **session, GGPOSessionCallbacks *cb,
                     const char *game, int num_players, int input_size, unsigned short localport,
-                    const void *verification, int verification_size, uintptr_t *bound_socket)
+                    const void *verification, int verification_size, uintptr_t *bound_socket,
+                    const GGPODatagramTransport *transport)
 {
+	if (transport != nullptr && (transport->send == nullptr || transport->receive == nullptr))
+	   return GGPO_ERRORCODE_INVALID_REQUEST;
+
 	try {
 	   *session= (GGPOSession *)new Peer2PeerBackend(cb,
 													 game,
@@ -51,7 +55,8 @@ ggpo_start_session_with_socket(GGPOSession **session, GGPOSessionCallbacks *cb,
 													 input_size,
 													 verification,
 												 verification_size,
-												 bound_socket);
+												 bound_socket,
+												 transport);
 	   return GGPO_OK;
 	} catch (const GGPOException& e) {
 	   ERROR_LOG(NETWORK, "GGPOException in ggpo_start_session: %s", e.what());

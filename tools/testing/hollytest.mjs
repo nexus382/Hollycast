@@ -15,7 +15,7 @@ export { summarizePerformance };
 const BUTTONS = new Set(['A', 'B', 'C', 'D', 'X', 'Y', 'Z', 'START', 'UP', 'DOWN', 'LEFT', 'RIGHT',
   'UP2', 'DOWN2', 'LEFT2', 'RIGHT2', 'RELOAD', 'INSERT_CARD']);
 const ID = /^[0-9a-f]{32}$/;
-const SETTINGS_PAGES = new Set(['general', 'library', 'video', 'osd', 'audio', 'controls', 'network', 'advanced', 'about']);
+const SETTINGS_PAGES = new Set(['general', 'library', 'video', 'osd', 'audio', 'controls', 'phone', 'network', 'advanced', 'about']);
 const UI_MODIFIERS = new Set(['Ctrl', 'Shift', 'Alt']);
 const UI_EXPECTABLE_FIELDS = new Set(['semantic_id', 'semantic_label', 'kind', 'value', 'value_label', 'value_type', 'checked',
   'checkable', 'inputable', 'requires_apply', 'draft_value', 'active', 'text_input_focused', 'password', 'disabled', 'visible']);
@@ -81,7 +81,7 @@ export function controllerState(options = {}) {
 }
 
 export function validateSettingsPage(page) {
-  check(typeof page === 'string' && SETTINGS_PAGES.has(page), 'Settings page must be general, library, video, osd, audio, controls, network, advanced, or about');
+  check(typeof page === 'string' && SETTINGS_PAGES.has(page), 'Settings page must be general, library, video, osd, audio, controls, phone, network, advanced, or about');
   return page;
 }
 

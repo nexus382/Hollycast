@@ -749,6 +749,8 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 
 		config::Settings::instance().reset();
 		config::Settings::instance().load(false);
+		// GGPO must be enabled before the drive reads and hashes the disc.
+		ggpo::quickSession.apply();
 		dc_reset(true);
 		memset(&settings.network.md5, 0, sizeof(settings.network.md5));
 
@@ -849,7 +851,7 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 		if (progress)
 		{
 #ifdef GDB_SERVER
-			if (config::GDB && config::GDBWaitForConnection)
+			if (debugger::isRegistered() && config::GDBWaitForConnection)
 				progress->label = "Waiting for debugger...";
 			else
 #endif
@@ -962,9 +964,13 @@ void Emulator::unloadGame(bool allowAutoSave)
 		state = Init;
 #ifndef LIBRETRO
 		sharedRewind = false;
+		sharedRendering = false;
 #endif
 		EventManager::event(Event::Terminate);
 	}
+	// A cancelled startup can close GGPO in dc_reset. Its datagram callbacks
+	// must retain the private room until the session is completely closed.
+	ggpo::quickSession = {};
 }
 
 void Emulator::term()
@@ -1111,6 +1117,7 @@ void loadGameSpecificSettings()
 
 	// Reload per-game settings
 	config::Settings::instance().load(true);
+	ggpo::quickSession.apply();
 
 	if (config::GGPOEnable || settings.raHardcoreMode)
 		config::Sh4Clock.override(200);
@@ -1297,8 +1304,9 @@ void Emulator::start()
 	// thread can observe Running on a resume from the UI thread.
 	if (rewind_state::requiresSharedThread())
 		config::ThreadedRendering.override(false);
-	sharedRewind = config::RewindEnable && !config::ThreadedRendering
-			&& !config::GGPOEnable && !settings.platform.isHikaru();
+	const bool shared = !config::ThreadedRendering && !settings.platform.isHikaru();
+	sharedRewind = shared && config::RewindEnable && !config::GGPOEnable && !debugger::isRegistered();
+	sharedRendering = shared;
 #endif
 	state = Running;
 #ifdef USE_HIKARU
@@ -1453,7 +1461,7 @@ bool Emulator::render()
 		if (state != Running)
 			return false;
 #ifndef LIBRETRO
-		if (usesSharedRewind())
+		if (sharedRewind.load(std::memory_order_relaxed))
 		{
 			const auto action = rewind_state::beforeFrame();
 			if (action == rewind_state::FrameAction::Hold || state != Running)

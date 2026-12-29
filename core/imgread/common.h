@@ -83,6 +83,9 @@ struct Session
 struct TrackFile
 {
 	virtual bool Read(u32 FAD, u8 *dst, SectorFormat *sector_type, u8 *subcode, SubcodeFormat *subcode_type) = 0;
+	// Optional fast path for a whole, unconverted range. On failure the
+	// caller retries by sector to preserve error handling and gap filling.
+	virtual bool ReadDirect(u32 FAD, u32 count, u8 *dst, u32 format) { return false; }
 	virtual ~TrackFile() = default;
 };
 
@@ -96,10 +99,11 @@ struct Track
 	u8 ADR = 0;
 	std::string isrc;
 
+	u32 readStart() const { return ReadStartFAD != 0 ? ReadStartFAD : StartFAD; }
+
 	bool Read(u32 FAD, u8 *dst, SectorFormat *sector_type, u8 *subcode, SubcodeFormat *subcode_type)
 	{
-		const u32 readStartFAD = ReadStartFAD != 0 ? ReadStartFAD : StartFAD;
-		if (FAD >= readStartFAD && (FAD <= EndFAD || EndFAD == 0) && file != nullptr)
+		if (FAD >= readStart() && (FAD <= EndFAD || EndFAD == 0) && file != nullptr)
 			return file->Read(FAD, dst, sector_type, subcode, subcode_type);
 		else
 			return false;
@@ -222,6 +226,9 @@ struct RawTrackFile : TrackFile
 	hostfs::File *file;
 	s64 offset;
 	u32 fmt;
+	// Each RawTrackFile owns its handle. Only a successful read establishes
+	// the position, even when opening a track required a full-file hash.
+	u64 nextFAD = std::numeric_limits<u64>::max();
 
 	RawTrackFile(hostfs::File *file, u64 file_offs, u32 first_fad, u32 secfmt)
 	{
@@ -248,24 +255,42 @@ struct RawTrackFile : TrackFile
 			return false;
 		}
 
-		const s64 sectorOffset = (s64)FAD * fmt;
-		if (offset > std::numeric_limits<s64>::max() - sectorOffset
-				|| offset < std::numeric_limits<s64>::min() + sectorOffset)
-			return false;
-		const s64 byteOffset = offset + sectorOffset;
-		if (byteOffset < 0 || file->seek(byteOffset, SEEK_SET) != 0)
-			return false;
-		if (file->read(dst, 1, fmt) != fmt)
-		{
-			WARN_LOG(GDROM, "Failed or truncated GD-Rom read");
-			return false;
-		}
-		return true;
+		return readBytes(FAD, 1, dst);
+	}
+
+	bool ReadDirect(u32 FAD, u32 count, u8 *dst, u32 format) override
+	{
+		return fmt == format && (fmt == 2048 || fmt == 2352)
+				&& count <= std::numeric_limits<size_t>::max() / fmt && readBytes(FAD, count, dst);
 	}
 
 	~RawTrackFile() override
 	{
 		delete file;
+	}
+
+private:
+	bool readBytes(u32 FAD, u32 count, u8 *dst)
+	{
+		const s64 sectorOffset = (s64)FAD * fmt;
+		if (offset > std::numeric_limits<s64>::max() - sectorOffset
+				|| offset < std::numeric_limits<s64>::min() + sectorOffset)
+			return false;
+		const s64 byteOffset = offset + sectorOffset;
+		const size_t length = static_cast<size_t>(count) * fmt;
+		if (byteOffset < 0 || length > static_cast<u64>(std::numeric_limits<s64>::max() - byteOffset))
+			return false;
+		const bool sequential = nextFAD == FAD;
+		nextFAD = std::numeric_limits<u64>::max();
+		if (!sequential && file->seek(byteOffset, SEEK_SET) != 0)
+			return false;
+		if (file->read(dst, 1, length) != length)
+		{
+			WARN_LOG(GDROM, "Failed or truncated GD-Rom read");
+			return false;
+		}
+		nextFAD = static_cast<u64>(FAD) + count;
+		return true;
 	}
 };
 

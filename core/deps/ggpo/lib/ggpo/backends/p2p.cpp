@@ -20,7 +20,8 @@ Peer2PeerBackend::Peer2PeerBackend(GGPOSessionCallbacks *cb,
                                    int num_players,
                                    int input_size,
 								   const void *verification,
-								   int verification_size, uintptr_t *bound_socket) :
+								   int verification_size, uintptr_t *bound_socket,
+								   const GGPODatagramTransport *transport) :
     _sync(_local_connect_status),
 	_endpoints(nullptr),
     _num_spectators(0),
@@ -45,9 +46,9 @@ Peer2PeerBackend::Peer2PeerBackend(GGPOSessionCallbacks *cb,
    _sync.Init(config);
 
    /*
-    * Initialize the UDP port
+    * Initialize the datagram transport
     */
-   _udp.Init(localport, &_poll, this, bound_socket);
+   _udp.Init(localport, &_poll, this, bound_socket, transport);
 
    _endpoints = new UdpProtocol[_num_players];
    for (int i = 0; i < _num_players; i++)

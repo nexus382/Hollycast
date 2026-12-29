@@ -2012,7 +2012,62 @@ ImTextureID ImguiFileTexture::getId()
 	return id;
 }
 
-std::future<ImguiStateTexture::LoadedPic> ImguiStateTexture::asyncLoad;
+StateScreenshot::StateScreenshot(const std::string& path)
+	: pixels(nullptr, stbi_image_free)
+{
+	std::vector<u8> png;
+	dc_getStateScreenshotForPath(path, png);
+	int channels;
+	// Validate the decoded size as well as the compressed size in the state header.
+	if (png.empty() || !stbi_info_from_memory(png.data(), static_cast<int>(png.size()), &width, &height, &channels)
+			|| width <= 0 || height <= 0 || width > 2048 || height > 2048 || width * height > 4'000'000)
+		return;
+	stbi_set_flip_vertically_on_load_thread(0);
+	pixels.reset(stbi_load_from_memory(png.data(), static_cast<int>(png.size()), &width, &height, &channels, STBI_rgb_alpha));
+}
+
+void StateScreenshot::downsample(int maxWidth, int maxHeight)
+{
+	if (!pixels || maxWidth <= 0 || maxHeight <= 0 || (width <= maxWidth && height <= maxHeight))
+		return;
+	// Average each source rectangle. In row order the output always trails
+	// the unread pixels, so no second image allocation is necessary.
+	const double scale = std::min(double(maxWidth) / width, double(maxHeight) / height);
+	const int w = std::max(1, static_cast<int>(width * scale + 0.5));
+	const int h = std::max(1, static_cast<int>(height * scale + 0.5));
+	u8 *out = pixels.get();
+	for (int y = 0; y < h; ++y)
+	{
+		const int top = y * height / h;
+		const int bottom = (y + 1) * height / h;
+		for (int x = 0; x < w; ++x)
+		{
+			const int left = x * width / w;
+			const int right = (x + 1) * width / w;
+			unsigned sum[4] {};
+			for (int row = top; row < bottom; ++row)
+			{
+				const u8 *src = pixels.get() + (row * width + left) * 4;
+				for (int col = left; col < right; ++col)
+					for (unsigned& value : sum)
+						value += *src++;
+			}
+			const unsigned count = (bottom - top) * (right - left);
+			for (unsigned value : sum)
+				*out++ = (value + count / 2) / count;
+		}
+	}
+	width = w;
+	height = h;
+}
+
+static struct
+{
+	std::future<StateScreenshot> load;
+	std::string path;
+	u64 revision = 0;
+	int lastMiss = -1;
+} statePreview;
 
 bool ImguiStateTexture::exists()
 {
@@ -2022,51 +2077,52 @@ bool ImguiStateTexture::exists()
 
 ImTextureID ImguiStateTexture::getId()
 {
-	const int stateSlot = slot;
-	std::string path = hostfs::getSavestatePath(stateSlot, false);
-	ImTextureID texid = imguiDriver->getTexture(path);
-	if (texid != ImTextureID())
-		return texid;
-	if (asyncLoad.valid())
+	const std::string path = hostfs::getSavestatePath(slot, false);
+	if (const auto id = imguiDriver->getTexture(path))
+		return id;
+	const u64 revision = dc_getSavestateGeneration();
+	const int frame = ImGui::GetFrameCount();
+	if (statePreview.load.valid())
 	{
-		if (asyncLoad.wait_for(std::chrono::seconds::zero()) == std::future_status::timeout)
+		if (statePreview.load.wait_for(std::chrono::seconds::zero()) != std::future_status::ready)
 			return {};
-		LoadedPic loadedPic = asyncLoad.get();
-		if (loadedPic.data != nullptr)
+		auto image = statePreview.load.get();
+		// The selected slot or the file itself may have changed during decoding.
+		if (statePreview.path == path && statePreview.revision == revision)
 		{
-			try {
-				texid = imguiDriver->updateTextureAndAspectRatio(path, loadedPic.data, loadedPic.width, loadedPic.height, nearestSampling);
-			} catch (...) {
-				// vulkan can throw during resizing
+			if (!image.pixels)
+				statePreview.lastMiss = frame;
+			else
+			{
+				try {
+					return imguiDriver->updateTextureAndAspectRatio(path, image.pixels.get(), image.width, image.height, nearestSampling);
+				} catch (...) {
+					// A transient renderer failure can be retried next frame.
+				}
 			}
-			free(loadedPic.data);
+			return {};
 		}
-		return texid;
 	}
-	asyncLoad = std::async(std::launch::async, [stateSlot]() {
-		LoadedPic loadedPic{};
-		// load savestate info
-		std::vector<u8> pngData;
-		dc_getStateScreenshot(stateSlot, pngData);
-		if (pngData.empty())
-			return loadedPic;
-
-		int channels;
-		stbi_set_flip_vertically_on_load_thread(0);
-		loadedPic.data = stbi_load_from_memory(&pngData[0], pngData.size(), &loadedPic.width, &loadedPic.height, &channels, STBI_rgb_alpha);
-
-		return loadedPic;
-	});
+	if (statePreview.path == path && statePreview.revision == revision
+			&& statePreview.lastMiss >= 0 && frame - statePreview.lastMiss <= 1 && frame >= statePreview.lastMiss)
+	{
+		statePreview.lastMiss = frame;
+		return {};
+	}
+	statePreview.lastMiss = -1;
+	statePreview.path = path;
+	statePreview.revision = revision;
+	statePreview.load = std::async(std::launch::async, [path] { return StateScreenshot(path); });
 	return {};
 }
 
 void ImguiStateTexture::invalidate()
 {
+	const std::string path = hostfs::getSavestatePath(slot, false);
+	if (statePreview.path == path)
+		statePreview.path.clear();
 	if (imguiDriver)
-	{
-		std::string path = hostfs::getSavestatePath(slot, false);
-		imguiDriver->deleteTexture(path);
-	}
+		imguiDriver->deleteTextureAndAspectRatio(path);
 }
 
 std::array<ImguiVmuTexture, 8> ImguiVmuTexture::Vmus { 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -2660,6 +2716,23 @@ struct EndMenuButtons {
     EndMenuButtons() = default;
 };
 
+static float RenderPopupRowLabel(const char* label, const char* icon, float iconSize,
+        float iconSpacing, float valueWidth, float valuePadding)
+{
+    const float rowWidth = ImGui::GetContentRegionAvail().x;
+    // Share narrow rows between the label and value so the value cannot
+    // overwrite the label when the configured column width no longer fits.
+    const float rowRightX = ImGui::GetCursorPosX() + rowWidth;
+    const float valueX = rowRightX - std::min(uiScaled(valueWidth + valuePadding), rowWidth * 0.5f);
+    SettingIcon(icon, ScaledVec2(iconSize, iconSize));
+    ImGui::SameLine(0, uiScaled(iconSpacing));
+    ImGui::PushFont(largeFont);
+    const float labelWidth = std::max(0.0f, valueX - ImGui::GetCursorPosX() - ImGui::GetStyle().ItemSpacing.x);
+    ImGui::TextUnformatted(middleEllipsis(label, labelWidth).c_str());
+    ImGui::PopFont();
+    return valueX;
+}
+
 // Internal helper to render options popup
 bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
 {
@@ -2708,13 +2781,9 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
 		editingPopup = 0;
 	}
 
-    // Icon and row label
-    SettingIcon(cfg.icon, ImVec2(uiScaled(cfg.iconSize), uiScaled(cfg.iconSize)));
-    ImGui::SameLine(0, uiScaled(cfg.iconSpacing));
     const char* rowLabel = cfg.label ? cfg.label : "";
-    ImGui::PushFont(largeFont);
-    ImGui::TextUnformatted(rowLabel);
-    ImGui::PopFont();
+    const float slotStartX = RenderPopupRowLabel(rowLabel, cfg.icon, cfg.iconSize, cfg.iconSpacing,
+            cfg.valueWidth, cfg.valueRightPadding);
 
     // Get current display string
     const char* currentStr = "";
@@ -2732,10 +2801,7 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
     if (cfg.disabled && cfg.disabledPrefix && cfg.disabledPrefix[0] != '\0')
         displayValue.insert(0, cfg.disabledPrefix);
 
-    const float valueWidth = uiScaled(cfg.valueWidth);
-    const float valueRightPadding = uiScaled(cfg.valueRightPadding);
     const float rowRightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    const float slotStartX = rowRightX - valueWidth - valueRightPadding;
     const float toggleCenterX = rowRightX - uiScaled(28.0f) - uiScaled(50.0f) * 0.5f;
     const float minRightMargin = uiScaled(16.0f);
     ImGui::SameLine(slotStartX);
@@ -2756,29 +2822,23 @@ bool RenderOptionsPopup(const PopupOptionsConfig& cfg)
         return x;
     };
 
-    ImFont* valueFont = SettingsRightValueFont();
-    auto renderValueText = [&](const char* text, bool disabledText) {
-        const char* safeText = text != nullptr ? text : "";
-        const float textWidth = valueFont->CalcTextSizeA(valueFont->LegacySize, FLT_MAX, -1.f, safeText).x;
-        ImGui::SetCursorPosX(centeredValueX(textWidth));
-        ImGui::PushFont(valueFont);
-        if (disabledText)
-            ImGui::TextDisabled("%s", safeText);
-        else
-            ImGui::TextUnformatted(safeText);
-        ImGui::PopFont();
-    };
-
+    ImGui::PushFont(SettingsRightValueFont());
+    const float valueWidth = std::max(0.0f, rowRightX - slotStartX - minRightMargin);
+    const std::string clippedValue = middleEllipsis(displayValue, valueWidth);
     if (!cfg.disabled && cfg.valueClickable) {
-        ImGui::PushFont(valueFont);
-        if (ImGui::Selectable(displayValue.c_str(), false, ImGuiSelectableFlags_None, ImVec2(valueWidth, 0.0f)))
+        // Keep the selectable's ID stable when resizing changes its visible text.
+        const std::string label = clippedValue + "###" + displayValue;
+        if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_None,
+                ImVec2(std::min(uiScaled(cfg.valueWidth), valueWidth), 0.0f)))
             ImGui::OpenPopup(cfg.popupID);
-        ImGui::PopFont();
-    } else if (cfg.disabled) {
-        renderValueText(displayValue.c_str(), true);
     } else {
-        renderValueText(displayValue.c_str(), false);
+        ImGui::SetCursorPosX(centeredValueX(ImGui::CalcTextSize(clippedValue.c_str()).x));
+        if (cfg.disabled)
+            ImGui::TextDisabled("%s", clippedValue.c_str());
+        else
+            ImGui::TextUnformatted(clippedValue.c_str());
     }
+    ImGui::PopFont();
 
     // Render popup
     bool valueChanged = false;
@@ -3007,19 +3067,10 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
         }
     };
 
-    // Icon and label
-    SettingIcon(cfg.icon, ImVec2(uiScaled(cfg.iconSize), uiScaled(cfg.iconSize)));
-    ImGui::SameLine(0, uiScaled(cfg.iconSpacing));
     const char* rowLabel = cfg.label ? cfg.label : "";
-    ImGui::PushFont(largeFont);
-    ImGui::TextUnformatted(rowLabel);
-    ImGui::PopFont();
-
-    // Current value display (centered toward toggle column)
-    const float valueWidth = uiScaled(cfg.valueWidth);
-    const float valueRightPadding = uiScaled(Layout::POPUP_VALUE_RIGHT_PADDING);
+    const float slotStartX = RenderPopupRowLabel(rowLabel, cfg.icon, cfg.iconSize, cfg.iconSpacing,
+            cfg.valueWidth, Layout::POPUP_VALUE_RIGHT_PADDING);
     const float rowRightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    const float slotStartX = rowRightX - valueWidth - valueRightPadding;
     const float toggleCenterX = rowRightX - uiScaled(28.0f) - uiScaled(50.0f) * 0.5f;
     const float minRightMargin = uiScaled(16.0f);
     ImGui::SameLine(slotStartX);
@@ -3032,8 +3083,9 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
     formatValueText(*cfg.currentValue, currentValue, sizeof(currentValue));
 
     // Display current value as centered text (full row handles popup opening)
-    ImFont* valueFont = SettingsRightValueFont();
-    const float currentValueWidth = valueFont->CalcTextSizeA(valueFont->LegacySize, FLT_MAX, -1.f, currentValue).x;
+    ImGui::PushFont(SettingsRightValueFont());
+    const std::string clippedValue = middleEllipsis(currentValue, rowRightX - slotStartX - minRightMargin);
+    const float currentValueWidth = ImGui::CalcTextSize(clippedValue.c_str()).x;
     const float maxX = rowRightX - minRightMargin - currentValueWidth;
     float centeredX = toggleCenterX - currentValueWidth * 0.5f;
     if (maxX <= slotStartX)
@@ -3046,8 +3098,7 @@ bool RenderSliderPopup(PopupSliderConfig& cfg)
             centeredX = maxX;
     }
     ImGui::SetCursorPosX(centeredX);
-    ImGui::PushFont(valueFont);
-    ImGui::TextUnformatted(currentValue);
+    ImGui::TextUnformatted(clippedValue.c_str());
     ImGui::PopFont();
 
     // Render popup

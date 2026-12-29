@@ -26,7 +26,13 @@ bool matchesView(const Entry& entry, View view, const std::vector<std::string>& 
 			return true;
 		return discimage::supportsExtension(get_file_extension(entry.path));
 	}
-	return !entry.device && (view == View::ContinuePlaying ? entry.latestStateDate > 0 : isFavourite(entry.path, favourites));
+	if (entry.device)
+		return false;
+	if (view == View::ContinuePlaying)
+		return entry.latestStateDate > 0;
+	if (view == View::Favourites)
+		return isFavourite(entry.path, favourites);
+	return entry.system == view;
 }
 
 std::string regionLabel(uint32_t region)

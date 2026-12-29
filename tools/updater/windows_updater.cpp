@@ -14,6 +14,7 @@
 #include <array>
 #include <chrono>
 #include <cctype>
+#include <cwchar>
 #include <cwctype>
 #include <iterator>
 #include <cstdint>
@@ -98,6 +99,59 @@ std::string fileHash(const fs::path& file) {
     require(input.eof(), "Cannot read the update package.");
     return hash.finish();
 }
+struct ParentWindows {
+    DWORD pid;
+    bool visibleApp = false;
+    bool stillOpen = false;
+
+    static BOOL CALLBACK inspect(HWND window, LPARAM data) {
+        auto& state = *reinterpret_cast<ParentWindows*>(data);
+        DWORD owner = 0;
+        GetWindowThreadProcessId(window, &owner);
+        if (owner != state.pid) return TRUE;
+        wchar_t name[64];
+        if (!GetClassNameW(window, name, static_cast<int>(std::size(name)))) return FALSE;
+        const bool app = std::wcscmp(name, L"SDL_app") == 0;
+        const bool visible = IsWindowVisible(window) != FALSE;
+        state.visibleApp |= app && visible;
+        // The stuck process retains hidden IME and DirectInput windows. A hidden
+        // SDL window or any visible dialog still means it is unsafe to close.
+        state.stillOpen |= app || visible;
+        return TRUE;
+    }
+
+    bool query() {
+        return EnumWindows(inspect, reinterpret_cast<LPARAM>(this)) != FALSE;
+    }
+};
+
+// Limit recovery to the Windows dev build at 3fcef529f that hangs in SDL
+// shutdown. Never take an executable fingerprint from the manifest.
+void recoverStalledShutdown(HANDLE parent, const fs::path& target, const fs::path& work) {
+    constexpr char brokenHash[] = "6bfff99339d11c2a26080fa17181c1bedb54d8868f71f301b3dee0ba284d7fe1";
+    // Keep the verified file in place through the exit request. Skip recovery
+    // if the file at the process path has changed since the process started.
+    HANDLE file = CreateFileW(target.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    Handle image(file, CloseHandle);
+    FILE_BASIC_INFO info{};
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetFileInformationByHandleEx(file, FileBasicInfo, &info, sizeof(info))
+            || !GetProcessTimes(parent, &created, &exited, &kernel, &user)) return;
+    const FILETIME changed{info.ChangeTime.LowPart, static_cast<DWORD>(info.ChangeTime.HighPart)};
+    if (CompareFileTime(&changed, &created) > 0 || fileHash(target) != brokenHash) return;
+
+    const DWORD pid = GetProcessId(parent);
+    Handle stalled(OpenProcess(PROCESS_TERMINATE, FALSE, pid), CloseHandle);
+    ParentWindows windows{pid};
+    if (!stalled || !windows.query() || windows.stillOpen) return;
+    cancelled(work);
+    // The original handle must still be live after opening the second handle,
+    // so a PID reused while hashing cannot identify a different process.
+    if (WaitForSingleObject(parent, 0) == WAIT_TIMEOUT)
+        TerminateProcess(stalled.get(), ERROR_TIMEOUT);
+}
+
 void download(const std::string& url, const fs::path& work, uint64_t expected, const std::string& digest) {
     const std::wstring address = wide(url);
     URL_COMPONENTS parts{};
@@ -324,11 +378,29 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         archive.reset();
         cancelled(work);
+        ParentWindows initial{GetProcessId(parent.get())};
+        // Size is only a quick filter. Recovery always checks the full SHA-256.
+        constexpr uintmax_t brokenBuildSize = 135331840;
+        std::error_code sizeError;
+        bool canRecover = fs::file_size(target, sizeError) == brokenBuildSize && initial.query() && initial.visibleApp;
+        int firstClosedPoll = -1;
         status(work, "Ready\n");
         DWORD parentState = WAIT_TIMEOUT;
-        for (int second = 0; second < 180 && parentState == WAIT_TIMEOUT; ++second) {
+        constexpr int exitTimeout = 180;
+        for (int second = 0; second < exitTimeout && parentState == WAIT_TIMEOUT; ++second) {
             cancelled(work);
             parentState = WaitForSingleObject(parent.get(), 1000);
+            if (canRecover && parentState == WAIT_TIMEOUT && second + 1 < exitTimeout) {
+                ParentWindows current{initial.pid};
+                if (!current.query() || current.stillOpen) {
+                    firstClosedPoll = -1;
+                } else if (firstClosedPoll < 0) {
+                    firstClosedPoll = second;
+                } else if (second - firstClosedPoll >= 10) {
+                    canRecover = false;
+                    recoverStalledShutdown(parent.get(), target, work);
+                }
+            }
         }
         require(parentState == WAIT_OBJECT_0, "Hollycast did not close; no update was installed.");
         cancelled(work);

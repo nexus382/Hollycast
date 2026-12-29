@@ -54,7 +54,18 @@ Find downloads for all platforms at **[nexus382.github.io/Hollycast](https://nex
 
 Stable releases are built from `master`. Find stable and development downloads on the [Hollycast downloads page](https://nexus382.github.io/Hollycast/). The [latest development build](https://github.com/nexus382/Hollycast/releases/tag/latest-dev) contains newer, less-tested changes from `dev`. It updates once Android, Windows, Linux, macOS, Switch and Xbox / UWP downloads are all ready for the same commit. Until then, the previous complete build stays available.
 
-In standalone Hollycast, open **Help → Check for Updates** to read release notes and check for a new build. Startup checks are available in Settings. GitHub builds let you choose the stable or development track. Google Play manages updates for Play installations.
+Read the [HollyCast 1.4.7 release notes](docs/release-notes/1.4.7.md) for changes since 1.4.6. In standalone Hollycast, open **Help → Check for Updates** to check for a new build. Startup checks are available in Settings. GitHub builds let you choose the stable or development track. Google Play manages updates for Play installations.
+
+## User guides
+
+These guides follow the **Master** branch. Features vary by platform. For an older version, select its tag in GitHub before opening a guide.
+
+- **Start here** — [Setup, updates and performance overlay](docs/Getting%20started.md) · [Library, artwork, DCnet and saves](docs/Library%20and%20saves.md) · [Controls and hotkeys](docs/Controls%20and%20Hotkeys.md)
+- **Play together** — [Choose a network mode](docs/Network%20modes.md) · [GGPO](docs/Playing%20together.md) · [Browser Remote Play](docs/remote-play.md) · [RetroAchievements](docs/RetroAchievements.md) · [Achievement sounds](docs/retroachievements-sounds.md) · [Discord presence](docs/Discord%20presence.md)
+- **Accessories and saves** — [Transfer Saves](docs/Transfer%20Saves.md) · [Phone wheel, rod and VMU](docs/Phone%20Accessories.md) · [Phone VMU mini-games and linking](docs/Phone%20VMU.md) · [DreamLink](docs/DreamLink.md) · [DreamPotato](docs/DreamPotato%20Integrated%20Mode.md) · [Save-state backups](docs/Save-state%20backups.md) · [Rewind](docs/Rewind.md)
+- **Video and performance** — [Picture, speed and audio](docs/Video%20and%20audio.md) · [60 FPS and widescreen cheats](docs/Game%20cheats.md) · [Frame pacing and VRR](docs/Frame%20pacing.md) · [Shaders](docs/Shaders.md) · [Side-by-side 3D](docs/Side-by-Side%203D.md) · [MetalFX](docs/MetalFX.md) · [Native Metal](docs/Native%20Metal%20renderer.md)
+- **Artwork and themes** — [ScreenScraper](docs/screenscraper.md) · [LaunchBox](docs/launchbox-artwork.md) · [TheGamesDB](docs/thegamesdb.md) · [Library themes](docs/Themes.md) · [Custom UI themes](docs/Custom%20UI%20themes.md)
+- **Arcade and tools** — [Hikaru](docs/Hikaru.md) · [Texture replacement](docs/texture-sheet-replacements.md) · [Assembly debugger](docs/assembly-debugger.md)
 
 ## What Hollycast adds
 
@@ -63,6 +74,7 @@ Hollycast builds on Flycast's RetroAchievements, resolution upscaling and widesc
 ### Game library, artwork and themes
 
 - **First-run setup.** The Ready to Play checklist helps you add a game folder, pick a library theme, locate BIOS files and check your controller. Use the search box in Settings to find an option later.
+- **System filters.** Browse Dreamcast, Naomi 1, Naomi 2, Atomiswave, System SP or Hikaru games and search within the selected system.
 - **Continue Playing and favourites.** Resume a game's newest manual save state or autosave from **Continue Playing**, or choose **Start Fresh** for a normal boot. Star games to keep them in **Favourites**. In list view, sort your collection by title, region, play time or file size.
 - **Box art and game media.** Show covers or VMU save icons in the library. Download missing covers automatically, choose extra media such as screenshots or disc scans, or reuse your existing ES-DE media folders. Available artwork varies by provider. [ScreenScraper](docs/screenscraper.md) · [LaunchBox](docs/launchbox-artwork.md) · [TheGamesDB](docs/thegamesdb.md)
 - **Library themes.** Choose from eight bundled layouts, including the default Demo Disc, the jewel-case shelves of CD Rack and the VMU-style Pocket Dimension. Preview and install community themes under **Settings → Library → Browse themes**. [All eight library themes](themes/README.md) · [Library theme guide](docs/Themes.md)
@@ -71,11 +83,12 @@ Hollycast builds on Flycast's RetroAchievements, resolution upscaling and widesc
 ### Online play, Dreamcast controllers and VMUs
 
 - **DCnet Buddy.** Open **DCnet** from the library to see online players, active games and lobby counts. Filter to games you own and launch your copy directly from the dashboard.
-- **GGPO rollback netplay.** Connect supported Android and desktop clients for two-player sessions over Wi-Fi or cellular networks. [Playing together](docs/Playing%20together.md)
-- **Remote Play and phone controllers.** Invite browser players to a hosted game, or use your phone as a steering wheel or fishing rod. [Setup guide](docs/remote-play.md)
-- **RetroAchievements sounds.** [Customize achievement sounds](docs/retroachievements-sounds.md) in standalone builds.
+- **GGPO rollback netplay.** Start a Dreamcast match from the library and share a private room code on WebRTC builds. [Playing together](docs/Playing%20together.md)
+- **Remote Play.** Host with OpenGL or Vulkan and invite browser guests with a link or code. [Setup guide](docs/remote-play.md)
+- **RetroAchievements.** Configure tracking, popups, progress indicators and sounds in [Settings → RetroAchievements](docs/RetroAchievements.md).
 - **Discord presence.** Show the current game and supported RetroAchievements activity on Discord.
-- **Phone VMU.** Host on Windows, macOS, Linux or Android. Open **Settings → On-screen display → Phone VMU → Connect Phone**, then pair a browser on the same network. Mirror the VMU LCD, play supported mini-games, or link two browser VMUs. [Phone VMU guide](docs/Phone%20VMU.md)
+- **Phone Accessories.** Pair a [steering wheel or fishing rod](docs/Phone%20Accessories.md) and save controller profiles. Use [Phone VMU](docs/Phone%20VMU.md) to mirror a screen, play a mini-game, link cards or recover a backup.
+- **Transfer Saves.** Copy VMUs and save states by file, local network or internet. [Send, review and import saves](docs/Transfer%20Saves.md)
 - **Virtual memory cards and touch controls.** Create and rename VMU cards. On Windows desktop, macOS, Linux and Android, you can move the on-screen VMU displays and adjust their size and transparency. On mobile, you can also move and resize the virtual controller buttons.
 - **DreamLink hardware support.** Connect DreamConn and DreamPicoPort controllers or use a DreamPotato as a VMU emulator. [DreamLink setup](docs/DreamLink.md) · [DreamPotato integrated mode](docs/DreamPotato%20Integrated%20Mode.md)
 
@@ -243,6 +256,15 @@ If the build hangs or fails, run these commands and then try again:
 # Remove all output from previous builds
 ./gradlew clean
 ```
+
+### Numbered master releases
+
+When dispatching **Full build batch** from `master` for a numbered release, enter
+the planned version (for example, `1.4.7`) in `release_version`. This embeds the
+number in About and the updater even when the batch builds a PR candidate before
+the release tag exists. Leave it blank for ordinary builds. A rebuild from an
+exact `v1.4.7` tag also picks up the number. Tagging an existing binary cannot
+change its embedded label.
 
 ## Debugging
 

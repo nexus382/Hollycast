@@ -775,6 +775,17 @@ extern Option<std::string, false> LuaFileName;
 
 extern Option<bool> EnableAchievements;
 extern Option<bool> ShowAchievementPopups;
+extern Option<bool> ShowAchievementNotifications;
+extern Option<bool> ShowLeaderboardNotifications;
+extern Option<int> AchievementNotificationDuration;
+extern Option<int> LeaderboardNotificationDuration;
+extern Option<int> AchievementNotificationCorner;
+extern Option<int> AchievementNotificationOpacity;
+extern Option<int> AchievementNotificationSize;
+extern Option<bool> ShowAchievementChallengeIndicators;
+extern Option<bool> ShowAchievementProgressIndicators;
+extern Option<int> AchievementIndicatorCorner;
+extern Option<int> AchievementIndicatorSize;
 extern Option<bool> AchievementsSoundEffects;
 extern Option<bool> AchievementsLoginSound;
 extern Option<bool> AchievementsUnlockSound;

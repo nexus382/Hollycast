@@ -1,6 +1,7 @@
 // Portions Copyright 2026 The Hollycast Authors
 #include "gtest/gtest.h"
 #include "ui/remoteplay/remote_play_protocol.h"
+#include "ui/remoteplay/phone_input_route.h"
 #include "ui/remoteplay/cloudflare_tunnel.h"
 
 using namespace remoteplay;
@@ -176,4 +177,54 @@ TEST(RemotePlayTest, ParsesQuickTunnelUrlFromCloudflaredOutput)
 	EXPECT_EQ(parseQuickTunnelUrl("INF https://brave-river-1234.trycloudflare.com |"), "https://brave-river-1234.trycloudflare.com");
 	EXPECT_EQ(parseQuickTunnelUrl("no url here"), "");
 	EXPECT_EQ(parseQuickTunnelUrl("https://example.com is not it"), "");
+}
+
+TEST(RemotePlayTest, RegistersOnlyExactQuickTunnelLabels)
+{
+	EXPECT_EQ(quickTunnelLabel("https://brave-river-1234.trycloudflare.com"), "brave-river-1234");
+	EXPECT_EQ(quickTunnelLabel("https://7.trycloudflare.com"), "7");
+	for (const char *url : {
+			"http://brave.trycloudflare.com",
+			"https://.trycloudflare.com",
+			"https://Brave.trycloudflare.com",
+			"https://-brave.trycloudflare.com",
+			"https://brave-.trycloudflare.com",
+			"https://brave.river.trycloudflare.com",
+			"https://brave%2driver.trycloudflare.com",
+			"https://brave@river.trycloudflare.com",
+			"https://brave.trycloudflare.com.evil.example",
+			"https://brave.trycloudflare.com:443",
+			"https://brave.trycloudflare.com/",
+			"https://brave.trycloudflare.com?pin=1234",
+			"https://brave.trycloudflare.com#join",
+		})
+		EXPECT_TRUE(quickTunnelLabel(url).empty()) << url;
+	EXPECT_TRUE(quickTunnelLabel("https://" + std::string(64, 'a') + ".trycloudflare.com").empty());
+}
+
+TEST(RemotePlayTest, PhoneRouteRejectsLateInputAndRequiresNeutralAfterStall)
+{
+	using namespace std::chrono_literals;
+	const auto start = std::chrono::steady_clock::now();
+	PhoneInputRoute route(start);
+	EXPECT_FALSE(route.suspendIfStale(start + 500ms)); // first connection
+	EXPECT_TRUE(route.accept(false, start + 510ms));
+	EXPECT_TRUE(route.select(true));
+	EXPECT_FALSE(route.accept(false, start + 520ms));
+	EXPECT_TRUE(route.accept(true, start + 600ms));
+	EXPECT_FALSE(route.suspendIfStale(start + 949ms));
+	EXPECT_FALSE(route.accept(true, start + 950ms));
+	EXPECT_TRUE(route.suspendIfStale(start + 950ms));
+	EXPECT_FALSE(route.suspendIfStale(start + 960ms));
+	EXPECT_FALSE(route.select(true));
+	EXPECT_FALSE(route.accept(false, start + 970ms));
+	EXPECT_TRUE(route.resume(start + 980ms));
+	EXPECT_FALSE(route.accept(true, start + 990ms));
+	EXPECT_TRUE(route.accept(false, start + 1s));
+	EXPECT_TRUE(route.select(true));
+	EXPECT_TRUE(route.select(false));
+	EXPECT_FALSE(route.accept(true, start + 1100ms));
+	EXPECT_TRUE(route.suspendIfStale(start + 1350ms));
+	EXPECT_TRUE(route.expired(start + 4s));
+	EXPECT_FALSE(route.resume(start + 4s));
 }

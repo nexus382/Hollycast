@@ -95,7 +95,9 @@ protected:
         if(createdLogger)LogManager::Shutdown();
         if(testImGui){gui_term();ImGui::SetCurrentContext(previousImGui);}
         if(configured){config::RendererType=previousRenderer;settings.display=previousDisplay;
-            set_user_config_dir(configPath);set_user_data_dir(dataPath);config::setAutoSave(true);}
+            // The setters append a separator, so an empty test root would become "/".
+            set_user_config_dir(configPath.empty() ? "." : configPath);
+            set_user_data_dir(dataPath.empty() ? "." : dataPath);config::setAutoSave(true);}
     }
 };
 

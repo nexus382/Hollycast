@@ -52,6 +52,9 @@ else()
             vulkan_context.cpp
             "${IMGUI_BACKENDS_DIR}/imgui_impl_vulkan.cpp"
             "${IMGUI_BACKENDS_DIR}/imgui_impl_vulkan.h")
+    if(ANDROID)
+        target_sources(${PROJECT_NAME} PRIVATE encoder_surface.cpp)
+    endif()
     if(CMAKE_SIZEOF_VOID_P EQUAL 4)
         target_compile_definitions(${PROJECT_NAME} PRIVATE ImTextureID=ImU64)
     endif()

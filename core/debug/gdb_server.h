@@ -1,5 +1,6 @@
 /*
 	Copyright 2021 flyinghead
+	Portions Copyright 2026 The Hollycast Authors
 
 	This file is part of Flycast.
 
@@ -29,6 +30,7 @@ struct Stop { };
 
 	void init(int port);
 	void term();
+	bool isRegistered();
 	void run();
 	void debugTrap(u32 event);
 	void subroutineCall();
@@ -37,6 +39,7 @@ struct Stop { };
 #else
 	static inline void init(int port) {}
 	static inline void term() {}
+	static inline bool isRegistered() { return false; }
 	static inline void run() {}
 	static inline void debugTrap(u32 event) {}
 	static inline void subroutineCall() {}

@@ -22,7 +22,11 @@ namespace vmu_window {
 // Keep the option default, settings slider and platform clamps in agreement.
 constexpr int MinSizePercent = 50;
 constexpr int DefaultSizePercent = 100;
+#if defined(__ANDROID__)
 constexpr int MaxSizePercent = 400;
+#else
+constexpr int MaxSizePercent = 2000;
+#endif
 constexpr int MinTransparencyPercent = 0;
 constexpr int DefaultTransparencyPercent = 25;
 constexpr int MaxTransparencyPercent = 100;

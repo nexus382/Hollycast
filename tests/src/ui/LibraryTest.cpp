@@ -7,6 +7,27 @@
 
 using namespace library;
 
+TEST(LibraryTest, SystemViewsUseScannerHardwareAndExcludeDevicesAndFirmware)
+{
+	const std::vector<Entry> games = {
+		{"a.zip", "A", 0, false, systemView("Naomi")},
+		{"b.zip", "B", 0, false, systemView("Naomi 2")},
+		{"c.zip", "C", 0, false, systemView("Atomiswave")},
+		{"d.chd", "D", 0, false, systemView("Dreamcast")},
+		{"e.zip", "E", 0, false, systemView("System SP")},
+		{"f.zip", "F", 0, false, systemView("Hikaru")},
+		{"drive", "Drive", 0, true, View::Dreamcast},
+		{"", "BIOS", 0, false, View::Dreamcast},
+		{"g.bin", "G", 0, false, systemView("Naomi")},
+	};
+	EXPECT_EQ(selectGames(games, View::Naomi, {}), (std::vector<size_t>{0, 8}));
+	EXPECT_EQ(selectGames(games, View::Naomi2, {}), std::vector<size_t>{1});
+	EXPECT_EQ(selectGames(games, View::Atomiswave, {}), std::vector<size_t>{2});
+	EXPECT_EQ(selectGames(games, View::Dreamcast, {}), std::vector<size_t>{3});
+	EXPECT_EQ(selectGames(games, View::SystemSP, {}), std::vector<size_t>{4});
+	EXPECT_EQ(selectGames(games, View::Hikaru, {}), std::vector<size_t>{5});
+}
+
 TEST(LibraryTest, AllPreservesOrderingAndContinuePlayingSortsSavedGames)
 {
 	const std::vector<Entry> entries = {

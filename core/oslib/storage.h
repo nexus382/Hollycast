@@ -164,6 +164,8 @@ public:
 	virtual bool exists(const std::string& path) = 0;
 	virtual File *createTemporaryFile(const std::string& destination, std::string& temporaryPath) { return nullptr; }
 	virtual bool replaceFile(const std::string& temporaryPath, const std::string& destination) { return false; }
+	// Install the staged file only if the destination does not exist.
+	virtual bool publishNewFile(const std::string& temporaryPath, const std::string& destination) { return false; }
 	virtual bool removeFile(const std::string& path) { return false; }
 
 	virtual ~Storage() = default;
@@ -190,6 +192,7 @@ public:
 	bool exists(const std::string& path) override;
 	File *createTemporaryFile(const std::string& destination, std::string& temporaryPath) override;
 	bool replaceFile(const std::string& temporaryPath, const std::string& destination) override;
+	bool publishNewFile(const std::string& temporaryPath, const std::string& destination) override;
 	bool removeFile(const std::string& path) override;
 	std::string getDefaultDirectory();
 };
@@ -206,6 +209,7 @@ public:
 	File *file() const { return stream; }
 	File *takeFile();
 	bool publish();
+	bool publishNew();
 	const std::string& temporaryPath() const { return temporary; }
 	// Transfers cleanup of a closed staging file to the caller.
 	std::string releaseTemporaryPath()
@@ -216,6 +220,8 @@ public:
 	}
 
 private:
+	bool publish(bool replace);
+
 	Storage& storage;
 	std::string destination;
 	std::string temporary;

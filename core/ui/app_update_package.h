@@ -7,7 +7,10 @@
 
 namespace app_updates::detail {
 // Match the public catalogue's branch/commit label without changing package versions.
-inline std::string versionLabel(const std::string& channel, const std::string& commit) {
+inline std::string versionLabel(const std::string& channel, const std::string& commit,
+        const std::string& release = {}) {
+    if (channel == "master" && !release.empty())
+        return release + " (Master)";
     return std::string(channel == "master" ? "Master" : "Dev") + " \xC2\xB7 " + commit.substr(0, 9);
 }
 struct Package {

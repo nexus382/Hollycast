@@ -82,6 +82,7 @@
 #include "vgamepad.h"
 #include "rend/vmu_window.h"
 #include "network/phone_vmu_backup.h"
+#include "oslib/vmu_path.h"
 #if defined(HAVE_PHONE_VMU) || defined(HOLLYCAST_HAVE_REMOTE_PLAY)
 #include "deps/qrcodegen/qrcodegen.hpp"
 #endif
@@ -104,6 +105,7 @@
 #include <filesystem>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #ifdef __ANDROID__
 #if HOST_CPU == CPU_ARM64 && USE_VULKAN
@@ -151,12 +153,21 @@ void RenderPairingQrCode(const std::string& url)
 #ifdef HAVE_PHONE_VMU
 void renderPhoneVmuSettings()
 {
+	auto connection = phone_vmu::status();
 	if (!RenderCollapsingHeader("PhoneVmuSection", ICON_FA_MOBILE_SCREEN, T("Phone VMU"), ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		const char* status = T("Off");
+		if (connection.running)
+			status = connection.connected ? T("Phone connected") : T("Waiting for phone");
+		ImGui::TextUnformatted(status);
 		return;
+	}
 
+	bool confirmDisconnect = false;
+	static bool replaceAddress = false;
 	RenderGeneralToggleSettingRow("ConnectPhone", ICON_FA_MOBILE_SCREEN,
 		T("Connect Phone"), T("Use your phone as a VMU display and play VMU mini-games."),
-		phone_vmu::status().running, [](bool enabled) {
+		connection.running, [&connection, &confirmDisconnect](bool enabled) {
 			if (enabled)
 			{
 				phone_vmu::setPairing(config::PhoneVmuToken.get(), config::PhoneVmuPort.get());
@@ -165,70 +176,179 @@ void renderPhoneVmuSettings()
 				if (config::PhoneVmuToken.get() != phone_vmu::pairingToken())
 					config::PhoneVmuToken.set(phone_vmu::pairingToken());
 			}
+			else if (phone_vmu::hasCheckedOutCard())
+			{
+				replaceAddress = false;
+				confirmDisconnect = true;
+				return;
+			}
 			else
 				phone_vmu::stop();
+			connection = phone_vmu::status();
 		}, T("Connect Phone\nScan the QR code with your phone's camera on the same network. Mirror the LCD or play a VMU mini-game with automatic progress sync. The card is unplugged while the phone uses it; choose Return to Dreamcast to reconnect it. Turn this off to stop sharing."));
 
-	const auto connection = phone_vmu::status();
+	// Backups can be restored without starting the phone server.
+	namespace fs = std::filesystem;
+	static std::string phoneRestoreMessage;
+	static std::vector<phone_vmu::CardBackup> backups;
+	static std::optional<phone_vmu::CardBackup> pendingRestore;
+	static std::string pendingLabel;
+	static std::array<fs::path, phone_vmu::SlotLabels.size()> slotPaths;
+	static double lastBackupScan = -1.0;
+	const auto& ports = phone_vmu::SlotLabels;
+	const double now = ImGui::GetTime();
+	if (game_started)
+		lastBackupScan = -1.0;
+	else if (lastBackupScan < 0.0 || now - lastBackupScan >= 1.0)
+	{
+		std::vector<fs::path> directories;
+		for (std::size_t i = 0; i < slotPaths.size(); ++i)
+		{
+			slotPaths[i] = fs::u8path(hostfs::getVmuPath(ports[i], true)).lexically_normal();
+			const fs::path parent = slotPaths[i].parent_path();
+			const fs::path dir = parent.empty() ? fs::path(".") : parent;
+			if (std::find(directories.begin(), directories.end(), dir) == directories.end())
+				directories.push_back(dir);
+		}
+		backups = phone_vmu::listBackups(directories);
+		backups.erase(std::remove_if(backups.begin(), backups.end(), [](const phone_vmu::CardBackup& backup) {
+			std::error_code ec;
+			return fs::file_size(backup.snapshot, ec) != phone_vmu::CardSize || ec;
+		}), backups.end());
+		lastBackupScan = now;
+	}
+
+	const std::string popup = std::string(T("Restore Phone VMU backup")) + "###PhoneVmuRestoreConfirm";
+	if (!game_started && !backups.empty())
+	{
+		ImGui::TextUnformatted(T("Phone VMU backups"));
+		ImGui::SetNextItemWidth(-1);
+		bool confirm = false;
+		if (ImGui::BeginCombo("##PhoneVmuBackups", T("Choose a backup to restore")))
+		{
+			for (const auto& backup : backups)
+			{
+				const std::string filename = backup.card.filename().u8string();
+				const fs::path cardPath = backup.card.lexically_normal();
+				std::string slots;
+				for (std::size_t i = 0; i < slotPaths.size(); ++i)
+				{
+					if (cardPath == slotPaths[i])
+					{
+						if (!slots.empty())
+							slots += ", ";
+						slots += ports[i];
+					}
+				}
+				if (slots.empty())
+					for (const char *port : ports)
+						if (filename == hostfs::defaultVmuFileName(port))
+						{
+							slots = port;
+							break;
+						}
+				const std::string_view suffix = hostfs::perGameVmuSuffix;
+				if (slots.empty() && filename.size() >= suffix.size()
+						&& filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) == 0)
+					slots = "A1";
+				const std::string label = (slots.empty() ? std::string(T("Unassigned VMU")) : std::string("VMU ") + slots)
+						+ "  " + backup.timestamp + "  " + filename;
+				if (ImGui::Selectable((label + "###" + backup.snapshot.u8string()).c_str()))
+				{
+					pendingRestore = backup;
+					pendingLabel = label;
+					confirm = true;
+				}
+			}
+			ImGui::EndCombo();
+		}
+		if (confirm)
+			ImGui::OpenPopup(popup.c_str());
+	}
+	if (!backups.empty() && game_started)
+		ImGui::TextWrapped("%s", T("Phone VMU backups found. Stop emulation to restore one."));
+	if (ImGui::BeginPopupModal(popup.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
+	{
+		if (game_started || !pendingRestore)
+		{
+			pendingRestore.reset();
+			ImGui::CloseCurrentPopup();
+		}
+		else
+		{
+			ImGui::TextWrapped("%s", pendingLabel.c_str());
+			ImGui::TextWrapped("%s", T("Restore this backup? Hollycast saves a copy of the current VMU before replacing it."));
+			if (ImGui::Button(T("Cancel")))
+			{
+				pendingRestore.reset();
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::SetItemDefaultFocus();
+			ImGui::SameLine();
+			if (ImGui::Button(T("Restore")) && pendingRestore)
+			{
+				const bool restored = phone_vmu::restoreCard(*pendingRestore, std::time(nullptr));
+				phoneRestoreMessage = std::string(restored ? T("Restored VMU ") : T("Could not restore VMU "))
+						+ pendingRestore->card.filename().u8string() + ".";
+				lastBackupScan = -1.0;
+				pendingRestore.reset();
+				ImGui::CloseCurrentPopup();
+			}
+		}
+		ImGui::EndPopup();
+	}
+	if (!phoneRestoreMessage.empty())
+		ImGui::TextWrapped("%s", phoneRestoreMessage.c_str());
+
 	if (!connection.error.empty())
 		ImGui::TextWrapped("%s: %s", T("Unable to share the VMU display"), connection.error.c_str());
 	if (!connection.running || connection.urls.empty())
 		return;
 
 	ImGui::TextUnformatted(connection.connected ? T("Phone connected") : T("Waiting for phone"));
-	if (connection.lastSyncSlot >= 0 && connection.lastSyncSlot < 8 && !connection.lastSyncTime.empty())
-	{
-		const char slotLabel[] = { static_cast<char>('A' + connection.lastSyncSlot / 2),
-				static_cast<char>('1' + connection.lastSyncSlot % 2), '\0' };
-		ImGui::TextWrapped("%s: VMU %s at %s", T("Last phone save synced"), slotLabel, connection.lastSyncTime.c_str());
-	}
+	if (connection.lastSyncSlot >= 0 && connection.lastSyncSlot < static_cast<int>(ports.size()) && !connection.lastSyncTime.empty())
+		ImGui::TextWrapped("%s: VMU %s at %s", T("Last phone save synced"), ports[connection.lastSyncSlot],
+				connection.lastSyncTime.c_str());
 	ImGui::TextWrapped("%s", T("This address stays the same when Hollycast restarts, so a paired phone can reconnect without a new scan."));
 	if (ImGui::Button(T("New pairing address")))
-		config::PhoneVmuToken.set(phone_vmu::regeneratePairing());
+	{
+		if (phone_vmu::hasCheckedOutCard())
+		{
+			replaceAddress = true;
+			confirmDisconnect = true;
+		}
+		else
+		{
+			config::PhoneVmuToken.set(phone_vmu::regeneratePairing());
+			return;
+		}
+	}
 	ImGui::SameLine();
 	ImGui::TextWrapped("%s", T("Disconnects all paired phones. Scan the new code to pair again."));
-	// Restoring replaces that VMU, so only offer it while no game is loaded.
+	ImGui::TextWrapped("%s", T("Connect your phone to the same Wi-Fi. Select a VMU slot to open it directly when you scan the code."));
+	// A disconnected phone can still own a card with unsynced changes.
+	const char *disconnectTitle = T("Disconnect phone VMUs?");
+	if (confirmDisconnect)
+		ImGui::OpenPopup(disconnectTitle);
+	if (ImGui::BeginPopupModal(disconnectTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 	{
-		static std::string phoneRestoreMessage;
-		namespace fs = std::filesystem;
-		const char *ports[] = { "A1", "A2", "B1", "B2", "C1", "C2", "D1", "D2" };
-		static std::vector<phone_vmu::CardBackup> newestBackups;
-		static double lastBackupScan = -1.0;
-		const double now = ImGui::GetTime();
-		if (!game_started && (lastBackupScan < 0.0 || now - lastBackupScan >= 1.0))
+		ImGui::TextWrapped("%s", T("A card is still on a phone. Use Return to Dreamcast first to save progress. Disconnecting now cancels pending saves."));
+		if (ImGui::Button(T("Cancel")))
+			ImGui::CloseCurrentPopup();
+		ImGui::SetItemDefaultFocus();
+		ImGui::SameLine();
+		if (ImGui::Button(replaceAddress ? T("New pairing address") : T("Disconnect")))
 		{
-			std::vector<fs::path> directories;
-			for (const char *port : ports)
-			{
-				const fs::path vmuPath = fs::u8path(hostfs::getVmuPath(port, true));
-				const fs::path dir = vmuPath.parent_path().empty() ? fs::path(".") : vmuPath.parent_path();
-				if (std::find(directories.begin(), directories.end(), dir) == directories.end())
-					directories.push_back(dir);
-			}
-			newestBackups = phone_vmu::newestBackups(directories);
-			lastBackupScan = now;
+			if (replaceAddress)
+				config::PhoneVmuToken.set(phone_vmu::regeneratePairing());
+			else
+				phone_vmu::stop();
+			ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+			return;
 		}
-		for (const phone_vmu::CardBackup& backup : newestBackups)
-		{
-			const fs::path& vmuPath = backup.card;
-			if (game_started)
-				continue;
-			const std::string label = std::string(T("Restore VMU backup for ")) + vmuPath.filename().u8string();
-			if (ImGui::Button(label.c_str()))
-			{
-				const bool restored = phone_vmu::restoreCard(backup, std::time(nullptr));
-				if (restored)
-					lastBackupScan = -1.0;
-				phoneRestoreMessage = std::string(restored ? T("Restored VMU ") : T("Could not restore VMU "))
-						+ vmuPath.filename().u8string() + ".";
-			}
-		}
-		if (!newestBackups.empty() && game_started)
-			ImGui::TextWrapped("%s", T("Phone VMU backups found. Stop emulation to restore one."));
-		if (!phoneRestoreMessage.empty())
-			ImGui::TextWrapped("%s", phoneRestoreMessage.c_str());
+		ImGui::EndPopup();
 	}
-	ImGui::TextWrapped("%s", T("Connect your phone to the same Wi-Fi and scan this code. To link two VMUs, open the A1 and A2 addresses below in separate browser panes before starting the mini-games."));
 	static int selectedAddress = 0;
 	selectedAddress = std::clamp(selectedAddress, 0, static_cast<int>(connection.urls.size()) - 1);
 	if (connection.urls.size() > 1)
@@ -243,24 +363,63 @@ void renderPhoneVmuSettings()
 		}
 		ImGui::TextWrapped("%s", T("If the phone cannot connect, choose the address for your Wi-Fi or Ethernet network."));
 	}
-	const std::string& url = connection.urls[selectedAddress];
-	RenderPairingQrCode(url);
-	const char *copyLabels[] = { T("COPY A1 URL"), T("COPY A2 URL") };
-	for (int i = 0; i < 2; ++i)
+	static int selectedSlot = -1;
+	if (ImGui::Selectable(T("General pairing link"), selectedSlot < 0))
+		selectedSlot = -1;
+	if (ImGui::BeginTable("PhoneVmuSlots", 2, ImGuiTableFlags_SizingStretchSame))
 	{
-		const std::string cardUrl = url + (i == 0 ? "#A1" : "#A2");
-		ImGui::TextWrapped("%s", cardUrl.c_str());
-		ImGui::PushID(i);
-		if (ImGui::Button(copyLabels[i]))
+		for (int i = 0; i < static_cast<int>(ports.size()); ++i)
+		{
+			ImGui::TableNextColumn();
+			if (ImGui::Selectable(ports[i], selectedSlot == i))
+				selectedSlot = i;
+			const char *description = "";
+			switch (connection.slots[i])
+			{
+			case phone_vmu::SlotState::Empty:
+				description = T("No card");
+				break;
+			case phone_vmu::SlotState::Available:
+				description = T("Available");
+				break;
+			case phone_vmu::SlotState::ReadOnly:
+				description = T("Read-only");
+				break;
+			case phone_vmu::SlotState::OnPhone:
+				description = T("On phone");
+				break;
+			case phone_vmu::SlotState::SyncPending:
+				description = T("On phone, sync pending");
+				break;
+			case phone_vmu::SlotState::SyncFailed:
+				description = T("On phone, sync failed");
+				break;
+			}
+			ImGui::TextWrapped("%s", description);
+		}
+		ImGui::EndTable();
+	}
+
+	const std::string& url = connection.urls[selectedAddress];
+	const std::string selectedUrl = selectedSlot < 0 ? url : url + "#" + ports[selectedSlot];
+	RenderPairingQrCode(selectedUrl);
+	ImGui::TextWrapped("%s", selectedUrl.c_str());
+	const auto copyUrl = [](const char *label, const std::string& link) {
+		if (ImGui::Button(label))
 		{
 #ifdef __ANDROID__
-			os_CopySensitiveTextToClipboard(cardUrl.c_str());
+			os_CopySensitiveTextToClipboard(link.c_str());
 #else
-			ImGui::SetClipboardText(cardUrl.c_str());
+			ImGui::SetClipboardText(link.c_str());
 #endif
 		}
-		ImGui::PopID();
-	}
+	};
+	if (selectedSlot != 0 && selectedSlot != 1)
+		copyUrl(T("Copy selected URL"), selectedUrl);
+	ImGui::TextWrapped("%s", T("To link two VMUs, open the A1 and A2 addresses in separate browser panes before starting the mini-games."));
+	copyUrl(T("COPY A1 URL"), url + "#A1");
+	ImGui::SameLine();
+	copyUrl(T("COPY A2 URL"), url + "#A2");
 	ImGui::TextWrapped("%s", T("Sharing stays on when you close settings. Turn off Connect Phone to disconnect all phones. Allow Hollycast through your firewall on private networks if needed."));
 }
 #endif
@@ -305,17 +464,20 @@ void renderOnScreenDisplayTab()
 #ifdef HAVE_MOVABLE_VMUS
 		ImGui::PushID("MovableVMUs");
 		const bool moveRowActivated = BeginTwoLineSettingRow("##row",
+			T("Turn off to lock VMU screens in place."),
 			T("Enable to move VMU screens. Turn off to lock them in place. Use reset to restore their default positions."));
 		const ImVec2 moveLineStart = BeginTwoLineSettingRowContent();
-		SettingIcon(ICON_FA_GAMEPAD, SettingsLayoutSize(20.0f, 20.0f));
-		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
-		ImGui::PushFont(largeFont);
-		ImGui::TextUnformatted(T("Move VMU"));
-		ImGui::PopFont();
 		const float resetWidth = SettingsLayoutScaled(26.0f);
 		const float resetHeight = SettingsLayoutScaled(22.0f);
 		const float toggleWidth = SettingsLayoutScaled(50.0f);
-		ImGui::SameLine(RightColumnX(toggleWidth + resetWidth + SettingsLayoutScaled(8.0f)));
+		const float toggleX = RightColumnX(toggleWidth + resetWidth + SettingsLayoutScaled(8.0f));
+		SettingIcon(ICON_FA_GAMEPAD, SettingsLayoutSize(20.0f, 20.0f));
+		ImGui::SameLine(0, SettingsLayoutScaled(8.0f));
+		ImGui::PushFont(largeFont);
+		const float labelWidth = toggleX - ImGui::GetCursorPosX() - ImGui::GetStyle().ItemSpacing.x;
+		ImGui::TextUnformatted(middleEllipsis(T("Move VMU"), labelWidth).c_str());
+		ImGui::PopFont();
+		ImGui::SameLine(toggleX);
 		const ImVec2 togglePos = ImGui::GetCursorPos();
 		ImGui::SetCursorPos(ImVec2(togglePos.x,
 			togglePos.y + (TwoLineSettingContentHeight() - SettingsLayoutScaled(24.0f)) * 0.5f));
@@ -336,7 +498,6 @@ void renderOnScreenDisplayTab()
 		}
 		if (resetPressed)
 			vmu_window::resetPositions();
-		RenderTwoLineSettingDescription(moveLineStart, T("Turn off to lock VMU screens in place."));
 		EndTwoLineSettingRow();
 		ImGui::PopID();
 		if ((config::MovableVMUs || config::VmuLayoutEnabled) && config::FloatVMUs)
