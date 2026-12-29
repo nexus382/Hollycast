@@ -1,7 +1,9 @@
 /*
+	Portions Copyright 2026 The Hollycast Authors
 	All non fpu opcodes
 */
 #include "types.h"
+#include <algorithm>
 
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_mmr.h"
@@ -1368,22 +1370,24 @@ sh4op(i0100_nnnn_mmmm_1111)
 {
 	u32 n = GetN(op);
 	u32 m = GetM(op);
-	if (ctx->sr.S != 0)
-	{
-		die("mac.w @<REG_M>+,@<REG_N>+ : S=1");
-	}
+	const s32 rn = (s16)ReadMem16(ctx->r[n]);
+	const s32 rm = (s16)ReadMem16(ctx->r[m] + (n == m ? 2 : 0));
+	ctx->r[n] += 2;
+	ctx->r[m] += 2;
+
+	const s32 product = rm * rn;
+	if (ctx->sr.S == 0)
+		ctx->mac.full += (s64)product;
 	else
 	{
-		s32 rm,rn;
-
-		rn = (s32)(s16)ReadMem16(ctx->r[n]);
-		rm = (s32)(s16)ReadMem16(ctx->r[m] + (n == m ? 2 : 0));
-
-		ctx->r[n] += 2;
-		ctx->r[m] += 2;
-
-		s32 mul = rm * rn;
-		ctx->mac.full += (s64)mul;
+		// Saturating MAC.W accumulates into MACL and flags overflow in MACH bit 0.
+		const s64 acc = (s32)ctx->mac.l + (s64)product;
+		if (acc > 0x7fffffff)
+			ctx->mac.full = 0x17fffffffll;
+		else if (acc < -0x80000000ll)
+			ctx->mac.full = 0x180000000ll;
+		else
+			ctx->mac.l = (u32)acc;
 	}
 }
 //mac.l @<REG_M>+,@<REG_N>+
@@ -1393,14 +1397,14 @@ sh4op(i0000_nnnn_mmmm_1111)
 	u32 m = GetM(op);
 	s32 rm, rn;
 
-	verify(ctx->sr.S == 0);
-
 	ReadMemS32(rm, ctx->r[m]);
 	ReadMemS32(rn, ctx->r[n] + (n == m ? 4 : 0));
 	ctx->r[m] += 4;
 	ctx->r[n] += 4;
 
 	ctx->mac.full += (s64)rm * (s64)rn;
+	if (ctx->sr.S != 0)
+		ctx->mac.full = std::clamp<s64>((s64)ctx->mac.full, -0x800000000000ll, 0x7fffffffffffll);
 }
 
 //mul.l <REG_M>,<REG_N>

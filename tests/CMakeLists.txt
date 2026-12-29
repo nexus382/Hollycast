@@ -21,6 +21,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/DcnetStatusTest.cpp
         src/CheatManagerTest.cpp
         src/ConfigFileTest.cpp
+        src/SDLDisplayTest.cpp
         src/OptionTest.cpp
         src/div32_test.cpp
         src/test_stubs.cpp
@@ -34,6 +35,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/SessionStateTest.cpp
         src/AicaArmTest.cpp
         src/Sh4InterpreterTest.cpp
+        src/Sh4DynarecTest.cpp
         src/AssemblyDebuggerTest.cpp
         src/SorterTest.cpp
         src/MmuTest.cpp
@@ -51,6 +53,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/hw/gdrom/GdromSubcodeTest.cpp
         src/hw/modem/v42Test.cpp
         src/hw/modem/v42bisTest.cpp
+        src/hw/pvr/SpgTest.cpp
         src/network/NetworkServiceTest.cpp
         src/network/DnsParserTest.cpp
         src/hw/sh4/DynarecBranchTest.cpp
@@ -68,6 +71,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/input/InputDefTest.cpp
         src/input/InputMappingConfigFileTest.cpp
         src/input/InputSetTest.cpp
+        src/input/NaomiExtraButtonsTest.cpp
         src/input/SDLControllerMappingTest.cpp
         src/input/MouseTest.cpp
         src/oslib/I18nTest.cpp
@@ -134,6 +138,7 @@ endif()
 
 if(NOT LIBRETRO)
     target_sources(${PROJECT_NAME} PRIVATE
+        src/audio/AudioCaptureTest.cpp
         src/network/GgpoInputHistoryTest.cpp
         src/RewindTest.cpp
         src/util/RewindBufferTest.cpp

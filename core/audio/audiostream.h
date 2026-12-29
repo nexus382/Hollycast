@@ -70,6 +70,10 @@ void TermAudio();
 void ClearAudioOutput();
 u32 AudioOutputQueuedFrames();
 void WriteSample(s16 right, s16 left);
+// Record unscaled console audio until the game unloads or the WAV file reaches its size limit.
+bool StartAudioCapture(const std::string& path, std::string& error);
+// Returns false and sets error if recording ended early or the file couldn't be finished.
+bool StopAudioCapture(std::string& error);
 #ifdef HOLLYCAST_HAVE_WEBRTC
 // The tap receives borrowed interleaved L/R PCM16 frames at 44.1 kHz,
 // before host volume. It must copy promptly and never wait for the consumer.
