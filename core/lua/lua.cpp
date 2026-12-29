@@ -23,6 +23,7 @@
 #include <lua.hpp>
 #include <LuaBridge/LuaBridge.h>
 #include "ui/gui.h"
+#include "ui/mainui.h"
 #include "ui/gui_util.h"
 #include "hw/mem/addrspace.h"
 #include "cfg/option.h"
@@ -436,7 +437,9 @@ static void runOnUiThread(std::function<void()> func)
 	++pendingTasks;
 	gui_runOnUiThread([func = std::move(func)]() {
 		try {
-			func();
+			// A quit event or an earlier queued exit may have stopped the UI.
+			if (mainui_is_running())
+				func();
 		} catch (const FlycastException& e) {
 			gui_stop_game(e.what());
 		}
@@ -476,9 +479,27 @@ static void runStopped(const char *name, std::function<void()> func)
 			return;
 		}
 		func();
-		// A partial restore failure unloads the game without auto-saving.
 		if (restart && gui_state == GuiState::Commands && EventManager::isGameRunning())
 			gui_open_settings();
+	});
+}
+
+static void requestState(int slot, bool save)
+{
+	runOnUiThread([slot, save]() {
+		// Use the quick-state path during play so a held fast-forward survives.
+		const bool resume = gui_state == GuiState::Closed;
+		if (resume) {
+			if (!canControlGame() || !emu.running() || settings.naomi.slave)
+				return;
+		}
+		else if (!pauseGame())
+			return;
+
+		if (save)
+			gui_saveState(slot, resume);
+		else
+			gui_loadState(slot, {}, resume);
 	});
 }
 
@@ -541,10 +562,10 @@ static void luaRegister(lua_State *L)
 					});
 				}))
 				.addFunction("saveState", std::function<void(int)>([](int index) {
-					runStopped("saveState", [index]() { gui_saveState(index, false); });
+					requestState(index, true);
 				}))
 				.addFunction("loadState", std::function<void(int)>([](int index) {
-					runStopped("loadState", [index]() { gui_loadState(index, {}, false); });
+					requestState(index, false);
 				}))
 				.addFunction("statePending", statePending)
 				.addFunction("exit", std::function<void()>([]() {
@@ -744,6 +765,9 @@ void init()
     EventManager::listen(Event::VBlank, emuEventCallback);
     EventManager::listen(Event::Network, emuEventCallback);
 
+	// A script can start its first recording inside a load or terminate callback.
+	// Install audio listeners before any callback can modify the active listener list.
+	RegisterAudioEvents();
 	doExec(initFile);
 }
 

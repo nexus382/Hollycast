@@ -154,6 +154,25 @@ TEST_F(NaomiExtraButtonsTest, GamepadExtraButtonsUpdateKcode)
 	EXPECT_EQ(kcode[0], ~0u);
 }
 
+TEST_F(NaomiExtraButtonsTest, MushikingCardKeepsLegacyPlayerRouting)
+{
+	const Game *game = findNaomiGame("mushi2k4");
+	ASSERT_NE(game, nullptr);
+	ASSERT_NE(game->inputs, nullptr);
+	NaomiGameInputs = game->inputs;
+	settings.content.gameId = "MUSHIKING";
+	auto mie = MIE::Create();
+	ASSERT_NE(mie, nullptr);
+
+	// With a P1 action, the cabinet reserves the second port for P1 remaps.
+	mapleInputState[1].kcode = ~static_cast<u32>(DC_BTN_A);
+	constexpr u16 dispenserReady = NAOMI_START_KEY;
+	checkJvsDigitalInputs(*mie, 0, dispenserReady, NAOMI_BTN0_KEY);
+	checkJvsDigitalInputs(*mie, DC_BTN_INSERT_CARD, dispenserReady, 0);
+	mapleInputState[1].kcode = ~0u;
+	checkJvsDigitalInputs(*mie, DC_BTN_X, dispenserReady, NAOMI_BTN0_KEY);
+}
+
 TEST_F(NaomiExtraButtonsTest, VonotQmButtonNameAndJvsOutput)
 {
 	const Game *vonot = findNaomiGame("vonot");

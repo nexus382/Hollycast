@@ -117,7 +117,7 @@ constexpr char slash = '/';
 
 extern void retro_audio_init(void);
 extern void retro_audio_deinit(void);
-extern void retro_audio_flush_buffer(void);
+extern void retro_audio_flush_buffer(bool resetTiming = false);
 extern void retro_audio_upload(void);
 
 std::string arcadeFlashPath;
@@ -1359,11 +1359,12 @@ void retro_run()
 	if (led_state_cb)
 		retro_led_interface();
 
-	// Confirm the emulation thread's timing on rendered frames before notifying the frontend.
+	// A timing notification can recreate the video driver and invalidate the
+	// hardware framebuffer. Submit this frame to its original context first.
+	video_cb(is_dupe ? 0 : RETRO_HW_FRAME_BUFFER_VALID, framebufferWidth, framebufferHeight, 0);
+
 	if (avTiming.shouldRefreshOnFrame(libretro_vsync_swap_interval, first_run, is_dupe))
 		retro_refresh_av_info();
-
-	video_cb(is_dupe ? 0 : RETRO_HW_FRAME_BUFFER_VALID, framebufferWidth, framebufferHeight, 0);
 
 	if (!config::ThreadedRendering || config::LimitFPS)
 		retro_audio_upload();
@@ -1408,7 +1409,7 @@ void retro_reset()
 	setGameGeometry(geometry);
 	environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
 	blankVmus();
-	retro_audio_flush_buffer();
+	retro_audio_flush_buffer(true);
 	coin_inserted = 0;
 	memset(select_pressed, 0, sizeof(select_pressed));
 
@@ -2487,6 +2488,7 @@ void retro_unload_game()
 {
 	INFO_LOG(COMMON, "Hollycast unloading game");
 	emu.unloadGame();
+	retro_audio_flush_buffer(true);
 	reset_av_state();
 	dreampotato::term();
 	game_data.clear();

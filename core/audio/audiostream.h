@@ -65,6 +65,7 @@ private:
 	static std::vector<AudioBackend *> *backends;
 };
 
+void RegisterAudioEvents();
 void InitAudio();
 void TermAudio();
 void ClearAudioOutput();

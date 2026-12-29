@@ -30,7 +30,6 @@
 
 #include <cstring>
 
-static void registerForEvents();
 static void initAudio();
 static void termAudio();
 
@@ -148,7 +147,7 @@ static void stopCaptureLocked()
 bool StartAudioCapture(const std::string& path, std::string& error)
 {
 	// Lua can start a capture before the first backend opens.
-	registerForEvents();
+	RegisterAudioEvents();
 	const std::lock_guard lock(captureMutex);
 	stopCaptureLocked();
 	captureError.clear();
@@ -330,7 +329,7 @@ void InitAudio()
 
 static void initAudio()
 {
-	registerForEvents();
+	RegisterAudioEvents();
 	termAudio();
 	requestedFrames = 0; silentFrames = 0; underruns = 0; droppedFrames = 0;
 
@@ -441,7 +440,7 @@ void StopAudioRecording()
 	audio_recording_started = false;
 }
 
-static void registerForEvents()
+void RegisterAudioEvents()
 {
 	static std::once_flag once;
 	std::call_once(once, [] {

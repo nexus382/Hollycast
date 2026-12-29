@@ -60,7 +60,9 @@ const u32 naomi_button_mapping[32] = {
 		NAOMI_BTN7_KEY,		// DC_DPAD2_RIGHT
 
 		NAOMI_RELOAD_KEY,	// DC_BTN_RELOAD
-		0,					// DC_BTN_INSERT_CARD
+		// Preserve P1 activity on legacy boards that repurpose P2 inputs.
+		// Keep the card outside the JVS switch word and distinct from button 9.
+		NAOMI_INSERT_CARD_KEY, // DC_BTN_INSERT_CARD
 		NAOMI_BTN8_KEY,		// DC_BTN_9
 		NAOMI_BTN9_KEY,		// DC_BTN_10
 		NAOMI_BTN10_KEY,	// DC_BTN_11
