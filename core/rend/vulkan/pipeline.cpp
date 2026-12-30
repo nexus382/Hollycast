@@ -611,29 +611,20 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	vk::ColorComponentFlags colorComponentFlags(vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
 	// Apparently punch-through polys support blending, or at least some combinations
 	// Opaque polygons support blending in list continuations (wild guess)
-	u32 src = pp.tsp.SrcInstr;
-	u32 dst = pp.tsp.DstInstr;
+	const vk::BlendFactor src = getBlendFactor(pp.tsp.SrcInstr, true);
+	const vk::BlendFactor dst = getBlendFactor(pp.tsp.DstInstr, false);
+	// Both RGB and alpha use ADD. Replacement needs no destination read,
+	// and a destination-only draw must still run depth and stencil tests.
+	const bool replace = src == vk::BlendFactor::eOne && dst == vk::BlendFactor::eZero;
+	const bool preserve = src == vk::BlendFactor::eZero && dst == vk::BlendFactor::eOne;
+	const vk::PipelineColorBlendAttachmentState attachment {
+		!replace && !preserve,
+		src, dst, vk::BlendOp::eAdd,
+		src, dst, vk::BlendOp::eAdd,
+		preserve ? vk::ColorComponentFlags{} : colorComponentFlags
+	};
 	vk::PipelineColorBlendAttachmentState pipelineColorBlendAttachmentStates[] {
-		{
-		  true,                          // blendEnable
-		  getBlendFactor(src, true),     // srcColorBlendFactor
-		  getBlendFactor(dst, false),    // dstColorBlendFactor
-		  vk::BlendOp::eAdd,             // colorBlendOp
-		  getBlendFactor(src, true),     // srcAlphaBlendFactor
-		  getBlendFactor(dst, false),    // dstAlphaBlendFactor
-		  vk::BlendOp::eAdd,             // alphaBlendOp
-		  colorComponentFlags            // colorWriteMask
-		},
-		{
-		  true,                          // blendEnable
-		  getBlendFactor(src, true),     // srcColorBlendFactor
-		  getBlendFactor(dst, false),    // dstColorBlendFactor
-		  vk::BlendOp::eAdd,             // colorBlendOp
-		  getBlendFactor(src, true),     // srcAlphaBlendFactor
-		  getBlendFactor(dst, false),    // dstAlphaBlendFactor
-		  vk::BlendOp::eAdd,             // alphaBlendOp
-		  colorComponentFlags            // colorWriteMask
-		},
+		attachment, attachment
 	};
 
 	vk::PipelineColorBlendStateCreateInfo pipelineColorBlendStateCreateInfo

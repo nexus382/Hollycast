@@ -126,10 +126,13 @@ const char *FragmentShaderCommon = R"(
 float fog_mode2(float w)
 {
 	float z = clamp(uniformBuffer.sp_FOG_DENSITY * w, 1.0, 255.9999);
-	float exp = floor(log2(z));
-	float m = z * 16.0 / pow(2.0, exp) - 16.0;
-	float idx = floor(m) + exp * 16.0 + 0.5;
-	vec4 fog_coef = texture(fog_table, vec2(idx / 128.0, 0.75 - (m - floor(m)) / 2.0));
+	// The clamped depth is a positive normal float. Each exponent has 16
+	// fog entries, so the top four significand bits select the entry and
+	// the remaining 19 bits give the interpolation weight.
+	uint bits = floatBitsToUint(z) - 0x3f800000u;
+	float idx = float(bits >> 19u) + 0.5;
+	float weight = float(bits & 0x7ffffu) * (1.0 / 524288.0);
+	vec4 fog_coef = texture(fog_table, vec2(idx / 128.0, 0.75 - weight * 0.5));
 	return fog_coef.r;
 }
 #endif
