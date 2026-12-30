@@ -158,9 +158,33 @@ void Drawer::NewImage()
 }
 
 
+// Reject only when all vertices lie beyond the same clip plane. Leave a
+// margin at the viewport edges for host and shader rounding differences.
+static bool outsideViewport(const rend_context& ctx, const glm::mat4& ndc, u32 first, u32 count)
+{
+	constexpr float limit = 1.001f;
+	u32 planes = 0xf;
+	for (u32 i = 0; i < count; ++i)
+	{
+		const u32 index = ctx.idx[first + i];
+		if (index >= ctx.verts.size())
+			return false; // Includes strip restart indices.
+		const Vertex& v = ctx.verts[index];
+		const glm::vec4 p = ndc * glm::vec4(v.x, v.y, v.z, 1.f);
+		planes &= (p.x < -limit ? 1u : 0u) | (p.x > limit ? 2u : 0u)
+				| (p.y < -limit ? 4u : 0u) | (p.y > limit ? 8u : 0u);
+		if (planes == 0)
+			return false;
+	}
+	return true;
+}
+
 void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, DrawBindings& bound, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
 {
 	if (!renderDelegate->beforeDrawPoly(cmdBuffer, listType, sortTriangles, poly, first, count))
+		return;
+	// Opaque NEVER draws fail depth and keep stencil on depth failure.
+	if (listType == ListType_Opaque && poly.isp.DepthMode == 0)
 		return;
 	static const float scopeColor[4] = { 0.25f, 0.50f, 0.25f, 1.0f };
 	CommandBufferDebugScope _(cmdBuffer, "DrawPoly", scopeColor);
@@ -228,6 +252,28 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, DrawBindings& bound, u
 					sortTriangles && !perStripSorting, matrices.GetViewportMatrix(), viewport.width, viewport.height);
 	}
 #endif
+	if (!stereoRendering && !poly.isNaomi2() && edges == EdgeSampling::Off
+			&& !poly.tsp.SrcSelect && !poly.tsp.DstSelect
+			&& first <= rendContext->idx.size() && count <= rendContext->idx.size() - first)
+	{
+		const auto& ndc = matrices.GetNormalMatrix();
+		if (sortTriangles && !perStripSorting)
+		{
+			// Trim complete triangles at either end without splitting the draw,
+			// changing blend order or touching the shared depth-pass indices.
+			while (count >= 3 && outsideViewport(*rendContext, ndc, first, 3))
+			{
+				first += 3;
+				count -= 3;
+			}
+			if (count < 3)
+				return;
+			while (count > 3 && outsideViewport(*rendContext, ndc, first + count - 3, 3))
+				count -= 3;
+		}
+		else if (outsideViewport(*rendContext, ndc, first, count))
+			return;
+	}
 	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering, edges);
 	if (pipeline != bound.pipeline)
 	{
@@ -444,6 +490,7 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture, bool
 
 	std::array<VertexShaderUniforms, 2> vtxUniforms{};
 	vtxUniforms[0].ndcMat = matrices.GetNormalMatrix();
+	stereoRendering = stereo;
 	if (stereo)
 	{
 		vtxUniforms[0].stereoParams = stereo_sbs::vertexParams(0);

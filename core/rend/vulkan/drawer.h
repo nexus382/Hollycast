@@ -321,6 +321,7 @@ private:
 	vk::Buffer curMainBuffer;
 	std::unique_ptr<PipelineManager> pipelineManager;
 	bool perStripSorting = false;
+	bool stereoRendering = false;
 	bool dithering = false;
 
 	friend class ClassicRender;
