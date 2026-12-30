@@ -158,7 +158,7 @@ void Drawer::NewImage()
 }
 
 
-void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
+void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, DrawBindings& bound, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
 {
 	if (!renderDelegate->beforeDrawPoly(cmdBuffer, listType, sortTriangles, poly, first, count))
 		return;
@@ -229,7 +229,11 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 	}
 #endif
 	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering, edges);
-	cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+	if (pipeline != bound.pipeline)
+	{
+		cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+		bound.pipeline = pipeline;
+	}
 	if (poly.pcw.Texture || poly.isNaomi2())
 	{
 		vk::DeviceSize offset = 0;
@@ -252,8 +256,13 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 				break;
 			}
 		}
-		descriptorSets.bindPerPolyDescriptorSets(cmdBuffer, poly, index, curMainBuffer, offset, offsets.lightsOffset,
+		const vk::DescriptorSet descriptors = descriptorSets.getPerPolyDescriptorSet(poly, index, curMainBuffer, offset, offsets.lightsOffset,
 				listType == ListType_Punch_Through);
+		if (descriptors != bound.descriptors)
+		{
+			cmdBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineManager->GetPipelineLayout(), 1, descriptors, nullptr);
+			bound.descriptors = descriptors;
+		}
 	}
 	cmdBuffer.drawIndexed(count, 1, first, 0, 0);
 }
@@ -266,8 +275,9 @@ void Drawer::DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<So
 	static const float scopeColor[4] = { 0.25f, 0.50f, 0.50f, 1.0f };
 	CommandBufferDebugScope _(cmdBuffer, "DrawSorted", scopeColor);
 
+	DrawBindings bound{};
 	for (u32 idx = first; idx < last; idx++)
-		DrawPoly(cmdBuffer, ListType_Translucent, true, rendContext->global_param_tr[polys[idx].polyIndex], polys[idx].first, polys[idx].count);
+		DrawPoly(cmdBuffer, bound, ListType_Translucent, true, rendContext->global_param_tr[polys[idx].polyIndex], polys[idx].first, polys[idx].count);
 	if (multipass && config::TranslucentPolygonDepthMask)
 	{
 		// Write to the depth buffer now. The next render pass might need it. (Cosmic Smash)
@@ -294,10 +304,11 @@ void Drawer::DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 	static const float scopeColor[4] = { 0.50f, 0.25f, 0.50f, 1.0f };
 	CommandBufferDebugScope _(cmdBuffer, "DrawList", scopeColor);
 
+	DrawBindings bound{};
 	const PolyParam *pp_end = polys.data() + last;
 	for (const PolyParam *pp = &polys[first]; pp != pp_end; pp++)
 		if (pp->count > 2)
-			DrawPoly(cmdBuffer, listType, sortTriangles, *pp, pp->first, pp->count);
+			DrawPoly(cmdBuffer, bound, listType, sortTriangles, *pp, pp->first, pp->count);
 }
 
 void Drawer::DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int count)

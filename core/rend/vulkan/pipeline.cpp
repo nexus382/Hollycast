@@ -79,7 +79,10 @@ void DescriptorSets::updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, 
 	perFrameDescSet = perFrameAlloc.alloc();
 	// Both eyes draw the same polygons from the same uploaded buffers.
 	if (newScene)
+	{
 		perPolyDescSets.clear();
+		textureDescSets.clear();
+	}
 
 	std::vector<vk::DescriptorBufferInfo> bufferInfos;
 	bufferInfos.emplace_back(buffer, vertexUniformOffset, sizeof(VertexShaderUniforms));
@@ -121,26 +124,21 @@ void DescriptorSets::updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, 
 	getContext()->GetDevice().updateDescriptorSets(writeDescriptorSets, nullptr);
 }
 
-void DescriptorSets::bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const PolyParam& poly, int polyNumber, vk::Buffer buffer,
+vk::DescriptorSet DescriptorSets::getPerPolyDescriptorSet(const PolyParam& poly, int polyNumber, vk::Buffer buffer,
 		vk::DeviceSize uniformOffset, vk::DeviceSize lightOffset, bool punchThrough)
 {
-	vk::DescriptorSet perPolyDescSet;
-	auto it = perPolyDescSets.find(&poly);
-	if (it == perPolyDescSets.end())
+	const vk::DescriptorImageInfo imageInfo = poly.texture != nullptr
+			? vk::DescriptorImageInfo(samplerManager->GetSampler(poly, punchThrough),
+					static_cast<Texture *>(poly.texture)->GetReadOnlyImageView(), vk::ImageLayout::eShaderReadOnlyOptimal)
+			: getEmptyImageInfo();
+	// Only Naomi 2 binds polygon-specific uniform and light buffers.
+	vk::DescriptorSet& perPolyDescSet = poly.isNaomi2() ? perPolyDescSets[&poly]
+			: textureDescSets[{imageInfo.imageView, imageInfo.sampler}];
+	if (!perPolyDescSet)
 	{
 		perPolyDescSet = perPolyAlloc.alloc();
 		std::vector<vk::WriteDescriptorSet> writeDescriptorSets;
-
-		vk::DescriptorImageInfo imageInfo;
-		if (poly.texture != nullptr)
-		{
-			imageInfo = vk::DescriptorImageInfo(samplerManager->GetSampler(poly, punchThrough),
-					((Texture *)poly.texture)->GetReadOnlyImageView(), vk::ImageLayout::eShaderReadOnlyOptimal);
-			writeDescriptorSets.emplace_back(perPolyDescSet, 0, 0, vk::DescriptorType::eCombinedImageSampler, imageInfo);
-		}
-		else {
-			writeDescriptorSets.emplace_back(perPolyDescSet, 0, 0, vk::DescriptorType::eCombinedImageSampler, getEmptyImageInfo());
-		}
+		writeDescriptorSets.emplace_back(perPolyDescSet, 0, 0, vk::DescriptorType::eCombinedImageSampler, imageInfo);
 
 		vk::DescriptorBufferInfo uniBufferInfo;
 		vk::DescriptorBufferInfo lightBufferInfo;
@@ -161,12 +159,8 @@ void DescriptorSets::bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, cons
 		}
 
 		getContext()->GetDevice().updateDescriptorSets(writeDescriptorSets, nullptr);
-		perPolyDescSets[&poly] = perPolyDescSet;
 	}
-	else {
-		perPolyDescSet = it->second;
-	}
-	cmdBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout, 1, perPolyDescSet, nullptr);
+	return perPolyDescSet;
 }
 
 void DescriptorSets::bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const ModifierVolumeParam& mvParam, int polyNumber, vk::Buffer buffer,
@@ -204,6 +198,7 @@ void DescriptorSets::nextFrame()
 	perPolyAlloc.nextFrame();
 	perFrameDescSet = vk::DescriptorSet{};
 	perPolyDescSets.clear();
+	textureDescSets.clear();
 }
 
 void DescriptorSets::term()

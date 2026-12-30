@@ -27,6 +27,7 @@
 #include "vulkan_context.h"
 #include "desc_set.h"
 #include <array>
+#include <map>
 #include <unordered_map>
 
 class BaseDescriptorSets
@@ -60,7 +61,7 @@ public:
 	void nextFrame();
 	void updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, u32 fragmentUniformOffset,
 			vk::ImageView fogImageView, vk::ImageView paletteImageView, vk::ImageView secAccum, bool newScene);
-	void bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const PolyParam& poly, int polyNumber, vk::Buffer buffer,
+	vk::DescriptorSet getPerPolyDescriptorSet(const PolyParam& poly, int polyNumber, vk::Buffer buffer,
 			vk::DeviceSize uniformOffset, vk::DeviceSize lightOffset, bool punchThrough);
 	void bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const ModifierVolumeParam& mvParam, int polyNumber, vk::Buffer buffer,
 			vk::DeviceSize uniformOffset);
@@ -75,6 +76,7 @@ private:
 	DynamicDescSetAlloc perPolyAlloc;
 	vk::DescriptorSet perFrameDescSet = {};
 	std::unordered_map<const void *, vk::DescriptorSet> perPolyDescSets;
+	std::map<std::pair<vk::ImageView, vk::Sampler>, vk::DescriptorSet> textureDescSets;
 };
 
 class PipelineManager
