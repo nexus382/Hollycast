@@ -90,13 +90,8 @@ void DescriptorSets::updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, 
 	writeDescriptorSets.emplace_back(perFrameDescSet, 1, 0, vk::DescriptorType::eUniformBuffer, nullptr, bufferInfos[1]);
 	if (fogImageView)
 	{
-		TSP fogTsp = {};
-		fogTsp.FilterMode = 1;
-		fogTsp.ClampU = 1;
-		fogTsp.ClampV = 1;
-		vk::Sampler fogSampler = samplerManager->GetSampler(fogTsp);
 		static vk::DescriptorImageInfo imageInfo;
-		imageInfo = { fogSampler, fogImageView, vk::ImageLayout::eShaderReadOnlyOptimal };
+		imageInfo = { samplerManager->GetFogSampler(), fogImageView, vk::ImageLayout::eShaderReadOnlyOptimal };
 		writeDescriptorSets.emplace_back(perFrameDescSet, 2, 0, vk::DescriptorType::eCombinedImageSampler, imageInfo);
 	}
 	else {
