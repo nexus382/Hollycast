@@ -125,14 +125,16 @@ public:
 	}
 
 	vk::Pipeline GetPipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering,
-			EdgeSampling edges)
+			EdgeSampling edges, bool trilinear)
 	{
-		const u64 pipehash = hash(listType, sortTriangles, &pp, gpuPalette, dithering) | (static_cast<u64>(edges) << 44);
+		// Pass A and B share a shader, but only trilinear draws supply its blend weight.
+		const u64 pipehash = hash(listType, sortTriangles, &pp, gpuPalette, dithering)
+				| (static_cast<u64>(edges) << 44) | (static_cast<u64>(trilinear) << 47);
 		const auto &pipeline = pipelines.find(pipehash);
 		if (pipeline != pipelines.end())
 			return pipeline->second.get();
 
-		CreatePipeline(listType, sortTriangles, pp, gpuPalette, dithering, edges, pipehash);
+		CreatePipeline(listType, sortTriangles, pp, gpuPalette, dithering, edges, trilinear, pipehash);
 
 		return *pipelines[pipehash];
 	}
@@ -250,7 +252,7 @@ private:
 	}
 
 	void CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering,
-			EdgeSampling edges, u64 pipehash);
+			EdgeSampling edges, bool trilinear, u64 pipehash);
 
 	std::map<u64, vk::UniquePipeline> pipelines;
 	std::map<u32, vk::UniquePipeline> modVolPipelines;

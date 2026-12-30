@@ -274,7 +274,8 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, DrawBindings& bound, u
 		else if (outsideViewport(*rendContext, ndc, first, count))
 			return;
 	}
-	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering, edges);
+	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering,
+			edges, trilinearAlphaEnabled);
 	if (pipeline != bound.pipeline)
 	{
 		cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);

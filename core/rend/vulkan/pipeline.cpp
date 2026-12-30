@@ -506,7 +506,7 @@ void PipelineManager::CreateDepthPassPipeline(int cullMode, bool naomi2)
 }
 
 void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering,
-		EdgeSampling edges, u64 pipehash)
+		EdgeSampling edges, bool trilinear, u64 pipehash)
 {
 	vk::PipelineVertexInputStateCreateInfo pipelineVertexInputStateCreateInfo = GetMainVertexInputStateCreateInfo(true, pp.isNaomi2());
 
@@ -645,7 +645,7 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	params.offset = pp.pcw.Offset;
 	params.shaderInstr = pp.tsp.ShadInstr;
 	params.texture = pp.pcw.Texture;
-	params.trilinear = pp.pcw.Texture && pp.tsp.FilterMode > 1 && listType != ListType_Punch_Through && pp.tcw.MipMapped == 1;
+	params.trilinear = trilinear;
 	params.useAlpha = pp.tsp.UseAlpha;
 	params.palette = gpuPalette;
 	const sample_filter::Settings filter(pp.pcw.Texture && pp.tcw.PixelFmt != PixelBumpMap ? config::SampleTextureFilter.get() : 0,
