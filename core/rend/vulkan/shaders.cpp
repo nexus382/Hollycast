@@ -177,13 +177,13 @@ vec4 palettePixelBilinear(sampler2D tex, vec3 coords)
 	vec2 pixCoord = coords.xy * texSize - 0.5;			// coordinates of top left pixel
 	vec2 originPixCoord = floor(pixCoord);
 
-	vec2 sampleUV = (originPixCoord + 0.5) / texSize;	// UV coordinates of center of top left pixel
-
-    // Sample from all surrounding texels
-    vec4 c00 = getPaletteEntry(texture(tex, sampleUV).r);
-    vec4 c01 = getPaletteEntry(textureOffset(tex, sampleUV, ivec2(0, 1)).r);
-    vec4 c11 = getPaletteEntry(textureOffset(tex, sampleUV, ivec2(1, 1)).r);
-    vec4 c10 = getPaletteEntry(textureOffset(tex, sampleUV, ivec2(1, 0)).r);
+	// GPU palette indices have no mipmaps. Center the gather between the
+	// four texels and decode each index before interpolating the colours.
+	vec4 indices = textureGather(tex, (originPixCoord + 1.0) / texSize, 0);
+	vec4 c00 = getPaletteEntry(indices.w);
+	vec4 c01 = getPaletteEntry(indices.x);
+	vec4 c11 = getPaletteEntry(indices.y);
+	vec4 c10 = getPaletteEntry(indices.z);
 
 	vec2 weight = pixCoord - originPixCoord;
 
