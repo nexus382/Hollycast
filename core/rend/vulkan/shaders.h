@@ -59,6 +59,7 @@ struct FragmentShaderParams
 	bool dithering;
 	bool secAccum;
 	EdgeSampling edgeSampling = EdgeSampling::Off;
+	bool discardTransparent = false;
 
 	u32 hash()
 	{
@@ -69,7 +70,7 @@ struct FragmentShaderParams
 			| ((u32)palette << 14) | ((u32)scalePos << 16) | ((u32)dithering << 17)
 			| ((u32)secAccum << 18)
 			| (sample_filter::Settings(sampleTextureFilter, maxFilteredTextureSize).key() << 19)
-			| (static_cast<u32>(edgeSampling) << 28);
+			| (static_cast<u32>(edgeSampling) << 28) | (static_cast<u32>(discardTransparent) << 31);
 		return hash;
 	}
 };

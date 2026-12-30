@@ -656,6 +656,11 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	params.dithering = dithering;
 	params.secAccum = pp.tsp.SrcSelect == 1 && dynamicLocalReadSupported;
 	params.edgeSampling = edges;
+	// Zero source alpha preserves both color and alpha with these blend factors.
+	// Translucent draws have no stencil writes. Keep depth and secondary writes intact.
+	params.discardTransparent = listType == ListType_Translucent && !depthWriteEnable && !dithering
+			&& !pp.tsp.SrcSelect && !pp.tsp.DstSelect && edges == EdgeSampling::Off
+			&& src == vk::BlendFactor::eSrcAlpha && dst == vk::BlendFactor::eOneMinusSrcAlpha;
 	vk::ShaderModule fragment_module = shaderManager->GetFragmentShader(params);
 
 	std::array<vk::PipelineShaderStageCreateInfo, 2> stages = {

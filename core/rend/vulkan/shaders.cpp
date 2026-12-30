@@ -132,8 +132,13 @@ float fog_mode2(float w)
 	uint bits = floatBitsToUint(z) - 0x3f800000u;
 	float idx = float(bits >> 19u) + 0.5;
 	float weight = float(bits & 0x7ffffu) * (1.0 / 524288.0);
-	vec4 fog_coef = texture(fog_table, vec2(idx / 128.0, 0.75 - weight * 0.5));
-	return fog_coef.r;
+	vec2 uv = vec2(idx / 128.0, 0.75 - weight * 0.5);
+#if defined(DISCARD_TRANSPARENT) && DISCARD_TRANSPARENT
+	// Avoid implicit derivatives after a non-uniform discard. Fog has one level.
+	return textureLod(fog_table, uv, 0.0).r;
+#else
+	return texture(fog_table, uv).r;
+#endif
 }
 #endif
 
@@ -782,6 +787,10 @@ void main()
 	#endif
 	
 	color = colorClamp(color);
+	#if DISCARD_TRANSPARENT
+		if (color.a == 0.0)
+			discard;
+	#endif
 	
 	#if pp_FogCtrl == 0
 	{
@@ -1506,6 +1515,7 @@ vk::UniqueShaderModule ShaderManager::compileShader(const FragmentShaderParams& 
 		.addConstant("SCALE_POS", (int)params.scalePos)
 		.addConstant("DITHERING", (int)params.dithering)
 		.addConstant("SECACCUM", (int)params.secAccum)
+		.addConstant("DISCARD_TRANSPARENT", (int)params.discardTransparent)
 		.addSource(GouraudSource)
 		.addSource(FragmentShaderTop)
 		.addSource(FragmentShaderCommon)
