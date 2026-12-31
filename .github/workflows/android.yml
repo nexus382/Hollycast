@@ -71,9 +71,8 @@ jobs:
                    -PremotePlayAndroidOpenSslDir="$remote_play/openssl"
                    -PremotePlayNotices="$remote_play/notices")
           ./gradlew assembleRelease --parallel -PgithubUpdates=true "${options[@]}"
-          ./gradlew bundleRelease --parallel "${options[@]}"
           ./gradlew testDebugUnitTest
-          ./gradlew testDebugUnitTest -PgithubUpdates=true
+          ./gradlew testDebugUnitTest -PgithubUpdates=false
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           HOLLYCAST_SCREENSCRAPER_DEV_ID: ${{ secrets.HOLLYCAST_SCREENSCRAPER_DEV_ID }}

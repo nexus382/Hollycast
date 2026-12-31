@@ -108,7 +108,14 @@ test('the x64 Libretro artifact cannot replace the ARM64 core', async () => {
 
 test('rolling downloads use the standalone payload and its own digest', async () => {
   const names = ['Hollycast-android.apk', 'Hollycast-linux-x64.AppImage', 'Hollycast-switch.nro', 'Hollycast-uwp-x64.appx'];
-  const f = fixture(builds(commit, 'dev', [...packages, ...names]));
+  const releases = builds(commit, 'dev', [...packages, ...names]);
+  const [apk] = releases.splice(packages.length, 1);
+  // Both Android assets come from the same workflow run.
+  const zip = releases[0];
+  const asset = apk.assets[0];
+  asset.browser_download_url = asset.browser_download_url.replace(apk.tag_name, zip.tag_name);
+  zip.assets.push(asset);
+  const f = fixture(releases);
   const result = await f.publish();
   const sums = f.state.uploads.at(-1).asset.text;
   for (const name of names) {

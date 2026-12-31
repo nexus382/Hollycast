@@ -154,6 +154,30 @@ test('direct packages and updater ZIPs are paired regardless of asset order', as
   }
 });
 
+test('the updater waits for an Android ZIP but a numbered release can offer just the APK', async () => {
+  const ci = automaticRelease(1, 'dev', 'a'.repeat(40), ['Hollycast-android.apk', ...packages.slice(1)]);
+  const stable = { ...ci, tag_name: 'v1.0', body: '', published_at: '2026-10-01T00:00:00Z' };
+  const { builds } = await buildCatalog('nexus382/Hollycast', async () => [ci, stable]);
+  assert.deepEqual(builds.map(build => build.channel), ['stable']);
+  assert.match(builds[0].files.find(file => file.platform === 'Android').url, /\.apk$/);
+});
+
+test('Android downloads pair only with a ZIP from the same run', async () => {
+  const apk = 'Hollycast-android.apk';
+  for (const names of [[...packages, apk], [apk, ...packages]]) {
+    const release = automaticRelease(123, 'master', 'a'.repeat(40), names);
+    const { builds } = await buildCatalog('nexus382/Hollycast', async () => [release]);
+    const android = builds[0].files.find(file => file.platform === 'Android');
+    assert.match(android.url, /\.apk\.zip$/);
+    assert.match(android.direct.url, /\.apk$/);
+  }
+  const { builds } = await buildCatalog('nexus382/Hollycast', async () =>
+    [automaticRelease(123), automaticRelease(124, 'dev', 'a'.repeat(40), [apk])]);
+  const android = builds[0].files.find(file => file.platform === 'Android');
+  assert.match(android.url, /ci-dev-123\/.*\.apk\.zip$/);
+  assert.equal(android.direct, undefined);
+});
+
 test('legacy artifact wrappers retain the matching variant without falling back to MSVC', () => {
   const names = ['1-Hollycast-release.apk.zip', '2-Hollycast-x86_64-w64-mingw32.zip.zip',
     '3-Hollycast-x86_64-pc-linux-gnu.zip', '4-Hollycast-apple-darwin.zip.zip',

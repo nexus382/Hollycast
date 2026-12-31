@@ -13,7 +13,7 @@ export function platformFor(name) {
   return 'Other';
 }
 
-export function standaloneDownloads(files) {
+export function standaloneDownloads(files, { requireAndroidZip = false } = {}) {
   // Match the six standalone downloads in flyinghead/flycast-builds/builds.js.
   // Legacy CI assets may wrap the same package in an additional artifact ZIP.
   const targets = [
@@ -27,10 +27,13 @@ export function standaloneDownloads(files) {
   return targets.flatMap(([platform, pattern]) => {
     const matches = files.filter(candidate => !candidate.support && candidate.platform === platform &&
       !/libretro|msvc/i.test(candidate.name) && pattern.test(candidate.name));
-    const direct = matches.find(file => !/\.zip$/i.test(file.name));
     const archive = matches.find(file => /\.zip$/i.test(file.name));
-    // Keep url pointing to the ZIP for installed updaters. Each public link
-    // uses the direct file's own name, size and URL from the same build.
+    if (platform === 'Android' && requireAndroidZip && !archive) return [];
+    // Reruns of a commit can have different Android version codes. Use the
+    // direct APK and legacy ZIP from the same release, or keep just the ZIP.
+    const release = platform === 'Android' && archive?.url
+      ? archive.url.slice(0, archive.url.lastIndexOf('/') + 1) : '';
+    const direct = matches.find(file => !/\.zip$/i.test(file.name) && (!release || file.url?.startsWith(release)));
     if (direct && archive && (platform === 'Android' || platform === 'Linux'))
       return [{ ...archive, direct }];
     return matches.length ? [direct || archive] : [];
@@ -114,7 +117,7 @@ export function completeBuilds(releases, repository, { requireDevLinuxArm64 = fa
     }
   }
   const complete = builds.filter(build => {
-    const downloads = standaloneDownloads(build.files);
+    const downloads = standaloneDownloads(build.files, { requireAndroidZip: build.channel === 'ci' });
     // Wait for all six platforms after grouping runs from the same branch and commit.
     if (downloads.length !== 6) return false;
     if (build.channel === 'ci') {

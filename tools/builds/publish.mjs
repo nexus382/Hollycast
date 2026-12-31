@@ -224,7 +224,7 @@ export async function publishMergedPullRequest(repository, number, api, upload) 
       const name = archiveName(artifact);
       return { name, platform: platformFor(name) };
     });
-    if (standaloneDownloads(files).length !== 6) continue;
+    if (standaloneDownloads(files, { requireAndroidZip: true }).length !== 6) continue;
     const releases = await api(`${base}/releases?per_page=100`);
 
     // A PR run supplies the artifacts and run ID, while release history tracks the merged commit.
@@ -255,6 +255,7 @@ async function uploadFile(repository, token, release, name, body, contentType, f
 }
 
 async function uploadArchive(repository, token, release, source, name, fetchImpl) {
+  if (name.endsWith('.apk') && !artifactDigest.test(source.digest)) throw new Error(`Missing APK digest: ${name}`);
   if (source.size > 2 * 1024 ** 3) throw new Error(`Artifact exceeds GitHub's release asset limit: ${name}`);
   const directory = await mkdtemp(join(tmpdir(), 'hollycast-publish-'));
   try {

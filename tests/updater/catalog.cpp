@@ -15,7 +15,9 @@ void expect(bool condition, const char* message) {
     ++count;
 }
 const std::string oldSha(40, 'a'), newSha(40, 'b');
-#if defined(_WIN32) && defined(_MSC_VER) && defined(_WIN64)
+#if defined(__ANDROID__) || defined(HOLLYCAST_TEST_ANDROID_CATALOG)
+const std::string assetName = "Hollycast-legacy-updater.apk.zip";
+#elif defined(_WIN32) && defined(_MSC_VER) && defined(_WIN64)
 const std::string assetName = "Hollycast-x86_64-pc-windows-msvc.zip";
 #elif defined(_WIN32) && defined(_MSC_VER)
 const std::string assetName = "Hollycast-i686-pc-windows-msvc.zip";
@@ -96,9 +98,20 @@ int main() {
         direct["name"] = "Hollycast-android.apk";
         direct["browser_download_url"] = url + "Hollycast-android.apk";
         direct["size"] = 84;
+        direct["digest"] = "sha256:" + std::string(64, 'd');
         release["assets"].push_back(direct);
-#if defined(__ANDROID__)
-        expect(run().package.size == 84, "Direct Android APK not selected");
+#if defined(__ANDROID__) || defined(HOLLYCAST_TEST_ANDROID_CATALOG)
+        const auto apk = run().package;
+        expect(apk.url == url + "Hollycast-android.apk" && apk.size == 84 && apk.sha256 == std::string(64, 'd'),
+            "Direct Android APK and its metadata not selected");
+        release["assets"][1]["digest"] = nullptr;
+        fails([&] { run(); }, "Direct APK with no checksum selected");
+        release["assets"][1] = direct;
+        auto& android = catalogue["builds"][0]["files"][1];
+        android["direct"]["url"] = url + "other.zip";
+        fails([&] { run(); }, "Direct Android ZIP selected");
+        android["direct"]["url"] = "https://github.com/nexus382/Hollycast/releases/download/ci-dev-456/Hollycast-android.apk";
+        fails([&] { run(); }, "Android APK mixed across releases");
 #else
         expect(run().package.size == 42, "Desktop ZIP replaced by direct download");
 #endif
@@ -115,6 +128,14 @@ int main() {
         expect(run().available, "New source after a promoted build was hidden");
         reset(); relation = "diverged"; targetTree = oldSha;
         catalogue["builds"][0]["branch"] = "master";
+#if defined(__ANDROID__) || defined(HOLLYCAST_TEST_ANDROID_CATALOG)
+        targetTree = newSha;
+        fails([&] { check("master", oldSha, true, cancelled, fetch); }, "Dev APK selected on Master");
+        const auto masterUrl = "https://github.com/nexus382/Hollycast/releases/download/ci-master-123/" + assetName;
+        catalogue["builds"][0]["files"][1]["url"] = masterUrl;
+        release["assets"][0]["browser_download_url"] = masterUrl;
+        targetTree = oldSha;
+#endif
         expect(!check("master", oldSha.substr(0, 9), true, cancelled, fetch).available,
             "Dev-to-Master switch offered the same promoted build again");
         targetTree = newSha;

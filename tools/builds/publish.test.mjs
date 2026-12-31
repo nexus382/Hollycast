@@ -136,6 +136,25 @@ test('archive transfer verifies the digest and uploads original ZIP bytes withou
   }
 });
 
+test('signed APK bytes and Android content type survive publication', async () => {
+  const bytes = Buffer.from('signed APK');
+  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const release = { upload_url: `https://uploads.github.com/repos/${repository}/releases/99/assets{?name,label}` };
+  const apk = { ...artifact, name: 'direct-Hollycast-android.apk', digest, size_in_bytes: bytes.length };
+  let uploads = 0;
+  const fetchImpl = async (url, options) => {
+    if (options.method !== 'POST') return new Response(bytes);
+    uploads++;
+    assert.equal(options.headers['Content-Type'], 'application/vnd.android.package-archive');
+    assert.deepEqual(Buffer.from(await options.body.arrayBuffer()), bytes);
+    return new Response('', { status: 201 });
+  };
+  const transfer = item => uploadArtifact(repository, 'test-token', release, item, archiveName(item), fetchImpl);
+  await transfer(apk);
+  await assert.rejects(transfer({ ...apk, digest: null }), /Missing APK digest/);
+  assert.equal(uploads, 1);
+});
+
 test('changelogs compare earlier branch commits and tolerate history disappearing', async () => {
   const prior = release({ tag_name: 'ci-dev-100', draft: false,
     body: `<!-- hollycast-ci: ${JSON.stringify({ branch: 'dev', run: 100, workflow: 11, commit: 'b'.repeat(40), date: '2026-10-25T12:00:00Z' })} -->\n` });
