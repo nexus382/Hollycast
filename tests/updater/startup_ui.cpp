@@ -45,7 +45,7 @@ bool frame(bool idle = true) {
 void ImGuiTestEngineHook_ItemAdd(ImGuiContext*, ImGuiID, const ImRect&, const ImGuiLastItemData*) {}
 void ImGuiTestEngineHook_ItemInfo(ImGuiContext* context, ImGuiID, const char* label, ImGuiItemStatusFlags) {
     if (label == nullptr) return;
-    if (std::string(label) == "Update and restart" || std::string(label) == "Update through Google Play") {
+    if (std::string(label) == "Update and restart" || std::string(label) == "Install update" || std::string(label) == "Update through Google Play") {
         installSeen = true;
         installDisabled = (context->LastItemData.ItemFlags & ImGuiItemFlags_Disabled) != 0;
         installPosition = context->LastItemData.Rect.GetCenter();
@@ -131,6 +131,7 @@ int main(int argc, char** argv) {
                     << (mode == "restart-failure" ? "Error\nDownload failed" : "Ready");
             }
         }
+        if (mode == "github") playSnapshot = "{\"source\":\"github\"}";
         deferPlayCheck = mode == "play-queued";
         if (deferPlayCheck) playSnapshot = "{\"source\":\"play\",\"availableCode\":11}";
         startupEnabled = mode != "disabled" && mode != "manual-game" && mode != "play-count";
@@ -274,6 +275,10 @@ int main(int argc, char** argv) {
             opened = frame(true);
         }
         expect(opened, "Available startup update was silently dismissed before it opened");
+        if (mode == "github") {
+            expect(checked && snapshotReads == 1 && playInstalls == 0, "GitHub APK used the Play updater");
+            expect(installSeen && !installDisabled, "Android installer unavailable for a GitHub update");
+        }
         if (helperAttempt) {
             frame(); // Let the modal settle before using the button coordinates.
             expect(installSeen && !installDisabled, "Update retry was blocked after only one attempt");

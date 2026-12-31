@@ -29,7 +29,11 @@ export function eligibleRun(run, repository) {
     commitSha.test(run.head_sha) && Number.isFinite(Date.parse(run.run_started_at));
 }
 
+// upload-artifact v7 uses the file name for an unarchived upload.
+const directApk = 'direct-Hollycast-android.apk';
+
 export function archiveName(artifact) {
+  if (artifact.name === directApk) return `${artifact.id}-Hollycast-android.apk`;
   return `${artifact.id}-${artifact.name.replace(/[^a-z0-9._-]/gi, '-')}.zip`;
 }
 
@@ -43,7 +47,8 @@ async function listArtifacts(base, runId, api) {
   for (let page = 1; ; page++) {
     const result = await api(`${base}/actions/runs/${runId}/artifacts?per_page=100&page=${page}`);
     artifacts.push(...result.artifacts.filter(artifact => !artifact.expired &&
-      Date.parse(artifact.expires_at) > Date.now() && /^(?:hollycast|flycast)[-_.]/i.test(artifact.name)));
+      Date.parse(artifact.expires_at) > Date.now() &&
+      (/^(?:hollycast|flycast)[-_.]/i.test(artifact.name) || artifact.name === directApk)));
     if (result.artifacts.length < 100) return artifacts;
   }
 }
@@ -97,7 +102,7 @@ async function publishRelease(repository, run, api, upload, releases, artifacts)
     `[Source commit](${source}/commit/${run.head_sha})`;
   const body = `<!-- hollycast-ci: ${JSON.stringify(metadata)} -->\n\n${notes}\n\n` +
     `${revision} · [Build details](${source}/actions/runs/${run.id})\n\n` +
-    'Automatic testing build. Downloads are ZIP archives; extract them before use. These builds may be unstable.';
+    'Automatic testing build. Extract ZIP downloads before use. These builds may be unstable.';
   if (!release) {
     release = await api(`${base}/releases`, { method: 'POST', body: {
       tag_name: tag, target_commitish: run.head_sha,
@@ -210,7 +215,7 @@ export async function publishMergedPullRequest(repository, number, api, upload) 
       const name = archiveName(artifact);
       return { name, platform: platformFor(name) };
     });
-    if (standaloneDownloads(files).length !== 6) continue;
+    if (standaloneDownloads(files, { requireAndroidZip: true }).length !== 6) continue;
     const releases = await api(`${base}/releases?per_page=100`);
 
     // A PR run supplies the artifacts and run ID, while release history tracks the merged commit.
@@ -241,10 +246,11 @@ async function uploadFile(repository, token, release, name, body, contentType, f
 }
 
 async function uploadArchive(repository, token, release, source, name, fetchImpl) {
+  if (name.endsWith('.apk') && !artifactDigest.test(source.digest)) throw new Error(`Missing APK digest: ${name}`);
   if (source.size > 2 * 1024 ** 3) throw new Error(`Artifact exceeds GitHub's release asset limit: ${name}`);
   const directory = await mkdtemp(join(tmpdir(), 'hollycast-publish-'));
   try {
-    const file = join(directory, 'artifact.zip');
+    const file = join(directory, 'artifact');
     const response = await fetchImpl(source.url, {
       headers: { Authorization: `Bearer ${token}`, Accept: source.accept },
       signal: AbortSignal.timeout(10 * 60 * 1000),
@@ -257,7 +263,8 @@ async function uploadArchive(repository, token, release, source, name, fetchImpl
       for await (const chunk of createReadStream(file)) hash.update(chunk);
       if (`sha256:${hash.digest('hex')}` !== source.digest) throw new Error(`Artifact digest mismatch: ${name}`);
     }
-    await uploadFile(repository, token, release, name, await openAsBlob(file), 'application/zip', fetchImpl);
+    const type = name.endsWith('.apk') ? 'application/vnd.android.package-archive' : 'application/zip';
+    await uploadFile(repository, token, release, name, await openAsBlob(file), type, fetchImpl);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

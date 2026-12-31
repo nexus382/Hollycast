@@ -22,6 +22,7 @@
 #include "shader_preview_layout.h"
 #include "gui_menu.h"
 #include "app_update_package.h"
+#include "app_updater.h"
 #ifdef USE_METAL
 #include "rend/metal/metal_api.h"
 #endif
@@ -4743,6 +4744,11 @@ void renderAdvancedTab()
 	ImGui::Spacing();
 	if (RenderCollapsingHeader("UpdatesSection", ICON_FA_DOWNLOAD, T("Updates"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+		if (SettingsLabelButton("##CheckForUpdates", ICON_FA_DOWNLOAD, T("Check for Updates"),
+				ImVec2(-1, ImGui::GetFrameHeight() * 1.5f)))
+			app_updates::open();
+#endif
 		RenderGeneralToggleSettingRow(
 			"CheckForUpdatesOnStartup",
 			ICON_FA_DOWNLOAD,

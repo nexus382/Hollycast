@@ -9,7 +9,8 @@ fun gitVersionName(): String {
     }.standardOutput.asText.get().trim()
 }
 
-val githubUpdates = providers.gradleProperty("githubUpdates").orNull == "true"
+// APKs follow Hollycast's Master/Dev track. Store bundles must opt out explicitly.
+val githubUpdates = providers.gradleProperty("githubUpdates").map { it.toBooleanStrict() }.getOrElse(true)
 
 android {
     providers.gradleProperty("remotePlayCloudflaredJniLibs").orNull?.let { directory ->

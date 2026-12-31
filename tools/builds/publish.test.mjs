@@ -39,6 +39,17 @@ test('only successful same-repository master/dev platform pushes and dispatches 
   assert.equal(eligibleRun(run({ event: 'workflow_dispatch', head_branch: 'ci-candidate/pr-23-example' }), repository), false);
 });
 
+test('publish the direct Android APK alongside the updater ZIP', async () => {
+  const names = ['Hollycast-legacy-updater.apk', 'direct-Hollycast-android.apk', 'direct-unknown.apk'];
+  const uploaded = [];
+  await publishRun(repository, run(), async path => {
+    if (path.includes('/tags/')) return notFound();
+    if (path.includes('/artifacts?')) return { artifacts: names.map((name, i) => ({ ...artifact, name, id: i + 1 })) };
+    return release();
+  }, async (_, item, name) => uploaded.push(name), []);
+  assert.deepEqual(uploaded, ['1-Hollycast-legacy-updater.apk.zip', '2-Hollycast-android.apk']);
+});
+
 test('draft publication targets the exact commit and happens only after all uploads', async () => {
   const steps = [];
   const api = async (path, options) => {
@@ -118,6 +129,25 @@ test('archive transfer verifies the digest and uploads original ZIP bytes withou
     if (valid) { await transfer; assert.equal(uploads, 1); }
     else { await assert.rejects(transfer, /digest mismatch/); assert.equal(uploads, 0); }
   }
+});
+
+test('signed APK bytes and Android content type survive publication', async () => {
+  const bytes = Buffer.from('signed APK');
+  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const release = { upload_url: `https://uploads.github.com/repos/${repository}/releases/99/assets{?name,label}` };
+  const apk = { ...artifact, name: 'direct-Hollycast-android.apk', digest, size_in_bytes: bytes.length };
+  let uploads = 0;
+  const fetchImpl = async (url, options) => {
+    if (options.method !== 'POST') return new Response(bytes);
+    uploads++;
+    assert.equal(options.headers['Content-Type'], 'application/vnd.android.package-archive');
+    assert.deepEqual(Buffer.from(await options.body.arrayBuffer()), bytes);
+    return new Response('', { status: 201 });
+  };
+  const transfer = item => uploadArtifact(repository, 'test-token', release, item, archiveName(item), fetchImpl);
+  await transfer(apk);
+  await assert.rejects(transfer({ ...apk, digest: null }), /Missing APK digest/);
+  assert.equal(uploads, 1);
 });
 
 test('changelogs compare earlier branch commits and tolerate history disappearing', async () => {

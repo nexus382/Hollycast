@@ -22,7 +22,7 @@ void require(bool ok, const char* message) {
 std::string platform() {
 #if defined(TARGET_UWP)
     return "UWP";
-#elif defined(__ANDROID__)
+#elif defined(__ANDROID__) || defined(HOLLYCAST_TEST_ANDROID_CATALOG)
     return "Android";
 #elif defined(_WIN32)
     return "Windows";
@@ -149,20 +149,38 @@ Check check(const std::string& channel, const std::string& current, bool switchT
     result.installMessage = "No matching Linux CI package is published for this architecture. Use your package manager.";
     return result;
 #endif
-    std::string fileUrl;
-    for (const auto& file : latest.at("files"))
-        if (file.value("platform", "") == platform() && !file.value("support", false)) fileUrl = file.value("url", "");
+    std::string fileUrl, directUrl;
+    const auto target = platform();
+    for (const auto& file : latest.at("files")) {
+        if (file.value("platform", "") != target || file.value("support", false)) continue;
+        fileUrl = file.value("url", "");
+        if (target == "Android" && file.contains("direct")) {
+            directUrl = file.at("direct").value("url", "");
+            require(!directUrl.empty(), "Missing direct Android update URL.");
+        }
+        break;
+    }
     require(fileUrl.rfind(downloadPrefix, 0) == 0, "No official update package is available for this platform.");
     const size_t slash = fileUrl.find('/', downloadPrefix.size());
     require(slash != std::string::npos, "Invalid release download URL.");
     const std::string tag = fileUrl.substr(downloadPrefix.size(), slash - downloadPrefix.size());
     require(std::regex_match(tag, std::regex("[A-Za-z0-9._-]+")), "Invalid release tag.");
+    if (target == "Android") {
+        require(std::regex_match(tag, std::regex("ci-" + channel + "-[0-9]+")), "Unexpected Android update track.");
+        // Old clients read the ZIP. Accept a direct APK only from that same release.
+        if (!directUrl.empty()) {
+            require(directUrl.compare(0, slash + 1, fileUrl, 0, slash + 1) == 0
+                    && std::regex_match(directUrl.substr(slash + 1), std::regex(R"([A-Za-z0-9._-]+\.apk)")),
+                "Invalid direct Android update.");
+            fileUrl = directUrl;
+        }
+    }
     const auto release = fetch(api + "releases/tags/" + tag);
     require(!release.value("draft", true), "The selected update is not published.");
     const std::string selectedName = fileUrl.substr(slash + 1);
     for (const auto& asset : release.at("assets")) {
         const auto name = asset.value("name", "");
-        const bool selected = platform() == "Windows"
+        const bool selected = target == "Windows"
             ? compatible(name) && name.size() >= 4 && name.compare(name.size() - 4, 4, ".zip") == 0
             : name == selectedName;
         if (!selected || asset.value("state", "") != "uploaded") continue;
@@ -171,6 +189,7 @@ Check check(const std::string& channel, const std::string& current, bool switchT
         require(std::regex_match(digest, std::regex("sha256:[a-f0-9]{64}")), "This release has no verified package checksum.");
         result.package.url = asset.at("browser_download_url").get<std::string>();
         require(result.package.url.rfind(downloadPrefix + tag + "/", 0) == 0, "Unexpected package download location.");
+        if (target == "Android") require(result.package.url == fileUrl, "Unexpected Android download location.");
         result.package.sha256 = digest.substr(7);
         result.package.size = asset.at("size").get<uint64_t>();
         require(result.package.size > 0 && result.package.size <= 512ULL * 1024 * 1024, "Update package exceeds the size limit.");

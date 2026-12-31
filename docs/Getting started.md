@@ -1,14 +1,16 @@
 <!-- Portions Copyright 2026 The Hollycast Authors -->
 # Set up the standalone app
 
-1. Get the [Master release](https://github.com/nexus382/Hollycast/releases/latest) for everyday play. Choose your platform, unpack ZIP archives and follow any package instructions. For a libretro core, use your frontend’s setup and update controls instead.
+1. Get the [Master release](https://github.com/nexus382/Hollycast/releases/latest) for everyday play. On Android, download and open the `.apk` directly. For any download that ends in `.zip`, extract it first. For a libretro core, use your frontend’s setup and update controls instead.
 2. In the **Ready to Play Checklist**, choose **Choose Game Folder**, or add folders under **Settings → General → Content Paths**. Keep a GDI or CUE file together with the tracks it references. A CHD contains the disc in a single file.
 3. Many Dreamcast games can use the built-in replacement BIOS. For your own Dreamcast firmware, put `dc_boot.bin` and `dc_flash.bin` in the data folder or add a BIOS folder under **General → Custom Paths → BIOS Folders**. Arcade games may require matching BIOS, parent and disc files. See [Hikaru](Hikaru.md) for its separate setup.
 4. [Map the controller](Controls%20and%20Hotkeys.md), then launch a game from **All Games**. If a game is missing, check folder access and that all tracks are present. For cover art or resuming a game, see [Library and saves](Library%20and%20saves.md).
 
 ## Check for updates
 
-On supported builds, open **Help → Check for Updates**. Check **Update track** before choosing **Check now**. Read the changes, stop your game and follow the update prompt. Google Play installations use their Play enrollment and **Update through Google Play**. If your platform has no built-in installer, use the [download page](https://nexus382.github.io/Hollycast/).
+On supported builds, open **Help → Check for Updates**. Check **Update track** before choosing **Check now**. Read the changes, stop your game and follow the update prompt. If your platform has no built-in installer, use the [download page](https://nexus382.github.io/Hollycast/).
+
+On Android, go to **Settings → Advanced → Updates → Check for Updates**. Pick **Master** or **Dev** and tap **Install update**. If Android asks, allow Hollycast to install apps, return to Hollycast and tap **Install update** again. Confirm the install in Android. If your installed build is newer, wait for the other track to catch up.
 
 To check automatically, open **Settings → Advanced → Updates → Check for updates on startup**. If an update seems missing, compare the track and build in **Help → About Hollycast** with the published download. A branch may contain changes newer than the last complete build.
 
