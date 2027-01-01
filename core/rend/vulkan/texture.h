@@ -120,6 +120,21 @@ class SamplerManager
 public:
 	void term() {
 		samplers.clear();
+		fogSampler.reset();
+	}
+
+	vk::Sampler GetFogSampler()
+	{
+		// Each column holds one fog interval. Interpolate its two endpoints
+		// without letting scene anisotropy blend in neighboring intervals.
+		if (!fogSampler)
+		{
+			constexpr auto clamp = vk::SamplerAddressMode::eClampToEdge;
+			fogSampler = VulkanContext::Instance()->GetDevice().createSamplerUnique(
+					vk::SamplerCreateInfo({}, vk::Filter::eLinear, vk::Filter::eLinear,
+							vk::SamplerMipmapMode::eNearest, clamp, clamp, clamp));
+		}
+		return *fogSampler;
 	}
 
 	vk::Sampler GetSampler(const PolyParam& poly, bool punchThrough, bool texture1 = false)
@@ -181,6 +196,7 @@ public:
 	static const u32 TSP_Mask = 0x7ef00;
 
 private:
+	vk::UniqueSampler fogSampler;
 	std::map<u32, vk::UniqueSampler> samplers;
 };
 

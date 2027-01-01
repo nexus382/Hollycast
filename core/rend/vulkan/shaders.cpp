@@ -126,11 +126,19 @@ const char *FragmentShaderCommon = R"(
 float fog_mode2(float w)
 {
 	float z = clamp(uniformBuffer.sp_FOG_DENSITY * w, 1.0, 255.9999);
-	float exp = floor(log2(z));
-	float m = z * 16.0 / pow(2.0, exp) - 16.0;
-	float idx = floor(m) + exp * 16.0 + 0.5;
-	vec4 fog_coef = texture(fog_table, vec2(idx / 128.0, 0.75 - (m - floor(m)) / 2.0));
-	return fog_coef.r;
+	// The clamped depth is a positive normal float. Each exponent has 16
+	// fog entries, so the top four significand bits select the entry and
+	// the remaining 19 bits give the interpolation weight.
+	uint bits = floatBitsToUint(z) - 0x3f800000u;
+	float idx = float(bits >> 19u) + 0.5;
+	float weight = float(bits & 0x7ffffu) * (1.0 / 524288.0);
+	vec2 uv = vec2(idx / 128.0, 0.75 - weight * 0.5);
+#if defined(DISCARD_TRANSPARENT) && DISCARD_TRANSPARENT
+	// Avoid implicit derivatives after a non-uniform discard. Fog has one level.
+	return textureLod(fog_table, uv, 0.0).r;
+#else
+	return texture(fog_table, uv).r;
+#endif
 }
 #endif
 
@@ -148,7 +156,12 @@ vec4 colorClamp(vec4 col)
 vec4 getPaletteEntry(float colIdx)
 {
 	vec2 c = vec2(colIdx * 255.0 / 1023.0 + pushConstants.palette_index, 0.5);
+#if defined(pp_EdgeSampling) && pp_EdgeSampling == 4
+	// The HUD selects its sampling pattern in potentially nonuniform control flow.
+	return textureLod(palette, c, 0.0);
+#else
 	return texture(palette, c);
+#endif
 }
 
 #endif
@@ -169,13 +182,13 @@ vec4 palettePixelBilinear(sampler2D tex, vec3 coords)
 	vec2 pixCoord = coords.xy * texSize - 0.5;			// coordinates of top left pixel
 	vec2 originPixCoord = floor(pixCoord);
 
-	vec2 sampleUV = (originPixCoord + 0.5) / texSize;	// UV coordinates of center of top left pixel
-
-    // Sample from all surrounding texels
-    vec4 c00 = getPaletteEntry(texture(tex, sampleUV).r);
-    vec4 c01 = getPaletteEntry(textureOffset(tex, sampleUV, ivec2(0, 1)).r);
-    vec4 c11 = getPaletteEntry(textureOffset(tex, sampleUV, ivec2(1, 1)).r);
-    vec4 c10 = getPaletteEntry(textureOffset(tex, sampleUV, ivec2(1, 0)).r);
+	// GPU palette indices have no mipmaps. Center the gather between the
+	// four texels and decode each index before interpolating the colours.
+	vec4 indices = textureGather(tex, (originPixCoord + 1.0) / texSize, 0);
+	vec4 c00 = getPaletteEntry(indices.w);
+	vec4 c01 = getPaletteEntry(indices.x);
+	vec4 c11 = getPaletteEntry(indices.y);
+	vec4 c10 = getPaletteEntry(indices.z);
 
 	vec2 weight = pixCoord - originPixCoord;
 
@@ -589,10 +602,19 @@ vec4 filteredTextureSample(TextureSampleState state, sampler2D sourceTex, vec3 c
 )";
 
 static const char FragmentShaderMain[] = R"(
-#if pp_EdgeSampling == 3
-// Integrate the sprite's texels at four subpixel positions. Decode palette
+#if pp_EdgeSampling == 3 || pp_EdgeSampling == 4
+// Integrate four samples of the sprite in premultiplied space. Decode palette
 // indices before averaging and weight RGB by opacity so transparent atlas
 // colors cannot darken the glyph. The guest still blends straight alpha.
+vec4 hudTexel(vec2 pixel, vec2 size)
+{
+	vec4 c = textureLod(tex, (pixel + 0.5) / size, 0.0);
+#if pp_Palette != 0
+	c = getPaletteEntry(c.r);
+#endif
+	return vec4(c.rgb * c.a, c.a);
+}
+
 vec4 sampleEdgeMaterial()
 {
 	vec2 size = vec2(textureSize(tex, 0));
@@ -603,19 +625,32 @@ vec4 sampleEdgeMaterial()
 #endif
 	vec2 dx = dFdx(pos);
 	vec2 dy = dFdy(pos);
-	const vec2 taps[4] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375),
-			vec2(0.375, 0.125), vec2(-0.125, 0.375));
-	vec4 sum = vec4(0.0);
-	for (int i = 0; i < 4; ++i)
+	vec4 sum;
+#if pp_EdgeSampling == 4
+	// Keep the game's bilinear weights. Narrowing the transition here
+	// sharpens the glyph twice when Fast Edge reconstructs the frame.
+	if (all(lessThanEqual(abs(dx) + abs(dy), vec2(1.0))))
 	{
-		vec2 p = floor(pos + taps[i].x * dx + taps[i].y * dy);
-		vec4 c = textureLod(tex, (p + 0.5) / size, 0.0);
-#if pp_Palette != 0
-		c = getPaletteEntry(c.r);
-#endif
-		sum += vec4(c.rgb * c.a, c.a);
+		vec2 pixel = pos - 0.5;
+		vec2 base = floor(pixel);
+		vec2 phase = pixel - base;
+		vec4 top = mix(hudTexel(base, size), hudTexel(base + vec2(1, 0), size), phase.x);
+		vec4 bottom = mix(hudTexel(base + vec2(0, 1), size), hudTexel(base + vec2(1, 1), size), phase.x);
+		sum = mix(top, bottom, phase.y);
 	}
-	return vec4(sum.rgb / max(sum.a, 0.000001), sum.a * 0.25);
+	else
+#endif
+	{
+		const vec2 taps[4] = vec2[](vec2(-0.375, -0.125), vec2(0.125, -0.375),
+				vec2(0.375, 0.125), vec2(-0.125, 0.375));
+		sum = vec4(0.0);
+		for (int i = 0; i < 4; ++i)
+		{
+			vec2 p = floor(pos + taps[i].x * dx + taps[i].y * dy);
+			sum += hudTexel(p, size) * 0.25;
+		}
+	}
+	return vec4(sum.rgb / max(sum.a, 0.000001), sum.a);
 }
 #elif pp_EdgeSampling != 0
 // Keep gradients out of divergent flow. Only pixels near a triangle boundary
@@ -752,6 +787,10 @@ void main()
 	#endif
 	
 	color = colorClamp(color);
+	#if DISCARD_TRANSPARENT
+		if (color.a == 0.0)
+			discard;
+	#endif
 	
 	#if pp_FogCtrl == 0
 	{
@@ -1476,17 +1515,18 @@ vk::UniqueShaderModule ShaderManager::compileShader(const FragmentShaderParams& 
 		.addConstant("SCALE_POS", (int)params.scalePos)
 		.addConstant("DITHERING", (int)params.dithering)
 		.addConstant("SECACCUM", (int)params.secAccum)
+		.addConstant("DISCARD_TRANSPARENT", (int)params.discardTransparent)
 		.addSource(GouraudSource)
 		.addSource(FragmentShaderTop)
 		.addSource(FragmentShaderCommon)
 		.addSource(FragmentShaderMain);
-	if (params.edgeSampling == EdgeSampling::Triangle || params.edgeSampling == EdgeSampling::Hud)
+	const bool hud = params.edgeSampling == EdgeSampling::Hud || params.edgeSampling == EdgeSampling::HudLinear;
+	if (params.edgeSampling == EdgeSampling::Triangle || hud)
 	{
 		vk::UniqueShaderModule shader;
 		std::string error;
 		if (ShaderCompiler::TryCompile(vk::ShaderStageFlagBits::eFragment, src.generate(), shader, error))
 			return shader;
-		const bool hud = params.edgeSampling == EdgeSampling::Hud;
 		WARN_LOG(RENDERER, "Vulkan %s sampling unavailable: %s", hud ? "HUD" : "triangle edge", error.c_str());
 		auto fallback = params;
 		fallback.edgeSampling = hud ? EdgeSampling::Off : EdgeSampling::Texture;

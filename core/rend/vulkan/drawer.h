@@ -291,8 +291,12 @@ protected:
 	vk::ImageView secAccumView {};
 
 private:
+	struct DrawBindings {
+		vk::Pipeline pipeline;
+		vk::DescriptorSet descriptors;
+	};
 	void SortTriangles();
-	void DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count);
+	void DrawPoly(const vk::CommandBuffer& cmdBuffer, DrawBindings& bound, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count);
 	void DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<SortedTriangle>& polys, u32 first, u32 last, bool multipass);
 	void DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const std::vector<PolyParam>& polys, u32 first, u32 last);
 	void DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int count);
@@ -317,6 +321,7 @@ private:
 	vk::Buffer curMainBuffer;
 	std::unique_ptr<PipelineManager> pipelineManager;
 	bool perStripSorting = false;
+	bool stereoRendering = false;
 	bool dithering = false;
 
 	friend class ClassicRender;

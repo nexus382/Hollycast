@@ -36,7 +36,7 @@ struct VertexShaderParams
 	u32 hash() { return (u32)gouraud | ((u32)naomi2 << 1) | ((u32)scalePos << 2) | ((u32)texture << 3); }
 };
 
-enum class EdgeSampling : u8 { Off, Texture, Triangle, Hud };
+enum class EdgeSampling : u8 { Off, Texture, Triangle, Hud, HudLinear };
 
 struct FragmentShaderParams
 {
@@ -59,6 +59,7 @@ struct FragmentShaderParams
 	bool dithering;
 	bool secAccum;
 	EdgeSampling edgeSampling = EdgeSampling::Off;
+	bool discardTransparent = false;
 
 	u32 hash()
 	{
@@ -69,7 +70,7 @@ struct FragmentShaderParams
 			| ((u32)palette << 14) | ((u32)scalePos << 16) | ((u32)dithering << 17)
 			| ((u32)secAccum << 18)
 			| (sample_filter::Settings(sampleTextureFilter, maxFilteredTextureSize).key() << 19)
-			| (static_cast<u32>(edgeSampling) << 28);
+			| (static_cast<u32>(edgeSampling) << 28) | (static_cast<u32>(discardTransparent) << 31);
 		return hash;
 	}
 };

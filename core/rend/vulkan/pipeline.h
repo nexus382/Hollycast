@@ -27,6 +27,7 @@
 #include "vulkan_context.h"
 #include "desc_set.h"
 #include <array>
+#include <map>
 #include <unordered_map>
 
 class BaseDescriptorSets
@@ -60,7 +61,7 @@ public:
 	void nextFrame();
 	void updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, u32 fragmentUniformOffset,
 			vk::ImageView fogImageView, vk::ImageView paletteImageView, vk::ImageView secAccum, bool newScene);
-	void bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const PolyParam& poly, int polyNumber, vk::Buffer buffer,
+	vk::DescriptorSet getPerPolyDescriptorSet(const PolyParam& poly, int polyNumber, vk::Buffer buffer,
 			vk::DeviceSize uniformOffset, vk::DeviceSize lightOffset, bool punchThrough);
 	void bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const ModifierVolumeParam& mvParam, int polyNumber, vk::Buffer buffer,
 			vk::DeviceSize uniformOffset);
@@ -75,6 +76,7 @@ private:
 	DynamicDescSetAlloc perPolyAlloc;
 	vk::DescriptorSet perFrameDescSet = {};
 	std::unordered_map<const void *, vk::DescriptorSet> perPolyDescSets;
+	std::map<std::pair<vk::ImageView, vk::Sampler>, vk::DescriptorSet> textureDescSets;
 };
 
 class PipelineManager
@@ -123,14 +125,16 @@ public:
 	}
 
 	vk::Pipeline GetPipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering,
-			EdgeSampling edges)
+			EdgeSampling edges, bool trilinear)
 	{
-		const u64 pipehash = hash(listType, sortTriangles, &pp, gpuPalette, dithering) | (static_cast<u64>(edges) << 44);
+		// Pass A and B share a shader, but only trilinear draws supply its blend weight.
+		const u64 pipehash = hash(listType, sortTriangles, &pp, gpuPalette, dithering)
+				| (static_cast<u64>(edges) << 44) | (static_cast<u64>(trilinear) << 47);
 		const auto &pipeline = pipelines.find(pipehash);
 		if (pipeline != pipelines.end())
 			return pipeline->second.get();
 
-		CreatePipeline(listType, sortTriangles, pp, gpuPalette, dithering, edges, pipehash);
+		CreatePipeline(listType, sortTriangles, pp, gpuPalette, dithering, edges, trilinear, pipehash);
 
 		return *pipelines[pipehash];
 	}
@@ -248,7 +252,7 @@ private:
 	}
 
 	void CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering,
-			EdgeSampling edges, u64 pipehash);
+			EdgeSampling edges, bool trilinear, u64 pipehash);
 
 	std::map<u64, vk::UniquePipeline> pipelines;
 	std::map<u32, vk::UniquePipeline> modVolPipelines;

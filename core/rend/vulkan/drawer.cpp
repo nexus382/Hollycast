@@ -158,9 +158,33 @@ void Drawer::NewImage()
 }
 
 
-void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
+// Reject only when all vertices lie beyond the same clip plane. Leave a
+// margin at the viewport edges for host and shader rounding differences.
+static bool outsideViewport(const rend_context& ctx, const glm::mat4& ndc, u32 first, u32 count)
+{
+	constexpr float limit = 1.001f;
+	u32 planes = 0xf;
+	for (u32 i = 0; i < count; ++i)
+	{
+		const u32 index = ctx.idx[first + i];
+		if (index >= ctx.verts.size())
+			return false; // Includes strip restart indices.
+		const Vertex& v = ctx.verts[index];
+		const glm::vec4 p = ndc * glm::vec4(v.x, v.y, v.z, 1.f);
+		planes &= (p.x < -limit ? 1u : 0u) | (p.x > limit ? 2u : 0u)
+				| (p.y < -limit ? 4u : 0u) | (p.y > limit ? 8u : 0u);
+		if (planes == 0)
+			return false;
+	}
+	return true;
+}
+
+void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, DrawBindings& bound, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
 {
 	if (!renderDelegate->beforeDrawPoly(cmdBuffer, listType, sortTriangles, poly, first, count))
+		return;
+	// Opaque NEVER draws fail depth and keep stencil on depth failure.
+	if (listType == ListType_Opaque && poly.isp.DepthMode == 0)
 		return;
 	static const float scopeColor[4] = { 0.25f, 0.50f, 0.25f, 1.0f };
 	CommandBufferDebugScope _(cmdBuffer, "DrawPoly", scopeColor);
@@ -222,14 +246,41 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 					matrices.GetNormalMatrix()))
 	{
 		if (fastHud)
-			edges = EdgeSampling::Hud;
+			edges = poly.tsp.FilterMode == 0 ? EdgeSampling::Hud : EdgeSampling::HudLinear;
 		if (protectFrameGenHud)
 			fast_hud::markSprites(GetContext()->GetFrameGenHud(), *rendContext, first, count,
 					sortTriangles && !perStripSorting, matrices.GetViewportMatrix(), viewport.width, viewport.height);
 	}
 #endif
-	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering, edges);
-	cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+	if (!stereoRendering && !poly.isNaomi2() && edges == EdgeSampling::Off
+			&& !poly.tsp.SrcSelect && !poly.tsp.DstSelect
+			&& first <= rendContext->idx.size() && count <= rendContext->idx.size() - first)
+	{
+		const auto& ndc = matrices.GetNormalMatrix();
+		if (sortTriangles && !perStripSorting)
+		{
+			// Trim complete triangles at either end without splitting the draw,
+			// changing blend order or touching the shared depth-pass indices.
+			while (count >= 3 && outsideViewport(*rendContext, ndc, first, 3))
+			{
+				first += 3;
+				count -= 3;
+			}
+			if (count < 3)
+				return;
+			while (count > 3 && outsideViewport(*rendContext, ndc, first + count - 3, 3))
+				count -= 3;
+		}
+		else if (outsideViewport(*rendContext, ndc, first, count))
+			return;
+	}
+	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering,
+			edges, trilinearAlphaEnabled);
+	if (pipeline != bound.pipeline)
+	{
+		cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+		bound.pipeline = pipeline;
+	}
 	if (poly.pcw.Texture || poly.isNaomi2())
 	{
 		vk::DeviceSize offset = 0;
@@ -252,8 +303,13 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 				break;
 			}
 		}
-		descriptorSets.bindPerPolyDescriptorSets(cmdBuffer, poly, index, curMainBuffer, offset, offsets.lightsOffset,
+		const vk::DescriptorSet descriptors = descriptorSets.getPerPolyDescriptorSet(poly, index, curMainBuffer, offset, offsets.lightsOffset,
 				listType == ListType_Punch_Through);
+		if (descriptors != bound.descriptors)
+		{
+			cmdBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineManager->GetPipelineLayout(), 1, descriptors, nullptr);
+			bound.descriptors = descriptors;
+		}
 	}
 	cmdBuffer.drawIndexed(count, 1, first, 0, 0);
 }
@@ -266,8 +322,9 @@ void Drawer::DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<So
 	static const float scopeColor[4] = { 0.25f, 0.50f, 0.50f, 1.0f };
 	CommandBufferDebugScope _(cmdBuffer, "DrawSorted", scopeColor);
 
+	DrawBindings bound{};
 	for (u32 idx = first; idx < last; idx++)
-		DrawPoly(cmdBuffer, ListType_Translucent, true, rendContext->global_param_tr[polys[idx].polyIndex], polys[idx].first, polys[idx].count);
+		DrawPoly(cmdBuffer, bound, ListType_Translucent, true, rendContext->global_param_tr[polys[idx].polyIndex], polys[idx].first, polys[idx].count);
 	if (multipass && config::TranslucentPolygonDepthMask)
 	{
 		// Write to the depth buffer now. The next render pass might need it. (Cosmic Smash)
@@ -294,10 +351,11 @@ void Drawer::DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 	static const float scopeColor[4] = { 0.50f, 0.25f, 0.50f, 1.0f };
 	CommandBufferDebugScope _(cmdBuffer, "DrawList", scopeColor);
 
+	DrawBindings bound{};
 	const PolyParam *pp_end = polys.data() + last;
 	for (const PolyParam *pp = &polys[first]; pp != pp_end; pp++)
 		if (pp->count > 2)
-			DrawPoly(cmdBuffer, listType, sortTriangles, *pp, pp->first, pp->count);
+			DrawPoly(cmdBuffer, bound, listType, sortTriangles, *pp, pp->first, pp->count);
 }
 
 void Drawer::DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int count)
@@ -433,6 +491,7 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture, bool
 
 	std::array<VertexShaderUniforms, 2> vtxUniforms{};
 	vtxUniforms[0].ndcMat = matrices.GetNormalMatrix();
+	stereoRendering = stereo;
 	if (stereo)
 	{
 		vtxUniforms[0].stereoParams = stereo_sbs::vertexParams(0);
@@ -1165,7 +1224,8 @@ void DynamicRender::beginRender(vk::CommandBuffer cmdBuffer, int index)
 	colorAttachments[1].imageView = this->secAccum->GetImageView();
 	colorAttachments[1].imageLayout = vk::ImageLayout::eRenderingLocalReadKHR;
 	colorAttachments[1].loadOp = vk::AttachmentLoadOp::eClear;
-	colorAttachments[1].storeOp = vk::AttachmentStoreOp::eStore;
+	// The secondary accumulator is read only within this rendering instance.
+	colorAttachments[1].storeOp = vk::AttachmentStoreOp::eDontCare;
 	colorAttachments[1].clearValue.color = vk::ClearColorValue{};
 
 	vk::RenderingAttachmentInfoKHR depthAttachment {};

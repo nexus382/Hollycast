@@ -79,7 +79,10 @@ void DescriptorSets::updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, 
 	perFrameDescSet = perFrameAlloc.alloc();
 	// Both eyes draw the same polygons from the same uploaded buffers.
 	if (newScene)
+	{
 		perPolyDescSets.clear();
+		textureDescSets.clear();
+	}
 
 	std::vector<vk::DescriptorBufferInfo> bufferInfos;
 	bufferInfos.emplace_back(buffer, vertexUniformOffset, sizeof(VertexShaderUniforms));
@@ -90,13 +93,8 @@ void DescriptorSets::updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, 
 	writeDescriptorSets.emplace_back(perFrameDescSet, 1, 0, vk::DescriptorType::eUniformBuffer, nullptr, bufferInfos[1]);
 	if (fogImageView)
 	{
-		TSP fogTsp = {};
-		fogTsp.FilterMode = 1;
-		fogTsp.ClampU = 1;
-		fogTsp.ClampV = 1;
-		vk::Sampler fogSampler = samplerManager->GetSampler(fogTsp);
 		static vk::DescriptorImageInfo imageInfo;
-		imageInfo = { fogSampler, fogImageView, vk::ImageLayout::eShaderReadOnlyOptimal };
+		imageInfo = { samplerManager->GetFogSampler(), fogImageView, vk::ImageLayout::eShaderReadOnlyOptimal };
 		writeDescriptorSets.emplace_back(perFrameDescSet, 2, 0, vk::DescriptorType::eCombinedImageSampler, imageInfo);
 	}
 	else {
@@ -126,26 +124,21 @@ void DescriptorSets::updateUniforms(vk::Buffer buffer, u32 vertexUniformOffset, 
 	getContext()->GetDevice().updateDescriptorSets(writeDescriptorSets, nullptr);
 }
 
-void DescriptorSets::bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const PolyParam& poly, int polyNumber, vk::Buffer buffer,
+vk::DescriptorSet DescriptorSets::getPerPolyDescriptorSet(const PolyParam& poly, int polyNumber, vk::Buffer buffer,
 		vk::DeviceSize uniformOffset, vk::DeviceSize lightOffset, bool punchThrough)
 {
-	vk::DescriptorSet perPolyDescSet;
-	auto it = perPolyDescSets.find(&poly);
-	if (it == perPolyDescSets.end())
+	const vk::DescriptorImageInfo imageInfo = poly.texture != nullptr
+			? vk::DescriptorImageInfo(samplerManager->GetSampler(poly, punchThrough),
+					static_cast<Texture *>(poly.texture)->GetReadOnlyImageView(), vk::ImageLayout::eShaderReadOnlyOptimal)
+			: getEmptyImageInfo();
+	// Only Naomi 2 binds polygon-specific uniform and light buffers.
+	vk::DescriptorSet& perPolyDescSet = poly.isNaomi2() ? perPolyDescSets[&poly]
+			: textureDescSets[{imageInfo.imageView, imageInfo.sampler}];
+	if (!perPolyDescSet)
 	{
 		perPolyDescSet = perPolyAlloc.alloc();
 		std::vector<vk::WriteDescriptorSet> writeDescriptorSets;
-
-		vk::DescriptorImageInfo imageInfo;
-		if (poly.texture != nullptr)
-		{
-			imageInfo = vk::DescriptorImageInfo(samplerManager->GetSampler(poly, punchThrough),
-					((Texture *)poly.texture)->GetReadOnlyImageView(), vk::ImageLayout::eShaderReadOnlyOptimal);
-			writeDescriptorSets.emplace_back(perPolyDescSet, 0, 0, vk::DescriptorType::eCombinedImageSampler, imageInfo);
-		}
-		else {
-			writeDescriptorSets.emplace_back(perPolyDescSet, 0, 0, vk::DescriptorType::eCombinedImageSampler, getEmptyImageInfo());
-		}
+		writeDescriptorSets.emplace_back(perPolyDescSet, 0, 0, vk::DescriptorType::eCombinedImageSampler, imageInfo);
 
 		vk::DescriptorBufferInfo uniBufferInfo;
 		vk::DescriptorBufferInfo lightBufferInfo;
@@ -166,12 +159,8 @@ void DescriptorSets::bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, cons
 		}
 
 		getContext()->GetDevice().updateDescriptorSets(writeDescriptorSets, nullptr);
-		perPolyDescSets[&poly] = perPolyDescSet;
 	}
-	else {
-		perPolyDescSet = it->second;
-	}
-	cmdBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout, 1, perPolyDescSet, nullptr);
+	return perPolyDescSet;
 }
 
 void DescriptorSets::bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const ModifierVolumeParam& mvParam, int polyNumber, vk::Buffer buffer,
@@ -209,6 +198,7 @@ void DescriptorSets::nextFrame()
 	perPolyAlloc.nextFrame();
 	perFrameDescSet = vk::DescriptorSet{};
 	perPolyDescSets.clear();
+	textureDescSets.clear();
 }
 
 void DescriptorSets::term()
@@ -516,7 +506,7 @@ void PipelineManager::CreateDepthPassPipeline(int cullMode, bool naomi2)
 }
 
 void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering,
-		EdgeSampling edges, u64 pipehash)
+		EdgeSampling edges, bool trilinear, u64 pipehash)
 {
 	vk::PipelineVertexInputStateCreateInfo pipelineVertexInputStateCreateInfo = GetMainVertexInputStateCreateInfo(true, pp.isNaomi2());
 
@@ -611,29 +601,20 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	vk::ColorComponentFlags colorComponentFlags(vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA);
 	// Apparently punch-through polys support blending, or at least some combinations
 	// Opaque polygons support blending in list continuations (wild guess)
-	u32 src = pp.tsp.SrcInstr;
-	u32 dst = pp.tsp.DstInstr;
+	const vk::BlendFactor src = getBlendFactor(pp.tsp.SrcInstr, true);
+	const vk::BlendFactor dst = getBlendFactor(pp.tsp.DstInstr, false);
+	// Both RGB and alpha use ADD. Replacement needs no destination read,
+	// and a destination-only draw must still run depth and stencil tests.
+	const bool replace = src == vk::BlendFactor::eOne && dst == vk::BlendFactor::eZero;
+	const bool preserve = src == vk::BlendFactor::eZero && dst == vk::BlendFactor::eOne;
+	const vk::PipelineColorBlendAttachmentState attachment {
+		!replace && !preserve,
+		src, dst, vk::BlendOp::eAdd,
+		src, dst, vk::BlendOp::eAdd,
+		preserve ? vk::ColorComponentFlags{} : colorComponentFlags
+	};
 	vk::PipelineColorBlendAttachmentState pipelineColorBlendAttachmentStates[] {
-		{
-		  true,                          // blendEnable
-		  getBlendFactor(src, true),     // srcColorBlendFactor
-		  getBlendFactor(dst, false),    // dstColorBlendFactor
-		  vk::BlendOp::eAdd,             // colorBlendOp
-		  getBlendFactor(src, true),     // srcAlphaBlendFactor
-		  getBlendFactor(dst, false),    // dstAlphaBlendFactor
-		  vk::BlendOp::eAdd,             // alphaBlendOp
-		  colorComponentFlags            // colorWriteMask
-		},
-		{
-		  true,                          // blendEnable
-		  getBlendFactor(src, true),     // srcColorBlendFactor
-		  getBlendFactor(dst, false),    // dstColorBlendFactor
-		  vk::BlendOp::eAdd,             // colorBlendOp
-		  getBlendFactor(src, true),     // srcAlphaBlendFactor
-		  getBlendFactor(dst, false),    // dstAlphaBlendFactor
-		  vk::BlendOp::eAdd,             // alphaBlendOp
-		  colorComponentFlags            // colorWriteMask
-		},
+		attachment, attachment
 	};
 
 	vk::PipelineColorBlendStateCreateInfo pipelineColorBlendStateCreateInfo
@@ -664,7 +645,7 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	params.offset = pp.pcw.Offset;
 	params.shaderInstr = pp.tsp.ShadInstr;
 	params.texture = pp.pcw.Texture;
-	params.trilinear = pp.pcw.Texture && pp.tsp.FilterMode > 1 && listType != ListType_Punch_Through && pp.tcw.MipMapped == 1;
+	params.trilinear = trilinear;
 	params.useAlpha = pp.tsp.UseAlpha;
 	params.palette = gpuPalette;
 	const sample_filter::Settings filter(pp.pcw.Texture && pp.tcw.PixelFmt != PixelBumpMap ? config::SampleTextureFilter.get() : 0,
@@ -675,6 +656,11 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	params.dithering = dithering;
 	params.secAccum = pp.tsp.SrcSelect == 1 && dynamicLocalReadSupported;
 	params.edgeSampling = edges;
+	// Zero source alpha preserves both color and alpha with these blend factors.
+	// Translucent draws have no stencil writes. Keep depth and secondary writes intact.
+	params.discardTransparent = listType == ListType_Translucent && !depthWriteEnable && !dithering
+			&& !pp.tsp.SrcSelect && !pp.tsp.DstSelect && edges == EdgeSampling::Off
+			&& src == vk::BlendFactor::eSrcAlpha && dst == vk::BlendFactor::eOneMinusSrcAlpha;
 	vk::ShaderModule fragment_module = shaderManager->GetFragmentShader(params);
 
 	std::array<vk::PipelineShaderStageCreateInfo, 2> stages = {
