@@ -12,7 +12,15 @@ fun gitVersionName(): String {
 // APKs follow Hollycast's Master/Dev track. Store bundles must opt out explicitly.
 val githubUpdates = providers.gradleProperty("githubUpdates").map { it.toBooleanStrict() }.getOrElse(true)
 
+// AGP assigns a distinct output directory for each build variant.
+abstract class StageHollycastAssets : Sync() {
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+}
+
 android {
+    // Keep already-compressed archives directly mappable, particularly the CJK font.
+    androidResources.noCompress += "zip"
     providers.gradleProperty("remotePlayCloudflaredJniLibs").orNull?.let { directory ->
         sourceSets.getByName("main").jniLibs.srcDir(directory)
         packaging.jniLibs.keepDebugSymbols += "**/libhollycast_cloudflared.so"
@@ -40,6 +48,7 @@ android {
 
         externalNativeBuild {
             cmake {
+                arguments += "-DHOLLYCAST_APK_ASSETS=ON"
                 arguments += "-DANDROID_ARM_MODE=arm"
                 arguments += "-DUSE_OPENMP=OFF"
                 arguments += "-DANDROID_WEAK_API_DEFS=ON"
@@ -123,6 +132,25 @@ android {
 
 androidComponents {
     onVariants { variant ->
+        // Store architecture-independent resources once. The native index still
+        // controls the visible names and directories, including the theme version.
+        val source = rootProject.layout.projectDirectory.dir("../..")
+        val stageAssets = tasks.register<StageHollycastAssets>("stage${variant.name.replaceFirstChar { it.uppercase() }}HollycastAssets") {
+            into(outputDirectory)
+            into("hollycast") {
+                from(source.dir("resources")) {
+                    include("flash/*.zip", "picture/*.png", "picture/*.jpg", "shaders/library.zip",
+                        "sounds/retroachievements/*.wav", "themes/*.json", "i18n/*.po")
+                }
+                from(source.dir("fonts")) {
+                    include("*.zip")
+                    into("fonts")
+                }
+                from(source.dir("themes")) { into("library-themes") }
+            }
+        }
+        variant.sources.assets!!.addGeneratedSourceDirectory(stageAssets, StageHollycastAssets::outputDirectory)
+
         variant.outputs.forEach { output ->
             output.outputFileName.set("Hollycast-${variant.name}.apk")
         }

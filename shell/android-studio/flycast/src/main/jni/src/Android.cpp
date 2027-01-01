@@ -25,6 +25,10 @@
 #include "swappy_display_mode.h"
 #include "imgui.h"
 
+#ifdef HOLLYCAST_APK_ASSETS
+#include "oslib/resources.h"
+#include <android/asset_manager_jni.h>
+#endif
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -158,6 +162,23 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_hollycast_emulator_emu_JNIdc_initE
         env->GetJavaVM(&g_jvm);
     if (g_emulator == NULL)
     {
+#ifdef HOLLYCAST_APK_ASSETS
+        // Keep the Java manager alive for the lifetime of the native process,
+        // independently of activity recreation and UI configuration changes.
+        jmethodID getAssets = env->GetMethodID(env->GetObjectClass(emulator), "getAssets", "()Landroid/content/res/AssetManager;");
+        if (getAssets == nullptr)
+            return nullptr; // Pending JNI exception.
+        jobject assets = env->CallObjectMethod(emulator, getAssets);
+        if (env->ExceptionCheck())
+            return nullptr;
+        static jobject assetRef = env->NewGlobalRef(assets);
+        if (assetRef == nullptr)
+            return env->ExceptionCheck() ? nullptr : env->NewStringUTF("Cannot access Android assets.");
+        AAssetManager *manager = AAssetManager_fromJava(env, assetRef);
+        if (manager == nullptr)
+            return env->ExceptionCheck() ? nullptr : env->NewStringUTF("Cannot open Android assets.");
+        resource::setAssetManager(manager);
+#endif
         first_init = true;
         g_emulator = env->NewGlobalRef(emulator);
         saveAndroidSettingsMid = env->GetMethodID(env->GetObjectClass(emulator), "SaveAndroidSettings", "(Ljava/lang/String;)V");

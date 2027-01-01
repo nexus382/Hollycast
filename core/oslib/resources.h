@@ -23,8 +23,16 @@
 #include <vector>
 #include <string>
 
+#ifdef HOLLYCAST_APK_ASSETS
+struct AAssetManager;
+#endif
+
 namespace resource
 {
+
+#ifdef HOLLYCAST_APK_ASSETS
+void setAssetManager(AAssetManager *manager);
+#endif
 
 std::unique_ptr<u8[]> load(const std::string& path, size_t& size);
 std::vector<std::string> listDirectory(const std::string& path);

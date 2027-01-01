@@ -591,6 +591,7 @@ function(cmrc_add_resources name)
     get_target_property(lib_ns "${name}" CMRC_NAMESPACE)
 
     get_target_property(libdir ${name} CMRC_LIBDIR)
+    get_target_property(external_paths ${name} CMRC_EXTERNAL_PATHS)
     get_target_property(target_dir ${name} SOURCE_DIR)
     file(RELATIVE_PATH reldir "${target_dir}" "${CMAKE_CURRENT_SOURCE_DIR}")
     if(reldir MATCHES "^\\.\\.")
@@ -626,6 +627,15 @@ function(cmrc_add_resources name)
         else()
             _cm_encode_fpath(parent_sym "${dirpath}")
         endif()
+        # External files still participate in the same index and directory listings.
+        # A null range distinguishes them from embedded files, including empty ones.
+        get_filename_component(leaf "${relpath}" NAME)
+        if(external_paths AND "${ARG_PREFIX}${relpath}" MATCHES "${external_paths}")
+            set_property(TARGET ${name} APPEND PROPERTY CMRC_MAKE_FILES
+                "root_index.emplace(\"${ARG_PREFIX}${relpath}\", ${parent_sym}_dir.directory.add_file(\"${leaf}\", nullptr, nullptr))\;")
+            set_property(TARGET ${name} APPEND PROPERTY CMRC_EXTERNAL_FILES "${ARG_PREFIX}${relpath}")
+            continue()
+        endif()
         # Generate the rule for the intermediate source file
         _cmrc_generate_intermediate_cpp(${lib_ns} ${sym} "${abs_out}" "${abs_in}")
         target_sources(${name} PRIVATE "${abs_out}")
@@ -634,7 +644,6 @@ function(cmrc_add_resources name)
             "extern const char* const ${sym}_begin\;"
             "extern const char* const ${sym}_end\;"
             )
-        get_filename_component(leaf "${relpath}" NAME)
         set_property(
             TARGET ${name}
             APPEND PROPERTY CMRC_MAKE_FILES
