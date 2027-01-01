@@ -1,6 +1,15 @@
 # Portions Copyright 2026 The Hollycast Authors
 cmrc_add_resource_library(Hollycast-resources ALIAS Hollycast::res NAMESPACE Hollycast)
 
+if(ANDROID AND HOLLYCAST_APK_ASSETS AND NOT LIBRETRO)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE HOLLYCAST_APK_ASSETS)
+    # The generated theme version stays embedded, along with notices and small text files.
+    set_property(TARGET Hollycast-resources PROPERTY CMRC_EXTERNAL_PATHS
+        "^(fonts/.*[.]zip|picture/.*[.](png|jpg)|flash/.*[.]zip|shaders/library[.]zip|sounds/retroachievements/.*[.]wav|themes/.*[.]json|i18n/.*[.]po|library-themes/[^.].*)$")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hollycast-apk-assets.txt"
+        CONTENT "$<JOIN:$<TARGET_PROPERTY:Hollycast-resources,CMRC_EXTERNAL_FILES>,\n>\n")
+endif()
+
 cmrc_add_resources(Hollycast-resources
         WHENCE resources
         resources/update/install-desktop.sh
@@ -33,7 +42,7 @@ cmrc_add_resources(Hollycast-resources
         resources/picture/dreamcast_bios_spine.png
         resources/picture/hollycast_ascii.txt)
 
-# Keep shaders inside the executable/native library, including mobile releases.
+# Ship shaders offline with the app on every platform.
 cmrc_add_resources(Hollycast-resources WHENCE resources resources/shaders/library.zip)
 
 cmrc_add_resources(Hollycast-resources

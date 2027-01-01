@@ -22,21 +22,54 @@
 #include <cstring>
 #include <functional>
 #include <cmrc/cmrc.hpp>
+#ifdef HOLLYCAST_APK_ASSETS
+#include <android/asset_manager.h>
+#endif
 CMRC_DECLARE(Hollycast);
 
 namespace resource
 {
 
+#ifdef HOLLYCAST_APK_ASSETS
+// Initialized once before locale, UI or emulation startup. Threads share the
+// manager, but each read owns its own handle until the last byte is consumed.
+static AAssetManager *assetManager;
+
+void setAssetManager(AAssetManager *manager)
+{
+	assetManager = manager;
+}
+#endif
+
 std::unique_ptr<u8[]> load(const std::string& path, size_t& size)
 {
 	try {
 		cmrc::embedded_filesystem fs = cmrc::Hollycast::get_filesystem();
-		std::string zipName = path + ".zip";
-		if (fs.exists(zipName))
+		const std::string zipName = path + ".zip";
+		const bool compressed = fs.exists(zipName);
+		const std::string& name = compressed ? zipName : path;
+		cmrc::file source = fs.open(name);
+#ifdef HOLLYCAST_APK_ASSETS
+		std::unique_ptr<AAsset, decltype(&AAsset_close)> asset(nullptr, AAsset_close);
+		if (source.begin() == nullptr)
 		{
-			cmrc::file zipFile = fs.open(zipName);
+			const std::string assetName = "hollycast/" + cmrc::detail::normalize_path(name);
+			if (assetManager != nullptr)
+				asset.reset(AAssetManager_open(assetManager, assetName.c_str(), AASSET_MODE_BUFFER));
+			const char *bytes = asset ? static_cast<const char *>(AAsset_getBuffer(asset.get())) : nullptr;
+			if (bytes == nullptr)
+			{
+				ERROR_LOG(COMMON, "Cannot open packaged asset: %s", assetName.c_str());
+				size = 0;
+				return nullptr;
+			}
+			source = cmrc::file(bytes, bytes + AAsset_getLength(asset.get()));
+		}
+#endif
+		if (compressed)
+		{
 			ZipArchive zip;
-			if (zip.Open(zipFile.cbegin(), zipFile.size()))
+			if (zip.Open(source.cbegin(), source.size()))
 			{
 				std::unique_ptr<ArchiveFile> file;
 				file.reset(zip.OpenFirstFile());
@@ -52,10 +85,9 @@ std::unique_ptr<u8[]> load(const std::string& path, size_t& size)
 		}
 		else
 		{
-			cmrc::file file = fs.open(path);
-			size = file.size();
+			size = source.size();
 			std::unique_ptr<u8[]> buffer = std::make_unique<u8[]>(size);
-			memcpy(buffer.get(), file.begin(), size);
+			memcpy(buffer.get(), source.begin(), size);
 
 			return buffer;
 		}

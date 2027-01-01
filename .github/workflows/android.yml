@@ -79,6 +79,47 @@ jobs:
           HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD: ${{ secrets.HOLLYCAST_SCREENSCRAPER_DEV_PASSWORD }}
           HOLLYCAST_REQUIRE_SCREENSCRAPER: ${{ github.repository == 'nexus382/Hollycast' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
 
+      - name: Verify universal APK resources
+        working-directory: shell/android-studio/flycast
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_STORED
+
+          abis = {"arm64-v8a", "armeabi-v7a", "x86", "x86_64"}
+          indexes = list(Path(".cxx").rglob("hollycast-apk-assets.txt"))
+          if {index.parent.name for index in indexes} != abis:
+              raise SystemExit("Missing native resource index for an Android architecture")
+          expected = set(indexes[0].read_text().splitlines())
+          font = "fonts/NotoSansCJK-Regular.ttc.zip"
+          if font not in expected or any(
+              set(index.read_text().splitlines()) != expected for index in indexes
+          ):
+              raise SystemExit("Android builds disagree on shared resources")
+          with ZipFile("build/outputs/apk/release/Hollycast-release.apk") as apk:
+              names = apk.namelist()
+              font_bytes = (Path("../../..") / font).read_bytes()
+              for abi in abis:
+                  for lib in ("libHollycast.so", "libhollycast_cloudflared.so"):
+                      if names.count(f"lib/{abi}/{lib}") != 1:
+                          raise SystemExit(f"Missing {lib} for {abi}")
+                  if font_bytes in apk.read(f"lib/{abi}/libHollycast.so"):
+                      raise SystemExit(f"Shared font still embedded in {abi}")
+              for path in expected:
+                  entry = "assets/hollycast/" + path
+                  if path.startswith("library-themes/"):
+                      source = Path("../../../themes") / path.removeprefix("library-themes/")
+                  elif path.startswith("fonts/"):
+                      source = Path("../../..") / path
+                  else:
+                      source = Path("../../../resources") / path
+                  if names.count(entry) != 1 or apk.read(entry) != source.read_bytes():
+                      raise SystemExit(f"Missing or altered Android asset: {path}")
+                  if path.endswith(".zip") and apk.getinfo(entry).compress_type != ZIP_STORED:
+                      raise SystemExit(f"Double-compressed Android archive: {path}")
+              print(f"Verified {len(expected)} shared assets across {len(abis)} Android architectures")
+          PY
+
       # Existing Android updaters require a ZIP. Upload the same signed APK
       # separately for direct installs without changing the legacy artifact.
       - uses: actions/upload-artifact@v7
