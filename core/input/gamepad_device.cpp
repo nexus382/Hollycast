@@ -25,6 +25,7 @@
 #include "ui/gui.h"
 #include "ui/graphics_compare.h"
 #include "ui/test_harness.h"
+#include "ui/input_timing.h"
 #include "emulator.h"
 #include "hw/maple/maple_devs.h"
 #include "mouse.h"
@@ -125,13 +126,30 @@ void GamepadDevice::emuEvent(Event event, void *arg) {
 
 void GamepadDevice::setButtonState(int port, DreamcastKey key, bool pressed)
 {
-	if (pressed) {
-		kcode[port] &= ~key;
-		pressedButtons[port] |= key;
-	}
-	else {
-		kcode[port] |= key;
-		pressedButtons[port] &= ~key;
+	{
+#ifndef LIBRETRO
+		// The Maple snapshot must see the A state and its timestamp together.
+		std::unique_lock<std::mutex> timingLock(input_timing::mutex, std::defer_lock);
+		if (port == 0)
+		{
+			timingLock.lock();
+			if (key == DC_BTN_A)
+			{
+				if (!pressed)
+					input_timing::pressed = 0;
+				else if ((kcode[0] & DC_BTN_A) && input_timing::enabledSince.load(std::memory_order_relaxed))
+					input_timing::pressed = input_timing::now();
+			}
+		}
+#endif
+		if (pressed) {
+			kcode[port] &= ~key;
+			pressedButtons[port] |= key;
+		}
+		else {
+			kcode[port] |= key;
+			pressedButtons[port] &= ~key;
+		}
 	}
 	if (port == 0)
 		gui_gamepad_button(key, pressed);

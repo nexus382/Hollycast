@@ -620,7 +620,8 @@ void renderOnScreenDisplayTab()
 				const char* description;
 				bool defaultValue;
 			};
-			const std::array<OverlayMetric, 15> overlayMetrics {{
+			const std::array<OverlayMetric, 16> overlayMetrics {{
+				{ "OverlayShowInputTiming", T("Show Input Timing"), T("Press P1 A during local play. Both times start when Hollycast receives the button press. Maple is when the emulated controller is sampled. Present is when the renderer is asked to show a frame. Controller hardware, game response and display delay are excluded."), false },
 				{ "OverlayShowFPS", T("Show Game FPS and VPS"), T("FPS counts completed non-render-to-texture PVR scenes: the game's internal rendered-frame rate. VPS counts Dreamcast video blanks. A 30 FPS game normally shows 30 FPS and about 60 VPS on NTSC."), true },
 				{ "OverlayShowOutputFPS", T("Show Output FPS"), T("Counts successful frames presented to the screen. Compare it with Game FPS to identify repeated or omitted host output frames; it is display cadence, not the game's internal rendered-frame rate."), false },
 				{ "OverlayShowEmulationSpeed", T("Show Emulation Speed"), T("Shows current VPS relative to the active PAL or NTSC target and the configured speed limit. This is overall pace, not a CPU or GPU utilization meter."), true },

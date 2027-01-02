@@ -20,6 +20,7 @@
 #ifndef LIBRETRO
 #include "ui/performance_overlay.h"
 #include "ui/graphics_compare.h"
+#include "ui/input_timing.h"
 #endif
 
 #include <cstdint>
@@ -74,6 +75,7 @@ public:
 		FramebufferInfo config;
 #ifndef LIBRETRO
 		PvrFrameTiming timing;
+		input_timing::Sample input;
 #endif
 	};
 
@@ -83,7 +85,10 @@ public:
 #ifndef LIBRETRO
 		// A delayed render can present inline when its buffer is already selected.
 		if (type == Present || (type == Render && config::DelayFrameSwapping && fb_w_cur == FB_R_SOF1))
+		{
 			msg.timing = { sh4_sched_now64(), spg_getFrameCycles() };
+			msg.input = std::exchange(input_timing::pending, input_timing::Sample{});
+		}
 #endif
 		if (config::ThreadedRendering && !emu.steppingFrame())
 		{
@@ -116,6 +121,14 @@ public:
 							{
 								if (it->type == Present)
 								{
+#ifndef LIBRETRO
+									// Preserve the sample on a later message when a queued present is dropped.
+									auto next = it;
+									++next;
+									auto& carried = next == queue.end() ? msg.input : next->input;
+									if (carried.press < it->input.press)
+										carried = it->input;
+#endif
 									queue.erase(it);
 									break;
 								}
@@ -202,6 +215,9 @@ private:
 	bool execute(Message msg)
 	{
 	#ifndef LIBRETRO
+		// A Render message may not actually present; retain its sample until one does.
+		if (msg.input.press > inputForPresent.press)
+			inputForPresent = msg.input;
 		const bool measurePvrWork = performance_overlay::isPvrWorkRequested()
 			&& (msg.type == Render || msg.type == RenderFramebuffer || msg.type == Present);
 		std::uint64_t performanceStart = 0;
@@ -356,6 +372,14 @@ private:
 	{
 		FC_PROFILE_SCOPE;
 
+#ifndef LIBRETRO
+		if (inputForPresent.press)
+		{
+			input_timing::latest = inputForPresent;
+			input_timing::present = input_timing::now();
+			inputForPresent = {};
+		}
+#endif
 		if (renderer->Present())
 		{
 			presented = true;
@@ -371,6 +395,10 @@ private:
 		}
 	}
 
+#ifndef LIBRETRO
+	// Owned by the graphics thread, including when rendering is single-threaded.
+	input_timing::Sample inputForPresent;
+#endif
 	std::mutex mutex;
 	cResetEvent enqueueEvent;
 	cResetEvent dequeueEvent;

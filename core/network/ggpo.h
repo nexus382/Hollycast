@@ -59,7 +59,7 @@ StartupAddress startupAddress();
 std::future<bool> startNetwork();
 void startSession(int localPort, int localPlayerNum);
 void stopSession();
-void getInput(MapleInputState inputState[4]);
+void getInput(MapleInputState inputState[4], bool sampleInputTiming = false);
 bool nextFrame();
 bool active();
 int reconnectSecondsRemaining();

@@ -44,7 +44,7 @@ public:
 
 	static size_t getCount() { return backends == nullptr ? 0 : backends->size(); }
 	static AudioBackend *getBackend(size_t index) { return backends == nullptr ? nullptr : (*backends)[index]; }
-	static AudioBackend *getBackend(const std::string& slug);
+	static AudioBackend *getBackend(const std::string& slug, bool logSelection = true);
 
 protected:
 	AudioBackend(const std::string& slug, const std::string& name)

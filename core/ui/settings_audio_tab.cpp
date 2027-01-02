@@ -36,6 +36,9 @@
 #include "imgui.h"
 #include "imgui_stdlib.h"
 #include "audio/audiostream.h"
+#ifdef USE_SDL_AUDIO
+#include "audio/sdl_latency.h"
+#endif
 #include "cfg/cfg.h"
 #include "cfg/option.h"
 #include "video_preset.h"
@@ -208,9 +211,63 @@ void renderAudioTab()
 
 	}
 
+	AudioBackend *currentBackend = nullptr;
 	const bool showAudioLatency = RenderCollapsingHeader("AudioLatencySection", ICON_FA_CLOCK, T("Audio Latency"), ImGuiTreeNodeFlags_DefaultOpen);
 	if (showAudioLatency)
 	{
+		bool useLowLatency = false;
+#ifdef USE_SDL_AUDIO
+		currentBackend = AudioBackend::getBackend(config::AudioBackend.get(), false);
+		const bool canReduceLatency = currentBackend && currentBackend->slug == "sdl2" && !settings.platform.isHikaru();
+		if (canReduceLatency)
+			RenderGeneralToggleSettingRow(
+				"LowLatencyAudio", ICON_FA_STOPWATCH,
+				T("Low Latency Audio"), T("Reduce audio delay and turn off Multi-threading"),
+				audio::sdl::lowLatency.get(),
+				[](bool enabled) {
+					// Apply once so a later manual choice survives game and audio restarts.
+					if (enabled && !audio::sdl::lowLatency.get() && !config::ThreadedRendering.isReadOnly()
+							&& !gui_has_held_netplay_session())
+						config::ThreadedRendering.set(false);
+					audio::sdl::lowLatency.set(enabled);
+				},
+				T("Uses a smaller SDL2 buffer when audio restarts. Increase the buffer if you hear crackling. "
+				  "Enabling this also turns off Multi-threading to reduce input delay. If gameplay stutters, "
+				  "turn Multi-threading back on. This may add some input delay. Turning this option off "
+				  "restores your normal audio buffer and leaves Multi-threading as you set it."),
+				audio::sdl::lowLatency.isReadOnly());
+
+		useLowLatency = canReduceLatency && audio::sdl::lowLatency.get();
+		if (useLowLatency)
+		{
+			static int pendingMs = audio::sdl::MinMs;
+			const auto loadBuffer = []() {
+				pendingMs = std::clamp(audio::sdl::bufferMs.get(), audio::sdl::MinMs, audio::sdl::MaxMs);
+			};
+			if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+				loadBuffer();
+			SettingsUI::PopupConfig popup {};
+			popup.type = SettingsUI::PopupType::Slider;
+			auto& slider = popup.slider;
+			slider.label = T("Low Latency Buffer");
+			slider.icon = ICON_FA_STOPWATCH;
+			slider.popupID = Tnop("LowLatencyBufferPopup");
+			slider.description = T("Smaller buffers reduce delay. Increase this value if you hear pops or stuttering.");
+			slider.currentValue = &pendingMs;
+			slider.applyButtonText = T("Apply");
+			slider.onOpen = loadBuffer;
+			slider.onApply = []() { audio::sdl::bufferMs.set(pendingMs); };
+			slider.minValue = audio::sdl::MinMs;
+			slider.maxValue = audio::sdl::MaxMs;
+			slider.defaultValue = audio::sdl::MinMs;
+			slider.format = "%d ms";
+			slider.valueWidth = 220.f;
+			slider.sliderWidth = 320.f;
+			RenderGeneralPopupSettingRow("LowLatencyBufferSetting",
+				T("Separate buffer for Low Latency Audio"), popup, slider.description,
+				audio::sdl::bufferMs.isReadOnly());
+		}
+#endif
 #ifdef __ANDROID__
 		if (config::AudioBackend.get() == "auto" || config::AudioBackend.get() == "android")
 	{
@@ -229,8 +286,8 @@ void renderAudioTab()
 	}
 #endif
 
-	if (!config::AutoLatency
-		|| (config::AudioBackend.get() != "auto" && config::AudioBackend.get() != "android"))
+	if (!useLowLatency && (!config::AutoLatency
+		|| (config::AudioBackend.get() != "auto" && config::AudioBackend.get() != "android")))
 	{
 		static int latencyTemp = (int)roundf(config::AudioBufferSize.get() * 1000.f / audio::OutputSampleRate);
 		static int openingAudioBufferSize = 0;
@@ -289,8 +346,9 @@ void renderAudioTab()
 	if (RenderCollapsingHeader("AudioDriverSection", ICON_FA_HEADPHONES, T("Audio Driver"), ImGuiTreeNodeFlags_DefaultOpen))
 	{
 
-		// Get current backend name for display
-		AudioBackend *currentBackend = AudioBackend::getBackend(config::AudioBackend.get());
+		// Resolve silently: this section is drawn every UI frame.
+		if (currentBackend == nullptr)
+			currentBackend = AudioBackend::getBackend(config::AudioBackend.get(), false);
 		std::string currentBackendName = currentBackend ? currentBackend->getName() : T("Unknown");
 
 		// Build dynamic options list

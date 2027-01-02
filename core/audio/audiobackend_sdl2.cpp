@@ -3,6 +3,7 @@
 
 #include <SDL.h>
 #include "audiostream.h"
+#include "sdl_latency.h"
 #include "cfg/option.h"
 #include "stdclass.h"
 
@@ -20,10 +21,10 @@ class SDLAudioBackend : AudioBackend
 	bool needs_resampling = false;
 	cResetEvent read_wait;
 	std::mutex stream_mutex;
-	uint32_t *sample_buffer;
+	uint32_t *sample_buffer = nullptr;
 	unsigned sample_buffer_size = 0;
 	unsigned sample_count = 0;
-	SDL_AudioCVT audioCvt;
+	SDL_AudioCVT audioCvt {};
 #ifdef USE_HIKARU
 	bool partialUnderrun = false;
 	audio::SdlPartialOutput partialOutput;
@@ -114,11 +115,10 @@ public:
 			}
 		}
 	
-		sample_buffer_size = std::max<u32>(SAMPLE_COUNT * 2, config::AudioBufferSize);
-		sample_buffer = new uint32_t[sample_buffer_size]();
-		sample_count = 0;
+		bool lowLatency = audio::sdl::lowLatency.get();
 #ifdef USE_HIKARU
 		partialUnderrun = settings.platform.isHikaru();
+		lowLatency = lowLatency && !partialUnderrun;
 		partialOutput.reset();
 		conversionCapacity = 0;
 #endif
@@ -128,12 +128,21 @@ public:
 		wav_spec.freq = audio::OutputSampleRate;
 		wav_spec.format = AUDIO_S16;
 		wav_spec.channels = 2;
-		wav_spec.samples = SAMPLE_COUNT * 2;  // Must be power of two
+		wav_spec.samples = lowLatency ? audio::sdl::CallbackFrames : SAMPLE_COUNT * 2;
 		wav_spec.callback = audioCallback;
 		wav_spec.userdata = this;
 		needs_resampling = false;
 
 		audiodev = SDL_OpenAudioDevice(NULL, 0, &wav_spec, &out_spec, 0);
+		if (audiodev == 0 && lowLatency)
+		{
+			// Retry the normal profile before entering the 48 kHz conversion
+			// path. Its callback can request more than the low-latency queue.
+			WARN_LOG(AUDIO, "SDL2: Low latency unavailable, retrying normal buffering: %s", SDL_GetError());
+			lowLatency = false;
+			wav_spec.samples = SAMPLE_COUNT * 2;
+			audiodev = SDL_OpenAudioDevice(NULL, 0, &wav_spec, &out_spec, 0);
+		}
 		if (audiodev == 0)
 		{
 			INFO_LOG(AUDIO, "SDL2: SDL_OpenAudioDevice failed: %s", SDL_GetError());
@@ -163,7 +172,15 @@ public:
 			}
 		}
 
-		return audiodev != 0;
+		if (audiodev == 0)
+			return false;
+
+		// SDL opens paused. Allocate only after the active profile is known.
+		sample_buffer_size = lowLatency ? audio::sdl::queueFrames(audio::sdl::bufferMs.get())
+				: std::max<int>(SAMPLE_COUNT * 2, config::AudioBufferSize.get());
+		sample_buffer = new uint32_t[sample_buffer_size]();
+		sample_count = 0;
+		return true;
 	}
 
 	u32 push(const void* frame, u32 samples, bool wait) override
