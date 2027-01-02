@@ -17,6 +17,7 @@ hollycast_checks="$(mktemp -d)"
 python3 tests/regression/performance_overlay.py "$hollycast_checks"
 python3 tests/regression/failure_paths.py "$hollycast_checks"
 python3 tests/regression/framebuffer_paths.py "$hollycast_checks"
+python3 tests/regression/latency_paths.py "$hollycast_checks"
 python3 tests/regression/bsd_sampling.py "$hollycast_checks"
 
 g++ -std=c++17 -O1 -g -pthread -fsanitize=address,undefined -Icore \
@@ -27,6 +28,8 @@ g++ -std=c++17 -O1 -g -pthread -fsanitize=address,undefined \
 g++ -std=c++17 -O1 -g -fsanitize=address,undefined \
   -Icore/deps/Vulkan-Headers/include \
   "$hollycast_checks/framebuffer_paths.cpp" -o "$hollycast_checks/framebuffers"
+g++ -std=c++17 -O1 -g -pthread -fsanitize=address,undefined -Icore \
+  "$hollycast_checks/latency_paths.cpp" -o "$hollycast_checks/latency"
 for platform in freebsd netbsd openbsd; do
   g++ -std=c++17 -O1 -g -fsanitize=address,undefined -Icore \
     "$hollycast_checks/${platform}_sampling.cpp" -o "$hollycast_checks/$platform"
@@ -36,6 +39,7 @@ done
 "$hollycast_checks/overlay"
 "$hollycast_checks/failures"
 "$hollycast_checks/framebuffers"
+"$hollycast_checks/latency"
 ```
 
 Keep assertions enabled; do not pass `-DNDEBUG`.
@@ -47,6 +51,8 @@ reads versus valid zero work, GL/GL4 query closure on render exceptions, SH4 cle
 on non-threaded errors, and Vulkan query ownership through teardown reset. It also
 covers GPU graph sampling gaps, framebuffer dimension reporting and upload failures,
 BSD CPU normalization, partial/failed sysctl reads, and declining resident memory.
+The latency check covers local input sampling, live-tuning suppression, skipped
+renders, and dropped or older queued presentations.
 
 The device checks inject allocation and render failures. They do not exercise a real
 graphics driver or an emulated game. BSD adapters do not check native BSD headers

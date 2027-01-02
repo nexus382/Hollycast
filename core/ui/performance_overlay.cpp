@@ -4,6 +4,7 @@
 	This file is part of Hollycast.
 */
 #include "performance_overlay.h"
+#include "input_timing.h"
 
 #include "cfg/cfg.h"
 #include "cfg/frame_generation.h"
@@ -59,7 +60,7 @@ enum DisplayItem : std::uint32_t {
 	PvrWork = 1u << 9, Resolution = 1u << 10, FrameTimes = 1u << 11,
 	RendererStats = 1u << 12, Vram = 1u << 14,
 	Ram = 1u << 15, FrameTimeGraph = 1u << 16, HostCpuGraph = 1u << 17,
-	HostGpuGraph = 1u << 18,
+	HostGpuGraph = 1u << 18, InputTiming = 1u << 19,
 };
 
 std::atomic<bool> collectionEnabled { false };
@@ -338,6 +339,7 @@ std::uint32_t visibleItems(int overlayMode)
 		{ "OverlayShowPvrUsage", PvrWork, false },
 		{ "OverlayShowResolution", Resolution, true },
 		{ "OverlayShowFrameTimes", FrameTimes, true },
+		{ "OverlayShowInputTiming", InputTiming, false },
 		{ "OverlayShowGpuStatistics", RendererStats, true },
 		{ "OverlayShowVram", Vram, true },
 		{ "OverlayShowRam", Ram, true },
@@ -960,6 +962,7 @@ bool isResolutionRequested()
 
 void reset()
 {
+	input_timing::enabledSince.store(0);
 	presentationTimingEpoch.fetch_add(1, std::memory_order_relaxed);
 	collectionEnabled.store(false, std::memory_order_release);
 	gpuTimingRequested.store(false, std::memory_order_release);
@@ -1151,6 +1154,11 @@ static bool updateCollection(std::uint32_t items)
 		metrics.gpuAdapters.clear();
 		gpuTimingSupported.store(false, std::memory_order_relaxed);
 	}
+	const auto since = input_timing::enabledSince.load(std::memory_order_relaxed);
+	if ((items & InputTiming) == 0 && since)
+		input_timing::enabledSince.store(0, std::memory_order_relaxed);
+	else if ((items & InputTiming) && !since)
+		input_timing::enabledSince.store(input_timing::now(), std::memory_order_relaxed);
 	if (items == 0)
 	{
 		requestedItems.store(0, std::memory_order_relaxed);
@@ -1203,6 +1211,9 @@ void draw()
 {
 	const std::uint32_t items = visibleItems(mode());
 	const bool measurementsReset = updateCollection(items);
+	const auto since = input_timing::enabledSince.load(std::memory_order_relaxed);
+	const auto press = (items & InputTiming) && since && input_timing::latest.press >= since
+		? input_timing::latest.press : 0;
 	// Frame generation already tracks presentations. Showing those counts
 	// alone must leave the performance monitor's collectors disabled.
 #ifdef HOLLYCAST_HAVE_FG
@@ -1231,7 +1242,7 @@ void draw()
 		rawRenderWidth.load(std::memory_order_relaxed), rawRenderHeight.load(std::memory_order_relaxed),
 		renderedWidth.load(std::memory_order_relaxed), renderedHeight.load(std::memory_order_relaxed),
 		outputViewportWidth.load(std::memory_order_relaxed), outputViewportHeight.load(std::memory_order_relaxed),
-		settings.display.width, settings.display.height);
+		settings.display.width, settings.display.height, press);
 	static auto cachedTextInputs = textInputs;
 	static std::vector<std::string> lines;
 	static bool widthsDirty = true;
@@ -1289,6 +1300,16 @@ void draw()
 					metrics.frameTimeAverage, metrics.frameTimeMaximum);
 			else
 				std::snprintf(text, sizeof(text), "%s", i18n::T("Frame Times: unavailable"));
+			lines.emplace_back(text);
+		}
+		if (items & InputTiming)
+		{
+			char text[128];
+			if (press)
+				std::snprintf(text, sizeof(text), i18n::T("P1 A: %.2f ms to Maple | %.2f ms to Present"),
+					(input_timing::latest.poll - press) / 1000.0, (input_timing::present - press) / 1000.0);
+			else
+				std::snprintf(text, sizeof(text), "%s", i18n::T("Input timing: press P1 A"));
 			lines.emplace_back(text);
 		}
 		add(RendererStats, formatGpuStatistics);

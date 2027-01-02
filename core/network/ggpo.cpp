@@ -37,6 +37,7 @@
 #endif
 #ifndef LIBRETRO
 #include "ui/settings_new.h"
+#include "ui/input_timing.h"
 #endif
 #include "net_platform.h"
 #include <algorithm>
@@ -76,7 +77,7 @@ void QuickSession::apply() const
 	}
 }
 
-static void getLocalInput(MapleInputState inputState[4])
+static void getLocalInput(MapleInputState inputState[4], [[maybe_unused]] bool sampleInputTiming)
 {
 	if (!config::ThreadedRendering)
 		os_UpdateInputState();
@@ -87,7 +88,26 @@ static void getLocalInput(MapleInputState inputState[4])
 	for (int player = 0; player < 4; player++)
 	{
 		MapleInputState& state = inputState[player];
-		state.kcode = kcode[player];
+#ifndef LIBRETRO
+		if (player == 0 && sampleInputTiming && input_timing::enabledSince.load(std::memory_order_relaxed))
+		{
+			std::lock_guard<std::mutex> timingLock(input_timing::mutex);
+			state.kcode = kcode[player];
+			const auto since = input_timing::enabledSince.load(std::memory_order_relaxed);
+			// A button held in live tuning was not delivered to the game.
+			if (captureInput)
+				input_timing::pressed = 0;
+			else if (since && !(state.kcode & DC_BTN_A))
+			{
+				const auto press = input_timing::pressed;
+				input_timing::pressed = 0;
+				if (press >= since)
+					input_timing::pending = { press, input_timing::now() };
+			}
+		}
+		else
+#endif
+			state.kcode = kcode[player];
 		state.halfAxes[PJTI_L] = lt[player];
 		state.halfAxes[PJTI_R] = rt[player];
 		state.halfAxes[PJTI_L2] = lt2[player];
@@ -1409,12 +1429,12 @@ void stopSession()
 	memwatch::reset();
 }
 
-void getInput(MapleInputState inputState[4])
+void getInput(MapleInputState inputState[4], bool sampleInputTiming)
 {
 	std::lock_guard<std::recursive_mutex> lock(ggpoMutex);
 	if (!active())
 	{
-		getLocalInput(inputState);
+		getLocalInput(inputState, sampleInputTiming);
 		return;
 	}
 	for (int player = 0; player < 4; player++)
@@ -2090,9 +2110,9 @@ namespace ggpo
 void stopSession() {
 }
 
-void getInput(MapleInputState inputState[4])
+void getInput(MapleInputState inputState[4], bool sampleInputTiming)
 {
-	getLocalInput(inputState);
+	getLocalInput(inputState, sampleInputTiming);
 }
 
 bool nextFrame() {

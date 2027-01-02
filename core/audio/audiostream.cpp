@@ -181,7 +181,7 @@ bool StopAudioCapture(std::string& error)
 	return error.empty();
 }
 
-AudioBackend *AudioBackend::getBackend(const std::string& slug)
+AudioBackend *AudioBackend::getBackend(const std::string& slug, bool logSelection)
 {
 	if (backends == nullptr)
 		return nullptr;
@@ -201,7 +201,8 @@ AudioBackend *AudioBackend::getBackend(const std::string& slug)
 			autoBackend = sdlBackend;
 		if (autoBackend == nullptr)
 			autoBackend = backends->front();
-		INFO_LOG(AUDIO, "Auto-selected audio backend \"%s\" (%s).", autoBackend->slug.c_str(), autoBackend->getName().c_str());
+		if (logSelection)
+			INFO_LOG(AUDIO, "Auto-selected audio backend \"%s\" (%s).", autoBackend->slug.c_str(), autoBackend->getName().c_str());
 
 		return autoBackend;
 	}
@@ -210,7 +211,8 @@ AudioBackend *AudioBackend::getBackend(const std::string& slug)
 		if (backend->slug == slug)
 			return backend;
 	}
-	WARN_LOG(AUDIO, "WARNING: Audio backend \"%s\" not found!", slug.c_str());
+	if (logSelection)
+		WARN_LOG(AUDIO, "WARNING: Audio backend \"%s\" not found!", slug.c_str());
 	return nullptr;
 }
 
